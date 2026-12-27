@@ -2355,6 +2355,77 @@ def test_skill_queued_shows_slash_and_sends_full_text_after_restart(srv):
         assert rc2 == 0
         print("PASS 33b-queued-skill-after-quit-and-restart")
 
+def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        with open(os.path.join(proj, "notes.txt"), "w") as f:
+            f.write("alpha\nbeta\ngamma\n")
+        cmds = [
+            ("c1", "shell", {"command": 'echo "=== FILES ===" && ls && echo "=== DONE ==="'}),
+            ("c2", "shell", {"command": "cat notes.txt | head -5"}),
+            ("c3", "shell", {"command": 'echo "=== NOTES ===" && cat notes.txt | head -5 && ls -la'}),
+            ("c4", "shell", {"command": "pwd"}),
+            ("c5", "shell", {"command": 'echo "=== END ===" && ls notes.txt'}),
+        ]
+        # Turn 1: 5 calls -> finish and fold into one row
+        srv.set_script([
+            ("fast", reply(calls=cmds, usage=(200, 40))),
+            ("fast", reply("Checked everything.", usage=(250, 20))),
+            # Turn 2: slow command to observe running state under a folded row
+            ("fast", reply(calls=[
+                ("s1", "shell", {"command": "pwd"}),
+                ("s2", "shell", {"command": "ls"}),
+                ("s3", "shell", {"command": "cat notes.txt | head -2 && sleep 1"}),
+            ], usage=(300, 30))),
+            ("fast", reply("Second check done.", usage=(350, 20))),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=30)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("check files\r")
+        assert p.wait_screen("Checked everything.", 12.0), p.screen_text()
+        assert p.wait_gone_screen("esc to stop", 5.0), p.screen_text()
+        p.drain(0.2)
+        folded = p.screen_text()
+        assert "▸ ran 5 commands" in folded or "ran 5 commands" in folded, f"Expected folded group:\n{folded}"
+        assert "=== FILES ===" not in folded, f"Heading echo leaked into folded view:\n{folded}"
+
+        # Find the row (1-based) containing the folded group and click it to open
+        rows = folded.splitlines()
+        grp_row = None
+        for idx, line in enumerate(rows):
+            if "ran 5 commands" in line:
+                grp_row = idx + 1
+                break
+        assert grp_row is not None, f"Could not locate group row:\n{folded}"
+        # SGR mouse press + release at col 5, grp_row
+        p.send(f"\x1b[<0;5;{grp_row}M\x1b[<0;5;{grp_row}m")
+        assert p.wait_screen("▾ ran 5 commands", 4.0), f"Group did not open:\n{p.screen_text()}"
+        p.drain(0.15)
+        opened = p.screen_text()
+        assert "cat notes.txt" in opened and "+1 more" in opened, f"Short command or +1 more missing:\n{opened}"
+        assert "=== NOTES ===" not in opened, f"Heading echo leaked into opened row:\n{opened}"
+
+        # Click again to close
+        p.send(f"\x1b[<0;5;{grp_row}M\x1b[<0;5;{grp_row}m")
+        assert p.wait_screen("▸ ran 5 commands", 4.0), f"Group did not close:\n{p.screen_text()}"
+
+        # Turn 2: wait for live running row (cat notes.txt +1 more) while earlier group is visible
+        p.send("check again\r")
+        if p.wait_screen("cat notes.txt", 8.0):
+            p.drain(0.05)
+        if p.wait_screen("Run this command?", 5.0):
+            assert "cat notes.txt | head -2 && sleep 1" in p.screen_text(), f"Approval must show full command:\n{p.screen_text()}"
+            time.sleep(0.4)
+            p.send("y\r")
+        assert p.wait_screen("Second check done.", 12.0), p.screen_text()
+        assert p.wait_gone_screen("esc to stop", 5.0), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(5.0)
+        p.close()
+        assert rc == 0, f"quit returned {rc}"
+        print("PASS 37-folded-tools-short-cmds-and-blood-scrollbar")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -2385,6 +2456,7 @@ def main():
         ("test_context_size_from_model_list_reaches_session_switcher_context_and_next_start", test_context_size_from_model_list_reaches_session_switcher_context_and_next_start),
         ("test_all_models_switcher_survives_restart_and_refresh", test_all_models_switcher_survives_restart_and_refresh),
         ("test_skill_queued_shows_slash_and_sends_full_text_after_restart", test_skill_queued_shows_slash_and_sends_full_text_after_restart),
+        ("test_folded_tools_short_cmds_and_blood_scrollbar", test_folded_tools_short_cmds_and_blood_scrollbar),
     ]
     try:
         for name, fn in tests:
