@@ -599,7 +599,6 @@ def test_main_flows(srv):
         assert p.wait_screen("Run this command?", 8.0), f"No long question:\n{p.screen_text()}"
         assert p.wait_screen("Show more  y", 3.0), f"Allow not gated:\n{p.screen_text()}"
         assert "Allow  y" not in p.screen_text(), f"Allow visible before end:\n{p.screen_text()}"
-        assert "Edit command" not in p.screen_text(), f"Edit offered but not supported:\n{p.screen_text()}"
         time.sleep(0.31)
         p.send("y")  # shows the next part, allows nothing
         assert p.wait_screen("THE-END", 3.0), f"End of long command never visible:\n{p.screen_text()}"
@@ -616,7 +615,7 @@ def test_main_flows(srv):
         ])
         m = p.mark()
         p.send("write file\r")
-        assert p.read_until("new content", 10.0, start_pos=m)
+        assert p.wait_screen("Write note.txt?", 10.0), p.screen_text()
         # Only changed cells are sent, so the text is looked for on the screen.
         assert p.wait_screen("hello world", 5.0), f"No content in the question:\n{p.screen_text()}"
         time.sleep(0.35)
@@ -652,7 +651,7 @@ def test_main_flows(srv):
         gate.set()
         assert p.read_until("MODE_DONE", 10.0, start_pos=m), p.screen_text()
         assert open(os.path.join(proj, "new.txt")).read() == "hello"
-        assert "Allow this action" not in strip_ansi(p.buf[m:])
+        assert "Write new.txt?" not in strip_ansi(p.buf[m:])
         print("PASS 3-mode-applies-at-the-next-call")
 
         # a no that was given stays a no, however soon the mode changes after it
@@ -1155,35 +1154,60 @@ def test_reading_needs_no_question(srv):
         print("PASS 29-reading-needs-no-question")
 
 
-def test_ask_again_keeps_flags(srv):
+def test_question_always_edit_and_precheck(srv):
+    """"Always" covers the same command later, a changed command is what runs, and an edit that cannot work never asks."""
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        _write(os.path.join(proj, "a.txt"), "one\n")
         srv.set_script([
-            ("fast", reply(calls=[("call_0", "shell", {"command": "true; echo ASKAGAIN_MARK_555"})])),
-            ("fast", reply("ASK_AFTER_DENY")),
+            ("fast", reply(calls=[("c0", "shell", {"command": "touch made.txt"})])),
+            ("fast", reply(calls=[("c1", "shell", {"command": "touch made.txt"})])),
+            ("fast", reply("ALWAYS_DONE")),
+            ("fast", reply(calls=[("c2", "shell", {"command": "touch wrong.txt"})])),
+            ("fast", reply("CHANGED_DONE")),
+            ("fast", reply(calls=[("c3", "edit", {"path": "a.txt", "edits": [{"old": "nowhere", "new": "x"}]})])),
+            ("fast", reply(calls=[("c4", "edit", {"path": "a.txt", "edits": [{"old": "one", "new": "two"}]})])),
+            ("fast", reply("EDIT_DONE")),
         ])
-        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
         assert p.read_until("m1", 5.0)
         p.send("go\r")
         assert p.wait_screen("Run this command?", 8.0), p.screen_text()
-        time.sleep(0.35)
-        p.send("n\r")
-        assert p.wait_screen("ASK_AFTER_DENY", 8.0), p.screen_text()
-        p.drain(0.15)
-        pos = p.screen.find("ask again")
-        assert pos is not None, f"ask again missing:\n{p.screen_text()}"
-        p.mouse_click(pos[1] + 3, pos[0])
-        assert p.wait_screen("Run this command?", 4.0), f"ask again did not restore question:\n{p.screen_text()}"
         scr = p.screen_text()
-        assert "Always allow" not in scr, f"ask again re-showed hidden Always allow:\n{scr}"
-        assert "Allow  y" in scr, f"question missing Allow:\n{scr}"
-        p.send("\x1b")  # cancel/deny the restored question
-        p.drain(0.2)
+        assert "Always" in scr and "Edit" in scr, scr
+        print(scr)
+        time.sleep(0.35)
+        p.send("aa")
+        assert p.wait_screen("ALWAYS_DONE", 8.0), p.screen_text()
+        assert os.path.exists(os.path.join(proj, "made.txt"))
+
+        p.send("change it\r")
+        assert p.wait_screen("touch wrong.txt", 8.0) and p.wait_screen("Run this command?", 3.0), p.screen_text()
+        time.sleep(0.35)
+        p.send("ee")
+        assert p.wait_screen("Enter runs it, Esc goes back", 4.0), p.screen_text()
+        print(p.screen_text())
+        p.send("\x7f" * len("wrong.txt") + "right.txt\r")
+        assert p.wait_screen("CHANGED_DONE", 8.0), p.screen_text()
+        assert os.path.exists(os.path.join(proj, "right.txt")) and not os.path.exists(os.path.join(proj, "wrong.txt"))
+        assert b"The user changed the command" in srv.seen[base + 4][1] if isinstance(srv.seen[base + 4][1], bytes) else "The user changed the command" in srv.seen[base + 4][1]
+
+        # The first edit goes back to the model without a question; the second asks, coloured.
+        p.send("edit it\r")
+        assert p.wait_screen("Edit a.txt?", 8.0), p.screen_text()
+        scr = p.screen_text()
+        assert "+ two" in scr and "nowhere" not in scr, scr
+        print(scr)
+        time.sleep(0.35)
+        p.send("yy")
+        assert p.wait_screen("EDIT_DONE", 8.0), p.screen_text()
+        assert open(os.path.join(proj, "a.txt")).read() == "two\n"
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         p.close()
         assert rc == 0
-        print("PASS 8-ask-again-keeps-always-allow-hidden")
+        print("PASS question-always-edit-and-precheck")
 
 
 def test_hidden_banner_compact(srv):
@@ -1413,7 +1437,7 @@ def test_denied_shown_once_in_order(srv):
         lines = scr.splitlines()
         hits = [ln for ln in lines if "DUP_MARK_777" in ln]
         assert len(hits) == 1, f"Denied command shown {len(hits)} times:\n{scr}"
-        assert "ask again" in hits[0], f"ask again not on the single row: {hits[0]!r}"
+        assert "denied" in hits[0], f"denied not on the single row: {hits[0]!r}"
         hit_ix = lines.index(hits[0])
         later_ix = next((i for i, ln in enumerate(lines) if "later message" in ln), -1)
         assert later_ix >= 0 and hit_ix < later_ix, f"Denied row out of order:\n{scr}"
@@ -1421,7 +1445,7 @@ def test_denied_shown_once_in_order(srv):
         rc = p.wait_exit(4.0)
         p.close()
         assert rc == 0
-        print("PASS 16-denied-shown-once-in-order-with-ask-again")
+        print("PASS 16-denied-shown-once-in-order")
 
 
 def test_cli_compat(srv):
@@ -1674,7 +1698,7 @@ def test_skills_read_slash_and_memory_note(srv):
         before_prefix = _prefix_bytes(srv.seen[base + 2][1])
         m = p.mark()
         p.send("remember this\r")
-        assert p.wait_screen("Allow this action?", 8.0), f"Memory write did not ask:\n{p.screen_text()}"
+        assert p.wait_screen("Write ", 8.0), f"Memory write did not ask:\n{p.screen_text()}"
         assert p.wait_screen("- EXACT_MEMORY_TEXT", 5.0), p.screen_text()
         scr = p.screen_text()
         assert "memory.md" in scr and "- EXACT_MEMORY_TEXT" in scr, f"Memory text not shown:\n{scr}"
@@ -3384,7 +3408,6 @@ def main():
         ("test_summary_switch_failures", test_summary_switch_failures),
         ("test_api_key_cleanup", test_api_key_cleanup),
         ("test_reading_needs_no_question", test_reading_needs_no_question),
-        ("test_ask_again_keeps_flags", test_ask_again_keeps_flags),
         ("test_hidden_banner_compact", test_hidden_banner_compact),
         ("test_queued_saved_and_restored", test_queued_saved_and_restored),
         ("test_queue_list_edit_remove_send", test_queue_list_edit_remove_send),
@@ -3411,6 +3434,7 @@ def main():
         ("test_wire_remove_account_off_ui_thread_and_quit", test_wire_remove_account_off_ui_thread_and_quit),
         ("test_wire_second_window_no_agents_tool_and_reopen_notice", test_wire_second_window_no_agents_tool_and_reopen_notice),
         ("test_wire_quit_keys_on_agents_and_accounts_screens", test_wire_quit_keys_on_agents_and_accounts_screens),
+        ("test_question_always_edit_and_precheck", test_question_always_edit_and_precheck),
         ("test_todo_strip_and_env_prefix", test_todo_strip_and_env_prefix),
         ("test_undo_redo", test_undo_redo),
         ("test_undo_during_running_turn", test_undo_during_running_turn),

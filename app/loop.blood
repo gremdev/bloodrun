@@ -54,12 +54,18 @@ pub struct ApprovalRequest {
     pub why: str
     /// Modes in which this call would run without a question.
     pub free_modes: Vec<config.Mode> = []
+    /// "Always" can be offered: a yes would really cover the same call next time.
+    pub can_always: bool = false
 }
 
 /// What came back from a question.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Verdict {
     Allow
+    /// Yes, and do not ask again for this command in this session.
+    AllowAlways
+    /// Yes, but to this command instead.
+    AllowChanged { command: str }
     Deny
     /// The user switched to a mode that needs no question: decide again.
     ModeChanged
@@ -1259,6 +1265,37 @@ priv fn free_modes(tb: tools.Toolbox, name: str, args: str) -> Vec<config.Mode> 
     out
 }
 
+/// The rule that lets exactly this command run without a question, or "" when
+/// there is none: rules read `*` and `?` as wildcards, so a command that has
+/// one could let others through.
+pub fn session_rule(tb: tools.Toolbox, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if name != "shell" {
+        return ""
+    }
+    let command = tools.shell_command_from_args(args.clone()) ?? ""
+    if command.is_empty() || command.contains("*") || command.contains("?") || command.contains("[") || command.contains("\n") {
+        return ""
+    }
+    let rule = "shell(${command})"
+    let probe = tb.clone()
+    probe.settings.allow.push(rule.clone())
+    if probe.decide(name, args) is core.Decision.Allow { rule } else { "" }
+}
+
+/// An edit that cannot work is told to the model before the user is asked.
+/// Only for a file it may read anyway: the message can quote the file.
+priv fn edit_problem(lp: Loop, name: str, args: str, why: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if name != "edit" {
+        return .None
+    }
+    let path = tools.arg_text(args.clone(), "path") ?? ""
+    let read_args = "{\"path\":${std.json.encode(path)}}"
+    if path.is_empty() || lp.toolbox.decide("read", read_args) is core.Decision.Allow {
+        return tools.check_edit(lp.toolbox, args, why)
+    }
+    .None
+}
+
 priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, tools.VirtualFiles, Approver } {
     // A mode the user just chose counts from this call on, not from the next turn.
     if Approver.mode() is .Some(m) {
@@ -1352,15 +1389,39 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
             return (tool_result_block(id, "denied: ${why}", true), true)
         },
         core.Decision.Ask { why } => {
-            let req = ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why.clone(), free_modes: free_modes(lp.toolbox, name, args) }
+            if edit_problem(lp, name, args, why.clone()) is .Some(problem) {
+                emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: problem.clone(), error: true })
+                return (tool_result_block(id, problem, true), true)
+            }
+            let modes = free_modes(lp.toolbox, name, args)
+            let rule = session_rule(lp.toolbox, name, args)
+            let frees_edits = false
+            for m in modes {
+                if m == config.Mode.AutoEdit && (name == "edit" || name == "write") {
+                    frees_edits = true
+                }
+            }
+            let req = ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why.clone(), free_modes: modes, can_always: !rule.is_empty() || frees_edits }
             let verdict = Approver.ask(req)
+            if verdict is .AllowChanged { command } {
+                return run_changed_command(mut lp, id, command)
+            }
+            if verdict == .AllowAlways && !rule.is_empty() {
+                lp.toolbox.settings.allow.push(rule)
+            }
             if verdict == .ModeChanged {
                 return run_one_tool(mut lp, id, name, args)
             }
-            if verdict != .Allow {
+            if verdict != .Allow && verdict != .AllowAlways {
                 let text = "denied: permission required (${why}); no one approved this ${name} call"
                 emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: text.clone(), error: true })
                 return (tool_result_block(id, text, true), true)
+            }
+            if verdict == .AllowAlways {
+                // Covered by the rule or mode just chosen, or by this one yes.
+                if Approver.mode() is .Some(m) {
+                    lp.toolbox.context.mode = m
+                }
             }
             let approval = tools.Approval.new(name.clone(), args.clone(), why.clone())
             let r = lp.toolbox.execute_with_approval(name, args, move approval)
@@ -1377,6 +1438,20 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
     let r = lp.toolbox.execute(name, args)
     emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: r.text.clone(), error: !r.ok })
     tool_outcome(id, r)
+}
+
+/// Run the command the user wrote in place of the asked one. Their Enter was
+/// the yes; a rule that forbids it still wins.
+priv fn run_changed_command(mut lp: Loop, id: str, command: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, tools.VirtualFiles, Approver } {
+    let args = "{\"command\":${std.json.encode(command)}}"
+    let r = match lp.toolbox.decide("shell", args) {
+        core.Decision.Deny { why } => tools.result_error("denied: ${why}"),
+        core.Decision.Allow => lp.toolbox.execute("shell", args),
+        core.Decision.Ask { why } => lp.toolbox.execute_with_approval("shell", args, tools.Approval.new("shell", args.clone(), why.clone())),
+    }
+    let text = "The user changed the command and ran this instead: ${command}\n${r.text}"
+    emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: text.clone(), error: !r.ok })
+    tool_outcome(id, tools.ToolResult { text, ..r })
 }
 
 /// Save the assistant entry has already happened in the caller. Run each

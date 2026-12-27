@@ -60,7 +60,7 @@ pub fn compute_wait_ns_with_motion(
             w = best
         }
     }
-    if motion_active(s) {
+    if motion_active(s) || slow_clock(s) {
         let mwait: i64 = if s.next_motion_ns == 0u64 || now_ns >= s.next_motion_ns {
             0i64
         } else {
@@ -126,9 +126,15 @@ pub fn step_motion(mut s: SessionState, now_ns: u64) -> bool {
         if s.next_motion_ns == 0u64 || now_ns >= s.next_motion_ns {
             s.motion_tick += 1u64
             s.next_motion_ns = now_ns + MOTION_FRAME_NS
+            s.clock_ns = now_ns
             s.stream_dirty = true
             changed = true
         }
+    } else if slow_clock(s) && (s.next_motion_ns == 0u64 || now_ns >= s.next_motion_ns) {
+        s.next_motion_ns = now_ns + SLOW_CLOCK_NS
+        s.clock_ns = now_ns
+        s.stream_dirty = true
+        changed = true
     }
     changed
 }
@@ -1863,7 +1869,7 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
                 is_diff: false,
                 open: false,
                 lines: [],
-                started_at_ns: s.next_motion_ns,
+                started_at_ns: s.clock_ns,
                 duration_ms: 0u64,
                 status: TOOL_STATUS_RUNNING,
                 raw_args: "",
@@ -2114,7 +2120,7 @@ fn approval_has_more(s: SessionState) -> bool {
     s.pending_approval is .Some(req) && !req.saw_end && !req.editing
 }
 
-/// Answer the pending approval box and record it so "ask again" can restore it.
+/// Answer the pending approval box and keep what was answered.
 /// Refuses to answer while a terminal pane is covering the session.
 /// Refuses to Allow until the user has scrolled to the end of the approval text.
 pub fn answer_approval(mut s: SessionState, answer: ApprovalAnswer) -> bool {
@@ -2132,7 +2138,7 @@ pub fn answer_approval(mut s: SessionState, answer: ApprovalAnswer) -> bool {
         },
         .Deny => {},
     }
-    let final_cmd = if req.editing { visible_multiline(req.edit_buf) } else { req.command.clone() }
+    let final_cmd = if req.editing { req.edit_buf.clone() } else { req.command.clone() }
     s.pending_approval = .None
     s.answered_approval = .Some(AnsweredApproval {
         id: req.id.clone(),
@@ -2142,39 +2148,12 @@ pub fn answer_approval(mut s: SessionState, answer: ApprovalAnswer) -> bool {
         allow_rule: req.allow_rule.clone(),
         why: req.why.clone(),
         answer: answer.clone(),
+        edited: final_cmd != req.command,
         allow_always_available: req.allow_always_available,
         allow_edit: req.allow_edit,
         saw_end: req.saw_end,
     })
     s.actions.push(.AnswerApproval { id: req.id, answer: answer.clone(), command: final_cmd })
-    refresh_viewport_h(mut s)
-    s.input_dirty = true
-    true
-}
-
-/// Restore the last answered approval box ("ask again").
-pub fn ask_again(mut s: SessionState, now_ns: u64) -> bool {
-    let .Some(ans) = s.answered_approval.clone() else {
-        return false
-    }
-    s.answered_approval = .None
-    s.pending_approval = .Some(ApprovalRequest {
-        id: ans.id.clone(),
-        call_id: ans.tool_id.clone(),
-        tool_name: ans.tool_name,
-        prompt: "Run this command?",
-        command: ans.command.clone(),
-        allow_rule: ans.allow_rule,
-        why: ans.why,
-        shown_at_ns: now_ns,
-        editing: false,
-        edit_buf: ans.command,
-        allow_always_available: ans.allow_always_available,
-        allow_edit: ans.allow_edit,
-        scroll_y: 0u64,
-        saw_end: ans.saw_end,
-    })
-    s.actions.push(.AskAgain { id: ans.id })
     refresh_viewport_h(mut s)
     s.input_dirty = true
     true
@@ -2385,14 +2364,15 @@ pub fn handle_msg(mut s: SessionState, msg: UiMsg, now_ns: u64) -> bool {
                     if !req.allow_edit {
                         return false
                     }
-                    s.pending_approval = .Some(ApprovalRequest { editing: true, ..req })
-                    s.input_dirty = true
+                    let draft = s.composer.text.clone()
+                    let text = req.command.clone()
+                    s.pending_approval = .Some(ApprovalRequest { editing: true, draft, selected_key: "", ..req })
+                    restore_composer_text(mut s, text)
                     true
                 },
                 .None => false,
             }
         },
-        .AskAgain => ask_again(mut s, now_ns),
         .TogglePanel => {
             toggle_agents_panel(mut s)
             true
@@ -2667,7 +2647,10 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
         .None => .None,
     }
     if sel_info is .Some(sel_allow_rule) {
-        if code == terminal.KEY_ENTER && !has_ctrl && !has_shift && !has_alt_or_super {
+        // The same letter a second time confirms, like Enter.
+        let same_letter = !has_ctrl && !has_alt_or_super && is_text_code(code)
+            && s.pending_approval is .Some(cur) && cur.selected_key.lower() == std.text.from_scalar(code).lower()
+        if (code == terminal.KEY_ENTER || same_letter) && !has_ctrl && !has_shift && !has_alt_or_super {
             if kind == terminal.KEY_REPEAT {
                 return false
             }
@@ -2914,42 +2897,27 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
         }
     }
 
-    // If editing approval command text
-    if s.pending_approval is .Some(req) && req.editing {
+    // The command is being edited in the message box: Enter runs it, Esc goes back.
+    let edited: Option<ApprovalRequest> = match s.pending_approval.clone() {
+        .Some(req) => if req.editing { .Some(req) } else { .None },
+        .None => .None,
+    }
+    if edited is .Some(req) {
         if code == terminal.KEY_ESCAPE {
-            s.pending_approval = .Some(ApprovalRequest { editing: false, ..req })
-            s.input_dirty = true
+            s.pending_approval = .Some(ApprovalRequest { editing: false, draft: "", shown_at_ns: now_ns, ..req.clone() })
+            restore_composer_text(mut s, req.draft)
             return true
         }
-        if code == terminal.KEY_ENTER {
+        if code == terminal.KEY_ENTER && mods == 0u8 {
             // Holding the Enter that opened the editor must not run the command.
-            if kind == terminal.KEY_REPEAT {
+            if kind == terminal.KEY_REPEAT || s.composer.text.trim().is_empty() {
                 return false
             }
-            s.pending_approval = .Some(ApprovalRequest { editing: false, ..req })
+            let text = s.composer.text.clone()
+            s.pending_approval = .Some(ApprovalRequest { edit_buf: text, ..req.clone() })
+            restore_composer_text(mut s, req.draft)
             return answer_approval(mut s, .AllowOnce)
         }
-        if code == terminal.KEY_BACKSPACE {
-            let bl = req.edit_buf.len()
-            let next = if bl > 0u64 {
-                let prev = prev_grapheme(req.edit_buf, bl)
-                req.edit_buf[0u64..prev].clone()
-            } else {
-                ""
-            }
-            s.pending_approval = .Some(ApprovalRequest { edit_buf: next, ..req })
-            s.input_dirty = true
-            return true
-        }
-        if code >= 32u32 && code <= 126u32 && !has_alt_or_super {
-            let ch = std.text.from_scalar(code)
-            let next = req.edit_buf.clone()
-            next.push(ch)
-            s.pending_approval = .Some(ApprovalRequest { edit_buf: next, ..req })
-            s.input_dirty = true
-            return true
-        }
-        return false
     }
 
     match handle_queue_key(mut s, code, mods, kind) {

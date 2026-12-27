@@ -18,13 +18,17 @@ namespace app
 pub struct ApprovalReply {
     pub id: str
     pub allow: bool
+    /// Do not ask again for this command in this session.
+    pub always: bool = false
+    /// The command as the user changed it, when they did.
+    pub command: Option<str> = .None
 }
 
 pub enum UiEvent {
     LoopEv(LoopEvent)
     /// The mode the user switched to needs no question.
     ApprovalWithdrawn { qid: str }
-    ApprovalAsk { qid: str, call_id: str, name: str, args: str, why: str }
+    ApprovalAsk { qid: str, call_id: str, name: str, args: str, why: str, can_always: bool }
     ToolStatus { call_id: str, label: str }
     TurnDone { result: TurnResult, duration_ms: u64 }
     CompactDone { outcome: CompactOutcome }
@@ -108,6 +112,7 @@ pub layer Approver.Ui(
             name: req.name.clone(),
             args: req.args.clone(),
             why: req.why.clone(),
+            can_always: req.can_always,
         }) {
             .Ok(_) => {},
             .Err(_) => return .Deny,
@@ -133,7 +138,13 @@ pub layer Approver.Ui(
                         if std.tasks.scope_cancelled() || flag_get(cancel_req) {
                             break .Deny
                         }
-                        break if rep.allow { .Allow } else { .Deny }
+                        if !rep.allow {
+                            break .Deny
+                        }
+                        if rep.command is .Some(changed) {
+                            break .AllowChanged { command: changed.clone() }
+                        }
+                        break if rep.always { .AllowAlways } else { .Allow }
                     }
                     // Stale answer for an earlier question id: ignore.
                 },
@@ -256,6 +267,28 @@ priv fn format_json_value(val: std.json.Value) -> str {
     }
 }
 
+/// The question and what it is about. Inside the project a file change names
+/// the file in the question; anywhere else the full path stays in the text.
+pub fn approval_question(name: str, args: str, project: str) -> (str, str) {
+    let text = approval_target_text(name.clone(), args.clone())
+    if name == "shell" {
+        return ("Run this command?", text)
+    }
+    if name != "edit" && name != "write" {
+        return ("Allow this action?", text)
+    }
+    let verb = if name == "edit" { "Edit" } else { "Write" }
+    let nl = text.find("\n") ?? text.len()
+    let path = text[0..nl].clone()
+    let rest = if nl < text.len() { text[nl + 1u64..text.len()].clone() } else { "" }
+    let root = if project.ends_with("/") { project.clone() } else { "${project}/" }
+    let short = if !project.is_empty() && path.starts_with(root) { path[root.len()..path.len()].clone() } else { path.clone() }
+    if rest.is_empty() || short.len() > 60u64 || short.starts_with("/") {
+        return ("${verb} this file?", text)
+    }
+    ("${verb} ${short}?", rest)
+}
+
 /// Format the full approval target for any tool, keeping real line breaks and
 /// showing hidden control characters visibly:
 /// - `shell`: the full command
@@ -285,8 +318,9 @@ pub fn approval_target_text(name: str, args: str) -> str {
         }
         match json_obj_str(parsed, "content") {
             .Some(c) => {
-                out.push("\n--- new content ---\n")
-                out.push(c)
+                for line in c.split("\n") {
+                    out.push("\n+ ${line}")
+                }
             },
             .None => {},
         }
@@ -302,7 +336,9 @@ pub fn approval_target_text(name: str, args: str) -> str {
             .Some(std.json.Value.List { items }) => {
                 for idx in 0u64..items.len() {
                     let item = items[idx].clone()
-                    out.push("\n--- edit ---")
+                    if idx > 0u64 {
+                        out.push("\n…")
+                    }
                     match json_obj_str(item, "old") {
                         .Some(o) => {
                             for line in o.split("\n") {
@@ -879,6 +915,7 @@ priv fn apply_context_synced(
     } else if last_usage is .Some(u) {
         apply_context_from_usage(mut state, u, approx_system)
     } else if estimated_tokens is .Some(t) {
+        state.used_tokens = t
         apply_context_from_estimate(mut state, t, approx_system)
     } else {
         apply_context_from_estimate(mut state, 0u64, approx_system)
@@ -889,6 +926,11 @@ priv fn set_tool_status_label(mut state: bloodrun_tui.SessionState, call_id: str
     for i in 0u64..state.tools.len() {
         if state.tools[i].id == call_id {
             state.tools[i].summary = label.clone()
+            state.clock_ns = std.perf.now_ns()
+            if label == "running" {
+                // The wait for an answer is not part of the time it took.
+                state.tools[i].started_at_ns = state.clock_ns
+            }
             state.stream_dirty = true
             break
         }
@@ -1248,6 +1290,7 @@ priv fn ui_worker_loop(
                     .Some(lp) => {
                         let outcome = undo_run(mut lp, action.clone(), UndoChoice.Auto, "", "")
                         pending_conflict = pending_of(outcome.clone())
+                        last_usage = .None
                         put_lp_opt(mut lp_opt, move lp)
                         let _ = std.sync.Sink.send(ui_sink, UiEvent.UndoDone { outcome })
                     },
@@ -1269,6 +1312,7 @@ priv fn ui_worker_loop(
                             .Some(lp) => {
                                 let choice = if restore { UndoChoice.Restore } else { UndoChoice.Keep }
                                 let outcome = undo_run(mut lp, p.action.clone(), choice, p.target.clone(), p.undo_id.clone())
+                                last_usage = .None
                                 put_lp_opt(mut lp_opt, move lp)
                                 let _ = std.sync.Sink.send(ui_sink, UiEvent.UndoDone { outcome })
                             },
@@ -2456,6 +2500,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                 match ui_ch.try_recv() {
                     .Ok(ev) => {
                         got_stream = true
+                        state.clock_ns = std.perf.now_ns()
                         match ev {
                             UiEvent.LoopEv(lev) => {
                                 apply_loop_event_to_state(mut state, lev, mut turn_counter)
@@ -2466,8 +2511,11 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                             UiEvent.ToolStatus { call_id, label } => {
                                 set_tool_status_label(mut state, call_id, label)
                             },
-                            UiEvent.ApprovalAsk { qid, call_id, name, args, why } => {
-                                let target_txt = approval_target_text(name.clone(), args.clone())
+                            UiEvent.ApprovalAsk { qid, call_id, name, args, why, can_always } => {
+                                let (prompt, target_txt) = approval_question(name.clone(), args.clone(), state.project_dir)
+                                let command = tools.shell_command_from_args(args.clone()) ?? ""
+                                // A command with hidden characters is shown, not edited.
+                                let can_edit = name == "shell" && !command.is_empty() && command == target_txt
                                 let cmd_w = bloodrun_tui.approval_cmd_width(state).to_u64()
                                 let total_l = bloodrun_tui.approval_visual_lines(target_txt, cmd_w).len()
                                 let max_vis = if bloodrun_tui.is_compact(state) { 4u64 } else { bloodrun_tui.APPROVAL_MAX_VISIBLE_LINES }
@@ -2475,14 +2523,15 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                     id: qid.clone(),
                                     call_id: call_id.clone(),
                                     tool_name: bloodrun_tui.visible_multiline(name),
-                                    prompt: if name == "shell" { "Run this command?" } else { "Allow this action?" },
+                                    prompt,
                                     command: target_txt.clone(),
                                     allow_rule: "",
                                     why: bloodrun_tui.visible_multiline(why),
                                     shown_at_ns: std.perf.now_ns(),
                                     editing: false,
                                     edit_buf: target_txt,
-                                    allow_always_available: false,
+                                    allow_always_available: can_always,
+                                    allow_edit: can_edit,
                                     scroll_y: 0u64,
                                     saw_end: total_l <= max_vis || !bloodrun_tui.approval_must_be_read(name),
                                 })
@@ -2782,6 +2831,8 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                             }
                                             last_undo_text = ""
                                         }
+                                        state.used_tokens = 0u64
+                                        let _ = job_sink.try_send(WorkerJob.SyncContext)
                                         let _ = bloodrun_tui.push_inline_row(mut state, message, bloodrun_tui.KIND_NOTE)
                                         if !shell_note.is_empty() {
                                             let _ = bloodrun_tui.push_inline_row(mut state, shell_note, bloodrun_tui.KIND_NOTE)
@@ -3402,19 +3453,27 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                 cancel_csrc_slot(csrc_slot)
                                 changed = true
                             },
-                            .AnswerApproval { id, answer, command: _ } => {
-                                let allow = match answer {
-                                    .AllowOnce => true,
-                                    .AlwaysAllow { .. } => false,
-                                    .Deny => false,
+                            .AnswerApproval { id, answer, command } => {
+                                let allow = answer != bloodrun_tui.ApprovalAnswer.Deny
+                                let always = answer is bloodrun_tui.ApprovalAnswer.AlwaysAllow { .. }
+                                let asked = state.answered_approval
+                                if always && asked is .Some(a) && (a.tool_name == "edit" || a.tool_name == "write") {
+                                    // "Always" for a file change is the mode that allows them.
+                                    state.mode = bloodrun_tui.PermMode.AutoEdit
+                                    mode_set(mode_now, config.Mode.AutoEdit)
+                                    settings.mode = config.Mode.AutoEdit
                                 }
+                                if asked is .Some(a) && a.edited {
+                                    bloodrun_tui.set_tool_command(mut state, a.tool_id, command.clone())
+                                }
+                                let changed_cmd: Option<str> = if asked is .Some(a) && a.tool_name == "shell" && a.edited { .Some(command.clone()) } else { .None }
                                 if id.starts_with("undo-conflict") {
                                     state.answered_approval = .None
                                     state.working = true
                                     state.status_note = if allow { "restoring" } else { "undoing" }
                                     let _ = job_sink.try_send(WorkerJob.ResolveUndo { restore: allow })
                                 } else {
-                                    send_reply_slot(rep_sink_slot, ApprovalReply { id: id.clone(), allow })
+                                    send_reply_slot(rep_sink_slot, ApprovalReply { id: id.clone(), allow, always, command: changed_cmd })
                                 }
                                 changed = true
                             },
