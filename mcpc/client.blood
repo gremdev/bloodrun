@@ -1,0 +1,1108 @@
+namespace mcpc
+
+// The stdio MCP client. One child process per server, started lazily on
+// first use, newline-delimited JSON-RPC 2.0 over its pipes. HTTP servers
+// are refused here; their place is `Server.url` / `TransportKind.Http`,
+// built in a later part.
+//
+// Every read is bounded in time and size, stderr is drained and capped,
+// and a dead, silent or flooding server fails the call instead of hanging
+// the app. Servers are stopped cleanly (close stdin, wait briefly, then
+// stop the whole process group) and after idle time.
+
+/// One server connection. Linear because it owns the child handle.
+pub linear struct Conn {
+    pub server: Server
+    pub alive: bool = false
+    pub ready: bool = false
+    pub protocol_version: str = ""
+    pub server_name: str = ""
+    pub tools: Vec<ToolInfo> = []
+    pub tools_loaded: bool = false
+    pub last_active_ms: u64 = 0
+    pub busy: bool = false
+    pub started_ms: u64 = 0
+    priv proc: Option<std.sys.IoChild> = .None
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv discarding: bool = false
+    priv err_text: str = ""
+    priv stderr_total: u64 = 0
+    priv next_id: u64 = 1
+    priv progress_counter: u64 = 0
+    priv list_changed: bool = false
+    priv crash_times: Vec<u64> = []
+    priv cooldown_until: u64 = 0
+    priv refused_env: Vec<str> = []
+}
+
+pub fn Conn.new(server: Server) -> Conn {
+    Conn { server: server.clone() }
+}
+
+priv fn trim_stderr_tail(s: str) -> str {
+    if s.len() <= 32768u64 {
+        return s.clone()
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    std.text.from_utf8_lossy(bytes.view_of()[bytes.len() - 16384u64..bytes.len()])
+}
+
+/// True while the child is believed running. A just-exited leader is
+/// reaped here and its process group stopped at once, so a stored pid can
+/// never be signalled after reuse.
+pub fn Conn.is_alive(mut c: Conn) -> bool needs { std.sys.Process } {
+    if !c.alive || c.proc.is_none() {
+        return false
+    }
+    let taken: Option<std.sys.IoChild> = std.Option.take(mut c.proc)
+    if move taken is .Some(child) {
+        let child: std.sys.IoChild = child
+        let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.try_wait()
+        match move w {
+            .Ok(.Some(_)) => {
+                c.alive = false
+                c.ready = false
+                child.abort()
+                return false
+            },
+            _ => {},
+        }
+        let old: Option<std.sys.IoChild> = std.mem.replace(mut c.proc, .Some(child))
+        consume_old(move old)
+        return true
+    }
+    false
+}
+
+priv fn consume_old(move old: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move old is .Some(c) {
+        c.abort()
+    }
+}
+
+priv fn io_detail(e: std.sys.IoError) -> str {
+    if e.path.is_empty() {
+        std.sys.IoKind.message(e.kind)
+    } else {
+        "${e.path}: ${std.sys.IoKind.message(e.kind)}"
+    }
+}
+
+/// Send one line plus LF, bounded by `timeout_ms`.
+pub fn Conn.send_line(mut c: Conn, line: str, timeout_ms: u64) -> Result<(), Fail> needs { std.sys.Process, std.sys.Clock } {
+    let name: str = c.server.name.clone()
+    if !c.alive || c.proc.is_none() {
+        return .Err(Fail.Dead { server: name, detail: "server is not running" })
+    }
+    let taken: Option<std.sys.IoChild> = std.Option.take(mut c.proc)
+    let child: std.sys.IoChild = match move taken {
+        .Some(v) => v,
+        .None => return .Err(Fail.Dead { server: name.clone(), detail: "server handle is closed" }),
+    }
+    let child: std.sys.IoChild = child
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    let total: u64 = bytes.len() + 1u64
+    let eff_ms: u64 = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
+    let deadline: u64 = std.perf.now_ns() + eff_ms * 1_000_000u64
+    let offset: u64 = 0u64
+    let failure: Option<Fail> = .None
+    while offset < total {
+        let slice: [u8] = if offset < bytes.len() {
+            bytes.view_of()[offset..bytes.len()]
+        } else {
+            [10u8]
+        }
+        let r: Result<u64, std.sys.IoError> = try child.write_some(slice)
+        match move r {
+            .Ok(n) => {
+                if n > 0u64 {
+                    offset += n
+                }
+            },
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    if std.perf.now_ns() >= deadline {
+                        failure = .Some(Fail.Timeout { server: name.clone(), detail: "writing to the server took over ${eff_ms} ms" })
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+                } else {
+                    failure = .Some(Fail.Dead { server: name.clone(), detail: "writing to the server failed (${io_detail(e)})" })
+                    break
+                }
+            },
+        }
+    }
+    let old: Option<std.sys.IoChild> = std.mem.replace(mut c.proc, .Some(child))
+    consume_old(move old)
+    match failure {
+        .Some(f) => .Err(f),
+        .None => {
+            c.last_active_ms = clock_ms()
+            .Ok(())
+        },
+    }
+}
+
+/// Drain stderr without blocking, ring-capping the kept tail. Returns the
+/// number of bytes drained this time.
+priv fn Conn.drain_stderr(mut c: Conn, max_chunks: u64) -> u64 needs { std.sys.Process, std.sys.Clock } {
+    let seen: u64 = 0u64
+    let taken: Option<std.sys.IoChild> = std.Option.take(mut c.proc)
+    if move taken is .Some(child) {
+        let child: std.sys.IoChild = child
+        let round: u64 = 0u64
+        while round < max_chunks {
+            let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384u64)
+            let r: Result<u64, std.sys.IoError> = try child.read_stderr_within(mut chunk, 0u64)
+            match move r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        break
+                    }
+                    seen += n
+                    c.stderr_total += n
+                    c.err_text.push(std.text.from_utf8_lossy(chunk.view_of()[0..n]))
+                    c.err_text = trim_stderr_tail(c.err_text.clone())
+                },
+                .Err(_) => break,
+            }
+            round += 1u64
+        }
+        let old: Option<std.sys.IoChild> = std.mem.replace(mut c.proc, .Some(child))
+        consume_old(move old)
+    }
+    seen
+}
+
+/// One poll outcome from a connection.
+@derive(Copy, Eq, Show)
+pub enum PollKind {
+    Line
+    None
+    Eof
+    TooLong
+    Dead
+}
+
+priv fn Conn.poll_line(mut c: Conn, wait_ms: u64) -> (PollKind, str) needs { std.sys.Process, std.sys.Clock } {
+    // 1) A complete line may already be buffered.
+    let (rest0, line0, long0, has0) = take_line(std.mem.replace(mut c.pending, std.bytes.Bytes.new()))
+    c.pending = move rest0
+    if long0 {
+        c.discarding = true
+        return (PollKind.TooLong, "")
+    }
+    if has0 && line0.trim().is_empty() {
+        // Blank line: fall through and wait for a real one (bounded by caller).
+    } else if has0 {
+        return (PollKind.Line, line0.clone())
+    }
+    if c.proc.is_none() {
+        return (PollKind.Dead, "")
+    }
+    let taken: Option<std.sys.IoChild> = std.Option.take(mut c.proc)
+    let child: std.sys.IoChild = match move taken {
+        .Some(v) => v,
+        .None => return (PollKind.Dead, ""),
+    }
+    let child: std.sys.IoChild = child
+    let slice_ns: u64 = wait_ms * 1_000_000u64
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut chunk, slice_ns)
+    let outcome: PollKind = PollKind.None
+    let text: str = ""
+    match move r {
+        .Ok(0u64) => {
+            outcome = PollKind.Eof
+        },
+        .Ok(n) => {
+            c.last_active_ms = clock_ms()
+            push_bytes(mut c, chunk.view_of()[0..n])
+            let (rest2, line1, long1, has1) = take_line(std.mem.replace(mut c.pending, std.bytes.Bytes.new()))
+            c.pending = move rest2
+            if long1 {
+                c.discarding = true
+                outcome = PollKind.TooLong
+            } else if has1 {
+                outcome = PollKind.Line
+                text = line1.clone()
+            }
+        },
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.TimedOut || e.kind is std.sys.IoKind.WouldBlock {
+                outcome = PollKind.None
+            } else {
+                outcome = PollKind.Dead
+            }
+        },
+    }
+    let old: Option<std.sys.IoChild> = std.mem.replace(mut c.proc, .Some(child))
+    consume_old(move old)
+    let _ = c.drain_stderr(8u64)
+    if c.stderr_total > MAX_STDERR_BYTES {
+        return (PollKind.Dead, text.clone())
+    }
+    (outcome, text.clone())
+}
+
+priv fn push_bytes(mut c: Conn, data: [u8]) {
+    if c.discarding {
+        let i: u64 = 0u64
+        while i < data.len() {
+            if data[i] == 10u8 {
+                c.discarding = false
+                if i + 1u64 < data.len() {
+                    c.pending.push_bytes(data[i + 1u64..data.len()])
+                }
+                return
+            }
+            i += 1u64
+        }
+        return
+    }
+    c.pending.push_bytes(data)
+}
+
+/// Split one complete LF line out of `pending`. Returns `(rest, line,
+/// too_long, has_line)`. Blank lines are returned with `has_line` true and
+/// an empty line so the caller can skip them.
+priv fn take_line(move pending: std.bytes.Bytes) -> (std.bytes.Bytes, str, bool, bool) {
+    let view: [u8] = pending.view_of()
+    let n: u64 = view.len()
+    let i: u64 = 0u64
+    while i < n {
+        if view[i] == 10u8 {
+            let end0: u64 = i
+            let end: u64 = if end0 > 0u64 && view[end0 - 1u64] == 13u8 { end0 - 1u64 } else { end0 }
+            if end > MAX_LINE_BYTES {
+                let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - i - 1u64)
+                if i + 1u64 < n {
+                    rest.push_bytes(view[i + 1u64..n])
+                }
+                return (rest, "", true, false)
+            }
+            let line: str = std.text.from_utf8_lossy(view[0..end])
+            let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - i - 1u64)
+            if i + 1u64 < n {
+                rest.push_bytes(view[i + 1u64..n])
+            }
+            return (rest, line, false, true)
+        }
+        i += 1u64
+    }
+    if n > MAX_LINE_BYTES {
+        return (std.bytes.Bytes.new(), "", true, false)
+    }
+    (pending, "", false, false)
+}
+
+/// Stop a connection cleanly: close stdin, wait briefly for the leader,
+/// then always stop the whole process group (even when the leader already
+/// exited, so grandchildren holding pipes are cleaned up too).
+pub fn Conn.stop(mut c: Conn) needs { std.sys.Process } {
+    let taken: Option<std.sys.IoChild> = std.Option.take(mut c.proc)
+    if move taken is .Some(child) {
+        let child: std.sys.IoChild = child
+        child.close_stdin()
+        let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(CLOSE_GRACE_MS * 1_000_000u64)
+        match move w {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        child.abort()
+    }
+    c.alive = false
+    c.ready = false
+    c.tools_loaded = false
+    c.list_changed = false
+    c.pending = std.bytes.Bytes.new()
+    c.discarding = false
+}
+
+/// Kill a connection at once (protocol death, timeout, flood).
+pub fn Conn.kill(mut c: Conn) needs { std.sys.Process } {
+    let taken: Option<std.sys.IoChild> = std.Option.take(mut c.proc)
+    if move taken is .Some(child) {
+        child.abort()
+    }
+    c.alive = false
+    c.ready = false
+    c.pending = std.bytes.Bytes.new()
+    c.discarding = false
+}
+
+pub fn Conn.record_crash(mut c: Conn, now_ms: u64) {
+    // Drop crashes outside the window, then record this one.
+    let kept: Vec<u64> = []
+    for t in c.crash_times.clone() {
+        if now_ms >= t && now_ms - t <= CRASH_WINDOW_MS {
+            kept.push(t)
+        }
+    }
+    c.crash_times = move kept
+    c.crash_times.push(now_ms)
+    if c.crash_times.len() >= MAX_CRASHES {
+        c.cooldown_until = now_ms + CRASH_COOLDOWN_MS
+    }
+}
+
+priv fn Conn.crash_blocked(c: Conn, now_ms: u64) -> Option<str> {
+    if c.cooldown_until > now_ms {
+        let wait_s: u64 = (c.cooldown_until - now_ms + 999u64) / 1000u64
+        return .Some("server ${c.server.name} crashed repeatedly; not restarting for about ${wait_s} more seconds")
+    }
+    .None
+}
+
+/// The client: settings plus one lazy connection per server.
+pub linear struct Client {
+    pub cfg: Config
+    priv conns: Vec<Conn>
+}
+
+pub fn Client.new(cfg: Config) -> Client {
+    let conns: Vec<Conn> = []
+    for s in cfg.servers.clone() {
+        conns.push(Conn.new(s.clone()))
+    }
+    Client { cfg: cfg.clone(), conns }
+}
+
+/// Number of configured servers.
+pub fn Client.server_count(c: Client) -> u64 {
+    c.conns.len()
+}
+
+/// Index of a configured server by its cleaned name, if any.
+pub fn Client.index_of(c: Client, name: str) -> Option<u64> {
+    let want: str = clean_name(name)
+    let i: u64 = 0u64
+    while i < c.conns.len() {
+        if c.conns[i].server.name == want {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn spawn_conn(mut c: Conn) -> Result<(), Fail> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let server: Server = c.server.clone()
+    let name: str = server.name.clone()
+    if Server.transport(server.clone()) == TransportKind.Http {
+        return .Err(Fail.HttpUnsupported { server: name })
+    }
+    if server.program.is_empty() {
+        return .Err(Fail.BadSettings { server: name, detail: "no command in settings" })
+    }
+    if server.program.contains("\u{0}") {
+        return .Err(Fail.BadSettings { server: name.clone(), detail: "command contains a NUL byte" })
+    }
+    let (env_list, refused) = child_env(server.env.clone())
+    c.refused_env = refused.clone()
+    let cmd = std.sys.command(server.program.clone())
+    cmd.args = server.args.clone()
+    if !server.cwd.is_empty() {
+        cmd.cwd = server.cwd.clone()
+    }
+    cmd.env = .Some(env_list)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = 0u64
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let sp: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    match move sp {
+        .Ok(child) => {
+            let now: u64 = clock_ms()
+            let old: Option<std.sys.IoChild> = std.mem.replace(mut c.proc, .Some(child))
+            consume_old(move old)
+            c.alive = true
+            c.ready = false
+            c.started_ms = now
+            c.last_active_ms = now
+            c.next_id = 1u64
+            c.progress_counter = 0u64
+            c.pending = std.bytes.Bytes.new()
+            c.discarding = false
+            c.err_text = ""
+            c.stderr_total = 0u64
+            c.tools = []
+            c.tools_loaded = false
+            c.list_changed = false
+            c.protocol_version = ""
+            c.server_name = ""
+            .Ok(())
+        },
+        .Err(e) => .Err(Fail.SpawnFailed { server: name.clone(), detail: io_detail(e) }),
+    }
+}
+
+/// Extract a string field from a parsed JSON object node.
+priv fn node_str(node: std.json.DocNode, key: str) -> Option<str> {
+    match node.get(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+/// Text of a numeric (or string) field for progress notes: numbers keep
+/// their exact source text, strings pass through, anything else is empty.
+/// Progress values are JSON numbers in the protocol, never strings only.
+priv fn node_num_text(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(v) => {
+            if v.kind() == std.json.Kind.Number {
+                v.encode()
+            } else if v.kind() == std.json.Kind.Str {
+                v.as_str() ?? ""
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+}
+
+priv fn node_raw(node: std.json.DocNode, key: str) -> Option<str> {
+    match node.get(key) {
+        .Some(v) => .Some(v.encode()),
+        .None => .None,
+    }
+}
+
+priv fn id_key(node: std.json.DocNode) -> Option<str> {
+    match node.get("id") {
+        .Some(v) => .Some(v.encode()),
+        .None => .None,
+    }
+}
+
+/// Answer one server request. Ping is answered; sampling, roots and
+/// elicitation (and anything else) are refused politely with -32601.
+priv fn Conn.answer_server_request(mut c: Conn, method: str, id_json: str) -> Result<(), Fail> needs { std.sys.Process, std.sys.Clock } {
+    let (code, message): (i64, str) = if method == "ping" {
+        (-1i64, "")
+    } else if method == "sampling/createMessage" || method == "roots/list" || method == "elicitation/create" {
+        (-32601i64, "this client does not support ${method}")
+    } else {
+        (-32601i64, "unknown method ${method}")
+    }
+    let line: str = if code == -1i64 {
+        "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{}}"
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}}}"
+    }
+    c.send_line(line, 10_000u64)
+}
+
+/// Wait for the response to request `id`, answering server requests and
+/// absorbing notifications along the way. `on_progress` receives cleaned
+/// progress text. `timeout_ms` is a duration measured on the monotonic
+/// clock, so a wall-clock jump can neither extend nor shorten the wait.
+priv fn Conn.wait_response(mut c: Conn, id: u64, timeout_ms: u64, on_progress: (move str) -> ()) -> Result<str, Fail> needs { std.sys.Process, std.sys.Clock } {
+    let name: str = c.server.name.clone()
+    let want_key: str = "${id}"
+    let deadline_ns: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        if std.tasks.scope_cancelled() {
+            let _ = c.send_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":${id}}}", 2000u64)
+            return .Err(Fail.Cancelled { server: name.clone() })
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            let _ = c.send_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":${id}}}", 2000u64)
+            return .Err(Fail.Timeout { server: name.clone(), detail: "no answer within the time limit" })
+        }
+        let (kind, line) = c.poll_line(10u64)
+        match kind {
+            PollKind.None => continue,
+            PollKind.Eof => {
+                return .Err(Fail.Dead { server: name.clone(), detail: "server closed its output" })
+            },
+            PollKind.Dead => {
+                return .Err(Fail.Dead { server: name.clone(), detail: "server output failed or stderr limit was exceeded" })
+            },
+            PollKind.TooLong => {
+                return .Err(Fail.Protocol { server: name.clone(), detail: "server sent a line over ${MAX_LINE_BYTES} bytes" })
+            },
+            PollKind.Line => {
+                if line.trim().is_empty() {
+                    continue
+                }
+                let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(line.clone())
+                let doc: std.json.Doc = match move doc_res {
+                    .Ok(d) => d,
+                    .Err(_) => return .Err(Fail.Protocol { server: name.clone(), detail: "server sent a line that is not JSON" }),
+                }
+                let root: std.json.DocNode = doc.root()
+                if !root.is_object() {
+                    return .Err(Fail.Protocol { server: name.clone(), detail: "server sent a JSON value that is not an object" })
+                }
+                match root.get("jsonrpc") {
+                    .Some(v) => {
+                        if (v.as_str() ?? "") != "2.0" {
+                            return .Err(Fail.Protocol { server: name.clone(), detail: "server sent a message without jsonrpc 2.0" })
+                        }
+                    },
+                    .None => return .Err(Fail.Protocol { server: name.clone(), detail: "server sent a message without a jsonrpc field" }),
+                }
+                match root.get("method") {
+                    .Some(mnode) => {
+                        let method: str = mnode.as_str() ?? ""
+                        match root.get("id") {
+                            .Some(idnode) => {
+                                let id_json: str = idnode.encode()
+                                match c.answer_server_request(method.clone(), id_json.clone()) {
+                                    .Ok(_) => continue,
+                                    .Err(f) => return .Err(f),
+                                }
+                            },
+                            .None => {
+                                if method == "notifications/tools/list_changed" {
+                                    c.list_changed = true
+                                } else if method == "notifications/progress" {
+                                    match root.get("params") {
+                                        .Some(p) => {
+                                            let prog: str = node_num_text(p, "progress")
+                                            let total: str = node_num_text(p, "total")
+                                            let msg: str = node_str(p, "message") ?? ""
+                                            let note: str = if !msg.is_empty() {
+                                                clean_text(msg.clone(), 300u64)
+                                            } else if !prog.is_empty() && !total.is_empty() {
+                                                "progress ${prog} of ${total}"
+                                            } else if !prog.is_empty() {
+                                                "progress ${prog}"
+                                            } else {
+                                                "progress"
+                                            }
+                                            on_progress(note)
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                                continue
+                            },
+                        }
+                    },
+                    .None => {},
+                }
+                match id_key(root) {
+                    .Some(key) => {
+                        if key != want_key {
+                            // A stray, late or repeated id: ignore it and
+                            // keep waiting for ours (bounded by deadline).
+                            continue
+                        }
+                    },
+                    .None => {
+                        return .Err(Fail.Protocol { server: name.clone(), detail: "server sent a response without an id" })
+                    },
+                }
+                match root.get("error") {
+                    .Some(enode) => {
+                        let code: str = match enode.get("code") {
+                            .Some(cv) => cv.encode(),
+                            .None => "?",
+                        }
+                        let message: str = clean_text(node_str(enode, "message") ?? "", 500u64)
+                        let suffix: str = if message.is_empty() { "" } else { ": ${message}" }
+                        return .Err(Fail.Protocol { server: name.clone(), detail: "server error ${code}${suffix}" })
+                    },
+                    .None => {},
+                }
+                match root.get("result") {
+                    .Some(_) => return .Ok(line.clone()),
+                    .None => return .Err(Fail.Protocol { server: name.clone(), detail: "server sent a response with neither result nor error" }),
+                }
+            },
+        }
+    }
+}
+
+/// Next progress token for a tools/call on this connection.
+priv fn alloc_progress_token(mut c: Conn) -> u64 {
+    c.progress_counter += 1u64
+    c.progress_counter
+}
+
+priv fn alloc_id(mut c: Conn) -> u64 {
+    let id: u64 = c.next_id
+    c.next_id += 1u64
+    id
+}
+
+/// One request/response round trip on an already-started connection.
+priv fn request_conn(mut c: Conn, method: str, params_json: str, timeout_ms: u64, on_progress: (move str) -> ()) -> Result<str, Fail> needs { std.sys.Process, std.sys.Clock } {
+    request_conn_progress(mut c, method, params_json, timeout_ms, on_progress, .None)
+}
+
+/// One request/response round trip, optionally carrying a progress token.
+/// The token goes into `params._meta.progressToken` (the protocol field);
+/// `params_json` must be a JSON object (it always is for our calls).
+priv fn request_conn_progress(mut c: Conn, method: str, params_json: str, timeout_ms: u64, on_progress: (move str) -> (), progress_token: Option<u64>) -> Result<str, Fail> needs { std.sys.Process, std.sys.Clock } {
+    let id: u64 = alloc_id(mut c)
+    let params2: str = match progress_token {
+        .Some(tok) => inject_progress_token(params_json.clone(), tok),
+        .None => params_json.clone(),
+    }
+    let line: str = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${std.json.encode(method)},\"params\":${params2}}"
+    match c.send_line(line.clone(), 10_000u64) {
+        .Ok(_) => {},
+        .Err(f) => return .Err(f),
+    }
+    let eff_ms: u64 = if timeout_ms == 0u64 { CALL_TIMEOUT_MS_DEFAULT } else { timeout_ms }
+    c.wait_response(id, eff_ms, on_progress)
+}
+
+/// Insert `"_meta":{"progressToken":N}` into a JSON object text.
+priv fn inject_progress_token(params_json: str, token: u64) -> str {
+    let trimmed: str = params_json.trim().clone()
+    if !trimmed.starts_with("{") {
+        return params_json.clone()
+    }
+    if trimmed == "{}" {
+        return "{\"_meta\":{\"progressToken\":${token}}}"
+    }
+    // Insert before the closing brace.
+    let cut: u64 = trimmed.len() - 1u64
+    let head: str = trimmed[0..cut].clone()
+    "${head},\"_meta\":{\"progressToken\":${token}}}"
+}
+
+/// Start (if needed) and initialize one connection.
+priv fn Conn.ensure_started(mut c: Conn) -> Result<(), Fail> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let name: str = c.server.name.clone()
+    if c.ready && c.alive {
+        if c.is_alive() {
+            c.last_active_ms = clock_ms()
+            return .Ok(())
+        }
+        c.ready = false
+    }
+    if c.alive {
+        c.kill()
+        c.record_crash(clock_ms())
+    }
+    let now: u64 = clock_ms()
+    match c.crash_blocked(now) {
+        .Some(why) => return .Err(Fail.CrashedTooOften { server: name.clone(), detail: why.clone() }),
+        .None => {},
+    }
+    match spawn_conn(mut c) {
+        .Ok(_) => {},
+        .Err(f) => {
+            c.record_crash(clock_ms())
+            return .Err(f)
+        },
+    }
+    let timeout_ms: u64 = if c.server.start_timeout_ms == 0u64 { START_TIMEOUT_MS_DEFAULT } else { c.server.start_timeout_ms }
+    let id: u64 = alloc_id(mut c)
+    let init_params: str = "{\"protocolVersion\":${std.json.encode(PROTOCOL_VERSION)},\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodrun\",\"title\":\"Bloodrun\",\"version\":\"0.1.0\"}}"
+    let line: str = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"initialize\",\"params\":${init_params}}"
+    let send_res: Result<(), Fail> = c.send_line(line.clone(), 10_000u64)
+    let resp: Result<str, Fail> = match send_res {
+        .Ok(_) => {
+            c.wait_response(id, timeout_ms, { move _ => () })
+        },
+        .Err(f) => .Err(f),
+    }
+    let resp_line: str = match move resp {
+        .Ok(s) => s,
+        .Err(f) => {
+            let was_timeout: bool = f is Fail.Timeout { .. }
+            let was_cancelled: bool = f is Fail.Cancelled { .. }
+            c.kill()
+            if !was_timeout && !was_cancelled {
+                c.record_crash(clock_ms())
+            }
+            return .Err(f)
+        },
+    }
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(resp_line.clone())
+    let doc: std.json.Doc = match move doc_res {
+        .Ok(d) => d,
+        .Err(_) => {
+            c.kill()
+            c.record_crash(clock_ms())
+            return .Err(Fail.Protocol { server: name.clone(), detail: "initialize answer was not JSON" })
+        },
+    }
+    let result_node: std.json.DocNode = match doc.root().get("result") {
+        .Some(r) => r,
+        .None => {
+            c.kill()
+            return .Err(Fail.Protocol { server: name.clone(), detail: "initialize answer had no result" })
+        },
+    }
+    let version: str = node_str(result_node, "protocolVersion") ?? ""
+    if version.is_empty() {
+        c.kill()
+        c.record_crash(clock_ms())
+        return .Err(Fail.Protocol { server: name.clone(), detail: "initialize answer had no protocolVersion" })
+    }
+    if !version_supported(version.clone()) {
+        c.kill()
+        return .Err(Fail.VersionRefused { server: name.clone(), detail: "server uses protocol version ${clean_text(version.clone(), 60u64)}, which this client does not support (supported: 2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05)" })
+    }
+    c.protocol_version = version.clone()
+    match result_node.get("serverInfo") {
+        .Some(info) => {
+            c.server_name = clean_name(node_str(info, "name") ?? "")
+        },
+        .None => {},
+    }
+    match c.send_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", 10_000u64) {
+        .Ok(_) => {},
+        .Err(f) => {
+            c.kill()
+            c.record_crash(clock_ms())
+            return .Err(f)
+        },
+    }
+    c.ready = true
+    c.tools_loaded = false
+    c.crash_times = []
+    c.cooldown_until = 0u64
+    c.last_active_ms = clock_ms()
+    .Ok(())
+}
+
+priv fn tool_fingerprint(raw_name: str, title: str, description: str, schema: str, read_only_hint: bool) -> str {
+    let seed: str = "${raw_name}\n${title}\n${description}\n${schema}\n${read_only_hint}"
+    hash_bytes(std.bytes.of_str(seed).view_of())
+}
+
+/// (Re)list tools with paging. Caller must have started the connection.
+pub fn Conn.list_tools(mut c: Conn) -> Result<u64, Fail> needs { std.sys.Process, std.sys.Clock } {
+    let name: str = c.server.name.clone()
+    let tools: Vec<ToolInfo> = []
+    let srv_name0: str = c.server.name.clone()
+    let cursor: Option<str> = .None
+    let seen_cursors: Vec<str> = []
+    let pages: u64 = 0u64
+    while pages < MAX_LIST_PAGES {
+        pages += 1u64
+        let params: str = match cursor {
+            .Some(cur) => "{\"cursor\":${std.json.encode(cur)}}",
+            .None => "{}",
+        }
+        let timeout_ms: u64 = if c.server.call_timeout_ms == 0u64 { CALL_TIMEOUT_MS_DEFAULT } else { c.server.call_timeout_ms }
+        let resp: Result<str, Fail> = request_conn(mut c, "tools/list", params.clone(), timeout_ms, { move _ => () })
+        let resp_line: str = match move resp {
+            .Ok(s) => s,
+            .Err(f) => {
+                // A failed tools/list leaves stdio desynced: stop this
+                // server and its whole process group, whatever the cause.
+                c.kill()
+                return .Err(f)
+            },
+        }
+        let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(resp_line.clone())
+        let doc: std.json.Doc = match move doc_res {
+            .Ok(d) => d,
+            .Err(_) => {
+                c.kill()
+                return .Err(Fail.Protocol { server: name.clone(), detail: "tools/list answer was not JSON" })
+            },
+        }
+        let result_node: std.json.DocNode = match doc.root().get("result") {
+            .Some(r) => r,
+            .None => {
+                c.kill()
+                return .Err(Fail.Protocol { server: name.clone(), detail: "tools/list answer had no result" })
+            },
+        }
+        match result_node.get("tools") {
+            .Some(arr) => {
+                if arr.is_array() {
+                    let count: u64 = arr.len()
+                    let i: u64 = 0u64
+                    while i < count {
+                        if tools.len() >= MAX_TOOLS_PER_SERVER {
+                            break
+                        }
+                        match arr.at(i) {
+                            .Some(item) => {
+                                let info: Option<ToolInfo> = parse_tool_item(item, srv_name0)
+                                match info {
+                                    .Some(ti) => {
+                                        let dup: bool = false
+                                        for existing in tools.clone() {
+                                            if existing.raw_name == ti.raw_name {
+                                                dup = true
+                                            }
+                                        }
+                                        if !dup {
+                                            tools.push(ti.clone())
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                        i += 1u64
+                    }
+                }
+            },
+            .None => {
+                c.kill()
+                return .Err(Fail.Protocol { server: name.clone(), detail: "tools/list answer had no tools array" })
+            },
+        }
+        match node_str(result_node, "nextCursor") {
+            .Some(next) => {
+                if next.is_empty() {
+                    break
+                }
+                let repeated: bool = seen_cursors.contains(next.clone())
+                if repeated {
+                    c.kill()
+                    return .Err(Fail.Protocol { server: name.clone(), detail: "tools/list repeated a paging cursor" })
+                }
+                seen_cursors.push(next.clone())
+                cursor = .Some(next.clone())
+            },
+            .None => break,
+        }
+    }
+    assign_display_labels(mut tools)
+    c.tools = tools.clone()
+    c.tools_loaded = true
+    c.list_changed = false
+    .Ok(tools.len())
+}
+
+priv fn parse_tool_item(item: std.json.DocNode, server_name: str) -> Option<ToolInfo> {
+    if !item.is_object() {
+        return .None
+    }
+    let raw_name: str = node_str(item, "name") ?? ""
+    if raw_name.is_empty() {
+        return .None
+    }
+    // The exact name is kept for tools/call. Only the display form is
+    // cleaned (control codes out); `name` keeps the legacy cleaned form
+    // for callers that match on folded names, but it is never sent.
+    let display0: str = clean_display_name(raw_name.clone())
+    let name: str = clean_name(raw_name.clone())
+    let title: str = clean_text(node_str(item, "title") ?? "", 500u64)
+    let description: str = clean_text(node_str(item, "description") ?? "", CLEAN_TEXT_MAX)
+    let schema: str = "{}"
+    match item.get("inputSchema") {
+        .Some(snode) => {
+            if snode.is_object() {
+                let raw_schema: str = snode.encode()
+                if raw_schema.len() > SCHEMA_MAX_BYTES {
+                    schema = "{\"type\":\"object\"}"
+                } else {
+                    schema = raw_schema.clone()
+                }
+            } else {
+                schema = "{\"type\":\"object\"}"
+            }
+        },
+        .None => {},
+    }
+    let read_only_hint: bool = false
+    match item.get("annotations") {
+        .Some(ann) => {
+            match ann.get("readOnlyHint") {
+                .Some(v) => read_only_hint = v.as_bool() ?? false,
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let fingerprint: str = tool_fingerprint(raw_name.clone(), title.clone(), description.clone(), schema.clone(), read_only_hint)
+    .Some(ToolInfo {
+        server: server_name.clone(),
+        raw_name: raw_name.clone(),
+        name: name.clone(),
+        display: display0.clone(),
+        title: title.clone(),
+        description: description.clone(),
+        schema: schema.clone(),
+        read_only_hint: read_only_hint,
+        fingerprint: fingerprint.clone(),
+    })
+}
+
+/// Give every tool a display label unique within its server: the first
+/// tool keeps its cleaned display name, later tools whose cleaned names
+/// collide get ` (2)`, ` (3)`, ... appended. Raw names are untouched, so
+/// colliding tools such as `foo/bar` and `foo bar` both stay listed and
+/// both stay callable under their exact names.
+priv fn assign_display_labels(mut tools: Vec<ToolInfo>) {
+    let seen: Vec<str> = []
+    let i: u64 = 0u64
+    while i < tools.len() {
+        let base: str = tools[i].display.clone()
+        let label: str = base.clone()
+        let n: u64 = 2u64
+        while seen.contains(label.clone()) {
+            label = "${base} (${n})"
+            n += 1u64
+        }
+        tools[i].display = label.clone()
+        seen.push(label.clone())
+        i += 1u64
+    }
+}
+
+/// Find one tool by exact raw name first, then by cleaned/display name.
+/// Errors are returned, never folded into "no such tool".
+pub fn Conn.find_tool(mut c: Conn, tool: str) -> Result<Option<ToolInfo>, Fail> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match c.ensure_tools() {
+        .Ok(_) => {},
+        .Err(f) => return .Err(f),
+    }
+    for t in c.tools.clone() {
+        if t.raw_name == tool {
+            return .Ok(.Some(t.clone()))
+        }
+    }
+    // A caller may still address a tool by its cleaned display name.
+    let want_clean: str = clean_name(tool.clone())
+    for t in c.tools.clone() {
+        if t.name == want_clean || t.display == tool {
+            return .Ok(.Some(t.clone()))
+        }
+    }
+    .Ok(.None)
+}
+
+/// Ensure tools are loaded; reloads after a list-changed notice.
+pub fn Conn.ensure_tools(mut c: Conn) -> Result<(), Fail> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match c.ensure_started() {
+        .Ok(_) => {},
+        .Err(f) => return .Err(f),
+    }
+    if c.tools_loaded && !c.list_changed {
+        return .Ok(())
+    }
+    match c.list_tools() {
+        .Ok(_) => .Ok(()),
+        .Err(f) => {
+            // list_tools already killed on its own failures; kill again is
+            // a no-op and covers any path that reached here alive.
+            c.kill()
+            .Err(f)
+        },
+    }
+}
+
+/// Start one configured server by name, if it is not running. Returns the
+/// connection index or a failure. This is the lazy entry point: nothing
+/// starts until a server is first needed here.
+pub fn Client.ensure(mut c: Client, name: str) -> Result<u64, Fail> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    match c.index_of(name.clone()) {
+        .Some(idx) => {
+            match c.conns[idx].ensure_started() {
+                .Ok(_) => .Ok(idx),
+                .Err(f) => .Err(f),
+            }
+        },
+        .None => .Err(Fail.NotConfigured { server: clean_name(name.clone()) }),
+    }
+}
+
+/// Stop every connection idle for at least its limit (5 minutes by
+/// default). Returns the names stopped. Callers sweep between tool calls;
+/// no timer runs while idle.
+pub fn Client.sweep_idle(mut c: Client) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+    let now: u64 = clock_ms()
+    let stopped: Vec<str> = []
+    let i: u64 = 0u64
+    while i < c.conns.len() {
+        // One rule: the client's idle limit (5 minutes when unset here).
+        let eff_limit: u64 = if c.cfg.idle_stop_ms > 0u64 { c.cfg.idle_stop_ms } else { IDLE_STOP_MS_DEFAULT }
+        if c.conns[i].alive && c.conns[i].ready && now >= c.conns[i].last_active_ms && now - c.conns[i].last_active_ms >= eff_limit {
+            let nm: str = c.conns[i].server.name.clone()
+            c.conns[i].stop()
+            stopped.push(nm)
+        }
+        i += 1u64
+    }
+    stopped
+}
+
+/// Stop one server cleanly by name.
+pub fn Client.stop_server(mut c: Client, name: str) needs { std.sys.Process } {
+    match c.index_of(name.clone()) {
+        .Some(idx) => c.conns[idx].stop(),
+        .None => {},
+    }
+}
+
+/// Stop all servers cleanly and consume the client.
+pub fn Client.close(move c: Client) needs { std.sys.Process } {
+    let taken: Client = c
+    let Client { cfg: _, conns } = move taken
+    for item in move conns {
+        Conn.stop_owned(move item)
+    }
+}
+
+/// Stop and consume one connection (used when closing a client).
+pub fn Conn.stop_owned(move c: Conn) needs { std.sys.Process } {
+    let holder: Conn = c
+    let mut_holder: Conn = holder
+    stop_owned_borrow(mut mut_holder)
+    let Conn { proc, .. } = move mut_holder
+    consume_old(move proc)
+}
+
+priv fn stop_owned_borrow(mut c: Conn) needs { std.sys.Process } {
+    c.stop()
+}
+
+/// Names of configured servers, with origins clearly marked. Project
+/// servers are labelled as coming from a project file.
+pub fn Client.describe_servers(c: Client) -> Vec<(str, str, Origin, str)> {
+    let out: Vec<(str, str, Origin, str)> = []
+    let i: u64 = 0u64
+    while i < c.conns.len() {
+        let s: Server = c.conns[i].server.clone()
+        let prog: str = if !s.program.is_empty() {
+            s.program.clone()
+        } else if !s.url.is_empty() {
+            s.url.clone()
+        } else {
+            ""
+        }
+        out.push((s.name.clone(), prog, s.origin, s.project_file.clone()))
+        i += 1u64
+    }
+    out
+}
+
+/// Origin label for display: project servers need a trusted folder.
+pub fn origin_label(origin: Origin, project_file: str) -> str {
+    match origin {
+        Origin.User => "user settings",
+        Origin.Project => "project file ${project_file} (needs the folder to be trusted)",
+    }
+}
+
+/// A server's own name as reported at initialize, cleaned.
+pub fn Conn.reported_name(c: Conn) -> str {
+    if c.server_name.is_empty() { c.server.name.clone() } else { c.server_name.clone() }
+}
+
+/// Bounded stderr tail kept from a server (already ring-capped).
+pub fn Conn.stderr_tail(c: Conn) -> str {
+    c.err_text.clone()
+}
+
+/// Raw-id helper for tests and callers that build notifications.
+pub fn next_request_id_for_test(c: Client, idx: u64) -> u64 {
+    if idx < c.conns.len() { c.conns[idx].next_id } else { 0u64 }
+}
