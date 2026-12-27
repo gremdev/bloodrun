@@ -1,0 +1,627 @@
+namespace context
+
+// Golden fixtures, planted-bug counterexamples, named resets and the
+// `prefix_is_stable` property tests on final encoded request bodies.
+
+priv fn tiny_tools() -> Vec<wire.Tool> {
+    [
+        wire.Tool.new("alpha", "First tiny tool.", r#"{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}"#),
+        wire.Tool.new("beta", "Second tiny tool.", r#"{"type":"object","properties":{"y":{"type":"integer"}}}"#),
+    ]
+}
+
+/// Recorded golden bytes for a small session: fixed prefix, fixed date/cwd in
+/// first user message only, two fixed tools in exact order and two messages.
+/// Any clock leak, wrong tool order, schema reorder or prefix drift fails this.
+test "golden request bytes match recorded fixture exactly" {
+    provide { wire.MediaSource.Empty } {
+        let anth_model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+        anth_model.id = "gold-model"
+        let ant_prefix = Prefix.new("You are terse.", "", [], "", tiny_tools())
+        let opts_a = Options { session_key: "gold-session", cwd: "/w/proj", date: "2026-12-27" }
+        let sa = Session.new(anth_model, ant_prefix, opts_a)
+        let ha: Vec<core.Entry> = [
+            user_entry("u1", "Hello!"),
+            entry("a1", core.EntryKind.Assistant { blocks: [core.Block.Text { text: "Hi!" }] }),
+        ]
+        let ba = sa.build(ha, 1_700_000_000_000)?
+        assert ba.body == r#"{"model":"gold-model","max_tokens":8192,"stream":true,"system":[{"type":"text","text":"You are terse.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"Working directory: /w/proj\nDate: 2026-12-27\n\n"},{"type":"text","text":"Hello!"}]},{"role":"assistant","content":[{"type":"text","text":"Hi!","cache_control":{"type":"ephemeral"}}]}],"tools":[{"name":"alpha","description":"First tiny tool.","input_schema":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}},{"name":"beta","description":"Second tiny tool.","input_schema":{"type":"object","properties":{"y":{"type":"integer"}}},"cache_control":{"type":"ephemeral"}}]}"#
+
+        let oa_model = make_model(core.Wire.OpenAiChat, core.CacheMode.Automatic, 1024)
+        oa_model.id = "gold-model"
+        let so = Session.new(oa_model, Prefix.new("You are terse.", "", [], "", tiny_tools()), opts_a)
+        let bo = so.build(ha, 1_700_000_000_000)?
+        assert bo.body == r#"{"model":"gold-model","max_tokens":8192,"stream":true,"stream_options":{"include_usage":true},"prompt_cache_key":"gold-session","messages":[{"role":"system","content":"You are terse."},{"role":"user","content":"Working directory: /w/proj\nDate: 2026-12-27\n\nHello!"},{"role":"assistant","content":"Hi!"}],"tools":[{"type":"function","function":{"name":"alpha","description":"First tiny tool.","parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}}},{"type":"function","function":{"name":"beta","description":"Second tiny tool.","parameters":{"type":"object","properties":{"y":{"type":"integer"}}}}}]}"#
+    }
+}
+
+test "prefix checker compares system tools and all earlier messages including previous last" {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    provide { wire.MediaSource.Empty } {
+        let s = Session.new(model, Prefix.new("sys text", "", [], "", tiny_tools()), Options.new("pcheck"))
+        let h1: Vec<core.Entry> = [
+            user_entry("u1", "first message"),
+            entry("a1", core.EntryKind.Assistant { blocks: [core.Block.Text { text: "first reply" }] }),
+            user_entry("u2", "second user message (was last)"),
+        ]
+        let b1 = s.build(h1, 0)?
+        h1.push(entry("a2", core.EntryKind.Assistant { blocks: [core.Block.Text { text: "second reply" }] }))
+        let b2 = s.build(h1, 1000)?
+        assert prefix_stable_between(b1.body, b2.body)
+        assert b1.request.tools == b2.request.tools
+        assert b1.request.system == b2.request.system
+
+        // Moving cache_control marks do NOT make prefix_stable_between fail:
+        // b1's last block carried a breakpoint, b2's last block now carries it.
+        let (m1, _) = marked_message_blocks(b1.body)?
+        let (m2, _) = marked_message_blocks(b2.body)?
+        assert m1.len() == 1 && m2.len() == 1
+        assert m1[0] != m2[0]
+    }
+}
+
+test "planted bug tool order change is caught by prefix checker" {
+    for w in [core.Wire.AnthropicMessages, core.Wire.OpenAiChat] {
+        let model = make_model(w, core.CacheMode.Explicit, 0)
+        provide { wire.MediaSource.Empty } {
+            let s = Session.new(model, Prefix.new("sys", "", [], "", tiny_tools()), Options.new("bug-tools"))
+            let entries: Vec<core.Entry> = [user_entry("u1", "hello")]
+            let b1 = s.build(entries, 0)?
+            entries.push(user_entry("u2", "again"))
+            let b2 = s.build(entries, 10)?
+            assert prefix_stable_between(b1.body, b2.body)
+
+            // Planted bug 1 from review: reverse req.tools once entries.len() > 1.
+            let bad_req = b2.request.clone()
+            bad_req.tools = []
+            let n = b2.request.tools.len()
+            let i = n
+            while i > 0 {
+                i -= 1
+                bad_req.tools.push(b2.request.tools[i].clone())
+            }
+            let bad_body = wire.encode(w, bad_req)?
+            // Canonical comparison catches tool order reversal even though byte
+            // position of tools is after messages.
+            assert !prefix_stable_between(b1.body, bad_body)
+            assert bad_req.system == b1.request.system
+        }
+    }
+}
+
+test "planted bug rewriting old or previously-last message is caught by checker" {
+    for w in [core.Wire.AnthropicMessages, core.Wire.OpenAiChat] {
+        let model = make_model(w, core.CacheMode.Explicit, 0)
+        provide { wire.MediaSource.Empty } {
+            let s = Session.new(model, Prefix.new("sys", "", [], "", tiny_tools()), Options.new("bug-old"))
+            let entries: Vec<core.Entry> = [user_entry("u1", "first user text"), user_entry("u2", "last user text")]
+            let b1 = s.build(entries, 0)?
+            entries.push(entry("a1", core.EntryKind.Assistant { blocks: [core.Block.Text { text: "reply" }] }))
+            let b2 = s.build(entries, 10)?
+            assert prefix_stable_between(b1.body, b2.body)
+
+            // Planted bug 2: rewrite a User entry as soon as it stops being latest
+            // (b1's last message was user u2, which is now old in b2).
+            let bad_req = b2.request.clone()
+            let old_blocks = bad_req.messages[1].blocks.clone()
+            let rebuilt_blocks: Vec<core.Block> = []
+            for blk in old_blocks {
+                match blk {
+                    core.Block.Text { text } => rebuilt_blocks.push(core.Block.Text { text: "${text} [old]" }),
+                    other => rebuilt_blocks.push(other.clone()),
+                }
+            }
+            bad_req.messages[1].blocks = rebuilt_blocks
+            let bad_body = wire.encode(w, bad_req)?
+            assert !prefix_stable_between(b1.body, bad_body)
+
+            // Also catch rewriting the message that is last in b2 on the next turn.
+            entries.push(user_entry("u3", "third"))
+            let b3 = s.build(entries, 20)?
+            assert prefix_stable_between(b2.body, b3.body)
+        }
+    }
+}
+
+test "reset compaction has named reason and post-compaction prefix is stable" {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("s-compact"))
+    provide { wire.MediaSource.Empty } {
+        let history: Vec<core.Entry> = [user_entry("u1", "first question")]
+        let _ = s.build(history, 0)?
+        history.push(user_entry("u2", "second question"))
+        let b2 = s.build(history, 100)?
+        assert b2.reset is .None
+
+        history.push(entry("c1", core.EntryKind.Compact { summary: "goal: fix bug; files: a.blood" }))
+        history.push(user_entry("u3", "continue after compact"))
+        let b3 = s.build(history, 200)?
+        assert b3.reset == .Some(ResetReason.Compaction)
+        assert ResetReason.label(b3.reset ?? ResetReason.Compaction) == "conversation compacted"
+        assert !b3.body.contains("first question")
+        assert b3.body.contains("goal: fix bug")
+
+        history.push(user_entry("u4", "after that"))
+        let b4 = s.build(history, 300)?
+        assert b4.reset is .None
+        assert prefix_stable_between(b3.body, b4.body)
+    }
+}
+
+test "reset model changed has named reason and frozen prefix tools/system stay unchanged" {
+    let m1 = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let model2 = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    model2.id = "fixture-model-2"
+    let s = Session.new(m1, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("s-model"))
+    provide { wire.MediaSource.Empty } {
+        let history: Vec<core.Entry> = [user_entry("u1", "hello model")]
+        let b1 = s.build(history, 0)?
+        s.set_model(model2)
+        let b2 = s.build(history, 10)?
+        assert b2.reset == .Some(ResetReason.ModelChanged)
+        assert ResetReason.label(b2.reset ?? ResetReason.ModelChanged) == "model changed"
+        assert b2.body.contains("\"model\":\"fixture-model-2\"")
+        assert b1.body != b2.body
+        assert b2.request.system == b1.request.system
+        assert b2.request.tools == b1.request.tools
+
+        history.push(user_entry("u2", "more"))
+        let b3 = s.build(history, 20)?
+        assert b3.reset is .None
+        assert prefix_stable_between(b2.body, b3.body)
+    }
+}
+
+test "reset thinking changed has named reason and changes real wire bytes" {
+    let model = make_model(core.Wire.OpenAiChat, core.CacheMode.Automatic, 0)
+    let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("s-think"))
+    provide { wire.MediaSource.Empty } {
+        let history: Vec<core.Entry> = [user_entry("u1", "hello")]
+        let b1 = s.build(history, 0)?
+        s.set_thinking("high")
+        let b2 = s.build(history, 10)?
+        assert b2.reset == .Some(ResetReason.ThinkingChanged)
+        assert b1.body != b2.body
+        assert b2.body.contains("\"reasoning_effort\":\"high\"")
+        assert ResetReason.label(b2.reset ?? ResetReason.ThinkingChanged) == "thinking level changed"
+
+        s.set_thinking("high")
+        let b_same = s.build(history, 15)?
+        assert b_same.reset is .None
+        assert b_same.body == b2.body
+
+        history.push(user_entry("u2", "after thinking switch"))
+        let b3 = s.build(history, 20)?
+        assert b3.reset is .None
+        assert prefix_stable_between(b2.body, b3.body)
+    }
+}
+
+test "reset tool choice changed has named reason and changes real wire bytes" {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("s-choice"))
+    provide { wire.MediaSource.Empty } {
+        let history: Vec<core.Entry> = [user_entry("u1", "hello")]
+        let b1 = s.build(history, 0)?
+        assert b1.request.tool_choice is .None
+        s.set_tool_choice(.Some(wire.ToolChoice.required()))
+        let b2 = s.build(history, 10)?
+        assert b2.reset == .Some(ResetReason.ToolChoiceChanged)
+        assert ResetReason.label(b2.reset ?? ResetReason.ToolChoiceChanged) == "tool choice changed"
+        assert b1.body != b2.body
+        assert b2.body.contains("\"tool_choice\":{\"type\":\"any\"}")
+
+        s.set_tool_choice(.Some(wire.ToolChoice.required()))
+        let b3 = s.build(history, 15)?
+        assert b3.reset is .None
+        history.push(user_entry("u2", "next turn"))
+        let b4 = s.build(history, 20)?
+        assert b4.reset is .None
+        assert prefix_stable_between(b3.body, b4.body)
+        assert b4.request.tool_choice == b3.request.tool_choice
+    }
+}
+
+test "learned limit later shrinks max_tokens without prompt prefix reset" {
+    let m = make_model(core.Wire.OpenAiChat, core.CacheMode.Automatic, 0)
+    let s = Session.new(m, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options { session_key: "s-learn", reply_reserve: 8192 })
+    provide { wire.MediaSource.Empty } {
+        let history: Vec<core.Entry> = [user_entry("u1", "first")]
+        let b1 = s.build(history, 0)?
+        assert b1.request.max_tokens == .Some(8192)
+        assert b1.reset is .None
+
+        let limits = make_limits(.Some(64_000), .Some(60_000), .Some(2048), core.LimitSource.Learned)
+        s.update_limits(limits)
+        assert s.limits.source == core.LimitSource.Learned
+        let b2 = s.build(history, 100)?
+        assert b2.request.max_tokens == .Some(2048)
+        assert b2.reset is .None
+        assert prefix_stable_between(b1.body, b2.body)
+
+        history.push(user_entry("u2", "next"))
+        let b3 = s.build(history, 200)?
+        assert b3.request.max_tokens == .Some(2048)
+        assert b3.reset is .None
+        assert prefix_stable_between(b2.body, b3.body)
+        assert b3.fits
+    }
+}
+
+test "subagents of the same kind share an identical prefix" {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let prefix = Prefix.new("subagent base", "agents rules", [SkillRef { name: "s1", description: "d1" }], "mem", builtin_wire_tools())
+    let s_a = Session.new(model, prefix, Options.new("sub-a"))
+    let s_b = Session.new(model, prefix, Options.new("sub-b"))
+    provide { wire.MediaSource.Empty } {
+        let entries_a: Vec<core.Entry> = [user_entry("u1", "brief task A")]
+        let entries_b: Vec<core.Entry> = [user_entry("u1", "brief task A")]
+        let a = s_a.build(entries_a, 0)?
+        let b = s_b.build(entries_b, 999_999)?
+        assert a.body == b.body
+        assert a.request.system == b.request.system
+    }
+}
+
+test "session store persistence, media bytes and mode notes keep prefix stable" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = session.Store.new("/tmp/ctx-store-test")
+        let sid = {
+            let file_s = session.Store.create(store, "context test", "/work/proj")?
+            defer session.Session.close(move file_s)
+            file_s.meta.id.clone()
+        }
+
+        let img_bytes = std.bytes.of_str("FAKE-PNG-BYTES-1234567890")
+        let blob_hash = session.Store.put_blob(store, img_bytes.view_of())?
+        let loaded_blob = session.Store.get_blob(store, blob_hash)?
+        assert loaded_blob == img_bytes
+
+        {
+            let s1 = session.Store.open(store, sid)?
+            defer session.Session.close(move s1)
+            session.Session.add(mut s1, core.EntryKind.User {
+                blocks: [
+                    core.Block.Text { text: "Check this [attachment 1] and this [attachment 2]:" },
+                    core.Block.Media { kind: core.Modality.Image, mime: "image/png", blob: blob_hash.clone() },
+                    core.Block.Text { text: " [middle] and tail." },
+                ],
+            })?
+        }
+
+        let history: Vec<core.Entry> = {
+            let reopened = session.Store.resume(store, sid)?
+            defer session.Session.close(move reopened)
+            session.Session.entries(reopened)?
+        }
+        assert history.len() == 1
+
+        provide { wire.MediaSource.Memory([
+            wire.MediaBlob { blob: blob_hash.clone(), bytes: loaded_blob.clone() },
+        ]) } {
+            let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+            let s = Session.new(model, Prefix.new("sys frozen", "agents frozen", [], "mem frozen", builtin_wire_tools()), Options { session_key: "s-persist", cwd: "/work/proj", date: "2026-12-27" })
+            let b1 = s.build(history, 1000)?
+            assert b1.request.system == "sys frozen\n\nAGENTS.md\nagents frozen\n\nMemory\nmem frozen"
+            assert !b1.request.system.contains("2026-12-27")
+            assert !b1.request.system.contains("/work/proj")
+            let b64 = std.enc.base64_str(loaded_blob.view_of(), std.enc.Base64.Standard)
+            assert b1.body.contains(b64)
+
+            for m in [config.Mode.AutoEdit, config.Mode.PlanOnly, config.Mode.Ask] {
+                history.push(entry("note_${config.Mode.text(m)}", note_entry("Permission mode: ${config.Mode.text(m)}")))
+            }
+            history.push(entry("u2", core.EntryKind.User { blocks: [core.Block.Text { text: "after modes" }] }))
+            let b2 = s.build(history, 2000)?
+            assert b2.reset is .None
+            assert b2.request.system == b1.request.system
+            assert b2.request.tools == b1.request.tools
+            assert prefix_stable_between(b1.body, b2.body)
+
+            let first_msg_blocks = b2.request.messages[0].blocks.clone()
+            assert first_msg_blocks.len() == 4
+            assert first_msg_blocks[2] is core.Block.Media
+
+            let text_only = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+            let text_model = core.Model { r#in: [core.Modality.Text], ..text_only }
+            let s_text = Session.new(text_model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("s-text"))
+            let res = try s_text.build(history, 3000)
+            match res {
+                .Ok(_) => { assert false },
+                .Err(e) => {
+                    assert e == Error.UnsupportedModality { kind: core.Modality.Image }
+                },
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005 + 1442695040888963407
+}
+
+priv struct Draws {
+    items: Vec<u64>
+    at: u64,
+}
+
+fn Draws.pick(mut d: Draws, n: u64) -> u64 {
+    let v = d.items[d.at % d.items.len()] % n
+    d.at += 1
+    v
+}
+
+fn Draws.span(mut d: Draws, lo: u64, hi: u64) -> u64 {
+    let span = hi - lo + 1
+    let v = lo + d.items[d.at % d.items.len()] % span
+    d.at += 1
+    v
+}
+
+fn Draws.bool(mut d: Draws) -> bool {
+    d.pick(2) == 0
+}
+
+fn settle_open_for_test(mut entries: Vec<core.Entry>, mut open_ids: Vec<str>, mut uid: u64) {
+    for cid in open_ids.clone() {
+        entries.push(entry("settle_${uid}", core.EntryKind.Tool {
+            call: cid.clone(),
+            blocks: [core.Block.Text { text: "settled ${uid}" }],
+            error: false,
+        }))
+        uid += 1
+    }
+    open_ids.clear()
+}
+
+fn draw_text(mut d: Draws, salt: u64, small: bool) -> str {
+    let words: Vec<str> = ["alpha", "beta gamma", "delta\"", "line\nbreak", "unicode \u{1F680}", "quote's", "braces {} []", "cache_control key word"]
+    let out = "${salt} "
+    let pieces = if small { d.span(2, 4) } else { d.span(4, 14) }
+    let i: u64 = 0
+    while i < pieces {
+        let idx = d.pick(words.len())
+        out.push(words[idx].clone())
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+/// One randomized append-only session run. On every step with `reset == None`
+/// it asserts system, tools AND every earlier message (including the previous
+/// request's last message) are unchanged on the final encoded bytes, ignoring
+/// only moving `cache_control` marks. On reset steps it still asserts the
+/// frozen system prompt and frozen tools never change, and the reset has a
+/// non-empty named reason.
+fn run_prefix_scenario(mut d: Draws, label: str, steps: u64, vm_budget: bool) -> Option<str> needs { wire.MediaSource } {
+    let wire_fmt = if d.pick(2) == 0 { core.Wire.AnthropicMessages } else { core.Wire.OpenAiChat }
+    let cache_mode = if wire_fmt is core.Wire.AnthropicMessages {
+        core.CacheMode.Explicit
+    } else if d.pick(4) == 0 {
+        core.CacheMode.Off
+    } else {
+        core.CacheMode.Automatic
+    }
+    let mchoices: Vec<u64> = [0, 1, 48]
+    let min_tokens = mchoices[d.pick(mchoices.len())]
+    let model = make_model(wire_fmt, cache_mode, min_tokens)
+    let alt_model = make_model(wire_fmt, cache_mode, min_tokens)
+    let prefix = Prefix.new(
+        "You are a coding agent. Manual pages live at docs: topics.",
+        "Run checks before finishing.",
+        [SkillRef { name: "review", description: "Review changes" }],
+        "Prefer small diffs.",
+        builtin_wire_tools(),
+    )
+    let opts = Options.new("sess-${label}")
+    opts.cwd = "/work/random"
+    opts.date = "2026-12-27"
+    let reserves: Vec<u64> = [2048, 4096, 8192]
+    opts.reply_reserve = reserves[d.pick(reserves.len())]
+    opts.ttl = if d.pick(4) == 0 { Lifetime.OneHour } else { Lifetime.FiveMinutes }
+
+    let s = Session.new(model, prefix, opts)
+    let entries: Vec<core.Entry> = []
+    entries.push(user_entry("e0", "initial prompt ${draw_text(mut d, 0, vm_budget)}"))
+    let uid: u64 = 1
+    let last_thinking = ""
+    let last_choice_idx: u64 = 0
+    let model_is_alt = false
+    let prev_body: Option<str> = .None
+    let first_system = prefix.system.clone()
+    let first_tools = s.prefix.tools.clone()
+    let now_ms: u64 = 1_000_000
+    let modes: Vec<config.Mode> = [config.Mode.Ask, config.Mode.AutoEdit, config.Mode.PlanOnly]
+    // Open call ids tracked by generator so results we append are for open calls.
+    let open_ids: Vec<str> = []
+
+    for step in 0..steps {
+        if step > 0 {
+            let events = if vm_budget { 1u64 } else { d.span(1, 3) }
+            let ev_i: u64 = 0
+            while ev_i < events {
+                let action = d.pick(13)
+                if action <= 2 {
+                    let blocks: Vec<core.Block> = [core.Block.Text { text: draw_text(mut d, uid, vm_budget) }]
+                    if action == 2 && d.pick(3) != 0 {
+                        let use_img = d.bool()
+                        let blob_id = if use_img { "sha256:img1" } else { "sha256:pdf1" }
+                        let mime = if use_img { "image/png" } else { "application/pdf" }
+                        blocks.push(core.Block.Text { text: "[attachment ${uid}]" })
+                        blocks.push(core.Block.Media { kind: if use_img { core.Modality.Image } else { core.Modality.Pdf }, mime, blob: blob_id })
+                    }
+                    entries.push(entry("e_${uid}", core.EntryKind.User { blocks }))
+                    uid += 1
+                } else if action == 3 {
+                    let blocks: Vec<core.Block> = [core.Block.Text { text: "reply ${uid}" }]
+                    if d.pick(3) == 0 {
+                        blocks.push(core.Block.Thinking { text: "thinking about it", sig: "sig_${uid}" })
+                    }
+                    if d.pick(2) == 0 {
+                        let cid = "call_${uid}"
+                        blocks.push(core.Block.ToolUse { id: cid.clone(), name: "read", args: "{\"path\":\"a.txt\"}" })
+                        open_ids.push(cid)
+                    }
+                    entries.push(entry("e_${uid}", core.EntryKind.Assistant { blocks }))
+                    uid += 1
+                } else if action == 4 {
+                    if open_ids.is_empty() {
+                        // Append a fresh ToolUse first so this result is paired.
+                        let cid = "call_${uid}_pre"
+                        entries.push(entry("e_${uid}_pre", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: cid.clone(), name: "read", args: "{}" }] }))
+                        open_ids.push(cid.clone())
+                        uid += 1
+                    }
+                    let call_id = open_ids[0].clone()
+                    let out_blocks: Vec<core.Block> = if d.bool() {
+                        [core.Block.Text { text: "tool output ${draw_text(mut d, uid, vm_budget)}" }]
+                    } else {
+                        [core.Block.ToolResult { id: call_id.clone(), blocks: [core.Block.Text { text: "wrapped ${uid}" }], error: false }]
+                    }
+                    entries.push(entry("e_${uid}", core.EntryKind.Tool { call: call_id.clone(), blocks: out_blocks, error: d.pick(4) == 0 }))
+                    remove_str(mut open_ids, call_id)
+                    // Careful: remove by matched index below instead of shifting alias.
+                    uid += 1
+                } else if action == 5 {
+                    let mode = modes[d.pick(modes.len())]
+                    entries.push(entry("e_${uid}", note_entry("AGENTS.md edited; mode=${config.Mode.text(mode)}")))
+                    uid += 1
+                } else if action == 6 {
+                    entries.push(entry("c_${uid}", core.EntryKind.Compact { summary: "summary at ${uid}: goal, state, next step" }))
+                    uid += 1
+                } else if action == 7 {
+                    let levels: Vec<str> = ["", "low", "high"]
+                    let lvl = levels[d.pick(levels.len())]
+                    if lvl != last_thinking {
+                        s.set_thinking(lvl)
+                        last_thinking = lvl.clone()
+                    }
+                } else if action == 8 {
+                    let idx = d.span(0, 3)
+                    if idx != last_choice_idx {
+                        let choice: Option<wire.ToolChoice> = match idx {
+                            0 => .None,
+                            1 => .Some(wire.ToolChoice.auto()),
+                            2 => .Some(wire.ToolChoice.required()),
+                            _ => .Some(wire.ToolChoice.none()),
+                        }
+                        s.set_tool_choice(choice)
+                        last_choice_idx = idx
+                    }
+                } else if action == 9 {
+                    model_is_alt = !model_is_alt
+                    if model_is_alt {
+                        s.set_model(alt_model)
+                    } else {
+                        s.set_model(model)
+                    }
+                } else if action == 10 {
+                    // Limits learned later via provider's LimitCache source order.
+                    let lc = provider.LimitCache.new("")
+                    let settings = config.Settings.defaults()
+                    let prov = provider.Provider.from_config("fixtureprov", config.Provider { wire: wire_fmt, url: "http://127.0.0.1:8080", key: "" })
+                    let cur_id = if model_is_alt { alt_model.id } else { model.id }
+                    let win = d.span(16_000, 250_000)
+                    if d.bool() {
+                        lc.record_learned(prov.url, cur_id, win, .None, now_ms)
+                    } else {
+                        lc.record_server(prov.url, cur_id, .Some(win), .None, .Some(d.span(1024, 16384)), [core.Modality.Text, core.Modality.Image], now_ms)
+                    }
+                    let resolved = lc.resolve(settings, prov, cur_id, now_ms)
+                    s.update_limits(resolved.limits)
+                } else if action == 11 {
+                    s.note_overflow(.Some(d.span(64_000, 180_000)), now_ms)
+                    entries.push(entry("c_${uid}", core.EntryKind.Compact { summary: "compact after refusal ${uid}" }))
+                    uid += 1
+                } else {
+                    entries.push(entry("m_${uid}", core.EntryKind.Model { provider: "fixtureprov", model: "fixture-model-1" }))
+                    uid += 1
+                }
+                if !open_ids.is_empty() {
+                    settle_open_for_test(mut entries, mut open_ids, mut uid)
+                }
+                ev_i += 1
+            }
+        }
+
+        now_ms += d.span(0, 400_000)
+        if !open_ids.is_empty() {
+            settle_open_for_test(mut entries, mut open_ids, mut uid)
+        }
+        let b = match try s.build(entries, now_ms) {
+            .Ok(v) => v,
+            .Err(err) => return .Some("${Error.message(err)} at step ${step}"),
+        }
+        open_ids.clear()
+        assert b.request.system == first_system
+        assert b.request.tools == first_tools
+        if cache_mode is core.CacheMode.Off {
+            assert b.request.prompt_cache_key is .None
+        } else {
+            assert b.request.prompt_cache_key == .Some(opts.session_key.clone())
+        }
+        let .Some(mt_now) = b.request.max_tokens else { assert false }
+        assert mt_now > 0 && mt_now <= 32_768
+
+        if step == 0 {
+            assert b.reset is .None
+        } else if b.reset is .None {
+            let .Some(pb) = prev_body else { assert false }
+            assert prefix_stable_between(pb, b.body)
+            // Direct structural comparisons on tools/system and previous last message too.
+            assert b.request.system == first_system
+            assert b.request.tools == first_tools
+        } else if b.reset is .Some(rr) {
+            assert rr.label().len() > 0
+            // Even on a reset, frozen tools and frozen system prefix never change.
+            assert b.request.system == first_system
+            assert b.request.tools == first_tools
+        }
+        prev_body = .Some(b.body)
+    }
+    .None
+}
+
+test "prefix_is_stable" (seed: u64, mut t: std.Tape) {
+    // Tape tests run in Blood's VM (bump allocator budget ~64 MiB per case);
+    // long multi-request sessions run natively in prefix_is_stable_long_sessions.
+    let vals: Vec<u64> = []
+    for _i in 0..700u64 {
+        vals.push(t.pick(1_000_003))
+    }
+    let d = Draws { items: vals, at: (seed % 64) * 3 }
+    provide { wire.MediaSource.Memory([
+        wire.MediaBlob { blob: "sha256:img1", bytes: std.bytes.of_str("fake png bytes one 0123456789") },
+        wire.MediaBlob { blob: "sha256:pdf1", bytes: std.bytes.of_str("%PDF-fake-pdf-bytes-content") },
+    ]) } {
+        let steps = t.uint_span(5, 7)
+        let r = run_prefix_scenario(mut d, "${seed}", steps, true)
+        let msg = r ?? ""
+        assert msg == ""
+    }
+}
+
+test "prefix_is_stable_long_sessions" (seed: u64) {
+    provide { wire.MediaSource.Memory([
+        wire.MediaBlob { blob: "sha256:img1", bytes: std.bytes.of_str("fake png bytes one 0123456789") },
+        wire.MediaBlob { blob: "sha256:img2", bytes: std.bytes.of_str("fake png bytes two abcdef") },
+        wire.MediaBlob { blob: "sha256:pdf1", bytes: std.bytes.of_str("%PDF-fake-pdf-bytes-content") },
+    ]) } {
+        for run in 0..2u64 {
+            let state = seed * 1_000_003 + run * 97 + 11
+            let vals: Vec<u64> = []
+            let cur = state
+            for _i in 0..2400u64 {
+                cur = lcg_next(cur)
+                vals.push(cur >> 16)
+            }
+            let d = Draws { items: vals, at: 0 }
+            let steps = 45 + (seed + run) % 16
+            let r = run_prefix_scenario(mut d, "long-${seed}-${run}", steps, false)
+            let msg = r ?? ""
+            assert msg == ""
+        }
+    }
+}

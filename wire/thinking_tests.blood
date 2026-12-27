@@ -1,0 +1,144 @@
+namespace wire
+
+test "anthropic thinking levels serialize per official docs and None leaves bytes unchanged" {
+    provide { wire.MediaSource.Empty } {
+        let base = Request.new("model-x").with_max_tokens(4096)
+        base.system = "sys"
+        base.messages.push(Message.user([core.Block.Text { text: "hi" }]))
+        let plain = wire.anthropic.encode_request(base)?
+        assert plain == wire.encode(core.Wire.AnthropicMessages, base)?
+        assert !plain.contains("\"thinking\"")
+        assert !plain.contains("output_config")
+
+        let l_off = base.clone()
+        l_off.thinking = .Some(ThinkingLevel.Off)
+        let b_off = wire.anthropic.encode_request(l_off)?
+        assert b_off.contains("\"thinking\":{\"type\":\"disabled\"}")
+        assert !b_off.contains("output_config")
+
+        let l_low = base.clone()
+        l_low.thinking = .Some(ThinkingLevel.Low)
+        let l_med = base.clone()
+        l_med.thinking = .Some(ThinkingLevel.Medium)
+        let l_high = base.clone()
+        l_high.thinking = .Some(ThinkingLevel.High)
+        let b_low = wire.anthropic.encode_request(l_low)?
+        let b_med = wire.anthropic.encode_request(l_med)?
+        let b_high = wire.anthropic.encode_request(l_high)?
+        assert b_low.contains("\"thinking\":{\"type\":\"adaptive\"}")
+        assert b_low.contains("\"output_config\":{\"effort\":\"low\"}")
+        assert b_med.contains("\"effort\":\"medium\"")
+        assert b_high.contains("\"effort\":\"high\"")
+        assert b_low != b_med && b_med != b_high && b_low != b_off
+        assert b_high != plain
+
+        // Thinking config is part of the prompt; cache points unchanged.
+        assert common_start(plain, b_low) > 0
+    }
+}
+
+test "openai chat reasoning_effort serializes per official API reference" {
+    provide { wire.MediaSource.Empty } {
+        let base = Request.new("reasoning-model").with_max_tokens(4096)
+        base.messages.push(Message.user([core.Block.Text { text: "hi" }]))
+        let plain = wire.openai_chat.encode_request(base)?
+        assert !plain.contains("reasoning_effort")
+
+        let cases: Vec<(ThinkingLevel, str)> = [
+            (ThinkingLevel.Off, "\"reasoning_effort\":\"none\""),
+            (ThinkingLevel.Low, "\"reasoning_effort\":\"low\""),
+            (ThinkingLevel.Medium, "\"reasoning_effort\":\"medium\""),
+            (ThinkingLevel.High, "\"reasoning_effort\":\"high\""),
+        ]
+        let bodies: Vec<str> = []
+        for pair in cases {
+            let r = base.clone()
+            r.thinking = .Some(pair.0)
+            let body = wire.openai_chat.encode_request(r)?
+            assert body.contains(pair.1)
+            assert !body.contains("\"thinking\":")
+            bodies.push(body)
+        }
+        assert bodies[0] != bodies[1] && bodies[1] != bodies[2] && bodies[2] != bodies[3]
+
+        // Plain-text prepare_request preserves thinking field.
+        let prepared = wire.plain_text.prepare_request(Request { thinking: .Some(ThinkingLevel.High), ..base })?
+        assert prepared.thinking == .Some(ThinkingLevel.High)
+    }
+}
+
+test "openai chat tool result media and error flag reach wire deterministically" {
+    provide { wire.MediaSource.Memory([
+        wire.MediaBlob { blob: "b1", bytes: std.bytes.of_str("IMG-BYTES") },
+    ]) } {
+        let req = Request.new("vision-model").with_max_tokens(2048)
+        req.messages.push(Message.tool([
+            core.Block.ToolResult {
+                id: "call_1",
+                blocks: [
+                    core.Block.Text { text: "screenshot captured" },
+                    core.Block.Media { kind: core.Modality.Image, mime: "image/png", blob: "b1" },
+                ],
+                error: true,
+            },
+        ]))
+        let b1 = wire.openai_chat.encode_request(req)?
+        let b2 = wire.openai_chat.encode_request(req)?
+        assert b1 == b2
+        assert b1.contains("\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"Error: screenshot captured\"")
+        assert b1.contains("\"role\":\"user\"")
+        assert b1.contains("Media from tool result call_1:")
+        assert b1.contains("\"type\":\"image_url\"")
+        assert b1.contains("data:image/png;base64,")
+        // Tool message itself never carries image_url parts (only text).
+        let tool_pos = try_text_find(b1, "\"role\":\"tool\"")
+        let user_pos = try_text_find(b1, "Media from tool result call_1:")
+        assert tool_pos < user_pos
+
+        // Unsupported inner block fails rather than being silently dropped.
+        let bad = Request.new("m").with_max_tokens(8)
+        bad.messages.push(Message.tool([
+            core.Block.ToolResult { id: "c", blocks: [core.Block.ToolUse { id: "x", name: "t", args: "{}" }], error: false },
+        ]))
+        let res = try wire.openai_chat.encode_request(bad)
+        assert res.is_err()
+        if res.err() is .Some(e) {
+            assert e == wire.Error.UnsupportedBlock
+        }
+    }
+}
+
+test "openai chat tool result error flag reaches wire directly" {
+    provide { wire.MediaSource.Empty } {
+        let req = Request.new("m")
+        req.messages.push(Message.tool([
+            core.Block.ToolResult { id: "c1", blocks: [core.Block.Text { text: "boom" }], error: true },
+        ]))
+        let body = wire.openai_chat.encode_request(req)?
+        assert body.contains("{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"Error: boom\"}")
+
+        let ok_req = Request.new("m")
+        ok_req.messages.push(Message.tool([
+            core.Block.ToolResult { id: "c1", blocks: [core.Block.Text { text: "fine" }], error: false },
+        ]))
+        let ok_body = wire.openai_chat.encode_request(ok_req)?
+        assert ok_body.contains("{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"fine\"}")
+        assert !ok_body.contains("Error: fine")
+    }
+}
+
+fn try_text_find(s: str, needle: str) -> u64 {
+    s.find(needle) ?? s.len()
+}
+
+fn common_start(a: str, b: str) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n {
+        if a.byte(i) != b.byte(i) {
+            return i
+        }
+        i += 1
+    }
+    n
+}

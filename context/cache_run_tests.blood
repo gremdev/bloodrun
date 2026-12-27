@@ -1,0 +1,252 @@
+namespace context
+
+// 40-request sessions over the fake transport. Cached share is computed from
+// the marks actually present in the encoded request bodies, `min_tokens`, the
+// 20-position lookback, TTLs and per-request times — never from raw body-prefix
+// overlap. Fake SSE responses report cache usage derived from the same
+// simulation, so the usage hit rate below is a SELF-CHECK of the plumbing
+// (`provider.stream` + `usage_hit_rate`), not independent proof of provider
+// caching; only a live run can prove that.
+
+fn sse_with_usage(w: core.Wire, prompt_tokens: u64, cached_tokens: u64, write_tokens: u64) -> transport.FakeResponse {
+    let fresh_tokens = if prompt_tokens > cached_tokens + write_tokens { prompt_tokens - cached_tokens - write_tokens } else { 0 }
+    if w is core.Wire.AnthropicMessages {
+        let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sim\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fixture-model-1\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":${fresh_tokens},\"cache_creation_input_tokens\":${write_tokens},\"cache_read_input_tokens\":${cached_tokens},\"output_tokens\":1}}}\n\n"
+        sse.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+        sse.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")
+        sse.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+        sse.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n")
+        sse.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        return transport.FakeResponse.text(200, sse)
+    }
+    let sse = "data: {\"id\":\"chatcmpl-sim\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"fixture-model-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n"
+    sse.push("data: {\"id\":\"chatcmpl-sim\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"fixture-model-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+    sse.push("data: {\"id\":\"chatcmpl-sim\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"fixture-model-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":5,\"total_tokens\":${prompt_tokens + 5},\"prompt_tokens_details\":{\"cached_tokens\":${cached_tokens}}}}\n\n")
+    sse.push("data: [DONE]\n\n")
+    transport.FakeResponse.text(200, sse)
+}
+
+@derive(Copy, Eq, Show)
+pub struct RunReport {
+    pub sim_share: f64
+    pub sim_percent: u64
+    pub self_check_hit_rate: f64
+    pub transport_bodies_match: bool
+    pub marks_total: u64,
+}
+
+fn run_40_session(w: core.Wire, mode: core.CacheMode, min_tokens: u64, requested_ttl: Lifetime, gap_ms: u64, send_over_fake: bool) -> RunReport fails { Error, provider.Error } {
+    let model = make_model(w, mode, min_tokens)
+    let prefix = Prefix.new(big_text(101, 6500), big_text(202, 3500), [SkillRef { name: "review", description: "Review code carefully" }], "Remember small commits.", builtin_wire_tools())
+    let opts = Options { session_key: "session-40-fixed-key", ttl: requested_ttl }
+    let s = Session.new(model, prefix, opts)
+
+    let bodies: Vec<str> = []
+    let times: Vec<u64> = []
+    let usages: Vec<core.Usage> = []
+    let prev_cum_cached: u64 = 0
+    let marks_total: u64 = 0
+
+    provide {
+        transport.Transport.Fake,
+        std.sys.Env.Test,
+        std.sys.Clock.Test,
+        std.sys.Process.Test,
+        wire.MediaSource.Empty,
+    } {
+        transport.FakeControl.reset()
+        let prov = provider.Provider.from_config("local-fixture", config.Provider { wire: w, url: "http://127.0.0.1:8080", key: "" })
+        let entries: Vec<core.Entry> = []
+        entries.push(user_entry("start", big_text(303, 2200)))
+        for step in 0..40u64 {
+            let t_ms = step * gap_ms
+            let built = s.build(entries, t_ms)?
+            bodies.push(built.body.clone())
+            times.push(t_ms)
+            marks_total += count_cache_control(built.body)
+
+            // Estimate this step's cached tokens from the simulator over bodies
+            // up to this step, then report them in a realistic SSE usage reply.
+            let cum = estimate_cached_share(bodies, times, mode, min_tokens, 4.0)
+            let step_cached_bytes = if cum.cached_bytes > prev_cum_cached { cum.cached_bytes - prev_cum_cached } else { 0 }
+            prev_cum_cached = cum.cached_bytes
+            let cache_read_tok = step_cached_bytes / 4
+            let total_in_tok = built.body.len() / 4
+            let write_tok = if step_cached_bytes == 0 { total_in_tok / 4 } else { 0 }
+            let prompt_tok = if total_in_tok > write_tok { total_in_tok } else { write_tok }
+
+            if send_over_fake {
+                transport.FakeControl.push(sse_with_usage(w, prompt_tok, cache_read_tok, write_tok))
+                let events: Vec<core.Event> = []
+                let reply = provider.stream(prov, built.request, .None, { move e => { events.push(e) } })?
+                assert reply.failed is .None
+                assert reply.attempts == 1
+                if reply.usage is .Some(u) {
+                    usages.push(u)
+                    s.note_usage(u)
+                }
+            }
+
+            entries.push(entry("as_${step}", core.EntryKind.Assistant { blocks: [
+                core.Block.Text { text: "Step ${step} analysis and result summary for the model context." },
+                core.Block.ToolUse { id: "call_${step}", name: "read", args: "{}" },
+            ] }))
+            entries.push(entry("tr_${step}", core.EntryKind.Tool {
+                call: "call_${step}",
+                blocks: [core.Block.Text { text: big_text(step + 500, 2600) }],
+                error: false,
+            }))
+            entries.push(user_entry("u_next_${step}", "next part ${step}"))
+        }
+
+        let mut_transport_match = true
+        if send_over_fake {
+            let seen = transport.FakeControl.requests()
+            assert seen.len() == 40
+            let seen_bodies: Vec<str> = []
+            for r in seen {
+                seen_bodies.push(std.text.from_utf8_lossy(r.body.view_of()))
+            }
+            mut_transport_match = seen_bodies == bodies
+        }
+        let final_sim = estimate_cached_share(bodies, times, mode, min_tokens, 4.0)
+        let hr = usage_hit_rate(usages) ?? 0.0
+        RunReport {
+            sim_share: final_sim.share,
+            sim_percent: final_sim.percent,
+            self_check_hit_rate: hr,
+            transport_bodies_match: mut_transport_match,
+            marks_total,
+        }
+    }
+}
+
+test "40-request anthropic explicit simulator reports over 90% cached share (self-check only)" {
+    let r = run_40_session(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0, Lifetime.FiveMinutes, 30_000, true)?
+    assert r.marks_total >= 80
+    assert r.transport_bodies_match
+    assert r.sim_share > 0.90
+    assert r.self_check_hit_rate > 0.90
+}
+
+test "40-request openai chat automatic simulator reports over 90% cached share (self-check only)" {
+    let r = run_40_session(core.Wire.OpenAiChat, core.CacheMode.Automatic, 1024, Lifetime.FiveMinutes, 30_000, true)?
+    assert r.marks_total == 0
+    assert r.transport_bodies_match
+    assert r.sim_share > 0.90
+    assert r.self_check_hit_rate > 0.90
+}
+
+test "cache off below minimum and TTL expiry each report near zero cached share" {
+    // 1. Cache Off: zero marks, zero simulated share, zero self-check cache_read.
+    let off = run_40_session(core.Wire.AnthropicMessages, core.CacheMode.Off, 0, Lifetime.FiveMinutes, 30_000, true)?
+    assert off.marks_total == 0
+    assert off.sim_share < 0.01
+    assert off.self_check_hit_rate < 0.01
+
+    // 2. Below minimum: min_tokens far larger than the prompt -> no marks sent, share ~0.
+    let below_min = run_40_session(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 500_000, Lifetime.FiveMinutes, 30_000, true)?
+    assert below_min.marks_total == 0
+    assert below_min.sim_share < 0.01
+
+    // 3. TTL expired: gaps of 400s exceed the 5-minute default lifetime every turn.
+    let expired = run_40_session(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0, Lifetime.FiveMinutes, 400_000, true)?
+    assert expired.marks_total > 0 // marks WERE sent, yet cache still expires!
+    assert expired.sim_share < 0.01
+}
+
+test "one hour TTL marks survive gaps longer than five minutes" {
+    let r = run_40_session(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0, Lifetime.OneHour, 400_000, false)?
+    assert r.marks_total > 0
+    assert r.sim_share > 0.90
+}
+
+test "simulator enforces 20-position lookback and not only prefix overlap" {
+    // Build a session where only last_block is marked and a huge gap pushes the
+    // previous write out of the 20-position window: last_block finds nothing
+    // to read (and system/tools marks are off), so simulated cache read is near 0.
+    provide { wire.MediaSource.Empty } {
+        // Manually craft two requests with marks ONLY far apart so there is no
+        // spare breakpoint bridging them. Use wire.Request directly so marks
+        // are only on last block (no tools/system/spare).
+        let b1 = encode_last_block_only(1)
+        // Second request with 80 new blocks in the last message: last block mark
+        // is at the end and walks back only 19 positions; prior write at block 1
+        // is 80 positions back -> outside lookback window -> no cache hit at
+        // last_block, and no other marks exist. Any simulated cached share must
+        // come only from earlier positions inside the 20-position window, never
+        // from unmarked prefix overlap beyond 20 positions.
+        let b2 = encode_last_block_only(81)
+        let third = wire.Request.new("lookback-sim")
+        third.max_tokens = .Some(1024)
+        let blocks3: Vec<core.Block> = []
+        for i in 0..85u64 {
+            blocks3.push(core.Block.Text { text: "b${i} " })
+        }
+        third.messages = [wire.Message.user([core.Block.Text { text: big_text(1, 4000) }]), wire.Message.assistant(blocks3)]
+        third.cache.last_block = true
+        let b3 = wire.encode(core.Wire.AnthropicMessages, third) ?? ""
+        let bodies = [b1, b2, b3]
+        let times = [0u64, 10_000, 20_000]
+        let sim = estimate_cached_share(bodies, times, core.CacheMode.Explicit, 0, 4.0)
+        let ub = input_cache_share(bodies)
+        assert ub.share > 0.5 // upper bound says lots is shared...
+        assert sim.share < ub.share // ...simulator refuses to credit beyond marks/lookback
+    }
+}
+
+test "cache simulator invalidates on thinking and tool_choice changes per docs" {
+    provide { wire.MediaSource.Empty } {
+        let req = wire.Request.new("scope-model").with_max_tokens(1024)
+        req.system = "system text here"
+        req.tools = [wire.Tool.new("alpha", "tool one description", "{\"type\":\"object\"}")]
+        req.messages = [wire.Message.user([core.Block.Text { text: big_text(1, 4000) }])]
+        req.cache.tools = true
+        req.cache.system = true
+        req.cache.last_block = true
+        let base = wire.anthropic.encode_request(req)?
+
+        let r_low = req.clone()
+        r_low.thinking = .Some(wire.ThinkingLevel.Low)
+        let low = wire.anthropic.encode_request(r_low)?
+        let r_high = req.clone()
+        r_high.thinking = .Some(wire.ThinkingLevel.High)
+        let high = wire.anthropic.encode_request(r_high)?
+        let sh_think = estimate_cached_share([low, high], [0u64, 1000u64], core.CacheMode.Explicit, 0, 4.0)
+        assert sh_think.share < 0.01
+
+        let r_auto = req.clone()
+        r_auto.tool_choice = .Some(wire.ToolChoice.auto())
+        let auto = wire.anthropic.encode_request(r_auto)?
+        let r_req = req.clone()
+        r_req.tool_choice = .Some(wire.ToolChoice.required())
+        let required = wire.anthropic.encode_request(r_req)?
+        let sh_tc = estimate_cached_share([auto, required], [0u64, 1000u64], core.CacheMode.Explicit, 0, 4.0)
+        assert sh_tc.share < 0.01
+
+        // Control: identical scope/body is not cleared.
+        let sh_same = estimate_cached_share([base.clone(), base.clone()], [0u64, 1000u64], core.CacheMode.Explicit, 0, 4.0)
+        assert sh_same.share > 0.4
+    }
+}
+
+fn encode_last_block_only(extra_blocks: u64) -> str {
+    provide { wire.MediaSource.Empty } {
+        let req = wire.Request.new("lookback-sim")
+        req.max_tokens = .Some(1024)
+        let msgs: Vec<wire.Message> = []
+        msgs.push(wire.Message.user([core.Block.Text { text: big_text(1, 4000) }]))
+        let blocks: Vec<core.Block> = []
+        for i in 0..extra_blocks {
+            blocks.push(core.Block.Text { text: "b${i} " })
+        }
+        if extra_blocks > 0 {
+            msgs.push(wire.Message.assistant(blocks))
+        }
+        req.messages = msgs
+        req.cache.last_block = true
+        req.cache.tools = false
+        req.cache.system = false
+        return wire.encode(core.Wire.AnthropicMessages, req) ?? ""
+    }
+}

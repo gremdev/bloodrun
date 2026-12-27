@@ -1,0 +1,995 @@
+namespace context
+
+// Request building and prompt-cache breakpoints. Pure package (`caps: []`).
+// Callers pass session entries, model limits (from `provider` via `core.Limits`)
+// and explicit timestamps; media bytes are resolved by `wire.MediaSource`.
+// Auto compact is NOT built here: `compact.blood` exposes `CompactPlan` and
+// `Session.compact_plan` as the seam for the later compaction task.
+
+const MEDIA_BLOCK_TOKEN_ESTIMATE: u64 = 1024
+// Anthropic's lookback checks 20 positions counting the breakpoint itself as
+// the first, so a breakpoint `p` reads a prior write at `w` iff `p - w <= 19`.
+const LOOKBACK_STEP: u64 = 19
+
+/// Skill name and description frozen into the session prefix.
+@derive(Eq, Show)
+pub struct SkillRef {
+    pub name: str
+    pub description: str,
+}
+
+/// Frozen session prefix: tools plus system text in fixed cache order
+/// (system prompt, AGENTS.md, skills, memory). Built once at session start and
+/// never recomputed from live files, settings or clock.
+@derive(Eq, Show)
+pub struct Prefix {
+    pub system: str
+    pub tools: Vec<wire.Tool>,
+}
+
+pub fn frozen_system(system: str, agents_md: str, skills: [SkillRef], memory: str) -> str {
+    let out = system.clone()
+    if !agents_md.is_empty() {
+        out.push("\n\nAGENTS.md\n")
+        out.push(agents_md)
+    }
+    if !skills.is_empty() {
+        out.push("\n\nSkills\n")
+        for skill in skills {
+            out.push("\n")
+            out.push(skill.name)
+            out.push(": ")
+            out.push(skill.description)
+        }
+    }
+    if !memory.is_empty() {
+        out.push("\n\nMemory\n")
+        out.push(memory)
+    }
+    out
+}
+
+pub fn Prefix.new(system: str, agents_md: str, skills: [SkillRef], memory: str, tools: Vec<wire.Tool>) -> Prefix {
+    Prefix { system: frozen_system(system, agents_md, skills, memory), tools: tools.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Lifetime {
+    FiveMinutes
+    OneHour
+}
+
+pub fn Lifetime.ttl(l: Lifetime) -> wire.CacheTtl {
+    match l {
+        Lifetime.FiveMinutes => wire.CacheTtl.FiveMinutes,
+        Lifetime.OneHour => wire.CacheTtl.OneHour,
+    }
+}
+
+pub fn Lifetime.seconds(l: Lifetime) -> u64 {
+    match l {
+        Lifetime.FiveMinutes => 300,
+        Lifetime.OneHour => 3600,
+    }
+}
+
+fn effective_lifetime(model: core.Model, requested: Lifetime) -> Lifetime {
+    if requested is Lifetime.OneHour {
+        // Only emit `"ttl": "1h"` when the model's cache settings advertise 3600s.
+        if model.cache.ttls.contains(3600) {
+            return Lifetime.OneHour
+        }
+        return Lifetime.FiveMinutes
+    }
+    Lifetime.FiveMinutes
+}
+
+/// Named cache-reset reasons reported by `Built.reset` (only changes that
+/// actually alter prompt-cache identity produce these). `LimitLearned` remains
+/// in the enum for compatibility but is never emitted for `max_tokens` alone,
+/// because `max_tokens` is not part of the prompt prefix.
+@derive(Copy, Eq, Show)
+pub enum ResetReason {
+    Compaction
+    ModelChanged
+    ThinkingChanged
+    ToolChoiceChanged
+    LimitLearned
+}
+
+pub fn ResetReason.label(r: ResetReason) -> str {
+    match r {
+        ResetReason.Compaction => "conversation compacted",
+        ResetReason.ModelChanged => "model changed",
+        ResetReason.ThinkingChanged => "thinking level changed",
+        ResetReason.ToolChoiceChanged => "tool choice changed",
+        ResetReason.LimitLearned => "learned limit changed request",
+    }
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Wire { cause: wire.Error }
+    UnsupportedModality { kind: core.Modality }
+    BadThinkingLevel { level: str }
+    ThinkingUnsupported { level: str }
+    ToolIdMismatch { call: str, block_id: str }
+    DuplicateToolResult { call: str }
+    UnmatchedToolResult { call: str }
+    OpenToolCall { call: str }
+    BadToolBlock { detail: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.Wire { cause } => "wire error: ${wire.Error.message(cause)}",
+        Error.UnsupportedModality { kind } => "model does not accept ${kind} input for an attachment; switch model or extract text first",
+        Error.BadThinkingLevel { level } => "unknown thinking level \"${level}\" (expected off, low, medium or high)",
+        Error.ThinkingUnsupported { level } => "model is known not to support thinking level \"${level}\"",
+        Error.ToolIdMismatch { call, block_id } => "tool call/result id mismatch: entry call \"${call}\", block id \"${block_id}\"",
+        Error.DuplicateToolResult { call } => "duplicate tool result for call \"${call}\"",
+        Error.UnmatchedToolResult { call } => "tool result with no matching tool call: \"${call}\"",
+        Error.OpenToolCall { call } => "tool call \"${call}\" has no saved result; settle open calls before building the next request",
+        Error.BadToolBlock { detail } => "unsupported tool result blocks: ${detail}",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Options {
+    pub session_key: str
+    pub cwd: str = ""
+    pub date: str = ""
+    pub reply_reserve: u64 = DEFAULT_REPLY_RESERVE
+    pub ttl: Lifetime = Lifetime.FiveMinutes
+    pub compact_at: str = "80%"
+    pub bytes_per_token: f64 = DEFAULT_BYTES_PER_TOKEN
+    pub break_cost_threshold: f64 = 0.05
+    pub compact_keep: u64 = 20_000
+    pub cache_warm: bool = false,
+}
+
+pub fn Options.new(session_key: str) -> Options {
+    Options { session_key: session_key.clone() }
+}
+
+@derive(Eq, Show)
+pub struct Built {
+    pub request: wire.Request
+    pub body: str
+    pub reset: Option<ResetReason>
+    pub estimated_input_tokens: u64
+    pub fits: bool
+    pub needs_compact: bool
+    pub thinking_omitted: Option<wire.ThinkingLevel> = .None,
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+fn supports_modality(inputs: [core.Modality], kind: core.Modality) -> bool {
+    for item in inputs {
+        if item == kind {
+            return true
+        }
+    }
+    false
+}
+
+fn check_blocks_media(blocks: [core.Block], inputs: [core.Modality]) -> () fails { Error } {
+    for block in blocks {
+        match block {
+            core.Block.Media { kind, mime: _, blob: _ } => {
+                if !supports_modality(inputs, kind) {
+                    fail Error.UnsupportedModality { kind }
+                }
+            },
+            core.Block.ToolResult { id: _, blocks: inner, error: _ } => {
+                check_blocks_media(inner, inputs)?
+            },
+            _ => {},
+        }
+    }
+}
+
+fn context_header(cwd: str, date: str) -> str {
+    if cwd.is_empty() && date.is_empty() {
+        return ""
+    }
+    let out = ""
+    if !cwd.is_empty() {
+        out.push("Working directory: ")
+        out.push(cwd)
+        out.push("\n")
+    }
+    if !date.is_empty() {
+        out.push("Date: ")
+        out.push(date)
+        out.push("\n")
+    }
+    out.push("\n")
+    out
+}
+
+fn remove_str(mut list: Vec<str>, needle: str) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == needle {
+            let _ = list.remove(i) ?? ""
+            return
+        }
+        i += 1
+    }
+}
+
+fn flush_tool_results(mut pending: Vec<core.Block>, mut out: Vec<wire.Message>) {
+    if !pending.is_empty() {
+        let blocks: Vec<core.Block> = std.mem.take(mut pending)
+        out.push(wire.Message.new(wire.Role.Tool, blocks))
+    }
+}
+
+fn with_header(msg: wire.Message, header: str, attached: bool) -> (wire.Message, bool) {
+    if !header.is_empty() && !attached && msg.role is wire.Role.User {
+        let blocks: Vec<core.Block> = [core.Block.Text { text: header.clone() }]
+        for b in msg.blocks {
+            blocks.push(b.clone())
+        }
+        return (wire.Message.new(msg.role, blocks), true)
+    }
+    (msg.clone(), attached)
+}
+
+fn normalize_tool_blocks(call: str, blocks: [core.Block]) -> (Vec<core.Block>, bool) fails { Error } {
+    let has_wrapped = false
+    for b in blocks {
+        if b is core.Block.ToolResult {
+            has_wrapped = true
+        }
+    }
+    if has_wrapped {
+        if blocks.len() != 1 {
+            fail Error.BadToolBlock { detail: "wrapped ToolResult mixed with other blocks" }
+        }
+        if blocks[0] is core.Block.ToolResult { id, blocks: inner, error } {
+            if id != call {
+                fail Error.ToolIdMismatch { call: call.clone(), block_id: id.clone() }
+            }
+            return (inner.clone(), error)
+        }
+        fail Error.BadToolBlock { detail: "expected single ToolResult" }
+    }
+    let out: Vec<core.Block> = []
+    for b in blocks {
+        match b {
+            core.Block.Text { .. } | core.Block.Media { .. } => out.push(b.clone()),
+            _ => fail Error.BadToolBlock { detail: "only Text and Media blocks are allowed directly in a Tool entry" },
+        }
+    }
+    if out.is_empty() {
+        out.push(core.Block.Text { text: "" })
+    }
+    (out, false)
+}
+
+struct Projection {
+    messages: Vec<wire.Message>
+    compact_ids: Vec<str>,
+}
+
+const NO_RESULT_TEXT: str = "No result was saved for this tool call. It may have run, so check its effect before repeating it."
+
+fn close_open_calls(mut open: Vec<str>, mut results: Vec<core.Block>) {
+    for call in open {
+        results.push(core.Block.ToolResult {
+            id: call.clone(),
+            blocks: [core.Block.Text { text: NO_RESULT_TEXT }],
+            error: true,
+        })
+    }
+    open.clear()
+}
+
+/// Project session entries to wire messages from the latest `Compact` onward.
+/// The output depends only on the saved entries, never on session memory:
+/// - A call is open from its `Assistant` entry until a result for it arrives.
+///   `Model`/`Undo` metadata entries do not close a call.
+/// - The first non-result entry after a call closes it. A call that has no
+///   result by then gets a fixed one that says so. It follows from the saved
+///   entries, so it is the same in every later request and every process.
+/// - A call still open at the end of history is an error (`OpenToolCall`): its
+///   result could still arrive, so the caller must save one first.
+/// - A result after its call was closed is late: it is ignored and never
+///   fails the build. A result for an id never used is `UnmatchedToolResult`;
+///   a second result in the same open turn is `DuplicateToolResult`.
+/// - Tool call ids may be reused in later turns; uniqueness is per answer.
+/// - Results of one answer are grouped into one `Role.Tool` message (one
+///   Anthropic user message, one OpenAI tool run) preserving result order.
+fn project_entries(entries: [core.Entry], options: Options) -> Projection fails { Error } {
+    let start_idx: u64 = 0
+    let summary_text: Option<str> = .None
+    let compact_ids: Vec<str> = []
+    for i in 0..entries.len() {
+        if entries[i].kind is core.EntryKind.Compact { summary: _ } {
+            start_idx = i + 1
+            compact_ids.push(entries[i].id.clone())
+            if entries[i].kind is core.EntryKind.Compact { summary } {
+                summary_text = .Some(summary.clone())
+            }
+        }
+    }
+
+    let out: Vec<wire.Message> = []
+    let header = context_header(options.cwd, options.date)
+    let header_attached = false
+    // Calls currently awaiting results in the active tool turn.
+    let open: Vec<str> = []
+    // Ids that got a result in the active tool turn (duplicate result error).
+    let answered_this_turn: Vec<str> = []
+    // Every call id ever seen, across turns, for late-result classification.
+    let seen_calls: Vec<str> = []
+    // ToolResult blocks collected for the current answer.
+    let pending_results: Vec<core.Block> = []
+
+    if summary_text is .Some(text) {
+        let msg = wire.Message.user([core.Block.Text { text: "Summary of earlier conversation:\n${text}" }])
+        let (m, used) = with_header(msg, header, header_attached)
+        out.push(m)
+        header_attached = used
+    }
+
+    for i in start_idx..entries.len() {
+        match entries[i].kind {
+            core.EntryKind.Model { provider: _, model: _ } | core.EntryKind.Undo { target: _ } | core.EntryKind.Compact { summary: _ } => {
+                continue
+            },
+            core.EntryKind.Tool { call, blocks, error } => {
+                if open.contains(call) {
+                    let (inner_blocks, inner_error) = normalize_tool_blocks(call, blocks)?
+                    let result_block = core.Block.ToolResult {
+                        id: call.clone(),
+                        blocks: inner_blocks,
+                        error: error || inner_error,
+                    }
+                    pending_results.push(result_block)
+                    remove_str(mut open, call)
+                    answered_this_turn.push(call.clone())
+                } else if answered_this_turn.contains(call) {
+                    fail Error.DuplicateToolResult { call: call.clone() }
+                } else if seen_calls.contains(call) {
+                    // Late result: its call was closed by an earlier non-result
+                    // entry (or a later answer). Never send it and never fail.
+                } else {
+                    fail Error.UnmatchedToolResult { call: call.clone() }
+                }
+            },
+            core.EntryKind.User { blocks } => {
+                close_open_calls(mut open, mut pending_results)
+                flush_tool_results(mut pending_results, mut out)
+                answered_this_turn.clear()
+                let (m, used) = with_header(wire.Message.new(wire.Role.User, blocks.clone()), header, header_attached)
+                out.push(m)
+                header_attached = used
+            },
+            core.EntryKind.Note { text } => {
+                close_open_calls(mut open, mut pending_results)
+                flush_tool_results(mut pending_results, mut out)
+                answered_this_turn.clear()
+                let (m, used) = with_header(wire.Message.new(wire.Role.User, [core.Block.Text { text: text.clone() }]), header, header_attached)
+                out.push(m)
+                header_attached = used
+            },
+            core.EntryKind.Assistant { blocks } => {
+                close_open_calls(mut open, mut pending_results)
+                flush_tool_results(mut pending_results, mut out)
+                answered_this_turn.clear()
+                let local_calls: Vec<str> = []
+                for block in blocks {
+                    match block {
+                        core.Block.ToolUse { id, name: _, args: _ } => {
+                            if id.is_empty() || local_calls.contains(id) {
+                                fail Error.ToolIdMismatch { call: id.clone(), block_id: id.clone() }
+                            }
+                            local_calls.push(id.clone())
+                            seen_calls.push(id.clone())
+                            open.push(id.clone())
+                        },
+                        core.Block.ToolResult { id, blocks: _, error: _ } => {
+                            fail Error.BadToolBlock { detail: "ToolResult inside assistant entry (${id})" }
+                        },
+                        _ => {},
+                    }
+                }
+                out.push(wire.Message.new(wire.Role.Assistant, blocks.clone()))
+            },
+        }
+    }
+    if !open.is_empty() {
+        fail Error.OpenToolCall { call: open[0].clone() }
+    }
+    flush_tool_results(mut pending_results, mut out)
+    Projection { messages: out, compact_ids }
+}
+
+fn check_messages_media(messages: [wire.Message], inputs: [core.Modality]) -> () fails { Error } {
+    for m in messages {
+        check_blocks_media(m.blocks, inputs)?
+    }
+}
+
+/// Build a Note entry kind for mid-session edits (AGENTS.md, skills, settings
+/// or permission mode) so frozen prefix bytes never change in place.
+pub fn note_entry(text: str) -> core.EntryKind {
+    core.EntryKind.Note { text: text.clone() }
+}
+
+fn estimate_block_bytes(block: core.Block) -> u64 {
+    match block {
+        core.Block.Text { text } => text.len() + 16,
+        core.Block.Thinking { text, sig } => text.len() + sig.len() + 16,
+        core.Block.RedactedThinking { data } => data.len() + 16,
+        core.Block.ToolUse { id, name, args } => id.len() + name.len() + args.len() + 32,
+        core.Block.ToolResult { id, blocks, error: _ } => {
+            let sum = id.len() + 32
+            for b in blocks {
+                sum += estimate_block_bytes(b)
+            }
+            sum
+        },
+        core.Block.Media { .. } => MEDIA_BLOCK_TOKEN_ESTIMATE * 4,
+    }
+}
+
+fn estimate_upto_block_tokens(messages: [wire.Message], last_global_block: u64, bpt: f64, base_tokens: u64) -> u64 {
+    let bytes: u64 = 0
+    let g: u64 = 0
+    for m in messages {
+        for b in m.blocks {
+            if g <= last_global_block {
+                bytes += estimate_block_bytes(b) + 4
+            }
+            g += 1
+        }
+        bytes += 8
+    }
+    base_tokens + (bytes.to_f64() / bpt).to_u64()
+}
+
+fn estimate_tools_tokens(tools: [wire.Tool], bpt: f64) -> u64 {
+    let total: u64 = 0
+    for t in tools {
+        total += t.name.len() + t.description.len() + t.parameters.len() + 32
+    }
+    (total.to_f64() / bpt).to_u64()
+}
+
+fn locate_block(messages: [wire.Message], global_block: u64) -> Option<wire.CachePoint> {
+    let at: u64 = 0
+    for i in 0..messages.len() {
+        let n = messages[i].blocks.len()
+        if at + n > global_block {
+            return .Some(wire.CachePoint { message: i, block: global_block - at })
+        }
+        at += n
+    }
+    .None
+}
+
+fn initial_max_tokens(limits: core.Limits, reply_reserve: u64) -> u64 {
+    let safe = min_u64(reply_reserve, 32_768)
+    compute_max_tokens(limits, max_u64(safe, 1024), reply_reserve)
+}
+
+fn compute_max_tokens(limits: core.Limits, frozen_mt: u64, reply_reserve: u64) -> u64 {
+    let safe = min_u64(reply_reserve, 32_768)
+    let cap = max_u64(safe, 1024)
+    let mt = if frozen_mt > 0 { min_u64(frozen_mt, cap) } else { cap }
+    if core.limits_known(limits) {
+        if limits.window is .Some(w) {
+            if w > 1 && mt >= w {
+                mt = w - 1
+            }
+        }
+        if limits.output is .Some(o) {
+            if o > 0 && o < mt {
+                mt = o
+            }
+        }
+    }
+    max_u64(1, mt)
+}
+
+/// Per-session request builder. Holds the frozen `Prefix` and bookkeeping of
+/// the last successfully encoded request. `prepare` and failed `build` leave
+/// all state untouched; `build` commits only after `wire.encode` succeeds.
+pub struct Session {
+    pub model: core.Model
+    pub limits: core.Limits
+    priv prefix: Prefix
+    priv options: Options
+    priv max_tokens_frozen: u64
+    priv thinking_level: Option<wire.ThinkingLevel>
+    priv thinking_invalid: Option<str>
+    priv tool_choice: Option<wire.ToolChoice>
+    priv has_sent: bool
+    priv last_sent_ms: u64
+    priv last_body: str
+    priv last_max_tokens: u64
+    priv last_reset: Option<ResetReason>
+    priv effective_ttl: Lifetime
+    priv last_model_sent: str
+    priv last_provider_sent: str
+    priv last_wire_sent: core.Wire
+    priv last_thinking_sent: Option<wire.ThinkingLevel>
+    priv last_tool_choice_sent: Option<wire.ToolChoice>
+    priv seen_compacts: Set<str>
+    priv frozen_tools_point: Option<bool>
+    priv frozen_system_point: Option<bool>
+    priv last_frontier_pos: u64
+    priv bytes_per_token: f64
+    priv exact_total: u64
+    priv has_exact: bool
+    priv pending_bytes: u64
+    priv overflow_refused: bool,
+}
+
+pub fn Session.new(model: core.Model, prefix: Prefix, options: Options) -> Session {
+    let limits = model.limits
+    let mt = initial_max_tokens(limits, options.reply_reserve)
+    let eff_ttl = effective_lifetime(model, options.ttl)
+    Session {
+        model: model.clone(),
+        limits,
+        prefix: prefix.clone(),
+        options: options.clone(),
+        max_tokens_frozen: mt,
+        thinking_level: .None,
+        thinking_invalid: .None,
+        tool_choice: .None,
+        has_sent: false,
+        last_sent_ms: 0,
+        last_body: "",
+        last_max_tokens: mt,
+        last_reset: .None,
+        effective_ttl: eff_ttl,
+        last_model_sent: "",
+        last_provider_sent: "",
+        last_wire_sent: core.Wire.AnthropicMessages,
+        last_thinking_sent: .None,
+        last_tool_choice_sent: .None,
+        seen_compacts: Set.new<str>(),
+        frozen_tools_point: .None,
+        frozen_system_point: .None,
+        last_frontier_pos: 0,
+        bytes_per_token: options.bytes_per_token,
+        exact_total: 0,
+        has_exact: false,
+        pending_bytes: 0,
+        overflow_refused: false,
+    }
+}
+
+/// Tool call ids that are still open at the end of `entries`. These are the
+/// calls that make the next `build` fail with `OpenToolCall` until the caller
+/// saves a result for each one. Pure; never mutates `s`. Metadata
+/// `Model`/`Undo` entries are ignored.
+pub fn Session.pending_tool_calls(s: Session, entries: [core.Entry]) -> Vec<str> {
+    let _ = s
+    let start_idx: u64 = 0
+    for i in 0..entries.len() {
+        if entries[i].kind is core.EntryKind.Compact { summary: _ } {
+            start_idx = i + 1
+        }
+    }
+    let open: Vec<str> = []
+    for i in start_idx..entries.len() {
+        match entries[i].kind {
+            core.EntryKind.Assistant { blocks } => {
+                open.clear()
+                for b in blocks {
+                    if b is core.Block.ToolUse { id, name: _, args: _ } {
+                        open.push(id.clone())
+                    }
+                }
+            },
+            core.EntryKind.User { blocks: _ } | core.EntryKind.Note { text: _ } => {
+                open.clear()
+            },
+            core.EntryKind.Tool { call, blocks: _, error: _ } => {
+                remove_str(mut open, call)
+            },
+            _ => {},
+        }
+    }
+    open
+}
+
+pub fn Session.current_limits(s: Session) -> core.Limits {
+    s.limits
+}
+
+/// Switch model mid-session (breaks cache when encoded and sent). Cache-point
+/// mark decisions are recomputed for the new model's cache settings.
+pub fn Session.set_model(mut s: Session, model: core.Model) {
+    s.model = model.clone()
+    s.limits = model.limits
+    s.max_tokens_frozen = initial_max_tokens(model.limits, s.options.reply_reserve)
+    s.frozen_tools_point = .None
+    s.frozen_system_point = .None
+    s.last_frontier_pos = 0
+}
+
+/// Apply newly resolved or learned limits (from `provider.LimitCache.resolve`
+/// or refusal parsing). Frozen prefix and earlier messages never change; only
+/// output/window budgets update.
+pub fn Session.update_limits(mut s: Session, limits: core.Limits) {
+    s.limits = limits
+    s.model.limits = limits
+}
+
+/// Set thinking level by name: `""` (unset), `"off"`, `"low"`, `"medium"`,
+/// `"high"`. Unknown names cause `build`/`prepare` to fail with `BadThinkingLevel`
+/// rather than being silently dropped.
+pub fn Session.set_thinking(mut s: Session, level: str) {
+    let t = level.trim()
+    if t.is_empty() {
+        s.thinking_level = .None
+        s.thinking_invalid = .None
+        return
+    }
+    if wire.ThinkingLevel.parse(t) is .Some(tl) {
+        s.thinking_level = .Some(tl)
+        s.thinking_invalid = .None
+    } else {
+        s.thinking_invalid = .Some(t.clone())
+    }
+}
+
+/// Typed setter for thinking level.
+pub fn Session.set_thinking_level(mut s: Session, level: Option<wire.ThinkingLevel>) {
+    s.thinking_level = level
+    s.thinking_invalid = .None
+}
+
+/// The level that would be omitted from `prepare`/`build` because the model's
+/// thinking capability is Unknown. `None` when the capability is known or no
+/// level is set. Callers get the same notice on `Built.thinking_omitted`.
+pub fn Session.would_omit_thinking(s: Session) -> Option<wire.ThinkingLevel> {
+    if s.model.thinking is core.ThinkingSupport.Unknown {
+        if s.thinking_invalid is .None {
+            return s.thinking_level
+        }
+    }
+    .None
+}
+
+pub fn Session.set_tool_choice(mut s: Session, choice: Option<wire.ToolChoice>) {
+    s.tool_choice = choice.clone()
+}
+
+pub fn Session.note_usage(mut s: Session, usage: core.Usage) {
+    let total = sat_add_u64(sat_add_u64(sat_add_u64(usage.fresh, usage.cache_read), usage.cache_write), usage.output)
+    if s.pending_bytes > 0 {
+        let base = if s.has_exact { s.exact_total } else { 0 }
+        if total > base {
+            let ratio = s.pending_bytes.to_f64() / (total - base).to_f64()
+            if ratio >= 0.5 && ratio <= 64.0 {
+                s.bytes_per_token = ratio
+            }
+        }
+    }
+    s.exact_total = total
+    s.has_exact = true
+    s.pending_bytes = 0
+}
+
+/// Record a provider context-overflow refusal with a parsed numeric limit when
+/// present. Signals `needs_compact` until a new `Compact` entry appears in the
+/// history, so the caller compacts and retries once.
+pub fn Session.note_overflow(mut s: Session, learned_limit: Option<u64>, now_ms: u64) {
+    if learned_limit is .Some(lim) {
+        if lim > 0 {
+            s.limits = core.Limits {
+                window: .Some(lim),
+                input: .None,
+                output: s.limits.output,
+                source: core.LimitSource.Learned,
+                checked_at: now_ms,
+            }
+            s.model.limits = s.limits
+        }
+    }
+    s.overflow_refused = true
+}
+
+pub fn Session.needs_compact(s: Session, estimated_input_tokens: u64) -> bool {
+    s.usage_view(estimated_input_tokens).needs_compact || s.overflow_refused
+}
+
+pub fn Session.usage_view(s: Session, estimated_input_tokens: u64) -> UsageView {
+    let age = if s.limits.checked_at > 0 && s.last_sent_ms > s.limits.checked_at {
+        s.last_sent_ms - s.limits.checked_at
+    } else {
+        0
+    }
+    usage_view_with_age(estimated_input_tokens, s.limits, s.options.compact_at, s.options.reply_reserve, !s.has_exact, false, age)
+}
+
+/// Usage view with explicit staleness/age from `provider.Resolved` (so `/context`
+/// can show limit age just like `provider.context_view`).
+pub fn Session.usage_view_resolved(s: Session, estimated_input_tokens: u64, stale: bool, age_ms: u64) -> UsageView {
+    usage_view_with_age(estimated_input_tokens, s.limits, s.options.compact_at, s.options.reply_reserve, !s.has_exact, stale, age_ms)
+}
+
+/// Explain a cache miss for `/context`. Never explains a cache hit: returns
+/// `None` immediately when the provider reported `cache_read > 0`.
+pub fn Session.miss_explanation(s: Session, cache_read: u64, now_ms: u64) -> Option<str> {
+    if cache_read > 0 {
+        return .None
+    }
+    if s.model.cache.mode is core.CacheMode.Off {
+        return .Some("prompt cache is off for this model")
+    }
+    if !s.has_sent {
+        return .Some("first request of session (cold cache)")
+    }
+    let idle_ms = if now_ms >= s.last_sent_ms { now_ms - s.last_sent_ms } else { 0 }
+    let ttl_ms = s.effective_ttl.seconds() * 1000
+    if idle_ms >= ttl_ms {
+        return .Some("prompt cache lifetime expired while idle (${idle_ms / 1000}s idle)")
+    }
+    if s.last_reset is .Some(r) {
+        return .Some(r.label())
+    }
+    .Some("provider reported no cached tokens (prefix below minimum cache size or provider miss)")
+}
+
+/// Estimated extra dollar cost warning before a cache-breaking change.
+pub fn Session.switch_cost_warning(s: Session, estimated_input_tokens: u64) -> Option<f64> {
+    cache_break_warning(s.model.price, estimated_input_tokens, s.options.break_cost_threshold)
+}
+
+/// Build the `wire.Request` for this step WITHOUT encoding or mutating `s`.
+/// Works for all `core.Wire` values. Calling `prepare` then `build` keeps every
+/// reset reason and state flag intact.
+pub fn Session.prepare(s: Session, entries: [core.Entry], now_ms: u64) -> wire.Request fails { Error } {
+    let planned = compute_plan(s, entries, now_ms)?
+    planned.request
+}
+
+/// Build and encode a request. Nothing on `s` changes until `wire.encode`
+/// succeeds; an encoding failure leaves `has_sent`, resets, compaction
+/// tracking, timestamps and cache-point state completely untouched.
+pub fn Session.build(mut s: Session, entries: [core.Entry], now_ms: u64) -> Built needs { wire.MediaSource } fails { Error } {
+    let planned = compute_plan(s, entries, now_ms)?
+    let body = wire.encode(s.model.wire, planned.request) catch {
+        e => fail Error.Wire { cause: e },
+    }
+    let prev_len = s.last_body.len()
+    s.commit_from(planned.next)
+    if body.len() > prev_len {
+        s.pending_bytes = sat_add_u64(s.pending_bytes, body.len() - prev_len)
+    }
+    s.last_body = body.clone()
+    let est_in = (body.len().to_f64() / s.bytes_per_token).to_u64()
+    let fits = fits_limits(est_in, s.limits, s.options.reply_reserve)
+    let view = s.usage_view(est_in)
+    Built {
+        request: planned.request,
+        body,
+        reset: planned.reset,
+        estimated_input_tokens: est_in,
+        fits,
+        needs_compact: view.needs_compact || s.overflow_refused,
+        thinking_omitted: planned.thinking_omitted,
+    }
+}
+
+fn Session.commit_from(mut s: Session, next: Session) {
+    s.model = next.model.clone()
+    s.limits = next.limits
+    s.has_sent = next.has_sent
+    s.last_sent_ms = next.last_sent_ms
+    s.last_reset = next.last_reset
+    s.effective_ttl = next.effective_ttl
+    s.last_model_sent = next.last_model_sent.clone()
+    s.last_provider_sent = next.last_provider_sent.clone()
+    s.last_wire_sent = next.last_wire_sent
+    s.last_thinking_sent = next.last_thinking_sent
+    s.last_tool_choice_sent = next.last_tool_choice_sent.clone()
+    s.last_max_tokens = next.last_max_tokens
+    s.seen_compacts = next.seen_compacts.clone()
+    s.frozen_tools_point = next.frozen_tools_point
+    s.frozen_system_point = next.frozen_system_point
+    s.last_frontier_pos = next.last_frontier_pos
+    s.overflow_refused = next.overflow_refused
+}
+
+struct StepPlan {
+    request: wire.Request
+    reset: Option<ResetReason>
+    next: Session
+    thinking_omitted: Option<wire.ThinkingLevel>,
+}
+
+fn compute_plan(s: Session, entries: [core.Entry], now_ms: u64) -> StepPlan fails { Error } {
+    if s.thinking_invalid is .Some(bad) {
+        fail Error.BadThinkingLevel { level: bad.clone() }
+    }
+    let projected = project_entries(entries, s.options)?
+    check_messages_media(projected.messages, s.model.r#in)?
+
+    let requested_thinking = s.thinking_level
+    let effective_thinking: Option<wire.ThinkingLevel> = match requested_thinking {
+        .None => .None,
+        .Some(level) => match s.model.thinking {
+            core.ThinkingSupport.Supported => .Some(level),
+            core.ThinkingSupport.Unknown => .None,
+            core.ThinkingSupport.Unsupported => fail Error.ThinkingUnsupported { level: level.name() },
+        },
+    }
+    let thinking_omitted: Option<wire.ThinkingLevel> = match requested_thinking {
+        .Some(level) => if effective_thinking is .None && s.model.thinking is core.ThinkingSupport.Unknown { .Some(level) } else { .None },
+        .None => .None,
+    }
+
+    let has_new_compact = false
+    if s.has_sent {
+        for cid in projected.compact_ids {
+            if !s.seen_compacts.contains(cid) {
+                has_new_compact = true
+            }
+        }
+    }
+    let eff_ttl = effective_lifetime(s.model, s.options.ttl)
+    let mt = compute_max_tokens(s.limits, s.max_tokens_frozen, s.options.reply_reserve)
+
+    let prompt_cache_key: Option<str> = if s.options.session_key.is_empty() || s.model.cache.mode is core.CacheMode.Off {
+        .None
+    } else {
+        .Some(s.options.session_key.clone())
+    }
+
+    let req = wire.Request.new(s.model.id)
+    req.system = s.prefix.system.clone()
+    req.messages = projected.messages
+    req.tools = s.prefix.tools.clone()
+    req.tool_choice = s.tool_choice.clone()
+    req.thinking = effective_thinking
+    req.max_tokens = .Some(mt)
+    req.prompt_cache_key = prompt_cache_key
+
+    if !s.model.tools {
+        req = wire.plain_text.prepare_request(req) catch {
+            e => fail Error.Wire { cause: e },
+        }
+    }
+
+    // Resets only relative to an earlier sent request and only when fields that
+    // affect prompt caching actually changed from the last sent request.
+    let model_changed = req.model != s.last_model_sent || s.model.provider != s.last_provider_sent || s.model.wire != s.last_wire_sent
+    let reset: Option<ResetReason> = .None
+    if s.has_sent {
+        if has_new_compact {
+            reset = .Some(ResetReason.Compaction)
+        } else if model_changed {
+            reset = .Some(ResetReason.ModelChanged)
+        } else if req.thinking != s.last_thinking_sent {
+            reset = .Some(ResetReason.ThinkingChanged)
+        } else if req.tool_choice != s.last_tool_choice_sent {
+            reset = .Some(ResetReason.ToolChoiceChanged)
+        }
+    }
+
+    let next = s.clone()
+    for cid in projected.compact_ids {
+        next.seen_compacts.insert(cid.clone())
+    }
+    if has_new_compact {
+        next.overflow_refused = false
+    }
+    let is_comp_reset = reset == .Some(ResetReason.Compaction)
+    let (cp, frontier_pos_next, tools_flag, sys_flag) = compute_cache_points(s, req, eff_ttl, is_comp_reset, model_changed)
+    req.cache = cp
+    next.frozen_tools_point = tools_flag
+    next.frozen_system_point = sys_flag
+    next.has_sent = true
+    next.last_sent_ms = now_ms
+    next.last_reset = reset
+    next.effective_ttl = eff_ttl
+    next.last_model_sent = req.model.clone()
+    next.last_provider_sent = s.model.provider.clone()
+    next.last_wire_sent = s.model.wire
+    next.last_thinking_sent = req.thinking
+    next.last_tool_choice_sent = req.tool_choice.clone()
+    next.last_max_tokens = mt
+    next.last_frontier_pos = frontier_pos_next
+    StepPlan { request: req, reset, next, thinking_omitted }
+}
+
+/// Compute Anthropic cache points: at most 4 total marks (tools, system, spare
+/// and last block), frozen tools/system marks, and neighbour positions within
+/// the 20-position lookback whenever marks allow. Uses fixed initial bytes per
+/// token for size gates so calibration never flips a frozen point.
+priv fn compute_cache_points(s: Session, req: wire.Request, eff_ttl: Lifetime, after_compact: bool, reset_points: bool) -> (wire.CachePoints, u64, Option<bool>, Option<bool>) {
+    let cp = wire.CachePoints.off()
+    if !(s.model.cache.mode is core.CacheMode.Explicit) {
+        return (cp, s.last_frontier_pos, s.frozen_tools_point, s.frozen_system_point)
+    }
+    cp.ttl = eff_ttl.ttl()
+    let bpt = s.options.bytes_per_token
+    let min_tokens = s.model.cache.min_tokens
+    let tools_tok = estimate_tools_tokens(req.tools, bpt)
+    let sys_tok = (req.system.len().to_f64() / bpt).to_u64()
+
+    let frozen_tp: Option<bool> = if reset_points { .None } else { s.frozen_tools_point }
+    let frozen_sp: Option<bool> = if reset_points { .None } else { s.frozen_system_point }
+    let tp = match frozen_tp {
+        .Some(v) => v,
+        .None => !req.tools.is_empty() && tools_tok >= min_tokens,
+    }
+    let sp = match frozen_sp {
+        .Some(v) => v,
+        .None => !req.system.is_empty() && sys_tok >= min_tokens,
+    }
+    cp.tools = tp
+    cp.system = sp
+
+    let total_blocks: u64 = 0
+    for m in req.messages {
+        total_blocks += m.blocks.len()
+    }
+    if total_blocks == 0 {
+        return (cp, s.last_frontier_pos, .Some(tp), .Some(sp))
+    }
+    let frontier = total_blocks - 1
+    let full_tok = estimate_upto_block_tokens(req.messages, frontier, bpt, tools_tok + sys_tok)
+    if full_tok < min_tokens {
+        return (cp, s.last_frontier_pos, .Some(tp), .Some(sp))
+    }
+    cp.last_block = true
+    let f_pos = frontier + 1
+    let base: u64 = if !after_compact && s.has_sent && s.last_frontier_pos > 0 && s.last_frontier_pos < f_pos { s.last_frontier_pos } else { 0 }
+
+    if f_pos - base <= LOOKBACK_STEP {
+        return (cp, f_pos, .Some(tp), .Some(sp))
+    }
+
+    // Place spare `E = base + LOOKBACK_STEP` (its 20-position window reaches
+    // `base` directly), advancing `E` only if needed to meet `min_tokens`.
+    let e_start = base + LOOKBACK_STEP
+    let e_pos = e_start
+    loop {
+        if e_pos >= f_pos {
+            e_pos = 0
+            break
+        }
+        let tok_e = estimate_upto_block_tokens(req.messages, e_pos - 1, bpt, tools_tok + sys_tok)
+        if tok_e >= min_tokens {
+            break
+        }
+        e_pos += 1
+    }
+    if e_pos == 0 || e_pos >= f_pos {
+        return (cp, f_pos, .Some(tp), .Some(sp))
+    }
+    cp.extra = locate_block(req.messages, e_pos - 1)
+    // Neighbouring positions E and F stay within lookback whenever one spare
+    // bridges (`f_pos - e_pos <= 19`). When one giant turn adds more than
+    // `2*19 = 38` positions (`f_pos - base > 38`), one spare cannot bridge both
+    // ends. Lowest-cost marks in that case: keep `extra` at `E` (so prefix bytes
+    // through `E` are still read from cache rather than reprocessed fresh) and
+    // keep `last_block` at `F` (so the new tail is written into cache for next
+    // turn instead of being processed fresh again next turn; on this one turn
+    // `last_block`'s own backward lookback misses, which costs less overall
+    // than omitting the tail write and re-reading the tail next turn).
+    (cp, f_pos, .Some(tp), .Some(sp))
+}

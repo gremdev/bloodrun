@@ -1,0 +1,719 @@
+namespace context
+
+// Inspection of final encoded request bodies (bytes that actually go to the
+// provider), prompt-prefix stability checking and cache-share simulation.
+
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub end: u64,
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn skip_ws(s: str, i: u64) -> u64 {
+    let pos = i
+    while pos < s.len() && is_ws(s.byte(pos)) {
+        pos += 1
+    }
+    pos
+}
+
+fn skip_string(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let pos = i + 1
+    while pos < n {
+        let b = s.byte(pos)
+        if b == 92u8 {
+            pos += 2
+        } else if b == 34u8 {
+            return pos + 1
+        } else {
+            pos += 1
+        }
+    }
+    n
+}
+
+fn skip_value(s: str, i: u64) -> u64 {
+    let start = skip_ws(s, i)
+    if start >= s.len() {
+        return start
+    }
+    let b = s.byte(start)
+    if b == 34u8 {
+        return skip_string(s, start)
+    }
+    if b == 123u8 || b == 91u8 {
+        let depth: u64 = 1
+        let pos = start + 1
+        while pos < s.len() && depth > 0 {
+            let c = s.byte(pos)
+            if c == 34u8 {
+                pos = skip_string(s, pos)
+                continue
+            }
+            if c == 123u8 || c == 91u8 {
+                depth += 1
+            } else if c == 125u8 || c == 93u8 {
+                depth -= 1
+            }
+            pos += 1
+        }
+        return pos
+    }
+    let pos = start
+    while pos < s.len() {
+        let c = s.byte(pos)
+        if is_ws(c) || c == 44u8 || c == 125u8 || c == 93u8 {
+            break
+        }
+        pos += 1
+    }
+    pos
+}
+
+fn match_literal(s: str, start: u64, lit: str) -> bool {
+    if start + lit.len() > s.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < lit.len() {
+        if s.byte(start + i) != lit.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn field_value_span(body: str, start: u64, end: u64, field_name: str) -> Option<ByteSpan> {
+    let lit = "\"${field_name}\""
+    let pos = skip_ws(body, start)
+    if pos >= end || body.byte(pos) != 123u8 {
+        return .None
+    }
+    pos += 1
+    loop {
+        pos = skip_ws(body, pos)
+        if pos >= end || body.byte(pos) == 125u8 || body.byte(pos) != 34u8 {
+            return .None
+        }
+        let kstart = pos
+        let kend = skip_string(body, pos)
+        let is_target = kend - kstart == lit.len() && match_literal(body, kstart, lit)
+        pos = skip_ws(body, kend)
+        if pos >= end || body.byte(pos) != 58u8 {
+            return .None
+        }
+        pos = skip_ws(body, pos + 1)
+        let vend = skip_value(body, pos)
+        if is_target {
+            return .Some(ByteSpan { start: pos, end: vend })
+        }
+        pos = skip_ws(body, vend)
+        if pos < end && body.byte(pos) == 44u8 {
+            pos += 1
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+fn array_spans_in_span(body: str, sp: ByteSpan) -> Vec<ByteSpan> {
+    let out: Vec<ByteSpan> = []
+    let astart = skip_ws(body, sp.start)
+    if astart >= sp.end || body.byte(astart) != 91u8 {
+        return out
+    }
+    let pos = astart + 1
+    loop {
+        pos = skip_ws(body, pos)
+        if pos >= sp.end || body.byte(pos) == 93u8 {
+            break
+        }
+        let start = pos
+        let end = skip_value(body, pos)
+        out.push(ByteSpan { start, end })
+        pos = skip_ws(body, end)
+        if pos < sp.end && body.byte(pos) == 44u8 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn block_spans_in_message(body: str, msg: ByteSpan) -> Vec<ByteSpan> {
+    if field_value_span(body, msg.start, msg.end, "content") is .Some(content) {
+        let cstart = skip_ws(body, content.start)
+        if cstart < body.len() && body.byte(cstart) == 91u8 {
+            return array_spans_in_span(body, content)
+        }
+        return [content]
+    }
+    []
+}
+
+/// Byte spans of the top-level elements of `"messages"` in `body`, in order.
+pub fn message_spans(body: str) -> Vec<ByteSpan> {
+    if field_value_span(body, 0, body.len(), "messages") is .Some(arr) {
+        return array_spans_in_span(body, arr)
+    }
+    []
+}
+
+fn is_annotated_block(block_text: str) -> bool {
+    // Only direct object keys of this block count; nested tool `input` fields
+    // or text containing "cache_control" never count.
+    field_value_span(block_text, 0, block_text.len(), "cache_control").is_some()
+}
+
+pub fn cacheable_prefix_len(body: str) -> u64 {
+    let spans = message_spans(body)
+    if spans.is_empty() {
+        return 0
+    }
+    for sp in spans {
+        for bs in block_spans_in_message(body, sp) {
+            if is_annotated_block(body[bs.start..bs.end]) {
+                return sp.start
+            }
+        }
+    }
+    spans[spans.len() - 1].start
+}
+
+pub fn common_prefix_len(a: str, b: str) -> u64 {
+    let n = min_u64(a.len(), b.len())
+    let i: u64 = 0
+    while i < n {
+        if a.byte(i) != b.byte(i) {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+// --- Canonical prompt representation ---
+
+fn sort_keys_pairs(keys: [str], vals: [std.json.DocNode]) -> (Vec<str>, Vec<std.json.DocNode>) {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b => std.text.cmp(keys[a], keys[b]) }
+    let out_k: Vec<str> = []
+    let out_v: Vec<std.json.DocNode> = []
+    for i in 0..order.len() {
+        let idx = order[i]
+        out_k.push(keys[idx].clone())
+        let vn: std.json.DocNode = vals[idx]
+        out_v.push(vn)
+    }
+    (out_k, out_v)
+}
+
+fn canon_object(node: std.json.DocNode, strip_cc: bool, mut w: std.json.Writer) fails { std.json.Bad } {
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.DocNode> = []
+    let it = node.fields()
+    loop {
+        let f = it.next(node) ?? break
+        let k = f.key_str()
+        if strip_cc && k == "cache_control" {
+            continue
+        }
+        keys.push(k)
+        vals.push(f.value)
+    }
+    let (sorted_keys, sorted_vals) = sort_keys_pairs(keys, vals)
+    w.begin_object()
+    for idx in 0..sorted_keys.len() {
+        w.key(sorted_keys[idx])
+        canon_value(sorted_vals[idx], false, mut w)?
+    }
+    w.end_object()
+}
+
+fn canon_value(node: std.json.DocNode, strip_cc: bool, mut w: std.json.Writer) fails { std.json.Bad } {
+    if node.is_object() {
+        canon_object(node, strip_cc, mut w)?
+        return
+    }
+    if node.is_array() {
+        w.begin_array()
+        for i in 0..node.len() {
+            if node.at(i) is .Some(child) {
+                canon_value(child, false, mut w)?
+            }
+        }
+        w.end_array()
+        return
+    }
+    w.raw(std.text.from_utf8_lossy(node.raw_bytes()))?
+}
+
+fn canon_node(node: std.json.DocNode, strip_cc: bool) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    canon_value(node, strip_cc, mut w)?
+    w.finish()
+}
+
+fn canon_message(m: std.json.DocNode) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.DocNode> = []
+    let it = m.fields()
+    loop {
+        let f = it.next(m) ?? break
+        keys.push(f.key_str())
+        vals.push(f.value)
+    }
+    let (sorted_keys, sorted_vals) = sort_keys_pairs(keys, vals)
+    for idx in 0..sorted_keys.len() {
+        let k = sorted_keys[idx]
+        let v = sorted_vals[idx]
+        w.key(k)
+        if k == "content" && v.is_array() {
+            w.begin_array()
+            for b in 0..v.len() {
+                if v.at(b) is .Some(blk) {
+                    canon_value(blk, blk.is_object(), mut w)?
+                }
+            }
+            w.end_array()
+        } else {
+            canon_value(v, false, mut w)?
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+fn node_json_or(root: std.json.DocNode, key: str, fallback: str) -> str fails { std.json.Bad } {
+    if root.get(key) is .Some(n) {
+        return canon_node(n, false)?
+    }
+    fallback.clone()
+}
+
+@derive(Eq, Show)
+pub struct PromptParts {
+    pub system: str
+    pub tools: str
+    pub messages: Vec<str>
+    pub tool_choice: str
+    pub thinking: str
+    pub model: str
+    pub prompt_cache_key: str,
+}
+
+pub fn prompt_parts(body: str) -> Option<PromptParts> {
+    let doc: std.json.Doc = match try std.json.Doc.parse(body) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let parts: Option<PromptParts> = try {
+        let root = doc.root()
+        let messages: Vec<str> = []
+        if root.get("messages") is .Some(msgs) {
+            if msgs.is_array() {
+                for i in 0..msgs.len() {
+                    if msgs.at(i) is .Some(m) {
+                        messages.push(canon_message(m)?)
+                    }
+                }
+            }
+        }
+        let thinking = "${node_json_or(root, "thinking", "")?}|${node_json_or(root, "output_config", "")?}|${node_json_or(root, "reasoning_effort", "")?}"
+        .Some(PromptParts {
+            system: node_json_or(root, "system", "")?,
+            tools: node_json_or(root, "tools", "[]")?,
+            messages,
+            tool_choice: node_json_or(root, "tool_choice", "")?,
+            thinking,
+            model: node_json_or(root, "model", "")?,
+            prompt_cache_key: node_json_or(root, "prompt_cache_key", "")?,
+        })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parts
+}
+
+/// Canonical prompt text of one body: fixed key order, `max_tokens`/`stream`/
+/// `stream_options` omitted, only message-block `cache_control` removed.
+pub fn canonical_prompt_body(body: str) -> str {
+    let .Some(p) = prompt_parts(body) else { return "" }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("system", p.system)
+    w.field_str("tools", p.tools)
+    w.key("messages")
+    w.begin_array()
+    for m in p.messages {
+        w.raw(m) ?? ()
+    }
+    w.end_array()
+    w.field_str("tool_choice", p.tool_choice)
+    w.field_str("thinking", p.thinking)
+    w.field_str("model", p.model)
+    w.field_str("prompt_cache_key", p.prompt_cache_key)
+    w.end_object()
+    w.finish()
+}
+
+/// True iff `next_body` extends `prev_body` without altering any prompt part
+/// that must stay fixed: `system`, `tools` (exact order and schema bytes),
+/// `tool_choice`, thinking settings and `prompt_cache_key` unchanged, and every
+/// message from `prev_body` — including the one that was last — byte-identical
+/// in canonical form (ignoring only moving block `cache_control` breakpoints).
+pub fn prefix_stable_between(prev_body: str, next_body: str) -> bool {
+    let .Some(p) = prompt_parts(prev_body) else { return false }
+    let .Some(n) = prompt_parts(next_body) else { return false }
+    if p.system != n.system || p.tools != n.tools || p.tool_choice != n.tool_choice {
+        return false
+    }
+    if p.thinking != n.thinking || p.prompt_cache_key != n.prompt_cache_key {
+        return false
+    }
+    if n.messages.len() < p.messages.len() {
+        return false
+    }
+    for i in 0..p.messages.len() {
+        if p.messages[i] != n.messages[i] {
+            return false
+        }
+    }
+    true
+}
+
+// --- Cache share ---
+
+@derive(Copy, Eq, Show)
+pub struct CacheShare {
+    pub total_bytes: u64
+    pub cached_bytes: u64
+    pub share: f64
+    pub percent: u64,
+}
+
+fn share_of(cached: u64, total: u64) -> CacheShare {
+    let s = if total == 0 { 0.0 } else { cached.to_f64() / total.to_f64() }
+    CacheShare { total_bytes: total, cached_bytes: cached, share: s, percent: (s * 100.0).to_u64() }
+}
+
+/// UPPER BOUND ONLY: byte-prefix overlap with earlier request bodies. It does
+/// not look at cache marks, minimum size, lookback or TTL, so it reports high
+/// numbers even with cache Off or below minimum. Kept only as a bound;
+/// `estimate_cached_share` computes mark/TTL/min-size/lookback-aware caching.
+pub fn input_cache_share(bodies: [str]) -> CacheShare {
+    let total: u64 = 0
+    let cached: u64 = 0
+    for body in bodies {
+        total += body.len()
+    }
+    let n = bodies.len()
+    for i in 1..n {
+        let best: u64 = 0
+        for j in 0..i {
+            let cand = common_prefix_len(bodies[i], bodies[j])
+            if cand > best {
+                best = cand
+            }
+        }
+        cached += min_u64(best, bodies[i].len())
+    }
+    share_of(cached, total)
+}
+
+pub fn shared_byte_prefix_upper_bound(bodies: [str]) -> CacheShare {
+    input_cache_share(bodies)
+}
+
+@derive(Copy)
+priv struct PointInfo {
+    end_offset: u64
+    marked: bool
+    ttl_ms: u64
+}
+
+priv struct LiveEntry {
+    end_offset: u64
+    key: str
+    last_used_ms: u64
+    ttl_ms: u64
+}
+
+priv struct Layout {
+    blob: str
+    points: Vec<PointInfo>
+    scope: str
+    total_bytes: u64
+}
+
+fn cc_ttl_ms(node: std.json.DocNode) -> u64 {
+    if node.get("cache_control") is .Some(cc) {
+        if cc.get("ttl") is .Some(t) {
+            if t.as_str() == .Some("1h") {
+                return 3_600_000
+            }
+        }
+        return 300_000
+    }
+    0
+}
+
+fn build_layout(body: str) -> Option<Layout> {
+    let lay: Result<Layout, std.json.Bad> = try { build_layout_inner(body)? }
+    lay.ok()
+}
+
+fn build_layout_inner(body: str) -> Layout fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(body)?
+    let root = doc.root()
+    let model = if root.get("model") is .Some(m) { m.as_str() ?? "" } else { "" }
+    // Cache-invalidating scope from the official docs: model, tool_choice and
+    // thinking configuration (Anthropic `thinking`/`output_config`, OpenAI
+    // `reasoning_effort`) all change cache identity even when the message
+    // prefix is identical. `prompt_cache_key` scopes automatic routing too.
+    let tool_choice = node_json_or(root, "tool_choice", "")?
+    let thinking = "${node_json_or(root, "thinking", "")?}|${node_json_or(root, "output_config", "")?}|${node_json_or(root, "reasoning_effort", "")?}"
+    let prompt_cache_key = node_json_or(root, "prompt_cache_key", "")?
+    let scope = "${model}\n${tool_choice}\n${thinking}\n${prompt_cache_key}"
+    let blob = ""
+    let points: Vec<PointInfo> = []
+
+    // Tools prefix (frozen marks kept; `tools` never moves marks mid-session).
+    let t_canon = node_json_or(root, "tools", "")?
+    blob.push(t_canon)
+    let t_end_off = blob.len()
+    let tools_mark = false
+    let tools_ttl: u64 = 0
+    if root.get("tools") is .Some(t) {
+        if t.is_array() && t.len() > 0 {
+            if t.at(t.len() - 1) is .Some(lt) {
+                tools_mark = lt.get("cache_control").is_some()
+                tools_ttl = cc_ttl_ms(lt)
+            }
+        }
+    }
+    points.push(PointInfo { end_offset: t_end_off, marked: tools_mark, ttl_ms: tools_ttl })
+    blob.push("\n")
+
+    // System prefix (canonical, frozen marks).
+    let s_canon = node_json_or(root, "system", "")?
+    blob.push(s_canon)
+    let s_end_off = blob.len()
+    if !s_canon.is_empty() {
+        let sys_mark = false
+        let sys_ttl: u64 = 0
+        if root.get("system") is .Some(sn) {
+            if sn.is_array() && sn.len() > 0 {
+                if sn.at(sn.len() - 1) is .Some(lsb) {
+                    sys_mark = lsb.get("cache_control").is_some()
+                    sys_ttl = cc_ttl_ms(lsb)
+                }
+            } else {
+                sys_mark = sn.get("cache_control").is_some()
+            }
+        }
+        points.push(PointInfo { end_offset: s_end_off, marked: sys_mark, ttl_ms: sys_ttl })
+    }
+    blob.push("\n")
+
+    // Messages: build `blob` from canonical block content with block-level
+    // `cache_control` annotations STRIPPED, because annotations are cache hints,
+    // not prompt content — moving a breakpoint must not change prefix keys.
+    if root.get("messages") is .Some(msgs) {
+        if msgs.is_array() {
+            for mi in 0..msgs.len() {
+                let .Some(m) = msgs.at(mi) else { break }
+                blob.push("{\"role\":")
+                let role_j = node_json_or(m, "role", "\"user\"")?
+                blob.push(role_j)
+                blob.push(",\"content\":[")
+                if m.get("content") is .Some(c) {
+                    if c.is_array() {
+                        let cn = c.len()
+                        for bi in 0..cn {
+                            if bi > 0 {
+                                blob.push(",")
+                            }
+                            let .Some(blk) = c.at(bi) else { break }
+                            blob.push(canon_node(blk, true)?)
+                            // Point offset right after this block's content bytes.
+                            points.push(PointInfo { end_offset: blob.len(), marked: blk.get("cache_control").is_some(), ttl_ms: cc_ttl_ms(blk) })
+                        }
+                    } else {
+                        blob.push(canon_node(c, true)?)
+                        points.push(PointInfo { end_offset: blob.len(), marked: false, ttl_ms: 0 })
+                    }
+                }
+                blob.push("]")
+                if m.get("tool_calls") is .Some(tc) {
+                    blob.push(",\"tool_calls\":")
+                    blob.push(canon_node(tc, true)?)
+                }
+                if m.get("tool_call_id") is .Some(tcid) {
+                    blob.push(",\"tool_call_id\":")
+                    blob.push(canon_node(tcid, true)?)
+                }
+                blob.push("}\n")
+            }
+        }
+    }
+    let total_len = blob.len()
+    Layout { blob, points, scope, total_bytes: total_len }
+}
+
+fn entry_idx_for_key(entries: [LiveEntry], key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Cached input share estimated from the marks actually present in the
+/// encoded bodies, the model's minimum cacheable size (`min_tokens` with
+/// `bytes_per_token`), the 20-position lookback window (counting the breakpoint
+/// itself as position 1, so up to 19 positions back), TTL lifetimes and request
+/// times `times_ms`. Simulates an in-memory provider cache across consecutive
+/// requests of one session (cache entries are also scoped per `model` field).
+/// For `Automatic` mode (no explicit marks) it uses longest-prefix matching
+/// from request-end implicit cache entries against the same minimum size, TTL
+/// and request times. `CacheMode.Off` always returns share 0.
+pub fn estimate_cached_share(bodies: [str], times_ms: [u64], mode: core.CacheMode, min_tokens: u64, bytes_per_token: f64) -> CacheShare {
+    if mode is core.CacheMode.Off || bodies.is_empty() {
+        return share_of(0, 0)
+    }
+    let bpt = if bytes_per_token >= 0.5 { bytes_per_token } else { 4.0 }
+    let min_bytes = (min_tokens.to_f64() * bpt).to_u64()
+    let cache_ttl_default: u64 = 300_000
+    let n = min_u64(bodies.len(), times_ms.len())
+    let live: Vec<LiveEntry> = []
+    let last_scope = ""
+    let total_in: u64 = 0
+    let total_cached: u64 = 0
+
+    for r in 0..n {
+        let .Some(lay) = build_layout(bodies[r]) else { continue }
+        let t = times_ms[r]
+        // Any model/tool_choice/thinking/prompt_cache_key change invalidates
+        // the cached prefixes before this request is matched.
+        if last_scope != lay.scope {
+            live.clear()
+            last_scope = lay.scope.clone()
+        }
+        // Drop expired entries (lifetime measured from most recent read/write).
+        let mut_alive: Vec<LiveEntry> = []
+        for e in live {
+            let age = if t >= e.last_used_ms { t - e.last_used_ms } else { 0 }
+            if age <= e.ttl_ms {
+                mut_alive.push(e.clone())
+            }
+        }
+        live.clear()
+        for e in mut_alive {
+            live.push(e.clone())
+        }
+
+        total_in += lay.total_bytes
+        let hit_until: u64 = 0
+
+        if mode is core.CacheMode.Automatic {
+            // Automatic prefix caching: longest previously cached prefix that
+            // is a byte-prefix of this request and meets min_tokens.
+            let mut_best_len: u64 = 0
+            let mut_best_ei: Option<u64> = .None
+            for i in 0..live.len() {
+                let e_len = live[i].end_offset
+                if e_len >= min_bytes && e_len <= lay.total_bytes && e_len > mut_best_len {
+                    if lay.blob.starts_with(live[i].key) {
+                        mut_best_len = e_len
+                        mut_best_ei = .Some(i)
+                    }
+                }
+            }
+            if mut_best_len > 0 {
+                hit_until = mut_best_len
+                if mut_best_ei is .Some(ei) {
+                    live[ei].last_used_ms = t
+                }
+            }
+            // Implicit cache write of the current prompt when above minimum.
+            if lay.total_bytes >= min_bytes {
+                upsert_entry(mut live, lay.blob.clone(), lay.total_bytes, t, cache_ttl_default)
+            }
+            total_cached += min_u64(hit_until, lay.total_bytes)
+            continue
+        }
+
+        // Explicit cache points: iterate marked breakpoints in descending
+        // position order; each breakpoint walks back at most 20 positions
+        // (itself + 19 earlier positions) looking for an entry a prior request
+        // wrote at that exact prefix. Each position's `end_offset` corresponds
+        // to a point index in `lay.points`.
+        let marked_indices: Vec<u64> = []
+        for p in 0..lay.points.len() {
+            let pt = lay.points[p]
+            if pt.marked && pt.end_offset >= min_bytes {
+                marked_indices.push(p)
+            }
+        }
+        // Walk marked breakpoints from highest position down.
+        let mi: u64 = marked_indices.len()
+        while mi > 0 {
+            mi -= 1
+            let pidx = marked_indices[mi]
+            let low = if pidx >= 19 { pidx - 19 } else { 0 }
+            let q = pidx
+            loop {
+                if q < low {
+                    break
+                }
+                let end_off = lay.points[q].end_offset
+                if end_off <= lay.total_bytes {
+                    let cand_key = lay.blob[0..end_off]
+                    if entry_idx_for_key(live, cand_key) is .Some(ei) {
+                        if end_off > hit_until {
+                            hit_until = end_off
+                        }
+                        live[ei].last_used_ms = t
+                        break
+                    }
+                }
+                if q == 0 {
+                    break
+                }
+                q -= 1
+            }
+        }
+
+        // Cache writes happen at the breakpoints marked on this request.
+        for pidx in marked_indices {
+            let pt = lay.points[pidx]
+            upsert_entry(mut live, lay.blob[0..pt.end_offset].clone(), pt.end_offset, t, if pt.ttl_ms > 0 { pt.ttl_ms } else { cache_ttl_default })
+        }
+        total_cached += min_u64(hit_until, lay.total_bytes)
+    }
+    share_of(total_cached, total_in)
+}
+
+fn upsert_entry(mut live: Vec<LiveEntry>, move key: str, end_offset: u64, t: u64, ttl_ms: u64) {
+    if entry_idx_for_key(live, key) is .Some(i) {
+        live[i].last_used_ms = t
+        live[i].ttl_ms = ttl_ms
+        return
+    }
+    live.push(LiveEntry { end_offset, key, last_used_ms: t, ttl_ms })
+}

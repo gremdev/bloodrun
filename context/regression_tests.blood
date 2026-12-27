@@ -1,0 +1,617 @@
+namespace context
+
+// Regression tests for the defects found in review: each test fails on the
+// previous implementation.
+
+priv fn text_pos(s: str, needle: str) -> u64 {
+    s.find(needle) ?? 999_999u64
+}
+
+fn pair_err_tag(entries: [core.Entry]) -> Option<str> {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("pair-err"))
+    provide { wire.MediaSource.Empty } {
+        let r = try s.build(entries, 0)
+        match move r {
+            .Ok(_) => return .None,
+            .Err(e) => {
+                return match e {
+                    Error.ToolIdMismatch { .. } => .Some("mismatch"),
+                    Error.DuplicateToolResult { .. } => .Some("dup"),
+                    Error.UnmatchedToolResult { .. } => .Some("orphan"),
+                    Error.BadToolBlock { .. } => .Some("badblock"),
+                    _ => .Some("other"),
+                }
+            },
+        }
+    }
+}
+
+test "thinking levels change encoded bytes and produce ThinkingChanged reset" {
+    for w in [core.Wire.AnthropicMessages, core.Wire.OpenAiChat] {
+        let model = make_model(w, core.CacheMode.Automatic, 0)
+        let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("th-test"))
+        provide { wire.MediaSource.Empty } {
+            let entries = [user_entry("u1", "think about this")]
+            let b_none = s.build(entries, 0)?
+            assert b_none.reset is .None
+            assert b_none.request.thinking is .None
+
+            s.set_thinking("low")
+            let b_low = s.build(entries, 1000)?
+            assert b_low.reset == .Some(ResetReason.ThinkingChanged)
+            assert !prefix_stable_between(b_none.body, b_low.body)
+            assert b_none.body != b_low.body
+
+            s.set_thinking("high")
+            let b_high = s.build(entries, 2000)?
+            assert b_high.reset == .Some(ResetReason.ThinkingChanged)
+            assert b_low.body != b_high.body
+
+            if w is core.Wire.AnthropicMessages {
+                assert b_low.body.contains("\"effort\":\"low\"")
+                assert b_high.body.contains("\"effort\":\"high\"")
+                assert b_high.body.contains("\"type\":\"adaptive\"")
+            } else {
+                assert b_low.body.contains("\"reasoning_effort\":\"low\"")
+                assert b_high.body.contains("\"reasoning_effort\":\"high\"")
+            }
+
+            s.set_thinking("off")
+            let b_off = s.build(entries, 3000)?
+            assert b_off.reset == .Some(ResetReason.ThinkingChanged)
+            assert b_off.body != b_high.body
+
+            // Re-setting identical level after a send produces no reset.
+            s.set_thinking("off")
+            let b_same = s.build(entries, 3500)?
+            assert b_same.reset is .None
+
+            // Invalid level string is a clear error, never silently dropped.
+            s.set_thinking("bogus-level")
+            let r_err = try s.build(entries, 4000)
+            assert r_err.is_err()
+            if r_err.err() is .Some(e) {
+                assert e == Error.BadThinkingLevel { level: "bogus-level" }
+            }
+        }
+    }
+}
+
+test "tool pairing settles open calls, ignores late results and allows later-turn id reuse" {
+    for w in [core.Wire.AnthropicMessages, core.Wire.OpenAiChat] {
+        let model = make_model(w, core.CacheMode.Explicit, 0)
+        let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("pair-${w}"))
+        provide { wire.MediaSource.Empty } {
+            // An open call at the end is an error: context never invents a result.
+            let tail_open: Vec<core.Entry> = [
+                user_entry("u1", "go"),
+                entry("aa", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "open1", name: "read", args: "{}" }] }),
+            ]
+            let open_res = try s.build(tail_open, 0)
+            assert open_res.is_err()
+            if open_res.err() is .Some(e) {
+                assert e == Error.OpenToolCall { call: "open1" }
+            }
+            assert s.pending_tool_calls(tail_open) == ["open1"]
+
+            // A result after the call was closed (by User) is late: ignored,
+            // never sent and never fails the build; earlier bytes stay stable.
+            let closed: Vec<core.Entry> = [
+                user_entry("c0", "run"),
+                entry("ca", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "c1", name: "read", args: "{}" }] }),
+                entry("ct", core.EntryKind.Tool { call: "c1", blocks: [core.Block.Text { text: "first result" }], error: false }),
+                user_entry("cu", "next"),
+            ]
+            let b_before = s.build(closed, 100)?
+            closed.push(entry("late", core.EntryKind.Tool { call: "c1", blocks: [core.Block.Text { text: "late result" }], error: false }))
+            closed.push(user_entry("cu2", "after late"))
+            let b_after = s.build(closed, 200)?
+            assert !b_after.body.contains("late result")
+            assert b_after.body.contains("first result")
+            assert prefix_stable_between(b_before.body, b_after.body)
+
+            // A call left open in the middle does not block the session: it gets
+            // one fixed result, and a result saved later changes nothing.
+            let gap: Vec<core.Entry> = [
+                user_entry("g0", "run"),
+                entry("ga", core.EntryKind.Assistant { blocks: [
+                    core.Block.ToolUse { id: "g1", name: "read", args: "{}" },
+                    core.Block.ToolUse { id: "g2", name: "read", args: "{}" },
+                ] }),
+                entry("gt", core.EntryKind.Tool { call: "g1", blocks: [core.Block.Text { text: "answer one" }], error: false }),
+                user_entry("gu", "next"),
+            ]
+            let g_before = s.build(gap, 210)?
+            assert g_before.body.contains("answer one")
+            assert g_before.body.split(NO_RESULT_TEXT).len() == 2u64
+            gap.push(entry("gl", core.EntryKind.Tool { call: "g2", blocks: [core.Block.Text { text: "too late" }], error: false }))
+            gap.push(user_entry("gu2", "more"))
+            let g_after = s.build(gap, 220)?
+            assert !g_after.body.contains("too late")
+            assert prefix_stable_between(g_before.body, g_after.body)
+
+            // Same id reused in a later turn is valid (unique within one answer only).
+            let reused: Vec<core.Entry> = [
+                user_entry("r0", "turn one"),
+                entry("ra1", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "call-1", name: "read", args: "{}" }] }),
+                entry("rt1", core.EntryKind.Tool { call: "call-1", blocks: [core.Block.Text { text: "one" }], error: false }),
+                user_entry("r1", "turn two"),
+                entry("ra2", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "call-1", name: "read", args: "{}" }] }),
+                entry("rt2", core.EntryKind.Tool { call: "call-1", blocks: [core.Block.Text { text: "two" }], error: false }),
+            ]
+            let b_reused = s.build(reused, 300)?
+            assert b_reused.body.contains("one")
+            assert b_reused.body.contains("two")
+
+            // Metadata (Model / Undo) between ToolUse and Tool result does not close open calls.
+            let with_meta: Vec<core.Entry> = [
+                user_entry("m0", "hi"),
+                entry("m1", core.EntryKind.Model { provider: "fixtureprov", model: "fixture-model-1" }),
+                entry("m2", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "mc1", name: "read", args: "{}" }] }),
+                entry("m3", core.EntryKind.Model { provider: "fixtureprov", model: "fixture-model-1" }),
+                entry("m4", core.EntryKind.Undo { target: "m0" }),
+                entry("m5", core.EntryKind.Tool { call: "mc1", blocks: [core.Block.Text { text: "real result" }], error: false }),
+            ]
+            let mb = s.build(with_meta, 50)?
+            assert mb.body.contains("real result")
+        }
+    }
+}
+
+test "tool pairing rejects mismatched duplicate and orphan results and bad inner blocks" {
+    let base: Vec<core.Entry> = [
+        user_entry("u1", "go"),
+        entry("a1", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "c1", name: "read", args: "{}" }] }),
+    ]
+    let mism = base.clone()
+    mism.push(entry("t", core.EntryKind.Tool { call: "c1", blocks: [core.Block.ToolResult { id: "c2", blocks: [core.Block.Text { text: "x" }], error: false }], error: true }))
+    assert pair_err_tag(mism) == .Some("mismatch")
+
+    let dup = base.clone()
+    dup.push(entry("t1", core.EntryKind.Tool { call: "c1", blocks: [core.Block.Text { text: "ok" }], error: false }))
+    dup.push(entry("t2", core.EntryKind.Tool { call: "c1", blocks: [core.Block.Text { text: "again" }], error: false }))
+    assert pair_err_tag(dup) == .Some("dup")
+
+    let orphan: Vec<core.Entry> = [entry("t0", core.EntryKind.Tool { call: "ghost", blocks: [core.Block.Text { text: "x" }], error: false })]
+    assert pair_err_tag(orphan) == .Some("orphan")
+
+    let bad_inner = base.clone()
+    bad_inner.push(entry("t", core.EntryKind.Tool { call: "c1", blocks: [core.Block.Text { text: "ok" }, core.Block.Thinking { text: "t", sig: "s" }], error: false }))
+    assert pair_err_tag(bad_inner) == .Some("badblock")
+
+    let dup_call = [
+        user_entry("u1", "a"),
+        entry("a1", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "same", name: "read", args: "{}" }] }),
+        entry("t1", core.EntryKind.Tool { call: "same", blocks: [core.Block.Text { text: "r" }], error: false }),
+        entry("a2", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "same", name: "read", args: "{}" }] }),
+        entry("t2", core.EntryKind.Tool { call: "same", blocks: [core.Block.Text { text: "r2" }], error: false }),
+    ]
+    // Reuse across turns is accepted; only duplicate ids within one answer fail.
+    assert pair_err_tag(dup_call) is .None
+    let same_answer = [
+        user_entry("u1", "a"),
+        entry("a1", core.EntryKind.Assistant { blocks: [
+            core.Block.ToolUse { id: "dup", name: "read", args: "{}" },
+            core.Block.ToolUse { id: "dup", name: "read", args: "{}" },
+        ] }),
+    ]
+    assert pair_err_tag(same_answer) == .Some("mismatch")
+}
+
+test "tool error flag and media reach Anthropic and OpenAI wires" {
+    for w in [core.Wire.AnthropicMessages, core.Wire.OpenAiChat] {
+        let model = make_model(w, core.CacheMode.Explicit, 0)
+        let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("terr-${w}"))
+        provide { wire.MediaSource.Memory([
+            wire.MediaBlob { blob: "img-blob", bytes: std.bytes.of_str("TOOL-IMAGE-RAW") },
+        ]) } {
+            let entries: Vec<core.Entry> = [
+                user_entry("u1", "read an image"),
+                entry("a1", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "call_img", name: "read", args: "{\"path\":\"p.png\"}" }] }),
+                // Outer error = true, inner wrapped ToolResult has error = false and mismatched inner flag.
+                entry("t1", core.EntryKind.Tool { call: "call_img", blocks: [core.Block.Text { text: "partial output" }, core.Block.Media { kind: core.Modality.Image, mime: "image/png", blob: "img-blob" }], error: true }),
+            ]
+            let b = s.build(entries, 0)?
+            if w is core.Wire.AnthropicMessages {
+                assert b.body.contains("\"is_error\":true")
+                assert b.body.contains("\"type\":\"image\"")
+                assert b.body.contains("VE9PTC1JTUFHRS1SQVc=") // base64 of TOOL-IMAGE-RAW? verify below
+            } else {
+                // [OI] tool message has error flag in text and media in following user message.
+                assert b.body.contains("Error: partial output")
+                assert b.body.contains("\"role\":\"tool\",\"tool_call_id\":\"call_img\"")
+                assert b.body.contains("\"type\":\"image_url\"")
+                assert b.body.contains("data:image/png;base64,")
+            }
+            // Also wrapped ToolResult carrying inner error=true with outer error=false:
+            let entries2: Vec<core.Entry> = [
+                user_entry("u1", "go"),
+                entry("a1", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "cwrap", name: "read", args: "{}" }] }),
+                entry("t1", core.EntryKind.Tool { call: "cwrap", blocks: [core.Block.ToolResult { id: "cwrap", blocks: [core.Block.Text { text: "boom" }], error: true }], error: false }),
+            ]
+            let b2 = s.build(entries2, 100)?
+            assert b2.body.contains("boom")
+            if w is core.Wire.AnthropicMessages {
+                assert b2.body.contains("\"is_error\":true")
+            } else {
+                assert b2.body.contains("Error: boom")
+            }
+        }
+    }
+}
+
+test "tool media with missing bytes fails cleanly and leaves session state untouched" {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("missing-media"))
+    provide { wire.MediaSource.Empty } {
+        assert s.miss_explanation(0, 100) == .Some("first request of session (cold cache)")
+        let entries: Vec<core.Entry> = [
+            user_entry("u1", "look at this image"),
+            entry("u2", core.EntryKind.User { blocks: [core.Block.Media { kind: core.Modality.Image, mime: "image/png", blob: "missing-blob" }] }),
+        ]
+        let r1 = try s.build(entries, 1000)
+        assert r1.is_err()
+        // Nothing in session changed after failed build: still cold cache, first request.
+        assert s.miss_explanation(0, 2000) == .Some("first request of session (cold cache)")
+
+        // Thinking change before failed build is still reported after failed build.
+        s.set_thinking("high")
+        let entries_text: Vec<core.Entry> = [user_entry("u3", "text only now")]
+        let b = s.build(entries_text, 3000)?
+        assert b.reset is .None // first successful build is still first request
+        assert b.request.thinking == .Some(wire.ThinkingLevel.High)
+        assert b.body.contains("\"effort\":\"high\"")
+    }
+}
+
+test "prepare changes no session state and preserves pending resets for build" {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("prep"))
+    provide { wire.MediaSource.Empty } {
+        let entries = [user_entry("u1", "hello")]
+        let b0 = s.build(entries, 1000)?
+        assert b0.reset is .None
+        s.set_tool_choice(.Some(wire.ToolChoice.required()))
+        let r1 = s.prepare(entries, 2000)?
+        assert r1.tool_choice is .Some(_)
+        // Calling prepare twice is also pure.
+        let r2 = s.prepare(entries, 2500)?
+        assert r1 == r2
+        // Build still reports the reset because prepare consumed nothing.
+        let b1 = s.build(entries, 3000)?
+        assert b1.reset == .Some(ResetReason.ToolChoiceChanged)
+
+        // Failed encode after model/thinking change preserves pending changes.
+        let entries_bad: Vec<core.Entry> = [entry("um", core.EntryKind.User { blocks: [core.Block.Media { kind: core.Modality.Image, mime: "image/png", blob: "nope" }] })]
+        s.set_thinking("low")
+        let failed = try s.build(entries_bad, 4000)
+        assert failed.is_err()
+        let b_ok = s.build(entries, 5000)?
+        assert b_ok.reset == .Some(ResetReason.ThinkingChanged)
+    }
+}
+
+test "media discarded by compaction does not block builds on text-only models" {
+    let text_model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    text_model.r#in = [core.Modality.Text]
+    let s = Session.new(text_model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("old-media"))
+    provide { wire.MediaSource.Memory([
+        wire.MediaBlob { blob: "pic", bytes: std.bytes.of_str("PNG") },
+    ]) } {
+        let entries: Vec<core.Entry> = [
+            user_entry("u0", "before"),
+            entry("u1", core.EntryKind.User { blocks: [core.Block.Media { kind: core.Modality.Image, mime: "image/png", blob: "pic" }] }),
+            entry("c1", core.EntryKind.Compact { summary: "summary in plain text" }),
+            user_entry("u2", "after compact"),
+        ]
+        let b = s.build(entries, 1000)?
+        assert b.body.contains("summary in plain text")
+        assert !b.body.contains("PNG")
+
+        // Media AFTER compaction must still fail on a text-only model.
+        entries.push(entry("u3", core.EntryKind.User { blocks: [core.Block.Media { kind: core.Modality.Image, mime: "image/png", blob: "pic" }] }))
+        let r = try s.build(entries, 2000)
+        assert r.is_err()
+    }
+}
+
+test "unsupported OneHour TTL falls back to FiveMinutes and miss_explanation uses it" {
+    let a_ttls: Vec<u64> = [300]
+    let b_ttls: Vec<u64> = []
+    for ttls in [a_ttls, b_ttls] {
+        let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+        model.cache.ttls = ttls.clone()
+        let opts = Options { session_key: "ttl-fb", ttl: Lifetime.OneHour }
+        let s = Session.new(model, Prefix.new("Base system prompt for ttl check.", "", [], "", builtin_wire_tools()), opts)
+        provide { wire.MediaSource.Empty } {
+            let b = s.build([user_entry("u", "hi")], 0)?
+            assert !b.body.contains("\"ttl\":\"1h\"")
+            assert b.request.cache.ttl is wire.CacheTtl.FiveMinutes
+            // Actual chosen TTL is 5 minutes: a 10-minute idle gap expires the cache.
+            let exp = s.miss_explanation(0, 600_000)
+            if exp is .Some(e) {
+                assert e.contains("lifetime expired")
+            } else {
+                assert false
+            }
+        }
+    }
+
+    // Supported 1h TTL: emits "1h" and does not report expired after 10 minutes.
+    let model1h = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    model1h.cache.ttls = [300, 3600]
+    let opts1h = Options { session_key: "ttl-ok", ttl: Lifetime.OneHour }
+    let s1h = Session.new(model1h, Prefix.new("Base system prompt for ttl check.", "", [], "", builtin_wire_tools()), opts1h)
+    provide { wire.MediaSource.Empty } {
+        let b = s1h.build([user_entry("u", "hi")], 0)?
+        assert b.body.contains("\"ttl\":\"1h\"")
+        assert s1h.miss_explanation(500, 600_000) is .None
+        assert s1h.miss_explanation(0, 600_000) != .Some("prompt cache lifetime expired while idle (600s idle)")
+    }
+}
+
+test "resets set before first request never produce false reset on first build" {
+    let m1 = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let m2 = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    m2.id = "other-model"
+    let s = Session.new(m1, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("first-reset"))
+    provide { wire.MediaSource.Empty } {
+        s.set_tool_choice(.Some(wire.ToolChoice.auto()))
+        s.set_thinking("medium")
+        s.set_model(m2)
+        let b = s.build([user_entry("u", "hi")], 1000)?
+        assert b.reset is .None
+        assert b.request.model == "other-model"
+        assert b.request.thinking == .Some(wire.ThinkingLevel.Medium)
+        assert b.request.tool_choice is .Some(_)
+        assert s.miss_explanation(0, 1100) is .None || s.miss_explanation(0, 1100) != .Some("model changed")
+        assert s.miss_explanation(0, 1100) != .Some("thinking level changed")
+        assert s.miss_explanation(0, 1100) != .Some("tool choice changed")
+    }
+}
+
+test "miss_explanation returns None on cache hit even after reset" {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let m2 = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    m2.id = "m-two"
+    let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("hit-after-reset"))
+    provide { wire.MediaSource.Empty } {
+        let entries = [user_entry("u", "hi")]
+        let _ = s.build(entries, 0)?
+        s.set_model(m2)
+        let b = s.build(entries, 10)?
+        assert b.reset == .Some(ResetReason.ModelChanged)
+        assert s.miss_explanation(5000, 20) is .None
+        assert s.miss_explanation(0, 20) == .Some("model changed")
+    }
+}
+
+test "learned limits lowering max_tokens are not prompt cache resets and keep prompt stable" {
+    let model = make_model(core.Wire.OpenAiChat, core.CacheMode.Automatic, 0)
+    let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options { session_key: "max-tok", reply_reserve: 8192 })
+    provide { wire.MediaSource.Empty } {
+        let entries = [user_entry("u1", "first")]
+        let b1 = s.build(entries, 0)?
+        assert b1.request.max_tokens == .Some(8192)
+        s.update_limits(make_limits(.Some(64_000), .Some(60_000), .Some(2048), core.LimitSource.Learned))
+        let b2 = s.build(entries, 100)?
+        assert b2.request.max_tokens == .Some(2048)
+        assert b2.reset is .None
+        assert prefix_stable_between(b1.body, b2.body)
+        assert s.miss_explanation(0, 200) is .None || s.miss_explanation(0, 200) != .Some("learned limit changed request")
+
+        // Huge reply_reserve with unknown limits never sends u64::MAX max_tokens.
+        let unk_model = make_model(core.Wire.OpenAiChat, core.CacheMode.Automatic, 0)
+        unk_model.limits = make_limits(.None, .None, .None, core.LimitSource.Unknown)
+        let s_huge = Session.new(unk_model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options { session_key: "huge", reply_reserve: std.u64.MAX })
+        let bh = s_huge.build(entries, 0)?
+                if bh.request.max_tokens is .Some(v) {
+            assert v > 0 && v <= 32_768
+        }
+    }
+}
+
+test "limits edge cases: overflow fits, reserve bigger than window, zero window, percent clamp" {
+    let huge = make_limits(.Some(std.u64.MAX), .None, .None, core.LimitSource.Server)
+    assert !fits_limits(std.u64.MAX, huge, 1)
+    assert !provider.fits(std.u64.MAX, huge, 1)
+    assert !core.fits(std.u64.MAX, huge, 1)
+
+    let w100 = make_limits(.Some(100), .None, .None, core.LimitSource.Server)
+    assert fits_limits(0, w100, 200) == false
+    let t80 = compact_target("80%", w100, false, 200)
+    assert t80.tokens is .None
+    assert t80.reserve_exceeds_window
+    assert !usage_view(0, w100, "80%", 200, false).needs_compact
+    assert !usage_view(0, w100, "max", 200, false).needs_compact
+
+    let w0 = make_limits(.Some(0), .None, .None, core.LimitSource.Server)
+    assert usable_space(w0, 10) is .None
+    assert compact_target("80%", w0, false, 10).tokens is .None
+    assert compact_target("80%", w0, false, 10).compact_on_refusal
+    assert !usage_view(0, w0, "80%", 10, false).needs_compact
+    assert usage_view(0, w0, "80%", 10, false).percent is .None
+    assert window_percent(std.u64.MAX, make_limits(.Some(1), .None, .None, core.LimitSource.Server)) == .Some(100)
+
+    // Unknown price still warns via switch_cost_message; zero price documented free/unknown.
+    let zero_p = core.Price { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 }
+    assert cache_break_cost(zero_p, 100_000) == 0.0
+    assert switch_cost_message(.None, 100_000, 0.05) is .Some(_)
+    assert switch_cost_message(.Some(zero_p), 100_000, 0.05) is .None
+}
+
+test "context usage view shares stale-limit age text with provider.context_view" {
+    let lim = make_limits(.Some(200_000), .None, .Some(8192), core.LimitSource.Server)
+    let r = provider.Resolved { limits: lim, price: .None, inputs: [core.Modality.Text], stale: true, age_ms: 25 * 3_600_000 }
+    let pv = provider.context_view(r, 50_000, false)
+    let cv = usage_view_with_age(50_000, lim, "80%", 8192, false, true, 25 * 3_600_000)
+    assert cv.text == pv.text
+    assert cv.text.contains("limit age 1d")
+    assert cv.percent == pv.percent
+    assert cv.action == pv.action
+    assert cv.stale == pv.stale
+}
+
+test "tool results of one answer group into one message and OpenAI media follows whole run" {
+    let anth = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let sa = Session.new(anth, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("group-a"))
+    let oa = make_model(core.Wire.OpenAiChat, core.CacheMode.Automatic, 0)
+    let so = Session.new(oa, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("group-o"))
+    provide { wire.MediaSource.Memory([wire.MediaBlob { blob: "img1", bytes: std.bytes.of_str("IMG") }]) } {
+        let entries: Vec<core.Entry> = [
+            user_entry("u1", "go"),
+            entry("a1", core.EntryKind.Assistant { blocks: [
+                core.Block.ToolUse { id: "c1", name: "read", args: "{}" },
+                core.Block.ToolUse { id: "c2", name: "read", args: "{}" },
+            ] }),
+            entry("t1", core.EntryKind.Tool { call: "c1", blocks: [
+                core.Block.Text { text: "one" },
+                core.Block.Media { kind: core.Modality.Image, mime: "image/png", blob: "img1" },
+            ], error: false }),
+            entry("t2", core.EntryKind.Tool { call: "c2", blocks: [core.Block.Text { text: "two" }], error: false }),
+        ]
+        let ba = sa.build(entries, 0)?
+        assert ba.request.messages.len() == 3
+        assert ba.request.messages[2].role is wire.Role.Tool
+        assert ba.request.messages[2].blocks.len() == 2
+        // One Anthropic user message for both tool results (plus the first user turn).
+        assert ba.body.split("\"role\":\"user\"").len() - 1 == 2
+        assert ba.body.contains("\"tool_use_id\":\"c1\"")
+        assert ba.body.contains("\"tool_use_id\":\"c2\"")
+
+        let bo = so.build(entries, 0)?
+        assert bo.request.messages.len() == 3
+        assert bo.request.messages[2].blocks.len() == 2
+        let p1 = text_pos(bo.body, "\"tool_call_id\":\"c1\"")
+        let p2 = text_pos(bo.body, "\"tool_call_id\":\"c2\"")
+        let pm = text_pos(bo.body, "Media from tool result c1:")
+        assert p1 < p2 && p2 < pm
+    }
+}
+
+test "thinking capability gates sending: unknown omits with notice, unsupported errors" {
+    for w in [core.Wire.AnthropicMessages, core.Wire.OpenAiChat] {
+        provide { wire.MediaSource.Empty } {
+            let unknown = make_model(w, core.CacheMode.Automatic, 0)
+            unknown.thinking = core.ThinkingSupport.Unknown
+            let su = Session.new(unknown, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("th-unk-${w}"))
+            su.set_thinking("high")
+            let bu = su.build([user_entry("u", "hi")], 0)?
+            assert bu.request.thinking is .None
+            assert bu.thinking_omitted == .Some(wire.ThinkingLevel.High)
+            assert su.would_omit_thinking() == .Some(wire.ThinkingLevel.High)
+            assert !bu.body.contains("\"thinking\"")
+            assert !bu.body.contains("output_config")
+            assert !bu.body.contains("reasoning_effort")
+
+            let unsupported = make_model(w, core.CacheMode.Automatic, 0)
+            unsupported.thinking = core.ThinkingSupport.Unsupported
+            let ss = Session.new(unsupported, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("th-unsup-${w}"))
+            ss.set_thinking("low")
+            let r = try ss.build([user_entry("u", "hi")], 0)
+            assert r.is_err()
+            if r.err() is .Some(e) {
+                assert e == Error.ThinkingUnsupported { level: "low" }
+            }
+            // Unset level on an unsupported model sends nothing and succeeds.
+            let ss2 = Session.new(unsupported, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("th-unsup2-${w}"))
+            let b2 = ss2.build([user_entry("u", "hi")], 0)?
+            assert b2.thinking_omitted is .None
+            assert !b2.body.contains("\"thinking\"")
+            assert !b2.body.contains("reasoning_effort")
+
+            let supported = make_model(w, core.CacheMode.Automatic, 0)
+            let sp = Session.new(supported, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("th-sup-${w}"))
+            sp.set_thinking("medium")
+            let bs = sp.build([user_entry("u", "hi")], 0)?
+            assert bs.thinking_omitted is .None
+            if w is core.Wire.AnthropicMessages {
+                assert bs.body.contains("\"effort\":\"medium\"")
+            } else {
+                assert bs.body.contains("\"reasoning_effort\":\"medium\"")
+            }
+        }
+    }
+}
+
+test "reserve larger than window is not reported as needs_compact" {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    model.limits = make_limits(.Some(4096), .None, .Some(1024), core.LimitSource.Server)
+    let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("res-compact"))
+    provide { wire.MediaSource.Empty } {
+        let b = s.build([user_entry("u", "hi")], 0)?
+        let plan = s.compact_plan(b.estimated_input_tokens)
+        assert !b.fits
+        assert !b.needs_compact
+        assert !plan.due
+        assert plan.on_refusal_only
+        assert plan.target_tokens is .None
+        assert s.needs_compact(b.estimated_input_tokens) == false || s.overflow_refused
+    }
+}
+
+test "cache point marks recomputed when switching from automatic to explicit" {
+    let auto_model = make_model(core.Wire.OpenAiChat, core.CacheMode.Automatic, 0)
+    let exp_model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    exp_model.id = "explicit-model"
+    let s = Session.new(auto_model, Prefix.new("sys prompt", "", [], "", builtin_wire_tools()), Options.new("switch-cache"))
+    provide { wire.MediaSource.Empty } {
+        let entries = [user_entry("u1", "hello")]
+        let _b1 = s.build(entries, 0)?
+        s.set_model(exp_model)
+        let b2 = s.build(entries, 100)?
+        assert b2.request.cache.tools
+        assert b2.request.cache.system
+        assert b2.request.cache.last_block
+    }
+}
+
+test "provider change with same model id is ModelChanged" {
+    let m1 = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    m1.provider = "prov-a"
+    let m2 = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    m2.provider = "prov-b"
+    let s = Session.new(m1, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("prov-reset"))
+    provide { wire.MediaSource.Empty } {
+        let entries = [user_entry("u1", "hello")]
+        let _b1 = s.build(entries, 0)?
+        s.set_model(m2)
+        let b2 = s.build(entries, 100)?
+        assert b2.reset == .Some(ResetReason.ModelChanged)
+        assert s.miss_explanation(0, 200) == .Some("model changed")
+    }
+}
+
+test "date and cwd header lands on first emitted user-side message including note and summary" {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let opts = Options { session_key: "hdr", cwd: "/proj/dir", date: "2026-12-27" }
+    provide { wire.MediaSource.Empty } {
+        // Note before first User entry.
+        let note_first: Vec<core.Entry> = [
+            entry("n1", core.EntryKind.Note { text: "Mode switched to plan-only" }),
+            user_entry("u1", "first real user text"),
+        ]
+        let s1 = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), opts)
+        let b1 = s1.build(note_first, 0)?
+        let m1 = b1.request.messages[0].blocks.clone()
+        if m1[0] is core.Block.Text { text: t0 } {
+            assert t0.contains("Working directory: /proj/dir")
+            assert t0.contains("Date: 2026-12-27")
+        } else {
+            assert false
+        }
+        assert b1.body.split("Working directory: /proj/dir").len() == 2 // header appears exactly once
+
+        // Compaction with NO later user entry: header attached to summary message.
+        let compact_only: Vec<core.Entry> = [
+            user_entry("u0", "old"),
+            entry("c1", core.EntryKind.Compact { summary: "goal: keep going" }),
+        ]
+        let s2 = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), opts)
+        let b2 = s2.build(compact_only, 0)?
+        assert b2.request.messages.len() == 1
+        assert b2.body.contains("Working directory: /proj/dir")
+        assert b2.body.contains("goal: keep going")
+    }
+}

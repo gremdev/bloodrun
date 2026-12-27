@@ -1,0 +1,448 @@
+namespace context
+
+priv fn make_limits(w: Option<u64>, input: Option<u64>, output: Option<u64>, source: core.LimitSource) -> core.Limits {
+    core.Limits { window: w, input, output, source, checked_at: 1000 }
+}
+
+priv fn make_model(wire_fmt: core.Wire, mode: core.CacheMode, min_tokens: u64) -> core.Model {
+    core.Model {
+        id: "fixture-model-1",
+        provider: "fixtureprov",
+        wire: wire_fmt,
+        limits: make_limits(.Some(200_000), .Some(180_000), .Some(8192), core.LimitSource.Server),
+        r#in: [core.Modality.Text, core.Modality.Image, core.Modality.Pdf],
+        tools: true,
+        price: core.Price { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 },
+        cache: core.Cache { mode, min_tokens, ttls: [300, 3600] },
+        thinking: core.ThinkingSupport.Supported,
+    }
+}
+
+priv fn builtin_wire_tools() -> Vec<wire.Tool> {
+    let out: Vec<wire.Tool> = []
+    let defs = tools.definitions()
+    for i in 0..defs.len() {
+        let d = defs[i]
+        out.push(wire.Tool.new(d.name.clone(), d.description.clone(), d.parameters.clone()))
+    }
+    out
+}
+
+priv fn entry(id: str, move kind: core.EntryKind) -> core.Entry {
+    core.Entry { id: id.clone(), parent: .None, time: 0, kind }
+}
+
+priv fn user_entry(id: str, text: str) -> core.Entry {
+    entry(id, core.EntryKind.User { blocks: [core.Block.Text { text: text.clone() }] })
+}
+
+priv fn big_text(seed: u64, target: u64) -> str {
+    let out = "block ${seed}: "
+    while out.len() < target {
+        out.push("abcdefghij")
+    }
+    out
+}
+
+priv fn doc_of(body: str) -> std.json.Doc fails { std.json.Bad } {
+    std.json.Doc.parse(body)?
+}
+
+priv fn node(n: Option<std.json.DocNode>) -> std.json.DocNode {
+    let .Some(v) = n else { assert false }
+    v
+}
+
+/// Global block positions of blocks marked with `cache_control` inside the
+/// encoded `"messages"` array, plus total message block count.
+priv fn marked_message_blocks(body: str) -> (Vec<u64>, u64) fails { std.json.Bad } {
+    let doc = doc_of(body)?
+    let root = doc.root()
+    let marks: Vec<u64> = []
+    let total_blocks: u64 = 0
+    if root.get("messages") is .Some(msgs) {
+        if msgs.is_array() {
+            for i in 0..msgs.len() {
+                let m = node(msgs.at(i))
+                if m.get("content") is .Some(content) {
+                    if content.is_array() {
+                        for b in 0..content.len() {
+                            let blk = node(content.at(b))
+                            if blk.get("cache_control").is_some() {
+                                marks.push(total_blocks)
+                            }
+                            total_blocks += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (marks, total_blocks)
+}
+
+fn count_cache_control(body: str) -> u64 {
+    let parts = body.split("\"cache_control\":")
+    parts.len() - 1
+}
+
+test "limit helpers match provider and core formulas" {
+    let cases: Vec<core.Limits> = [
+        make_limits(.None, .None, .None, core.LimitSource.Unknown),
+        make_limits(.Some(200_000), .None, .Some(8192), core.LimitSource.Server),
+        make_limits(.Some(200_000), .Some(90_000), .Some(8192), core.LimitSource.Catalog),
+        make_limits(.Some(32_000), .None, .Some(4096), core.LimitSource.Learned),
+        make_limits(.Some(4096), .None, .Some(1024), core.LimitSource.Server),
+        make_limits(.Some(128_000), .Some(100_000), .None, core.LimitSource.Setting),
+        make_limits(.Some(0), .None, .None, core.LimitSource.Server),
+        make_limits(.Some(100_000), .Some(0), .None, core.LimitSource.Server),
+        make_limits(.Some(std.u64.MAX), .None, .None, core.LimitSource.Server),
+        make_limits(.Some(1), .None, .None, core.LimitSource.Server),
+    ]
+    let reserves: Vec<u64> = [0, 4096, 8192, 100, 200, std.u64.MAX]
+    let ats: Vec<str> = ["40%", "80%", "max", "120000", "50%", "abc", "0%", "999999999999999999999%"]
+    let used_list: Vec<u64> = [0, 10_000, 80_000, 150_000, 220_000, std.u64.MAX - 1, std.u64.MAX]
+    for l in cases {
+        for r in reserves {
+            assert usable_space(l, r) == provider.usable(l, r)
+            assert usable_space(l, r) == core.usable(l, r)
+            for used in used_list {
+                assert fits_limits(used, l, r) == provider.fits(used, l, r)
+                assert fits_limits(used, l, r) == core.fits(used, l, r)
+                assert window_percent(used, l) == provider.percent(used, l)
+                assert window_percent(used, l) == core.percent(used, l)
+                for approx in [false, true] {
+                    let mine = compact_target("80%", l, approx, r)
+                    let theirs = provider.compact_target("80%", l, approx, r)
+                    let corem = core.compact_target("80%", l, approx, r)
+                    assert mine.tokens == theirs.tokens && mine.tokens == corem.tokens
+                    assert mine.lowered_to_usable == theirs.lowered_to_usable
+                    assert mine.compact_on_refusal == theirs.compact_on_refusal
+                    assert mine.reserve_exceeds_window == theirs.reserve_exceeds_window
+                }
+            }
+            for at in ats {
+                let mine = compact_target(at, l, false, r)
+                let theirs = provider.compact_target(at, l, false, r)
+                assert mine.tokens == theirs.tokens
+                assert mine.lowered_to_usable == theirs.lowered_to_usable
+                assert mine.compact_on_refusal == theirs.compact_on_refusal
+                // Token targets never produce zero-loop due at used = 0.
+                if mine.tokens is .Some(tok) {
+                    assert tok > 0
+                }
+            }
+        }
+    }
+}
+
+test "unknown limits never invent percentage and compact on refusal" {
+    let unknown = make_limits(.None, .None, .None, core.LimitSource.Unknown)
+    let r = provider.Resolved { limits: unknown, price: .None, inputs: [core.Modality.Text], stale: false, age_ms: 0 }
+    let pv = provider.context_view(r, 36_000, true)
+    let mine = usage_view(36_000, unknown, "80%", 8192, true)
+    assert mine.percent is .None
+    assert mine.text == pv.text
+    assert mine.text == "~36k used, limit unknown"
+    assert mine.action == .Some("set limit")
+    assert !mine.needs_compact
+    assert !usage_view(36_000, unknown, "max", 8192, true).needs_compact
+    assert usage_view(6000, unknown, "5000", 8192, true).needs_compact
+    assert !usage_view(4000, unknown, "5000", 8192, true).needs_compact
+
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("sess-1"))
+    provide { wire.MediaSource.Empty } {
+        let entries: Vec<core.Entry> = [user_entry("e1", big_text(1, 20_000))]
+        let b1 = s.build(entries, 1000)?
+        assert b1.reset is .None
+
+        let overflow_body = "{\"error\":{\"message\":\"213462 tokens > 200000 maximum\"}}"
+        let .Some(info) = provider.parse_overflow(400, overflow_body) else { assert false }
+        s.note_overflow(info.limit, 2000)
+        assert s.limits.source == core.LimitSource.Learned
+        assert s.limits.window == .Some(200_000)
+        assert s.needs_compact(36_000)
+
+        let history: Vec<core.Entry> = entries.clone()
+        history.push(entry("c1", core.EntryKind.Compact { summary: "goal: finish task" }))
+        let b2 = s.build(history, 3000)?
+        assert b2.reset == .Some(ResetReason.Compaction)
+        assert !b2.needs_compact
+        assert s.miss_explanation(0, 4000) == .Some("conversation compacted")
+        assert prefix_stable_between(b2.body, b2.body)
+
+        let b3 = s.build(history, 4000)?
+        assert b3.reset is .None
+        assert prefix_stable_between(b2.body, b3.body)
+
+        s.note_overflow(.None, 5000)
+        assert s.needs_compact(10_000)
+        history.push(entry("c2", core.EntryKind.Compact { summary: "goal: continue" }))
+        let b4 = s.build(history, 6000)?
+        assert b4.reset == .Some(ResetReason.Compaction)
+        assert !b4.needs_compact
+    }
+}
+
+test "anthropic cache points verified on final encoded bytes" {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 10)
+    let tools_list = builtin_wire_tools()
+    let prefix = Prefix.new("Base system prompt with docs: manual note.", "AGENTS rules here", [SkillRef { name: "review", description: "Review code" }], "Memory note", tools_list)
+    let s = Session.new(model, prefix, Options.new("sess-anthropic"))
+    provide { wire.MediaSource.Empty } {
+        let paired: Vec<core.Entry> = [
+            user_entry("e1", "hello"),
+            entry("e2", core.EntryKind.Assistant { blocks: [
+                core.Block.Text { text: "thinking reply" },
+                core.Block.ToolUse { id: "call_1", name: "read", args: "{\"path\":\"a.txt\"}" },
+            ] }),
+            entry("e3", core.EntryKind.Tool { call: "call_1", blocks: [core.Block.Text { text: "tool output" }], error: false }),
+        ]
+        let b1 = s.build(paired, 1000)?
+        assert b1.body == wire.encode(core.Wire.AnthropicMessages, b1.request)?
+        assert b1.reset is .None
+
+        let doc = doc_of(b1.body)?
+        let root = doc.root()
+        let encoded_tools = node(root.get("tools"))
+        assert encoded_tools.len() == 5
+        if encoded_tools.at(4) is .Some(last_tool) {
+            assert last_tool.get("cache_control") is .Some(_)
+        } else {
+            assert false
+        }
+        assert node(encoded_tools.at(0)).get("cache_control") is .None
+
+        let sys = node(root.get("system"))
+        assert sys.is_array()
+        let cc = node(node(sys.at(0)).get("cache_control"))
+        if cc.get("type") is .Some(ty) {
+            assert ty.as_str() == .Some("ephemeral")
+        }
+        assert cc.get("ttl") is .None
+
+        let (marks, total_blocks) = marked_message_blocks(b1.body)?
+        assert total_blocks == 4
+        assert marks == [3u64]
+        assert count_cache_control(b1.body) == 3
+
+        let next_entries = paired.clone()
+        next_entries.push(user_entry("e4", "follow up question"))
+        let b2 = s.build(next_entries, 2000)?
+        assert b2.reset is .None
+        assert prefix_stable_between(b1.body, b2.body)
+        let (marks2, _) = marked_message_blocks(b2.body)?
+        assert marks2 == [4u64]
+
+        let opts_1h = Options { session_key: "sess-anthropic-1h", ttl: Lifetime.OneHour }
+        let s1h = Session.new(model, Prefix.new("Base system prompt", "", [], "", tools_list), opts_1h)
+        let h = s1h.build([user_entry("a", "hi")], 0)?
+        assert h.body.contains("\"ttl\":\"1h\"")
+        assert count_cache_control(h.body) == 2
+    }
+}
+
+test "anthropic cache points skip below model minimum size and stay frozen" {
+    let tiny_min_model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 500_000)
+    let s = Session.new(tiny_min_model, Prefix.new("short sys", "", [], "", builtin_wire_tools()), Options.new("s"))
+    provide { wire.MediaSource.Empty } {
+        let b = s.build([user_entry("u", "tiny")], 0)?
+        assert !b.request.cache.tools
+        assert !b.request.cache.system
+        assert !b.request.cache.last_block
+        assert count_cache_control(b.body) == 0
+        assert !b.body.contains("cache_control")
+    }
+
+    let tools_min = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 1)
+    let s2 = Session.new(tools_min, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("s2"))
+    provide { wire.MediaSource.Empty } {
+        let b1 = s2.build([user_entry("u", "tiny")], 0)?
+        assert b1.request.cache.tools
+        s2.note_usage(core.Usage { fresh: 10, cache_read: 0, cache_write: 0, output: 1, reasoning: 0 })
+        let b2 = s2.build([user_entry("u", "tiny")], 100)?
+        assert b2.request.cache.tools
+        assert b2.request.cache.system == b1.request.cache.system
+    }
+}
+
+test "cache point lookback holds for medium turns and bounds marks for giant turns" {
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    provide { wire.MediaSource.Empty } {
+        // Medium turn: 30 new blocks (gap 30 > 19, <= 38): spare bridges both ends within 19.
+        let base_entries: Vec<core.Entry> = [
+            user_entry("u1", "start"),
+            entry("a1", core.EntryKind.Assistant { blocks: [core.Block.Text { text: "ok" }] }),
+        ]
+        let s2 = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("s-med2"))
+        let first_b = s2.build(base_entries, 0)?
+        let med2 = base_entries.clone()
+        let calls2: Vec<core.Block> = []
+        for i in 0..15u64 {
+            calls2.push(core.Block.ToolUse { id: "nc_${i}", name: "read", args: "{}" })
+        }
+        med2.push(entry("na2", core.EntryKind.Assistant { blocks: calls2 }))
+        for i in 0..15u64 {
+            med2.push(entry("nt_${i}", core.EntryKind.Tool { call: "nc_${i}", blocks: [core.Block.Text { text: "out" }], error: false }))
+        }
+        let b_med = s2.build(med2, 1000)?
+        let (marks, total_blocks) = marked_message_blocks(b_med.body)?
+        assert total_blocks == 32
+        assert marks.len() == 2
+        assert marks.contains(total_blocks - 1)
+        let spare: u64 = marks[0]
+        if spare == total_blocks - 1 {
+            spare = marks[1]
+        }
+        // base position = 2, spare pos = spare+1, gap from base (2) and to frontier pos (32) <= 19
+        assert (spare + 1) - 2 <= 19
+        assert 32 - (spare + 1) <= 19
+        assert prefix_stable_between(first_b.body, b_med.body)
+        assert count_cache_control(b_med.body) <= 4
+
+        // Giant turn: >38 new blocks (50 blocks) cannot be bridged by one spare.
+        let s3 = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("s-giant"))
+        let _ = s3.build(base_entries, 0)?
+        let calls3: Vec<core.Block> = []
+        for i in 0..25u64 {
+            calls3.push(core.Block.ToolUse { id: "gc_${i}", name: "read", args: "{}" })
+        }
+        let gh = base_entries.clone()
+        gh.push(entry("ga", core.EntryKind.Assistant { blocks: calls3 }))
+        for i in 0..25u64 {
+            gh.push(entry("gt_${i}", core.EntryKind.Tool { call: "gc_${i}", blocks: [core.Block.Text { text: "out" }], error: false }))
+        }
+        let bg = s3.build(gh, 1000)?
+        let (gmarks, gtotal) = marked_message_blocks(bg.body)?
+        assert count_cache_control(bg.body) <= 4
+        assert gmarks.len() <= 2
+        assert gmarks.contains(gtotal - 1)
+        // Extra point is still within 19 positions of previous frontier (base pos = 2).
+        for m in gmarks {
+            if m != gtotal - 1 {
+                assert (m + 1) - 2 <= 19
+            }
+        }
+    }
+}
+
+test "openai chat uses stable prompt_cache_key and automatic cache without cache_control" {
+    for mode in [core.CacheMode.Automatic, core.CacheMode.Off] {
+        let model = make_model(core.Wire.OpenAiChat, mode, 1024)
+        let s = Session.new(model, Prefix.new("openai sys", "agents", [SkillRef { name: "a", description: "b" }], "mem", builtin_wire_tools()), Options.new("stable-session-key-123"))
+        provide { wire.MediaSource.Empty } {
+            let entries: Vec<core.Entry> = [user_entry("u1", "hello")]
+            let b1 = s.build(entries, 0)?
+            assert b1.body == wire.encode(core.Wire.OpenAiChat, b1.request)?
+            let d1 = doc_of(b1.body)?
+            let root = d1.root()
+            assert !b1.body.contains("cache_control")
+            if mode is core.CacheMode.Automatic {
+                assert node(root.get("prompt_cache_key")).as_str() == .Some("stable-session-key-123")
+            } else {
+                assert root.get("prompt_cache_key") is .None
+            }
+            entries.push(entry("a1", core.EntryKind.Assistant { blocks: [core.Block.Text { text: "hi" }] }))
+            entries.push(user_entry("u2", "next question"))
+            let b2 = s.build(entries, 10_000)?
+            assert prefix_stable_between(b1.body, b2.body)
+            assert b2.reset is .None
+        }
+    }
+}
+
+test "plain text tool format keeps frozen system and stable bytes" {
+    let model = make_model(core.Wire.OpenAiChat, core.CacheMode.Automatic, 0)
+    model.tools = false
+    let s = Session.new(model, Prefix.new("plain sys", "", [], "", builtin_wire_tools()), Options.new("pt-key"))
+    provide { wire.MediaSource.Empty } {
+        let entries: Vec<core.Entry> = [user_entry("u1", "do a thing")]
+        let b1 = s.build(entries, 0)?
+        assert b1.request.tools.is_empty()
+        assert b1.request.system.contains("Tool: read")
+        entries.push(entry("a1", core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "c1", name: "read", args: "{\"path\":\"a.txt\"}" }] }))
+        entries.push(entry("t1", core.EntryKind.Tool { call: "c1", blocks: [core.Block.Text { text: "file body" }], error: false }))
+        let b2 = s.build(entries, 10_000)?
+        assert b2.request.system == b1.request.system
+        assert prefix_stable_between(b1.body, b2.body)
+        assert b2.reset is .None
+    }
+}
+
+test "other wire formats prepare request cleanly until their encoder exists" {
+    for wf in [core.Wire.OpenAiResponses, core.Wire.Gemini] {
+        let model = make_model(wf, core.CacheMode.Automatic, 0)
+        let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("cache-key-x"))
+        let r = s.prepare([user_entry("u", "hello")], 0)?
+        assert r.prompt_cache_key == .Some("cache-key-x")
+        assert r.model == "fixture-model-1"
+
+        let explicit_model = make_model(wf, core.CacheMode.Explicit, 0)
+        let s2 = Session.new(explicit_model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("k2"))
+        let r2 = s2.prepare([user_entry("u", "hello")], 0)?
+        assert r2.cache.tools && r2.cache.system && r2.cache.last_block
+    }
+}
+
+test "cache break cost warning, hit rate and TTL miss explanations" {
+    let price = core.Price { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 }
+    let cost = cache_break_cost(price, 50_000)
+    assert cost > 0.23 && cost < 0.25
+    assert cache_break_warning(price, 50_000, 0.05) is .Some(_)
+    assert cache_break_warning(price, 5000, 0.05) is .None
+
+    let hr = usage_hit_rate([
+        core.Usage { fresh: 100, cache_read: 900, cache_write: 0, output: 50, reasoning: 0 },
+        core.Usage { fresh: 200, cache_read: 1800, cache_write: 0, output: 50, reasoning: 0 },
+    ])
+    if hr is .Some(v) {
+        assert v > 0.89 && v < 0.91
+    } else {
+        assert false
+    }
+    assert usage_hit_rate([]) is .None
+
+    let model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let s = Session.new(model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("s"))
+    provide { wire.MediaSource.Empty } {
+        let entries = [user_entry("u", "hi")]
+        let _ = s.build(entries, 0)?
+        assert s.miss_explanation(0, 100_000).is_some()
+        let expired = s.miss_explanation(0, 400_000)
+        if expired is .Some(e) {
+            assert e.contains("lifetime expired")
+        } else {
+            assert false
+        }
+        assert s.miss_explanation(5000, 400_000) is .None
+    }
+}
+
+test "compaction seam and cache warm defaults match settings" {
+    let settings = config.Settings.defaults()
+    assert !settings.cache_warm
+    let opts = Options.new("compact-opts")
+    assert !opts.cache_warm
+    assert opts.compact_keep == settings.compact.keep
+
+    let m = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    let s = Session.new(m, Prefix.new("sys", "", [], "", builtin_wire_tools()), opts)
+    let cp_known = s.compact_plan(10_000)
+    assert cp_known.target_tokens.is_some()
+    assert !cp_known.on_refusal_only
+    assert !cp_known.due
+
+    let unknown_model = make_model(core.Wire.AnthropicMessages, core.CacheMode.Explicit, 0)
+    unknown_model.limits = make_limits(.None, .None, .None, core.LimitSource.Unknown)
+    let s2 = Session.new(unknown_model, Prefix.new("sys", "", [], "", builtin_wire_tools()), Options.new("compact-unknown"))
+    let cp_unknown = s2.compact_plan(500_000)
+    assert cp_unknown.target_tokens is .None
+    assert cp_unknown.on_refusal_only
+    assert !cp_unknown.due
+
+    s2.note_overflow(.Some(100_000), 100)
+    let cp_after = s2.compact_plan(50_000)
+    assert cp_after.due
+    assert !cp_after.on_refusal_only
+}

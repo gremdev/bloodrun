@@ -1,0 +1,212 @@
+namespace core
+
+// Pure context-limit and compaction-target formulas shared by `provider` and
+// `context`. Zero capabilities, no clock, no I/O. Invariants:
+// - `window` unknown (`None` or `0`) or `source == Unknown` is always unknown:
+//   never produces a percentage or a percentage-based token target.
+// - A reply reserve >= window leaves no usable space: `usable` returns 0 and
+//   `compact_target` returns no token target (never `Some(0)`, which would be
+//   due forever on an empty conversation), flagging `reserve_exceeds_window`.
+// - `fits` uses guarded subtraction so `used + reserve` never overflows.
+
+pub const SUMMARY_RESERVE_TOKENS: u64 = 4096
+pub const NO_USAGE_COMPACT_PENALTY: u64 = 10
+pub const SET_LIMIT_LABEL: str = "set limit"
+
+/// Auto-compact threshold resolution. `tokens == None` with `compact_on_refusal`
+/// means compaction must wait for a provider refusal (or an explicit token
+/// count); `reserve_exceeds_window` marks a reserve that leaves no room.
+@derive(Copy, Eq, Show)
+pub struct CompactTarget {
+    pub tokens: Option<u64>
+    pub lowered_to_usable: bool
+    pub compact_on_refusal: bool
+    pub reserve_exceeds_window: bool = false,
+}
+
+/// True when the window limit is known and non-zero.
+pub fn limits_known(limits: core.Limits) -> bool {
+    if limits.source == core.LimitSource.Unknown {
+        return false
+    }
+    if limits.window is .Some(w) {
+        return w > 0
+    }
+    false
+}
+
+/// True when the reserve leaves no usable space inside a known window.
+pub fn reserve_cannot_fit(limits: core.Limits, reply_reserve: u64) -> bool {
+    if !limits_known(limits) {
+        return false
+    }
+    let w = limits.window ?? 0
+    reply_reserve >= w
+}
+
+/// Usable conversation space before compaction:
+/// `min(input limit if present, window - reply reserve) - 4k summary reserve`
+/// (clamped at 0). `None` when the window limit is unknown or zero.
+pub fn usable(limits: core.Limits, reply_reserve: u64) -> Option<u64> {
+    if !limits_known(limits) {
+        return .None
+    }
+    let w = limits.window ?? 0
+    let room = if w > reply_reserve { w - reply_reserve } else { 0 }
+    let bound = match limits.input {
+        .Some(i) => if i < room { i } else { room },
+        .None => room,
+    }
+    .Some(if bound > SUMMARY_RESERVE_TOKENS { bound - SUMMARY_RESERVE_TOKENS } else { 0 })
+}
+
+/// Whether a conversation of `used` input tokens fits inside `limits` with
+/// room for `reply_reserve`. Overflow-safe via `w - reply_reserve`. An unknown
+/// limit cannot be ruled out up front (`true`).
+pub fn fits(used: u64, limits: core.Limits, reply_reserve: u64) -> bool {
+    if !limits_known(limits) {
+        return true
+    }
+    let w = limits.window ?? 0
+    if reply_reserve >= w {
+        return false
+    }
+    if used > w - reply_reserve {
+        return false
+    }
+    match limits.input {
+        .Some(i) => used <= i,
+        .None => true,
+    }
+}
+
+/// Percentage of the context window used, clamped to 100 for display. Never
+/// returns a percentage when the window limit is unknown or zero.
+pub fn percent(used: u64, limits: core.Limits) -> Option<u64> {
+    if !limits_known(limits) {
+        return .None
+    }
+    let w = limits.window ?? 1
+    let pct = (used.to_f64() * 100.0 / w.to_f64()).to_u64()
+    .Some(if pct > 100 { 100 } else { pct })
+}
+
+pub fn fmt_tokens(n: u64) -> str {
+    if n < 1000 {
+        return "${n}"
+    }
+    let tenths = (n % 1000) / 100
+    if tenths == 0 {
+        "${n / 1000}k"
+    } else {
+        "${n / 1000}.${tenths}k"
+    }
+}
+
+pub fn age_label(ms: u64) -> str {
+    if ms < 60_000 {
+        "<1m"
+    } else if ms < 3_600_000 {
+        "${ms / 60_000}m"
+    } else if ms < 86_400_000 {
+        "${ms / 3_600_000}h"
+    } else {
+        "${ms / 86_400_000}d"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContextTextFlags {
+    pub approximate: bool
+    pub stale: bool,
+}
+
+/// Shared context usage text, percentage and button label used by both
+/// `provider.context_view` and `context.usage_view`.
+@derive(Eq, Show)
+pub struct ContextText {
+    pub text: str
+    pub percent: Option<u64>
+    pub action: Option<str>,
+}
+
+pub fn context_text(used: u64, limits: core.Limits, flags: ContextTextFlags, age: u64) -> ContextText {
+    let raw = fmt_tokens(used)
+    let shown = if flags.approximate { "~${raw}" } else { raw }
+    let p = percent(used, limits)
+    let text_val = match p {
+        .Some(pct) => "${shown} used (${pct}%)",
+        .None => "${shown} used, limit unknown",
+    }
+    if flags.stale {
+        text_val.push(" (limit age ")
+        text_val.push(age_label(age))
+        text_val.push(")")
+    }
+    let action: Option<str> = match p {
+        .Some(_) => .None,
+        .None => .Some(SET_LIMIT_LABEL),
+    }
+    ContextText { text: text_val, percent: p, action }
+}
+
+/// Auto-compact threshold resolution. Never returns `Some(0)` as a token
+/// target for an unworkable window (unknown window, zero window, or reserve
+/// leaving no usable space); those wait for refusal instead.
+pub fn compact_target(at: str, limits: core.Limits, approximate: bool, reply_reserve: u64) -> CompactTarget {
+    let t = at.trim()
+    let u = usable(limits, reply_reserve)
+    let reserve_bad = reserve_cannot_fit(limits, reply_reserve)
+    if reserve_bad {
+        return CompactTarget { tokens: .None, lowered_to_usable: false, compact_on_refusal: true, reserve_exceeds_window: true }
+    }
+    if t == "max" {
+        return match u {
+            .Some(space) => {
+                if space == 0 {
+                    return CompactTarget { tokens: .None, lowered_to_usable: false, compact_on_refusal: true, reserve_exceeds_window: false }
+                }
+                CompactTarget { tokens: .Some(space), lowered_to_usable: false, compact_on_refusal: false }
+            },
+            .None => CompactTarget { tokens: .None, lowered_to_usable: false, compact_on_refusal: true },
+        }
+    }
+    if t.ends_with("%") {
+        let raw_pct = std.num.parse_u64(t[0..t.len() - 1]) ?? 0
+        if raw_pct == 0 {
+            return CompactTarget { tokens: .None, lowered_to_usable: false, compact_on_refusal: false }
+        }
+        if !limits_known(limits) {
+            return CompactTarget { tokens: .None, lowered_to_usable: false, compact_on_refusal: true }
+        }
+        let w = limits.window ?? 1
+        let eff = if approximate {
+            if raw_pct > NO_USAGE_COMPACT_PENALTY { raw_pct - NO_USAGE_COMPACT_PENALTY } else { 1 }
+        } else {
+            raw_pct
+        }
+        let tok_val = (w.to_f64() * eff.to_f64() / 100.0).to_u64()
+        if tok_val == 0 {
+            return CompactTarget { tokens: .None, lowered_to_usable: false, compact_on_refusal: true }
+        }
+        let lowered_val = false
+        if u is .Some(space) {
+            if space == 0 {
+                return CompactTarget { tokens: .None, lowered_to_usable: false, compact_on_refusal: true }
+            }
+            if tok_val > space {
+                tok_val = space
+                lowered_val = true
+            }
+        }
+        return CompactTarget { tokens: .Some(tok_val), lowered_to_usable: lowered_val, compact_on_refusal: false }
+    }
+    let count: Option<u64> = try {
+        let n = std.num.parse_u64(t)?
+        if n == 0 { .None } else { .Some(n) }
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    CompactTarget { tokens: count, lowered_to_usable: false, compact_on_refusal: false }
+}

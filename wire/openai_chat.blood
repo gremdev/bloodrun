@@ -29,6 +29,9 @@ priv fn encode_inner(req: wire.Request) -> str needs { wire.MediaSource } fails 
     if req.prompt_cache_key is .Some(key) {
         w.field_str("prompt_cache_key", key)
     }
+    if req.thinking is .Some(level) {
+        w.field_str("reasoning_effort", level.effort_name())
+    }
     w.key("messages")
     w.begin_array()
     if !req.system.is_empty() {
@@ -37,8 +40,47 @@ priv fn encode_inner(req: wire.Request) -> str needs { wire.MediaSource } fails 
         w.field_str("content", req.system)
         w.end_object()
     }
-    for msg in req.messages {
-        write_message(mut w, msg)?
+    let mi: u64 = 0
+    let message_count = req.messages.len()
+    while mi < message_count {
+        let msg = req.messages[mi]
+        if msg.role is wire.Role.Tool {
+            // A tool run responds to one assistant tool_calls message. All
+            // role:"tool" messages must come first; media parts for any
+            // result follow after the entire run as user messages.
+            let media_groups: Vec<ToolMedia> = []
+            let run_end = mi
+            while run_end < message_count && req.messages[run_end].role is wire.Role.Tool {
+                let tmsg = req.messages[run_end]
+                let found = false
+                for block in tmsg.blocks {
+                    match block {
+                        core.Block.ToolResult { id, blocks, error } => {
+                            let media = write_tool_result_message(mut w, id, blocks, error)?
+                            if media.len() > 0 {
+                                media_groups.push(ToolMedia { id: id.clone(), blocks: media })
+                            }
+                            found = true
+                        },
+                        core.Block.Media { kind: _, mime: _, blob: _ } => {
+                            fail wire.Error.UnsupportedMedia
+                        },
+                        _ => fail wire.Error.BadMessage,
+                    }
+                }
+                if !found {
+                    fail wire.Error.BadMessage
+                }
+                run_end += 1
+            }
+            for group in media_groups {
+                write_tool_media_user(mut w, group.id, group.blocks)?
+            }
+            mi = run_end
+        } else {
+            write_message(mut w, msg)?
+            mi += 1
+        }
     }
     w.end_array()
     if req.tools.len() > 0 {
@@ -82,6 +124,11 @@ priv fn write_tool_choice(mut w: std.json.Writer, choice: wire.ToolChoice) {
     }
 }
 
+priv struct ToolMedia {
+    id: str
+    blocks: Vec<core.Block>,
+}
+
 priv fn write_message(mut w: std.json.Writer, msg: wire.Message) needs { wire.MediaSource } fails { wire.Error } {
     match msg.role {
         wire.Role.User => {
@@ -91,27 +138,8 @@ priv fn write_message(mut w: std.json.Writer, msg: wire.Message) needs { wire.Me
             write_assistant(mut w, msg.blocks)?
         },
         wire.Role.Tool => {
-            let found: u64 = 0
-            for block in msg.blocks {
-                match block {
-                    core.Block.ToolResult { id, blocks, error: _ } => {
-                        let text = collect_text(blocks)?
-                        w.begin_object()
-                        w.field_str("role", "tool")
-                        w.field_str("tool_call_id", id)
-                        w.field_str("content", text)
-                        w.end_object()
-                        found += 1
-                    },
-                    core.Block.Media { kind: _, mime: _, blob: _ } => {
-                        fail wire.Error.UnsupportedMedia
-                    },
-                    _ => fail wire.Error.BadMessage,
-                }
-            }
-            if found == 0 {
-                fail wire.Error.BadMessage
-            }
+            // Tool messages are emitted by the run handler in encode_inner.
+            fail wire.Error.BadMessage
         },
     }
 }
@@ -151,29 +179,79 @@ priv fn write_user(mut w: std.json.Writer, blocks: Vec<core.Block>) needs { wire
                 w.end_object()
             },
             core.Block.Media { kind, mime, blob } => {
-                let data = resolve_media(blob)?
-                if kind is core.Modality.Image {
-                    w.begin_object()
-                    w.field_str("type", "image_url")
-                    w.key("image_url")
-                    w.begin_object()
-                    w.field_str("url", "data:$mime;base64,$data")
-                    w.end_object()
-                    w.end_object()
-                } else if kind is core.Modality.Pdf {
-                    w.begin_object()
-                    w.field_str("type", "file")
-                    w.key("file")
-                    w.begin_object()
-                    w.field_str("filename", "document.pdf")
-                    w.field_str("file_data", "data:$mime;base64,$data")
-                    w.end_object()
-                    w.end_object()
-                } else {
-                    fail wire.Error.UnsupportedMedia
-                }
+                write_media_part(mut w, kind, mime, blob)?
             },
             _ => fail wire.Error.UnsupportedBlock,
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_media_part(mut w: std.json.Writer, kind: core.Modality, mime: str, blob: str) needs { wire.MediaSource } fails { wire.Error } {
+    let data = resolve_media(blob)?
+    if kind is core.Modality.Image {
+        w.begin_object()
+        w.field_str("type", "image_url")
+        w.key("image_url")
+        w.begin_object()
+        w.field_str("url", "data:$mime;base64,$data")
+        w.end_object()
+        w.end_object()
+    } else if kind is core.Modality.Pdf {
+        w.begin_object()
+        w.field_str("type", "file")
+        w.key("file")
+        w.begin_object()
+        w.field_str("filename", "document.pdf")
+        w.field_str("file_data", "data:$mime;base64,$data")
+        w.end_object()
+        w.end_object()
+    } else {
+        fail wire.Error.UnsupportedMedia
+    }
+}
+
+// Chat Completions tool messages allow only text content parts (official API
+// reference: ChatCompletionToolMessageParam). `write_tool_result_message`
+// emits the role:"tool" message and returns any media blocks; the run handler
+// emits the media user messages only after all tool messages in the run.
+// Error flags are carried in the tool text because the schema has no field.
+priv fn write_tool_result_message(mut w: std.json.Writer, id: str, blocks: Vec<core.Block>, error: bool) -> Vec<core.Block> fails { wire.Error } {
+    let text = ""
+    let media: Vec<core.Block> = []
+    for block in blocks {
+        match block {
+            core.Block.Text { text: part } => text.push(part),
+            core.Block.Media { kind: _, mime: _, blob: _ } => media.push(block.clone()),
+            _ => fail wire.Error.UnsupportedBlock,
+        }
+    }
+    let content = ""
+    if error && !text.starts_with("Error:") {
+        content.push("Error: ")
+    }
+    content.push(text)
+    w.begin_object()
+    w.field_str("role", "tool")
+    w.field_str("tool_call_id", id)
+    w.field_str("content", content)
+    w.end_object()
+    media
+}
+
+priv fn write_tool_media_user(mut w: std.json.Writer, id: str, media: Vec<core.Block>) needs { wire.MediaSource } fails { wire.Error } {
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", "Media from tool result ${id}:")
+    w.end_object()
+    for m in media {
+        if m is core.Block.Media { kind: mk, mime, blob } {
+            write_media_part(mut w, mk, mime, blob)?
         }
     }
     w.end_array()
