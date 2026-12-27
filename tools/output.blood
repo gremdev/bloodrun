@@ -1,0 +1,395 @@
+namespace tools
+
+// Bounded tool output. Up to 32 KB stays in memory. Larger output is streamed
+// to a private spill file (folder 0700, file 0600) while only a head and a
+// tail stay in memory. Per-file and session-wide spill caps bound disk use.
+// The returned text says how much was cut and where the saved text is.
+
+/// Output above this many bytes is spilled to disk (section 2 budget rule).
+pub const OUTPUT_LIMIT: u64 = 32 * 1024
+/// Bytes kept from the start of a spilled output.
+pub const OUTPUT_HEAD_BYTES: u64 = 4096
+/// Bytes kept from the end of a spilled output.
+pub const OUTPUT_TAIL_BYTES: u64 = 4096
+/// Largest spill file one tool call may write.
+pub const SPILL_FILE_MAX_BYTES: u64 = 1024 * 1024
+/// Largest total spill bytes one session may write.
+pub const SPILL_TOTAL_MAX_BYTES: u64 = 8 * 1024 * 1024
+
+/// Result of finishing an output buffer.
+@derive(Eq, Show)
+pub struct OutputDone {
+    pub text: str
+    pub spill_path: str
+    pub spill_bytes: u64
+}
+
+/// Accumulates text or bytes with bounded memory and one open spill fd.
+pub struct Output {
+    priv head: std.bytes.Bytes
+    priv tail: std.bytes.Bytes
+    priv total: u64
+    priv cut: bool
+    priv spill_path: str
+    priv spill_ok: bool
+    priv spill_raw: i32
+    priv spill_written: u64
+    priv spill_cap: u64
+    priv spill_capped: bool
+    priv dir: str
+}
+
+pub fn Output.new(dir: str) -> Output {
+    Output.new_capped(dir, SPILL_FILE_MAX_BYTES, SPILL_FILE_MAX_BYTES)
+}
+
+pub fn Output.new_capped(dir: str, file_cap: u64, total_cap: u64) -> Output {
+    let cap: u64 = if file_cap < total_cap { file_cap } else { total_cap }
+    Output {
+        head: std.bytes.Bytes.new(),
+        tail: std.bytes.Bytes.new(),
+        total: 0u64,
+        cut: false,
+        spill_path: "",
+        spill_ok: false,
+        spill_raw: -1i32,
+        spill_written: 0u64,
+        spill_cap: cap,
+        spill_capped: false,
+        dir: dir.clone(),
+    }
+}
+
+/// Existing folder `dir` must be a real directory (not a link) owned by us:
+/// tighten its mode to 0700 or refuse it.
+priv fn tighten_private_dir(dir: str, lst: std.sys.Stat) -> Result<(), str> needs { std.sys.Fs } {
+    if lst.kind == std.sys.FileKind.Symlink {
+        return .Err("spill folder is a symbolic link: ${dir}")
+    }
+    if lst.kind != std.sys.FileKind.Dir {
+        return .Err("spill path is not a folder: ${dir}")
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(dir, std.sys.OpenHow.ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(f) => f,
+        .Err(e) => return .Err("${e.path}: ${std.sys.IoKind.message(e.kind)}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fst_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let fst: std.sys.Stat = match move fst_res {
+        .Ok(s) => s,
+        .Err(e) => return .Err("${e.path}: ${std.sys.IoKind.message(e.kind)}"),
+    }
+    if fst.kind != std.sys.FileKind.Dir || fst.inode != lst.inode || fst.dev != lst.dev {
+        return .Err("spill folder changed while opening: ${dir}")
+    }
+    // Virtual file systems do not track POSIX mode bits (mode 0).
+    if fst.mode == 0u16 {
+        return .Ok(())
+    }
+    match try std.sys.set_file_mode(fd, 448u32) {
+        .Ok(_) => {},
+        .Err(e) => return .Err("spill folder cannot be made private: ${io_text(e)}"),
+    }
+    let after_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    match move after_res {
+        .Ok(after) => {
+            if after.mode != 0u16 && (after.mode.to_u32() & 63u32) != 0u32 {
+                return .Err("spill folder is not private: ${dir}")
+            }
+            .Ok(())
+        },
+        .Err(e) => .Err("${e.path}: ${std.sys.IoKind.message(e.kind)}"),
+    }
+}
+
+priv fn ensure_private_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let attempts: u64 = 0u64
+    while attempts < 3u64 {
+        attempts += 1u64
+        let lst_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(dir)
+        match move lst_res {
+            .Ok(lst) => return tighten_private_dir(dir, lst),
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.NotFound {
+                    return .Err("${e.path}: ${std.sys.IoKind.message(e.kind)}")
+                }
+            },
+        }
+        let parent: str = match std.path.parent_view(dir) {
+            .Some(p) => p.to_owned(),
+            .None => "",
+        }
+        if !parent.is_empty() && parent != "/" && parent != "." {
+            let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+            match move made {
+                .Ok(_) => {},
+                .Err(e) => return .Err("${e.path}: ${std.sys.IoKind.message(e.kind)}"),
+            }
+        }
+        let created: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir, 448u32)
+        match move created {
+            .Ok(_) => {
+                let check: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(dir)
+                match move check {
+                    .Ok(lst) => return tighten_private_dir(dir, lst),
+                    .Err(e) => return .Err("${e.path}: ${std.sys.IoKind.message(e.kind)}"),
+                }
+            },
+            .Err(e) => {
+                // Lost a creation race: loop and inspect what appeared there.
+                if e.kind != std.sys.IoKind.Exists {
+                    return .Err("${e.path}: ${std.sys.IoKind.message(e.kind)}")
+                }
+            },
+        }
+    }
+    .Err("could not create private spill folder: ${dir}")
+}
+
+pub fn Toolbox.spill_remaining(tb: Toolbox) -> u64 {
+    if tb.spill_total >= SPILL_TOTAL_MAX_BYTES {
+        0u64
+    } else {
+        SPILL_TOTAL_MAX_BYTES - tb.spill_total
+    }
+}
+
+pub fn Toolbox.new_output(tb: Toolbox) -> Output needs { std.sys.Env } {
+    let dir: str = if tb.spill_dir.is_empty() {
+        std.sys.temp_dir()
+    } else {
+        tb.spill_dir.clone()
+    }
+    Output.new_capped(dir, SPILL_FILE_MAX_BYTES, tb.spill_remaining())
+}
+
+pub fn Toolbox.record_spill(mut tb: Toolbox, path: str, bytes: u64) {
+    if path.is_empty() {
+        return
+    }
+    tb.spill_files.push(path.clone())
+    tb.spill_total += bytes
+}
+
+pub fn Toolbox.spill_total(tb: Toolbox) -> u64 {
+    tb.spill_total
+}
+
+pub fn Toolbox.spill_paths(tb: Toolbox) -> Vec<str> {
+    tb.spill_files.clone()
+}
+
+/// Remove every spill file this session wrote and reset the total budget.
+pub fn Toolbox.cleanup_spills(mut tb: Toolbox) needs { std.sys.Fs } {
+    for path in tb.spill_files.clone() {
+        let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+        match move removed {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    tb.spill_files.clear()
+    tb.spill_total = 0u64
+}
+
+priv fn Output.spill_write_bytes(mut o: Output, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    if bytes.len() == 0u64 {
+        return true
+    }
+    if o.spill_raw < 0i32 {
+        return false
+    }
+    let fd = std.os.from_raw(o.spill_raw)
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+    let raw_again = std.os.into_raw(move fd)
+    o.spill_raw = raw_again
+    match move wrote {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn Output.spill_open_into(mut o: Output, initial: [u8]) needs { std.sys.Fs } {
+    if o.spill_cap == 0u64 {
+        o.spill_capped = true
+        o.spill_ok = false
+        return
+    }
+    let dir_ok: Result<(), str> = ensure_private_dir(o.dir)
+    match move dir_ok {
+        .Ok(_) => {},
+        .Err(_) => {
+            o.spill_ok = false
+            return
+        },
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("tool-output")
+    let dir: str = o.dir.clone()
+    let attempt: u64 = 0u64
+    while attempt < 1000u64 {
+        let leaf: str = "tool-output-${pid}-${nonce}-${attempt}.txt"
+        let path: str = std.path.join(dir, leaf)
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384u32)
+        match move opened {
+            .Ok(fd) => {
+                o.spill_path = path.clone()
+                o.spill_raw = std.os.into_raw(move fd)
+                let cap: u64 = o.spill_cap
+                let write_len: u64 = if initial.len() > cap { cap } else { initial.len() }
+                let wrote: bool = if write_len > 0u64 {
+                    let chunk: [u8] = initial[0..write_len]
+                    o.spill_write_bytes(chunk)
+                } else {
+                    true
+                }
+                if wrote {
+                    o.spill_written = write_len
+                    o.spill_ok = true
+                    if initial.len() > write_len {
+                        o.spill_capped = true
+                    }
+                } else {
+                    o.spill_ok = false
+                    o.spill_capped = true
+                }
+                return
+            },
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.Exists {
+                    o.spill_ok = false
+                    return
+                }
+            },
+        }
+        attempt += 1u64
+    }
+    o.spill_ok = false
+}
+
+/// Add raw bytes to the output. Never keeps more than the limit plus a head
+/// and a tail in memory.
+pub fn Output.push_bytes(mut o: Output, chunk: [u8]) needs { std.sys.Fs } {
+    let n: u64 = chunk.len()
+    if n == 0u64 {
+        return
+    }
+    let next_total: u64 = o.total + n
+    if !o.cut && next_total <= OUTPUT_LIMIT {
+        o.head.push_bytes(chunk)
+        o.total = next_total
+        return
+    }
+    if !o.cut {
+        // First chunk that crosses the limit: spill everything seen so far.
+        o.cut = true
+        let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(o.head.len() + n)
+        combined.push_bytes(o.head.view_of())
+        combined.push_bytes(chunk)
+        o.spill_open_into(combined.view_of())
+        let all_len: u64 = combined.len()
+        let head_len: u64 = if all_len > OUTPUT_HEAD_BYTES { OUTPUT_HEAD_BYTES } else { all_len }
+        let tail_len: u64 = if all_len > OUTPUT_TAIL_BYTES { OUTPUT_TAIL_BYTES } else { all_len }
+        o.head.clear()
+        o.head.push_bytes(combined.view_of()[0..head_len])
+        o.tail.clear()
+        o.tail.push_bytes(combined.view_of()[all_len - tail_len..all_len])
+        o.total = next_total
+        return
+    }
+    // Already spilled: append through the one open descriptor while under
+    // the cap, keep only a bounded tail in memory.
+    if o.spill_ok {
+        let cap: u64 = o.spill_cap
+        let remaining: u64 = if cap > o.spill_written { cap - o.spill_written } else { 0u64 }
+        let take: u64 = if n < remaining { n } else { remaining }
+        if take < n {
+            o.spill_capped = true
+        }
+        if take > 0u64 {
+            let part: [u8] = chunk[0..take]
+            let ok: bool = o.spill_write_bytes(part)
+            if ok {
+                o.spill_written += take
+            } else {
+                o.spill_ok = false
+            }
+        }
+    } else if n > 0u64 {
+        o.spill_capped = true
+    }
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(o.tail.len() + n)
+    combined.push_bytes(o.tail.view_of())
+    combined.push_bytes(chunk)
+    let all_len: u64 = combined.len()
+    let tail_len: u64 = if all_len > OUTPUT_TAIL_BYTES { OUTPUT_TAIL_BYTES } else { all_len }
+    o.tail.clear()
+    o.tail.push_bytes(combined.view_of()[all_len - tail_len..all_len])
+    o.total = next_total
+}
+
+/// Add UTF-8 text to the output.
+pub fn Output.push_str(mut o: Output, text: str) needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    o.push_bytes(bytes.view_of())
+}
+
+/// Total bytes added, including those no longer in memory.
+pub fn Output.total(o: Output) -> u64 {
+    o.total
+}
+
+/// True once output crossed the in-memory limit.
+pub fn Output.was_cut(o: Output) -> bool {
+    o.cut
+}
+
+/// Path of the spill file, when one was written.
+pub fn Output.spill_path(o: Output) -> str {
+    if o.spill_ok || o.spill_written > 0u64 {
+        o.spill_path.clone()
+    } else {
+        ""
+    }
+}
+
+/// Close the spill descriptor and produce the bounded text plus spill info.
+pub fn Output.finish(mut o: Output) -> OutputDone needs { std.sys.Fs } {
+    let text: str = Output.render(o)
+    let path: str = o.spill_path.clone()
+    let written: u64 = o.spill_written
+    if o.spill_raw >= 0i32 {
+        let fd = std.os.from_raw(o.spill_raw)
+        std.sys.Fs.close_quiet(move fd)
+        o.spill_raw = -1i32
+    }
+    OutputDone { text, spill_path: path, spill_bytes: written }
+}
+
+/// Text to return to the caller. Spilled output keeps its head and tail and
+/// states how many bytes were cut and where the saved text is.
+pub fn Output.render(o: Output) -> str {
+    if !o.cut {
+        return std.text.from_utf8_lossy(o.head.view_of())
+    }
+    let head_text: str = std.text.from_utf8_lossy(o.head.view_of())
+    let tail_text: str = std.text.from_utf8_lossy(o.tail.view_of())
+    let kept: u64 = o.head.len() + o.tail.len()
+    let omitted: u64 = if o.total > kept { o.total - kept } else { 0u64 }
+    let where_text: str = if o.spill_ok || o.spill_written > 0u64 {
+        if o.spill_capped {
+            "saved to ${o.spill_path} is capped at ${o.spill_written} bytes (limit ${o.spill_cap}); ${o.total - o.spill_written} bytes were not saved"
+        } else {
+            "full output: ${o.spill_path}"
+        }
+    } else if o.spill_capped || o.spill_cap == 0u64 {
+        "output spill cap reached; the full output was not saved"
+    } else {
+        "the full output could not be saved"
+    }
+    let out: str = ""
+    out.push(head_text)
+    out.push("\n[output cut: ${omitted} of ${o.total} bytes omitted from the middle; ${where_text}]\n")
+    out.push(tail_text)
+    out
+}

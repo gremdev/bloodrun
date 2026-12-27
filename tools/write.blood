@@ -1,0 +1,155 @@
+namespace tools
+
+priv struct WriteArgs {
+    path: str
+    content: str
+}
+
+priv fn parse_write_args(args_json: str) -> Result<WriteArgs, str> {
+    let raw: Vec<u8> = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let kind: Result<std.json.Kind, std.json.Bad> = try cur.kind()
+    let k = match move kind {
+        .Ok(v) => v,
+        .Err(_) => return .Err("write: arguments must be a JSON object"),
+    }
+    if k != std.json.Kind.Object {
+        return .Err("write: arguments must be a JSON object")
+    }
+    let parsed: Result<WriteArgs, std.json.Bad> = try {
+        let p = cur.field("path")?
+        let path = p.as_str()?
+        let c = cur.field("content")?
+        let content = c.as_str()?
+        WriteArgs { path, content }
+    }
+    match move parsed {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("write: arguments need string fields \"path\" and \"content\""),
+    }
+}
+
+/// Stream a file once for its EOL style and BLAKE3 hash.
+priv fn scan_eol_and_hash(fd: std.os.Fd) -> Result<(Eol, str), str> needs { std.sys.Fs } {
+    let h = std.hash.Blake3.new()
+    let offset: u64 = 0u64
+    let saw_lf: bool = false
+    let saw_crlf: bool = false
+    let prev_was_cr: bool = false
+    while true {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let read: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, offset, 8192u64, mut chunk)
+        let n: u64 = match move read {
+            .Ok(v) => v,
+            .Err(e) => return .Err(io_text(e)),
+        }
+        if n == 0u64 {
+            break
+        }
+        let data = chunk.view_of()[0..n]
+        h.update(data)
+        for i in 0..n {
+            let b: u8 = data[i]
+            if b == 10u8 {
+                if i > 0u64 && data[i - 1u64] == 13u8 {
+                    saw_crlf = true
+                } else if i == 0u64 && prev_was_cr {
+                    saw_crlf = true
+                } else {
+                    saw_lf = true
+                }
+            }
+            prev_was_cr = b == 13u8
+        }
+        offset += n
+    }
+    let style: Eol = if saw_lf && saw_crlf {
+        Eol.Mixed
+    } else if saw_crlf {
+        Eol.Crlf
+    } else if saw_lf {
+        Eol.Lf
+    } else {
+        Eol.None
+    }
+    .Ok((style, hex_digest(h.finish())))
+}
+
+pub fn run_write(mut tb: Toolbox, args_json: str) -> ToolResult needs { std.sys.Fs } {
+    let args = match parse_write_args(args_json) {
+        .Ok(v) => v,
+        .Err(msg) => return result_error(msg),
+    }
+    let real: str = match resolve_for_tool(tb, "write", args.path) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(real)
+    let exists: bool = true
+    let mut_style: Eol = Eol.None
+    let mut_mode: u32 = 420u32
+    match move st_res {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Dir {
+                return result_error("write: ${real} is a directory")
+            }
+            if st.kind != std.sys.FileKind.File {
+                return result_error("write: ${real} is not a regular file")
+            }
+            if is_read_only(st) {
+                return result_error("write: ${real} is read-only; make it writable first")
+            }
+            let expected: Option<str> = tb.expected_hash(real)
+            if expected is .None {
+                return result_error("write: ${real} already exists and was not read; read it before writing")
+            }
+            let opened: Result<std.os.Fd, str> = open_regular_checked(real, st)
+            let fd = match move opened {
+                .Ok(v) => v,
+                .Err(msg) => return result_error("write: ${real}: ${msg}"),
+            }
+            let scanned: Result<(Eol, str), str> = scan_eol_and_hash(fd)
+            std.sys.Fs.close_quiet(move fd)
+            let pair: (Eol, str) = match move scanned {
+                .Ok(v) => v,
+                .Err(msg) => return result_error("write: cannot read ${real}: ${msg}"),
+            }
+            mut_style = pair.0
+            let expected_hash: str = expected ?? ""
+            if pair.1 != expected_hash {
+                return result_error("write: ${real} changed since it was read; read it again before writing")
+            }
+            if st.mode != 0u16 {
+                mut_mode = st.mode.to_u32() & 4095u32
+            }
+        },
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                exists = false
+            } else {
+                return result_error("write: cannot stat ${real}: ${io_text(e)}")
+            }
+        },
+    }
+    let final_text: str = if exists {
+        match mut_style {
+            Eol.Crlf => convert_eol(args.content, true),
+            Eol.Lf => convert_eol(args.content, false),
+            _ => args.content.clone(),
+        }
+    } else {
+        args.content.clone()
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(final_text)
+    match ensure_parent(real) {
+        .Ok(_) => {},
+        .Err(msg) => return result_error("write: cannot create parent folder for ${real}: ${msg}"),
+    }
+    match atomic_replace(real, bytes.view_of(), mut_mode) {
+        .Ok(_) => {},
+        .Err(msg) => return result_error("write: cannot write ${real}: ${msg}"),
+    }
+    let hash: str = hash_bytes(bytes.view_of())
+    tb.remember_read(real, hash)
+    result_ok("wrote ${real} (${bytes.len()} bytes)\n")
+}

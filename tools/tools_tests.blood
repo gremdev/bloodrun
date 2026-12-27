@@ -1,0 +1,1462 @@
+namespace tools
+
+priv fn settings_for(mode: config.Mode, allow: Vec<str>, ask: Vec<str>, deny: Vec<str>) -> config.Settings {
+    let s: config.Settings = config.Settings.defaults()
+    s.mode = mode
+    s.allow = allow.clone()
+    s.ask = ask.clone()
+    s.deny = deny.clone()
+    s
+}
+
+priv fn auto_settings() -> config.Settings {
+    settings_for(config.Mode.AutoEdit, [], [], [])
+}
+
+priv fn ctx_in(project: str, mode: config.Mode) -> perm.Context {
+    perm.Context { mode, project: project.clone() }
+}
+
+priv fn mem_toolbox(mode: config.Mode) -> Toolbox {
+    let s: config.Settings = if mode == config.Mode.AutoEdit {
+        auto_settings()
+    } else {
+        settings_for(mode, [], [], [])
+    }
+    Toolbox.new(s, ctx_in("/proj", mode), "/spill")
+}
+
+priv fn read_args(path: str) -> str {
+    "{\"path\":${std.json.encode(path)}}"
+}
+
+priv fn write_args(path: str, content: str) -> str {
+    "{\"path\":${std.json.encode(path)},\"content\":${std.json.encode(content)}}"
+}
+
+priv fn edit_args(path: str, old: str, new: str) -> str {
+    "{\"path\":${std.json.encode(path)},\"edits\":[{\"old\":${std.json.encode(old)},\"new\":${std.json.encode(new)}}]}"
+}
+
+priv fn multi_edit_args(path: str, edits: Vec<(str, str)>) -> str {
+    let list: str = "["
+    let first: bool = true
+    for e in edits {
+        if !first {
+            list.push(",")
+        }
+        first = false
+        list.push("{\"old\":${std.json.encode(e.0)},\"new\":${std.json.encode(e.1)}}")
+    }
+    list.push("]")
+    "{\"path\":${std.json.encode(path)},\"edits\":${list}}"
+}
+
+priv fn search_args(pattern: str, path: str, glob: str, content: bool) -> str {
+    "{\"pattern\":${std.json.encode(pattern)},\"path\":${std.json.encode(path)},\"glob\":${std.json.encode(glob)},\"content\":${content}}"
+}
+
+priv fn shell_args(command: str, timeout_ms: u64) -> str {
+    "{\"command\":${std.json.encode(command)},\"timeout_ms\":${timeout_ms}}"
+}
+
+test "tool definitions are fixed bytes in fixed order" {
+    let defs: Vec<ToolDef> = definitions()
+    assert defs.len() == 5u64
+    assert defs[0].name == "read"
+    assert defs[1].name == "write"
+    assert defs[2].name == "edit"
+    assert defs[3].name == "shell"
+    assert defs[4].name == "search"
+    assert defs[0].description == READ_DESCRIPTION
+    assert defs[1].description == WRITE_DESCRIPTION
+    assert defs[2].description == EDIT_DESCRIPTION
+    assert defs[3].description == SHELL_DESCRIPTION
+    assert defs[4].description == SEARCH_DESCRIPTION
+    assert defs[0].parameters == READ_SCHEMA
+    assert defs[1].parameters == WRITE_SCHEMA
+    assert defs[2].parameters == EDIT_SCHEMA
+    assert defs[3].parameters == SHELL_SCHEMA
+    assert defs[4].parameters == SEARCH_SCHEMA
+    assert definitions() == defs
+    match definition("edit") {
+        .Some(d) => {
+            assert d.name == "edit"
+            assert d.parameters == EDIT_SCHEMA
+        },
+        .None => assert false,
+    }
+    match definition("nope") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let total_bytes: u64 = 0u64
+    for d in defs {
+        total_bytes += d.name.len() + d.description.len() + d.parameters.len()
+    }
+    assert total_bytes < 1600u64
+}
+
+test "read numbers lines and lists folders with the in-memory file system" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.write_text("/proj/src/a.blood", "one\ntwo\nthree\n")?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let r = tb.execute("read", read_args("src/a.blood"))
+        assert r.ok
+        assert r.status == Status.Ok
+        assert r.text == "1: one\n2: two\n3: three\n"
+        let dir = tb.execute("read", read_args("src"))
+        assert dir.ok
+        assert dir.text.contains("a.blood\n")
+    }
+}
+
+test "read cuts huge files at the line and byte limits and names the full path" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let lines: str = ""
+        for i in 0..2100u64 {
+            std.text.push_u64(mut lines, i)
+            lines.push(" line\n")
+        }
+        std.sys.write_text("/proj/many.txt", lines)?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let r = tb.execute("read", read_args("many.txt"))
+        assert r.ok
+        assert r.text.len() <= READ_MAX_BYTES
+        assert r.text.contains("2000 of 2100 lines shown")
+        assert r.text.contains("100 lines omitted")
+        assert r.text.contains("full text: /proj/many.txt")
+        let big: str = "x".repeat(60_000u64)
+        std.sys.write_text("/proj/big.txt", big)?
+        let r2 = tb.execute("read", read_args("big.txt"))
+        assert r2.ok
+        assert r2.text.len() <= READ_MAX_BYTES + 256u64
+        assert r2.text.contains("bytes omitted")
+        assert r2.text.contains("full text: /proj/big.txt")
+    }
+}
+
+test "read binary and non-utf8 files without crashing" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw.push_byte(0u8)
+        raw.push_byte(255u8)
+        raw.push_byte(65u8)
+        std.sys.Fs.write("/proj/bin.dat", std.bytes.Bytes.into_vec(move raw))?
+        let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad.push_byte(255u8)
+        bad.push_byte(254u8)
+        bad.push_byte(65u8)
+        std.sys.Fs.write("/proj/bad.txt", std.bytes.Bytes.into_vec(move bad))?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let r = tb.execute("read", read_args("bin.dat"))
+        assert r.ok
+        assert r.text.contains("binary")
+        assert r.text.contains("NUL")
+        let r2 = tb.execute("read", read_args("bad.txt"))
+        assert r2.ok
+        assert !r2.text.contains("binary")
+        assert r2.text.contains("A")
+        assert r2.text.contains("invalid UTF-8")
+    }
+}
+
+test "write and edit keep CRLF and are all or nothing" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/crlf.txt", "one\r\ntwo\r\nthree\r\n")?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let read = tb.execute("read", read_args("crlf.txt"))
+        assert read.ok
+        assert !read.text.contains("\r")
+        let e = tb.execute("edit", edit_args("crlf.txt", "two\nthree", "TWO\nTHREE\nfour"))
+        assert e.ok
+        let after: str = std.sys.Fs.read_text("/proj/crlf.txt")?
+        assert after == "one\r\nTWO\r\nTHREE\r\nfour\r\n"
+        // write replaces the whole file but keeps the existing CRLF style.
+        let w = tb.execute("write", write_args("crlf.txt", "a\nb\n"))
+        assert w.ok
+        let after_write: str = std.sys.Fs.read_text("/proj/crlf.txt")?
+        assert after_write == "a\r\nb\r\n"
+        // Two edits apply together; if the second fails the file is unchanged.
+        let failed = tb.execute("edit", multi_edit_args("crlf.txt", [("a", "A"), ("missing", "M")]))
+        assert !failed.ok
+        assert failed.status == Status.Error
+        assert failed.text.contains("not found")
+        let still: str = std.sys.Fs.read_text("/proj/crlf.txt")?
+        assert still == "a\r\nb\r\n"
+        let both = tb.execute("edit", multi_edit_args("crlf.txt", [("a", "A"), ("b", "B")]))
+        assert both.ok
+        let final_text: str = std.sys.Fs.read_text("/proj/crlf.txt")?
+        assert final_text == "A\r\nB\r\n"
+        // write creates new files and their parent folders.
+        let created = tb.execute("write", write_args("new/dir/file.txt", "fresh\n"))
+        assert created.ok
+        let fresh: str = std.sys.Fs.read_text("/proj/new/dir/file.txt")?
+        assert fresh == "fresh\n"
+    }
+}
+
+test "edit fails clearly when text is missing or matches more than once" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/dup.txt", "x\nx\n")?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let rd = tb.execute("read", read_args("dup.txt"))
+        assert rd.ok
+        let missing = tb.execute("edit", edit_args("dup.txt", "nope", "yes"))
+        assert !missing.ok
+        assert missing.text.contains("not found")
+        let many = tb.execute("edit", edit_args("dup.txt", "x", "y"))
+        assert !many.ok
+        assert many.text.contains("matches 2 times")
+        let unchanged: str = std.sys.Fs.read_text("/proj/dup.txt")?
+        assert unchanged == "x\nx\n"
+    }
+}
+
+test "write and edit report a file changed since it was read" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/a.txt", "one\n")?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let read = tb.execute("read", read_args("a.txt"))
+        assert read.ok
+        std.sys.write_text("/proj/a.txt", "outside\n")?
+        let w = tb.execute("write", write_args("a.txt", "new\n"))
+        assert !w.ok
+        assert w.text.contains("changed since it was read")
+        let still: str = std.sys.Fs.read_text("/proj/a.txt")?
+        assert still == "outside\n"
+        let r2 = tb.execute("read", read_args("a.txt"))
+        assert r2.ok
+        std.sys.write_text("/proj/a.txt", "outside again\n")?
+        let e = tb.execute("edit", edit_args("a.txt", "outside again", "new"))
+        assert !e.ok
+        assert e.text.contains("changed since it was read")
+        let still2: str = std.sys.Fs.read_text("/proj/a.txt")?
+        assert still2 == "outside again\n"
+    }
+}
+
+test "an ask or deny change nothing and carry the reason" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.write_text("/proj/src/locked.txt", "keep\n")?
+        let deny_settings = settings_for(config.Mode.AutoEdit, [], [], ["write(src/locked.txt)"])
+        let tb = Toolbox.new(deny_settings, ctx_in("/proj", config.Mode.AutoEdit), "/spill")
+        let w = tb.execute("write", write_args("src/locked.txt", "hacked\n"))
+        assert !w.ok
+        assert w.status == Status.Deny
+        assert w.text.contains("denied")
+        assert w.text.len() > 8u64
+        let unchanged: str = std.sys.Fs.read_text("/proj/src/locked.txt")?
+        assert unchanged == "keep\n"
+        let e = tb.execute("edit", edit_args("src/locked.txt", "keep", "gone"))
+        assert e.status == Status.Deny
+        let unchanged2: str = std.sys.Fs.read_text("/proj/src/locked.txt")?
+        assert unchanged2 == "keep\n"
+        // Ask mode asks before writing and leaves the file alone.
+        let ask_tb = Toolbox.new(settings_for(config.Mode.Ask, [], [], []), ctx_in("/proj", config.Mode.Ask), "/spill")
+        let w2 = ask_tb.execute("write", write_args("src/locked.txt", "hacked\n"))
+        assert !w2.ok
+        assert w2.status == Status.Ask
+        assert w2.text.contains("permission required")
+        let unchanged3: str = std.sys.Fs.read_text("/proj/src/locked.txt")?
+        assert unchanged3 == "keep\n"
+        // A denied read returns the reason and no file content.
+        let deny_read = settings_for(config.Mode.Ask, ["read"], [], ["read(src/locked.txt)"])
+        let rt = Toolbox.new(deny_read, ctx_in("/proj", config.Mode.Ask), "/spill")
+        let r = rt.execute("read", read_args("src/locked.txt"))
+        assert !r.ok
+        assert r.status == Status.Deny
+        assert !r.text.contains("keep")
+        // Shell deny: the command must not run.
+        let deny_shell = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], ["shell(rm *)"])
+        let st = Toolbox.new(deny_shell, ctx_in("/proj", config.Mode.AutoEdit), "/spill")
+        let sh = st.execute("shell", shell_args("rm -rf /tmp/should-not-run", 1000u64))
+        assert !sh.ok
+        assert sh.status == Status.Deny
+    }
+}
+
+test "symlinks leaving the project or naming protected or secret paths ask first" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/outside/secret.txt", "outside data\n")?
+        std.sys.write_text("/proj/.env", "SECRET=1\n")?
+        std.sys.Fs.make_dir_all("/proj/.git")?
+        std.sys.write_text("/proj/.git/config", "git\n")?
+        std.sys.Fs.symlink("/outside/secret.txt", "/proj/link-out")?
+        std.sys.Fs.symlink("/proj/.env", "/proj/link-env")?
+        std.sys.Fs.symlink("/proj/.git/config", "/proj/link-git")?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let r1 = tb.execute("read", read_args("link-out"))
+        assert !r1.ok
+        assert r1.status == Status.Ask
+        assert !r1.text.contains("outside data")
+        let r2 = tb.execute("read", read_args("link-env"))
+        assert !r2.ok
+        assert r2.status == Status.Ask
+        let r3 = tb.execute("read", read_args("link-git"))
+        assert !r3.ok
+        assert r3.status == Status.Ask
+        let w = tb.execute("write", write_args("link-out", "changed\n"))
+        assert !w.ok
+        assert w.status == Status.Ask
+        let still: str = std.sys.Fs.read_text("/outside/secret.txt")?
+        assert still == "outside data\n"
+    }
+}
+
+test "search finds names and content, honors gitignore and regex" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.Fs.make_dir_all("/proj/ignored")?
+        std.sys.write_text("/proj/.gitignore", "ignored/\nskip.txt\n")?
+        std.sys.write_text("/proj/src/a.blood", "fn alpha() {\n  let needle = 42\n}\n")?
+        std.sys.write_text("/proj/src/b.blood", "fn beta() {\n  let other = 7\n}\n")?
+        std.sys.write_text("/proj/skip.txt", "needle here\n")?
+        std.sys.write_text("/proj/ignored/c.blood", "needle ignored\n")?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let r = tb.execute("search", search_args("needle", ".", "*.blood", true))
+        assert r.ok
+        assert r.text.contains("src/a.blood:2:")
+        assert r.text.contains("needle = 42")
+        assert !r.text.contains("skip.txt")
+        assert !r.text.contains("ignored/c.blood")
+        let files = tb.execute("search", search_args("a\\.blood$$", ".", "*.blood", false))
+        assert files.ok
+        assert files.text.contains("src/a.blood")
+        assert !files.text.contains("src/b.blood")
+        let bad = tb.execute("search", search_args("(", ".", "", true))
+        assert !bad.ok
+        assert bad.text.contains("invalid regular expression")
+    }
+}
+
+test "shell hides API keys from the child environment" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Test, VirtualFiles.Empty } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/local/bin")
+        std.sys.Env.Test.set("USER", "tester")
+        std.sys.Env.Test.set("KEEP_ME", "ok")
+        std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-ant-secret-value")
+        std.sys.Env.Test.set("CUSTOM_TOKEN", "token-secret-value")
+        std.sys.Env.Test.set("MY_PRIVATE_SETTING", "hidden-value")
+        let s: config.Settings = settings_for(config.Mode.Ask, ["shell(*)"], [], [])
+        s.providers.insert("x", config.Provider { wire: core.Wire.OpenAiChat, url: "https://example.invalid", key: "env:MY_PRIVATE_SETTING" })
+        let tb = Toolbox.new(s, ctx_in("/", config.Mode.Ask), "/spill")
+        let r = tb.execute("shell", shell_args("env", 5000u64))
+        assert r.ok
+        assert r.text.contains("KEEP_ME=ok")
+        assert r.text.contains("USER=tester")
+        assert !r.text.contains("ANTHROPIC_API_KEY")
+        assert !r.text.contains("sk-ant-secret-value")
+        assert !r.text.contains("CUSTOM_TOKEN")
+        assert !r.text.contains("token-secret-value")
+        assert !r.text.contains("MY_PRIVATE_SETTING")
+        assert !r.text.contains("hidden-value")
+    }
+}
+
+test "shell output is bounded in memory and the full text is saved" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Test, VirtualFiles.Empty } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/local/bin")
+        let s: config.Settings = settings_for(config.Mode.Ask, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in("/", config.Mode.Ask), "/spill")
+        let r = tb.execute("shell", shell_args("seq 1 20000", 10_000u64))
+        assert r.ok
+        assert r.text.contains("output cut:")
+        assert r.text.contains("bytes omitted")
+        assert r.text.contains("full output: /spill/")
+        assert r.text.len() < 20_000u64
+        let path_start: u64 = r.text.find("full output: ") ?? 0u64
+        let rest: str = r.text[path_start + 13u64..r.text.len()].clone()
+        let path_end: u64 = rest.find("]") ?? rest.len()
+        let path: str = rest[0..path_end].clone()
+        assert path.starts_with("/spill/")
+        let stat = std.sys.Fs.stat(path)?
+        assert stat.len > 32_768u64
+        assert r.text.starts_with("1\n2\n3\n4\n")
+    }
+}
+
+test "shell timeout stops an endless command and leaves nothing running" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-timeout-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), std.path.join(dir, "spill"))
+        let start_ns: u64 = std.perf.now_ns()
+        let r = tb.execute("shell", shell_args("yes", 80u64))
+        let elapsed_ms: u64 = (std.perf.now_ns() - start_ns) / 1_000_000u64
+        assert !r.ok
+        assert r.status == Status.Timeout
+        assert r.text.contains("timed out after 80 ms")
+        assert elapsed_ms < 3000u64
+        assert r.text.len() < 20_000u64
+    }
+}
+
+test "denied shell command changes nothing" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-deny-shell-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let marker: str = std.path.join(dir, "not-created")
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], ["shell(touch *)"])
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), std.path.join(dir, "spill"))
+        let r = tb.execute("shell", shell_args("touch not-created", 1000u64))
+        assert !r.ok
+        assert r.status == Status.Deny
+        assert !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "write and edit preserve file mode on the real file system" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-mode-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let path: str = std.path.join(dir, "mode.txt")
+        std.sys.write_text(path, "old\r\n")?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 489u32)?
+        let before = std.sys.Fs.stat(path)?
+        assert (before.mode.to_u32() & 511u32) == 489u32
+        let s: config.Settings = auto_settings()
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), std.path.join(dir, "spill"))
+        let rd = tb.execute("read", read_args("mode.txt"))
+        assert rd.ok
+        let w = tb.execute("write", write_args("mode.txt", "new\nline\n"))
+        assert w.ok
+        let after_write = std.sys.Fs.stat(path)?
+        assert (after_write.mode.to_u32() & 511u32) == 489u32
+        let content: str = std.sys.Fs.read_text(path)?
+        assert content == "new\r\nline\r\n"
+        let e = tb.execute("edit", edit_args("mode.txt", "line", "LINE\nmore"))
+        assert e.ok
+        let after_edit = std.sys.Fs.stat(path)?
+        assert (after_edit.mode.to_u32() & 511u32) == 489u32
+        let content2: str = std.sys.Fs.read_text(path)?
+        assert content2 == "new\r\nLINE\r\nmore\r\n"
+    }
+}
+
+priv fn read_range_args(path: str, offset: u64, limit: u64) -> str {
+    "{\"path\":${std.json.encode(path)},\"offset\":${offset},\"limit\":${limit}}"
+}
+
+priv fn shell_bg_args(command: str, timeout_ms: u64) -> str {
+    "{\"command\":${std.json.encode(command)},\"background\":true,\"timeout_ms\":${timeout_ms}}"
+}
+
+priv fn shell_action_args(action: str) -> str {
+    "{\"action\":${std.json.encode(action)}}"
+}
+
+priv fn shell_job_args(action: str, job: u64) -> str {
+    "{\"action\":${std.json.encode(action)},\"job\":${job}}"
+}
+
+priv fn process_gone(pid: u32) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        false
+    } catch {
+        std.os.Errno { .. } => true,
+    }
+}
+
+priv fn wait_seconds(secs: str) -> () needs { std.sys.Process } {
+    let cmd = std.sys.command("sleep")
+    cmd.args = [secs.clone()]
+    let r = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" },
+        std.sys.Nonzero { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" },
+    }
+    let _ = r
+}
+
+/// Parse the pid of a specific job from a `jobs` listing (line `"<id> ... pid <pid> ..."`).
+priv fn parse_pid(text: str, job_id: u64) -> Option<u32> {
+    let prefix: str = "${job_id} "
+    for line in text.split("\n") {
+        if !line.starts_with(prefix) {
+            continue
+        }
+        let at: Option<u64> = try { .Some(line.find("pid ")?) } catch { std.NotFound { .. } => .None }
+        let pos: u64 = match at {
+            .Some(v) => v + 4u64,
+            .None => continue,
+        }
+        let rest: str = line[pos..line.len()].clone()
+        let end: u64 = rest.find(" ") ?? rest.len()
+        let n: u64 = std.num.parse_u64(rest[0..end].clone()) ?? 0u64
+        if n != 0u64 {
+            return .Some(n.to_u32())
+        }
+    }
+    .None
+}
+
+layer FakeVirtualFiles: VirtualFiles {
+    fn read(path: str) -> Option<VirtualFile> {
+        if path == "docs:manual.md" {
+            .Some(VirtualFile { text: "docs one\ndocs two\ndocs three\n" })
+        } else if path == "skill:deploy/SKILL.md" {
+            .Some(VirtualFile { text: "skill body\n" })
+        } else {
+            .None
+        }
+    }
+}
+
+test "in-project symlinks cannot bypass deny or ask rules" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.write_text("/proj/src/locked.txt", "LOCKED_DATA\n")?
+        std.sys.write_text("/proj/src/ok.txt", "ok data\n")?
+        std.sys.Fs.symlink("/proj/src/locked.txt", "/proj/alias.txt")?
+        std.sys.Fs.symlink("/proj/src", "/proj/linkdir")?
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, [], [], ["read(src/locked.txt)", "write(src/locked.txt)"])
+        let tb = Toolbox.new(s, ctx_in("/proj", config.Mode.AutoEdit), "/spill")
+        let r1 = tb.execute("read", read_args("alias.txt"))
+        assert !r1.ok
+        assert r1.status == Status.Deny
+        assert !r1.text.contains("LOCKED_DATA")
+        let r2 = tb.execute("read", read_args("linkdir/locked.txt"))
+        assert !r2.ok
+        assert r2.status == Status.Deny
+        assert !r2.text.contains("LOCKED_DATA")
+        let w = tb.execute("write", write_args("alias.txt", "hacked\n"))
+        assert !w.ok
+        assert w.status == Status.Deny
+        let still: str = std.sys.Fs.read_text("/proj/src/locked.txt")?
+        assert still == "LOCKED_DATA\n"
+        // Allowed symlink reads still work.
+        let ok = tb.execute("read", read_args("linkdir/ok.txt"))
+        assert ok.ok
+        assert ok.text.contains("ok data")
+        // An ask rule on the real path also wins through a symlink.
+        let ask_s: config.Settings = settings_for(config.Mode.AutoEdit, [], ["read(src/locked.txt)"], [])
+        let ask_tb = Toolbox.new(ask_s, ctx_in("/proj", config.Mode.AutoEdit), "/spill")
+        let asked = ask_tb.execute("read", read_args("alias.txt"))
+        assert !asked.ok
+        assert asked.status == Status.Ask
+        assert !asked.text.contains("LOCKED_DATA")
+        // Deny on the real path is stricter than an ask on the alias.
+        let strict_s: config.Settings = settings_for(config.Mode.AutoEdit, [], ["read(alias.txt)"], ["read(src/locked.txt)"])
+        let strict_tb = Toolbox.new(strict_s, ctx_in("/proj", config.Mode.AutoEdit), "/spill")
+        let strict = strict_tb.execute("read", read_args("alias.txt"))
+        assert !strict.ok
+        assert strict.status == Status.Deny
+        assert !strict.text.contains("LOCKED_DATA")
+    }
+}
+
+test "resolved project root compares correctly when the project is a symlink" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/real/proj")?
+        std.sys.write_text("/real/proj/a.txt", "hello\n")?
+        std.sys.Fs.symlink("/real/proj", "/linkproj")?
+        let s: config.Settings = auto_settings()
+        let tb = Toolbox.new(s, ctx_in("/linkproj", config.Mode.AutoEdit), "/spill")
+        let r = tb.execute("read", read_args("a.txt"))
+        assert r.ok
+        assert r.status == Status.Ok
+        assert r.text.contains("hello")
+    }
+}
+
+test "search checks permission per file, skips binary and reports only counts" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.write_text("/proj/ok.txt", "MARKER good\n")?
+        std.sys.write_text("/proj/src/locked.txt", "DENIED_MARKER\n")?
+        std.sys.write_text("/proj/credentials.json", "CRED_MARKER\n")?
+        std.sys.write_text("/proj/server.pem", "PEM_MARKER\n")?
+        let bin: std.bytes.Bytes = std.bytes.Bytes.new()
+        bin.push_byte(0u8)
+        bin.push_str("BIN_MARKER")
+        std.sys.Fs.write("/proj/bin.dat", std.bytes.Bytes.into_vec(move bin))?
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, [], [], ["read(src/locked.txt)"])
+        let tb = Toolbox.new(s, ctx_in("/proj", config.Mode.AutoEdit), "/spill")
+        let r = tb.execute("search", search_args("MARKER", ".", "", true))
+        assert r.ok
+        assert r.text.contains("ok.txt:1:")
+        assert !r.text.contains("DENIED_MARKER")
+        assert !r.text.contains("CRED_MARKER")
+        assert !r.text.contains("PEM_MARKER")
+        assert !r.text.contains("BIN_MARKER")
+        assert !r.text.contains("locked.txt")
+        assert !r.text.contains("credentials.json")
+        assert !r.text.contains("server.pem")
+        assert !r.text.contains("bin.dat")
+        assert r.text.contains("skipped 4 files")
+        assert r.text.contains("3 not allowed")
+        assert r.text.contains("1 binary")
+    }
+}
+
+test "search says when a line was too long to search fully" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let long: str = "x".repeat(70_000u64)
+        long.push("NEEDLE\n")
+        std.sys.write_text("/proj/long.txt", long)?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let r = tb.execute("search", search_args("NEEDLE", ".", "", true))
+        assert r.ok
+        assert r.text.contains("long.txt:1:")
+        assert r.text.contains("line too long")
+        assert r.text.contains("not searched fully")
+    }
+}
+
+test "edit refuses a file over the size limit" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let big: str = "x".repeat(EDIT_MAX_BYTES + 1u64)
+        std.sys.write_text("/proj/big.txt", big)?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let r = tb.execute("edit", edit_args("big.txt", "x", "y"))
+        assert !r.ok
+        assert r.text.contains("too large")
+        assert r.text.contains("limit")
+    }
+}
+
+test "write and edit leave mixed line endings untouched" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/mixed.txt", "first\r\nsecond\nthird\r\n")?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let rd = tb.execute("read", read_args("mixed.txt"))
+        assert rd.ok
+        let w = tb.execute("write", write_args("mixed.txt", "A\nB\n"))
+        assert w.ok
+        let after_write: str = std.sys.Fs.read_text("/proj/mixed.txt")?
+        assert after_write == "A\nB\n"
+        std.sys.write_text("/proj/mixed2.txt", "first\r\nsecond\nthird\r\n")?
+        let rd2 = tb.execute("read", read_args("mixed2.txt"))
+        assert rd2.ok
+        let e = tb.execute("edit", edit_args("mixed2.txt", "second\nthird", "SECOND\nTHIRD"))
+        assert e.ok
+        let after_edit: str = std.sys.Fs.read_text("/proj/mixed2.txt")?
+        assert after_edit == "first\r\nSECOND\nTHIRD\r\n"
+    }
+}
+
+test "write and edit refuse read-only files on the real file system" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-ro-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let path: str = std.path.join(dir, "ro.txt")
+        std.sys.write_text(path, "keep\n")?
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 292u32)?
+        let s: config.Settings = auto_settings()
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), std.path.join(dir, "spill"))
+        let rd = tb.execute("read", read_args("ro.txt"))
+        assert rd.ok
+        let w = tb.execute("write", write_args("ro.txt", "changed\n"))
+        assert !w.ok
+        assert w.text.contains("read-only")
+        let e = tb.execute("edit", edit_args("ro.txt", "keep", "gone"))
+        assert !e.ok
+        assert e.text.contains("read-only")
+        let still: str = std.sys.Fs.read_text(path)?
+        assert still == "keep\n"
+    }
+}
+
+test "spill files use private modes, have caps, and can be cleaned up" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-spill-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let spill_dir: str = std.path.join(dir, "spill")
+        let s: config.Settings = auto_settings()
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), spill_dir)
+        let out: Output = Output.new_capped(spill_dir, 35_000u64, 35_000u64)
+        out.push_str("x".repeat(40_000u64))
+        let done: OutputDone = out.finish()
+        assert done.spill_bytes == 35_000u64
+        assert done.text.contains("capped")
+        assert done.text.contains("limit 35000")
+        let dst = std.sys.Fs.stat(spill_dir)?
+        assert (dst.mode.to_u32() & 511u32) == 448u32
+        let fst = std.sys.Fs.stat(done.spill_path)?
+        assert (fst.mode.to_u32() & 511u32) == 384u32
+        assert fst.len == 35_000u64
+        tb.record_spill(done.spill_path, done.spill_bytes)
+        tb.cleanup_spills()
+        assert !std.sys.Fs.exists(done.spill_path)?
+        assert tb.spill_total() == 0u64
+        // A session-wide cap also stops new spill files.
+        let dummy: str = std.path.join(dir, "dummy-spill")
+        tb.record_spill(dummy, SPILL_TOTAL_MAX_BYTES)
+        let out2: Output = tb.new_output()
+        out2.push_str("y".repeat(40_000u64))
+        let done2: OutputDone = out2.finish()
+        assert done2.spill_bytes == 0u64
+        assert done2.spill_path.is_empty()
+        assert done2.text.contains("not saved")
+        tb.cleanup_spills()
+    }
+}
+
+test "shell env filter strips more credential names but keeps shell essentials" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Test, VirtualFiles.Empty } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/local/bin")
+        std.sys.Env.Test.set("PWD", "/proj")
+        std.sys.Env.Test.set("OLDPWD", "/old")
+        std.sys.Env.Test.set("SSH_AUTH_SOCK", "/tmp/agent.sock")
+        std.sys.Env.Test.set("KEEP_ME", "keep")
+        std.sys.Env.Test.set("DB_PWD", "db-secret")
+        std.sys.Env.Test.set("GITHUB_PAT", "pat-secret")
+        std.sys.Env.Test.set("DOCKER_AUTH_CONFIG", "docker-secret")
+        std.sys.Env.Test.set("GITHUB_AUTH", "auth-secret")
+        std.sys.Env.Test.set("EXTRA_PASS", "pass-secret")
+        let s: config.Settings = settings_for(config.Mode.Ask, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in("/", config.Mode.Ask), "/spill")
+        let env_list: Vec<str> = shell_env(tb)
+        let env_text: str = ""
+        for item in env_list {
+            env_text.push(item)
+            env_text.push("\n")
+        }
+        assert env_text.contains("PATH=/usr/bin:/bin:/usr/local/bin")
+        assert env_text.contains("PWD=/proj")
+        assert env_text.contains("OLDPWD=/old")
+        assert env_text.contains("SSH_AUTH_SOCK=/tmp/agent.sock")
+        assert env_text.contains("KEEP_ME=keep")
+        assert !env_text.contains("DB_PWD")
+        assert !env_text.contains("GITHUB_PAT")
+        assert !env_text.contains("DOCKER_AUTH_CONFIG")
+        assert !env_text.contains("GITHUB_AUTH")
+        assert !env_text.contains("EXTRA_PASS")
+        let r = tb.execute("shell", shell_args("env", 5000u64))
+        assert r.ok
+        assert r.text.contains("KEEP_ME=keep")
+        assert r.text.contains("SSH_AUTH_SOCK=/tmp/agent.sock")
+        assert !r.text.contains("db-secret")
+        assert !r.text.contains("pat-secret")
+        assert !r.text.contains("docker-secret")
+        assert !r.text.contains("auth-secret")
+        assert !r.text.contains("pass-secret")
+    }
+}
+
+test "write refuses never-read existing files, dangling links and FIFOs" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/existing.txt", "old\n")?
+        std.sys.Fs.symlink("/proj/missing-target", "/proj/dangling")?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let w = tb.execute("write", write_args("existing.txt", "new\n"))
+        assert !w.ok
+        assert w.text.contains("not read")
+        assert w.text.contains("read it")
+        let still: str = std.sys.Fs.read_text("/proj/existing.txt")?
+        assert still == "old\n"
+        let rd = tb.execute("read", read_args("existing.txt"))
+        assert rd.ok
+        let w2 = tb.execute("write", write_args("existing.txt", "new\n"))
+        assert w2.ok
+        let w3 = tb.execute("write", write_args("dangling", "via-link\n"))
+        assert !w3.ok
+        assert w3.text.contains("dangling")
+        let r3 = tb.execute("read", read_args("dangling"))
+        assert !r3.ok
+        assert r3.text.contains("dangling")
+        assert !std.sys.Fs.exists("/proj/missing-target")?
+    }
+}
+
+test "write refuses a FIFO and does not block on it" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-fifo-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let fifo: str = std.path.join(dir, "pipe")
+        let cmd = std.sys.command("mkfifo")
+        cmd.args = [fifo.clone()]
+        let made = std.sys.Process.run(cmd)?
+        let _ = made
+        let s: config.Settings = auto_settings()
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), std.path.join(dir, "spill"))
+        let r = tb.execute("read", read_args("pipe"))
+        assert !r.ok
+        assert r.text.contains("regular file")
+    }
+}
+
+test "one bad UTF-8 byte does not hide a text file from read or edit" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        bytes.push_str("line one\nbad ")
+        bytes.push_byte(255u8)
+        bytes.push_str(" byte\nline three\nold\n")
+        std.sys.Fs.write("/proj/mixed-utf8.txt", std.bytes.Bytes.into_vec(move bytes))?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let r = tb.execute("read", read_args("mixed-utf8.txt"))
+        assert r.ok
+        assert !r.text.contains("binary file")
+        assert r.text.contains("line one")
+        assert r.text.contains("line three")
+        assert r.text.contains("invalid UTF-8")
+        let e = tb.execute("edit", edit_args("mixed-utf8.txt", "old", "new"))
+        assert e.ok
+        let edited: Vec<u8> = std.sys.Fs.read("/proj/mixed-utf8.txt")?
+        assert edited.contains(255u8)
+        let edited_text: str = std.text.from_utf8_lossy(edited.view_of())
+        assert edited_text.contains("new")
+        assert edited_text.contains("line one")
+    }
+}
+
+test "read supports offset and limit" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/lines.txt", "a\nb\nc\nd\ne\n")?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let r = tb.execute("read", read_range_args("lines.txt", 3u64, 2u64))
+        assert r.ok
+        assert r.text.starts_with("3: c\n4: d\n")
+        assert !r.text.contains("1: a")
+        assert !r.text.contains("5: e")
+        assert r.text.contains("full text: /proj/lines.txt")
+    }
+}
+
+test "read resolves docs and skill paths through the virtual files service" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, FakeVirtualFiles } {
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let d = tb.execute("read", read_args("docs:manual.md"))
+        assert d.ok
+        assert d.text.contains("1: docs one")
+        assert d.text.contains("3: docs three")
+        let d2 = tb.execute("read", read_range_args("docs:manual.md", 2u64, 1u64))
+        assert d2.ok
+        assert d2.text.contains("2: docs two")
+        assert !d2.text.contains("1: docs one")
+        let sk = tb.execute("read", read_args("skill:deploy/SKILL.md"))
+        assert sk.ok
+        assert sk.text.contains("1: skill body")
+        let miss = tb.execute("read", read_args("docs:missing.md"))
+        assert !miss.ok
+        assert miss.text.contains("not found")
+    }
+}
+
+test "read returns images and PDFs as core media blocks" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 1u8, 2u8, 3u8]
+        std.sys.Fs.write("/proj/pic.png", png)?
+        let pdf: Vec<u8> = std.bytes.of_str("%PDF-1.4\nhello\n")
+        std.sys.Fs.write("/proj/doc.pdf", pdf)?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let r = tb.execute("read", read_args("pic.png"))
+        assert r.ok
+        assert r.blocks.len() == 1u64
+        let block: core.Block = r.blocks[0].clone()
+        match block {
+            core.Block.Media { kind, mime, blob } => {
+                assert kind == core.Modality.Image
+                assert mime == "image/png"
+                assert blob == hash_bytes(png.view_of())
+            },
+            _ => assert false,
+        }
+        let r2 = tb.execute("read", read_args("doc.pdf"))
+        assert r2.ok
+        assert r2.blocks.len() == 1u64
+        let block2: core.Block = r2.blocks[0].clone()
+        match block2 {
+            core.Block.Media { kind, mime, blob } => {
+                assert kind == core.Modality.Pdf
+                assert mime == "application/pdf"
+                assert blob == hash_bytes(pdf.view_of())
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "shell streams output while the command runs" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in("/", config.Mode.AutoEdit), "")
+        let seen: str = ""
+        let tick_count: u64 = 0u64
+        let start_ns: u64 = std.perf.now_ns()
+        let r = tb.execute_stream("shell", shell_args("echo first; sleep 0.25; echo second", 3000u64), { move chunk => {
+            if tick_count == 0u64 {
+                tick_count = 1u64
+            }
+            seen.push(chunk)
+        } })
+        let elapsed_ms: u64 = (std.perf.now_ns() - start_ns) / 1_000_000u64
+        assert r.ok
+        assert tick_count == 1u64
+        assert seen.contains("first")
+        assert seen.contains("second")
+        assert elapsed_ms >= 200u64
+    }
+}
+
+test "shell background jobs can be listed, read, stopped and shut down" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-jobs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let spill: str = std.path.join(dir, "spill")
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), spill)
+        let bg = tb.execute("shell", shell_bg_args("echo first; sleep 0.2; echo second", 5000u64))
+        assert bg.ok
+        assert bg.text.contains("started job 1")
+        wait_seconds("0.35")
+        let out = tb.execute("shell", shell_job_args("output", 1u64))
+        assert out.ok
+        assert out.text.contains("first")
+        assert out.text.contains("second")
+        assert out.text.contains("exited code 0")
+        let out2 = tb.execute("shell", shell_job_args("output", 1u64))
+        assert out2.ok
+        assert out2.text.contains("no new output")
+        let jobs = tb.execute("shell", shell_action_args("jobs"))
+        assert jobs.ok
+        assert jobs.text.contains("1 exited code 0")
+        // A long job can be stopped and leaves no process behind.
+        let bg2 = tb.execute("shell", shell_bg_args("sleep 30", 30_000u64))
+        assert bg2.ok
+        let jobs2 = tb.execute("shell", shell_action_args("jobs"))
+        let pid_opt = parse_pid(jobs2.text, 2u64)
+        let pid: u32 = match pid_opt {
+            .Some(v) => v,
+            .None => 0u32,
+        }
+        assert pid != 0u32
+        // The pid parsed must belong to running job 2, not job 1 (which exited).
+        assert !process_gone(pid)
+        let stopped = tb.execute("shell", shell_job_args("stop", 2u64))
+        assert stopped.ok
+        assert stopped.text.contains("stopped job 2")
+        wait_seconds("0.08")
+        assert process_gone(pid)
+        tb.shutdown()
+        let left = std.sys.Fs.list(spill)?
+        assert left.is_empty()
+    }
+}
+
+test "shell asks permission before starting a background job" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-jobdeny-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], ["shell(sleep *)"])
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), std.path.join(dir, "spill"))
+        let bg = tb.execute("shell", shell_bg_args("sleep 30", 5000u64))
+        assert !bg.ok
+        assert bg.status == Status.Deny
+        let jobs = tb.execute("shell", shell_action_args("jobs"))
+        assert jobs.ok
+        assert jobs.text.contains("no jobs")
+        tb.shutdown()
+    }
+}
+
+layer AnyVirtualFiles: VirtualFiles {
+    fn read(path: str) -> Option<VirtualFile> {
+        let _ = path
+        .Some(VirtualFile { text: "VIRTUAL_BODY_MARKER\n" })
+    }
+}
+
+priv fn parse_started_pid(text: str) -> Option<u32> {
+    let at: Option<u64> = try { .Some(text.find("pid ")?) } catch { std.NotFound { .. } => .None }
+    let pos: u64 = match at {
+        .Some(v) => v + 4u64,
+        .None => return .None,
+    }
+    let rest: str = text[pos..text.len()].clone()
+    let end: u64 = rest.find(")") ?? rest.len()
+    let n: u64 = std.num.parse_u64(rest[0..end].clone()) ?? 0u64
+    if n == 0u64 { .None } else { .Some(n.to_u32()) }
+}
+
+test "background jobs pass spill paths as positional arguments without shell injection" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-bginject-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let marker: str = std.path.join(dir, "INJECTED_MARKER")
+        // Double quotes, command substitution and a space inside the spill path.
+        let weird_spill: str = "${dir}/sp\" $$(touch ${marker}) d"
+        assert !std.sys.Fs.exists(marker)?
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), weird_spill)
+        let bg = tb.execute("shell", shell_bg_args("printf 'clean-out'", 10_000u64))
+        assert bg.ok
+        wait_seconds("0.3")
+        let out = tb.execute("shell", shell_job_args("output", 1u64))
+        assert out.ok
+        assert out.text.contains("clean-out")
+        assert out.text.contains("exited code 0")
+        assert !std.sys.Fs.exists(marker)?
+        tb.shutdown()
+        let left: Vec<std.sys.DirEntry> = std.sys.Fs.list(weird_spill)?
+        assert left.is_empty()
+    }
+}
+
+test "background jobs cap output at spill limit, count toward session cap and keep exit code" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-bgcap-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let spill: str = std.path.join(dir, "spill")
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), spill)
+        // Produces 1.2 MB then exits 7: output must be capped at 1 MB, excess
+        // discarded, and exit code 7 preserved (no SIGPIPE kill).
+        let bg = tb.execute("shell", shell_bg_args("yes ABCD | head -c 1200000; exit 7", 10_000u64))
+        assert bg.ok
+        wait_seconds("0.6")
+        let out = tb.execute("shell", shell_job_args("output", 1u64))
+        assert out.text.contains("exited code 7")
+        assert out.text.contains("output capped at 1048576 bytes")
+        let entries = std.sys.Fs.list(spill)?
+        let sizes: Vec<u64> = []
+        for e in entries {
+            if e.name.ends_with(".out") {
+                let st = std.sys.Fs.stat(std.path.join(spill, e.name))?
+                sizes.push(st.len)
+            }
+        }
+        assert sizes.len() == 1u64
+        assert sizes[0] == SPILL_FILE_MAX_BYTES
+        // The bytes written by the job count towards the session spill budget.
+        assert tb.spill_total() == SPILL_FILE_MAX_BYTES
+        // Exhaust the rest of the session budget: another job still runs to
+        // its own exit, with its output file empty and a cap note reported.
+        tb.record_spill(std.path.join(dir, "budget-used"), SPILL_TOTAL_MAX_BYTES - tb.spill_total())
+        let bg2 = tb.execute("shell", shell_bg_args("printf 'discarded-bytes'", 10_000u64))
+        assert bg2.ok
+        wait_seconds("0.3")
+        let out2 = tb.execute("shell", shell_job_args("output", 2u64))
+        assert out2.text.contains("exited code 0")
+        assert out2.text.contains("output capped at 0 bytes")
+        let entries2 = std.sys.Fs.list(spill)?
+        let sizes2: Vec<u64> = []
+        for e in entries2 {
+            if e.name.ends_with(".out") {
+                sizes2.push(std.sys.Fs.stat(std.path.join(spill, e.name))?.len)
+            }
+        }
+        sizes2.sort()
+        assert sizes2.len() == 2u64
+        assert sizes2[0] == 0u64
+        assert sizes2[1] == SPILL_FILE_MAX_BYTES
+        tb.shutdown()
+        let left = std.sys.Fs.list(spill)?
+        assert left.is_empty()
+    }
+}
+
+test "background jobs enforce 8 running limit and timeout_ms without polling" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-bglimit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], [])
+        let tb1 = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), std.path.join(dir, "spill1"))
+        for i in 0..MAX_RUNNING_JOBS {
+            let bg = tb1.execute("shell", shell_bg_args("sleep 5", 20_000u64))
+            assert bg.ok
+        }
+        let ninth = tb1.execute("shell", shell_bg_args("sleep 5", 20_000u64))
+        assert !ninth.ok
+        assert ninth.text.contains("8")
+        assert ninth.text.contains("background")
+        let listing = tb1.execute("shell", shell_action_args("jobs"))
+        let pids: Vec<u32> = []
+        for i in 1u64..=MAX_RUNNING_JOBS {
+            let p: u32 = parse_pid(listing.text, i) ?? 0u32
+            assert p != 0u32
+            pids.push(p)
+        }
+        tb1.shutdown()
+        wait_seconds("0.05")
+        for p in pids {
+            assert process_gone(p)
+        }
+        // timeout_ms is honoured with no polling calls in between.
+        let spill2: str = std.path.join(dir, "spill2")
+        let tb2 = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), spill2)
+        let tbg = tb2.execute("shell", shell_bg_args("sleep 30", 200u64))
+        assert tbg.ok
+        let pid: u32 = parse_started_pid(tbg.text) ?? 0u32
+        assert pid != 0u32
+        assert !process_gone(pid)
+        wait_seconds("0.8")
+        assert process_gone(pid)
+        let after = tb2.execute("shell", shell_action_args("jobs"))
+        assert !after.text.contains("running")
+        tb2.shutdown()
+    }
+}
+
+test "background job finished history and stored commands are bounded" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-bghist-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let spill: str = std.path.join(dir, "spill")
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), spill)
+        let total: u64 = MAX_FINISHED_JOBS + 12u64
+        let mut_started: u64 = 0u64
+        while mut_started < total {
+            let batch_end: u64 = if total - mut_started < 4u64 { total } else { mut_started + 4u64 }
+            while mut_started < batch_end {
+                let pad: str = "a".repeat(200u64)
+                let cmd: str = "true ${pad} TAILMARK_${mut_started}"
+                let bg = tb.execute("shell", shell_bg_args(cmd, 10_000u64))
+                assert bg.ok
+                mut_started += 1u64
+            }
+            wait_seconds("0.12")
+        }
+        let jobs = tb.execute("shell", shell_action_args("jobs"))
+        assert jobs.ok
+        let lines: u64 = 0u64
+        for line in jobs.text.split("\n") {
+            if !line.is_empty() {
+                lines += 1u64
+                assert line.len() < 150u64
+            }
+        }
+        assert lines <= MAX_FINISHED_JOBS
+        assert !jobs.text.contains("TAILMARK_")
+        tb.shutdown()
+        let left = std.sys.Fs.list(spill)?
+        assert left.is_empty()
+    }
+}
+
+test "edit requires a prior read just like write" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/unread.txt", "hello\n")?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let e = tb.execute("edit", edit_args("unread.txt", "hello", "bye"))
+        assert !e.ok
+        assert e.status == Status.Error
+        assert e.text.contains("not read")
+        // A failed edit must not unlock write either.
+        let w = tb.execute("write", write_args("unread.txt", "after-edit\n"))
+        assert !w.ok
+        assert w.text.contains("not read")
+        assert std.sys.Fs.read_text("/proj/unread.txt")? == "hello\n"
+        let rd = tb.execute("read", read_args("unread.txt"))
+        assert rd.ok
+        let e2 = tb.execute("edit", edit_args("unread.txt", "hello", "bye"))
+        assert e2.ok
+        assert std.sys.Fs.read_text("/proj/unread.txt")? == "bye\n"
+    }
+}
+
+test "read tracking follows file identity across case, hard links and atomic replace" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-ident-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let tb = Toolbox.new(auto_settings(), ctx_in(dir, config.Mode.AutoEdit), std.path.join(dir, "spill"))
+        // Case variation on APFS: read lowercase, write uppercase.
+        let p1: str = std.path.join(dir, "note.txt")
+        std.sys.write_text(p1, "alpha\n")?
+        assert tb.execute("read", read_args("note.txt")).ok
+        let w1 = tb.execute("write", write_args("NOTE.TXT", "beta\n"))
+        assert w1.ok
+        assert std.sys.Fs.read_text(p1)? == "beta\n"
+        // Case variation after external modification still fails via the hash.
+        let p2: str = std.path.join(dir, "note2.txt")
+        std.sys.write_text(p2, "one\n")?
+        assert tb.execute("read", read_args("note2.txt")).ok
+        std.sys.write_text(p2, "outside\n")?
+        let e2 = tb.execute("edit", edit_args("NOTE2.TXT", "outside", "hacked"))
+        assert !e2.ok
+        assert e2.text.contains("changed since it was read")
+        assert std.sys.Fs.read_text(p2)? == "outside\n"
+        // Hard link to the same inode is found through identity, not name.
+        let p3: str = std.path.join(dir, "hard.txt")
+        let link_p: str = std.path.join(dir, "hard-alias.txt")
+        std.sys.write_text(p3, "linked\n")?
+        assert tb.execute("read", read_args("hard.txt")).ok
+        std.sys.Fs.link_os(std.path.OsPath.from_str(p3), std.path.OsPath.from_str(link_p))?
+        let w3 = tb.execute("write", write_args("hard-alias.txt", "via-hardlink\n"))
+        assert w3.ok
+        assert std.sys.Fs.read_text(link_p)? == "via-hardlink\n"
+        // Atomic replace changes the inode; the entry is updated for it.
+        let p4: str = std.path.join(dir, "atom.txt")
+        std.sys.write_text(p4, "first\n")?
+        assert tb.execute("read", read_args("atom.txt")).ok
+        let wa = tb.execute("write", write_args("atom.txt", "second\n"))
+        assert wa.ok
+        let wb = tb.execute("write", write_args("ATOM.TXT", "third\n"))
+        assert wb.ok
+        assert std.sys.Fs.read_text(p4)? == "third\n"
+        tb.shutdown()
+    }
+}
+
+test "docs and skill virtual paths reject traversal, odd parts and secret or protected names" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, AnyVirtualFiles } {
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, [], [], ["read(blocked-doc.md)"])
+        let tb = Toolbox.new(s, ctx_in("/proj", config.Mode.AutoEdit), "/spill")
+        let bad_paths: Vec<str> = [
+            "docs:../ok.txt",
+            "skill:../ok.txt",
+            "docs:a/../../b.md",
+            "docs:/abs.md",
+            "skill:/abs.md",
+            "docs:",
+            "skill:",
+            "docs:./a.md",
+            "skill:a/./b.md",
+            "docs:a//b.md",
+            "docs:a.md/",
+            "docs:.",
+            "docs:..",
+            "docs:blocked-doc.md",
+        ]
+        for p in bad_paths {
+            let r = tb.execute("read", read_args(p))
+            assert !r.ok
+            assert !r.text.contains("VIRTUAL_BODY_MARKER")
+        }
+        // Secret and protected names get the same Ask guard as real files.
+        let secret_paths: Vec<str> = ["docs:.env", "skill:.env", "skill:.git/config", "docs:.git/config", "docs:sub/id_rsa", "docs:server.pem"]
+        for p in secret_paths {
+            let r = tb.execute("read", read_args(p))
+            assert !r.ok
+            assert r.status == Status.Ask
+            assert !r.text.contains("VIRTUAL_BODY_MARKER")
+        }
+        // Clean relative virtual paths still work.
+        let ok1 = tb.execute("read", read_args("docs:guide.md"))
+        assert ok1.ok
+        assert ok1.text.contains("VIRTUAL_BODY_MARKER")
+    }
+}
+
+test "read media requires matching magic bytes and returns svg as text" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, VirtualFiles.Empty } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/fake.png", "just plain text\nsecond line\n")?
+        std.sys.write_text("/proj/icon.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n")?
+        let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/proj/real.png", png)?
+        std.sys.Fs.write("/proj/wrong.jpg", png)?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        let fake = tb.execute("read", read_args("fake.png"))
+        assert fake.ok
+        assert fake.blocks.is_empty()
+        assert fake.text.contains("just plain text")
+        let svg = tb.execute("read", read_args("icon.svg"))
+        assert svg.ok
+        assert svg.blocks.is_empty()
+        assert svg.text.contains("1: <svg")
+        let real = tb.execute("read", read_args("real.png"))
+        assert real.ok
+        assert real.blocks.len() == 1u64
+        let wrong = tb.execute("read", read_args("wrong.jpg"))
+        assert wrong.ok
+        assert wrong.blocks.is_empty()
+    }
+}
+
+test "existing spill folder is made private or refused when a symlink" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-spilldir-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let loose: str = std.path.join(dir, "loose-spill")
+        std.sys.Fs.make_dir_all(loose)?
+        let dfd = std.sys.Fs.open(loose, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move dfd)
+        std.sys.set_file_mode(dfd, 493u32)? // 0755
+        assert (std.sys.Fs.stat(loose)?.mode.to_u32() & 511u32) == 493u32
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), loose)
+        let r = tb.execute("shell", shell_args("seq 1 20000", 10_000u64))
+        assert r.ok
+        assert (std.sys.Fs.stat(loose)?.mode.to_u32() & 511u32) == 448u32
+        tb.cleanup_spills()
+        // A symlink spill folder is refused, never written through.
+        let target: str = std.path.join(dir, "target-dir")
+        std.sys.Fs.make_dir_all(target)?
+        let link: str = std.path.join(dir, "link-spill")
+        std.sys.Fs.symlink(target, link)?
+        let tb2 = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), link)
+        let r2 = tb2.execute("shell", shell_args("seq 1 20000", 10_000u64))
+        assert r2.text.contains("not saved")
+        assert std.sys.Fs.list(target)?.is_empty()
+        let bg2 = tb2.execute("shell", shell_bg_args("echo hi", 5000u64))
+        assert !bg2.ok
+        assert std.sys.Fs.list(target)?.is_empty()
+        tb2.shutdown()
+    }
+}
+
+test "shell live output keeps multi-byte utf8 intact across pipe reads" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-utf8live-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), std.path.join(dir, "spill"))
+        // 8191 ASCII bytes fill one 8192-byte pipe read up to the first byte
+        // of the 2-byte character; the second byte arrives in the next read.
+        let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8193u64)
+        for i in 0..8191u64 {
+            payload.push_byte(97u8)
+        }
+        payload.push_byte(195u8)
+        payload.push_byte(169u8)
+        std.sys.Fs.write(std.path.join(dir, "payload.bin"), payload.into_vec())?
+        let seen: str = ""
+        let r = tb.execute_stream("shell", shell_args("cat payload.bin", 5000u64), { move chunk => {
+            seen.push(chunk)
+        } })
+        assert r.ok
+        assert r.text.contains("é")
+        assert seen.contains("é")
+        assert !seen.contains("\u{FFFD}")
+    }
+}
+
+test "shell env removes PGPASSFILE KUBECONFIG and DATABASE_URL" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Test, VirtualFiles.Empty } {
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        std.sys.Env.Test.set("KEEP_ME", "keep-value")
+        std.sys.Env.Test.set("PGPASSFILE", "/secret/pgpass")
+        std.sys.Env.Test.set("KUBECONFIG", "/secret/kubeconfig")
+        std.sys.Env.Test.set("DATABASE_URL", "postgres://user:pw@host/db")
+        let s: config.Settings = settings_for(config.Mode.Ask, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in("/", config.Mode.Ask), "/spill")
+        let env_text: str = ""
+        for item in shell_env(tb) {
+            env_text.push(item)
+            env_text.push("\n")
+        }
+        assert env_text.contains("KEEP_ME=keep-value")
+        assert !env_text.contains("PGPASSFILE")
+        assert !env_text.contains("KUBECONFIG")
+        assert !env_text.contains("DATABASE_URL")
+        let r = tb.execute("shell", shell_args("env", 5000u64))
+        assert r.ok
+        assert r.text.contains("KEEP_ME=keep-value")
+        assert !r.text.contains("/secret/pgpass")
+        assert !r.text.contains("/secret/kubeconfig")
+        assert !r.text.contains("postgres://user:pw@host/db")
+    }
+}
+
+test "read stops at its initial size bound on a growing file" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-growread-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let tb = Toolbox.new(auto_settings(), ctx_in(dir, config.Mode.AutoEdit), std.path.join(dir, "spill"))
+        let initial: u64 = 1_500_000u64
+        let extra_path: str = std.path.join(dir, "extra.bin")
+        std.sys.write_text(extra_path, "y".repeat(500_000u64))?
+        for round in 0..2u64 {
+            let name: str = "grow${round}.txt"
+            let grow_path: str = std.path.join(dir, name)
+            std.sys.write_text(grow_path, "x".repeat(initial))?
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = ["-c", "sleep 0.004; cat \"$$1\" >> \"$$2\"", "grower", extra_path.clone(), grow_path.clone()]
+            cmd.stdout = std.sys.Stream.Null
+            cmd.stderr = std.sys.Stream.Null
+            let opts = std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Null,
+                stdout: std.sys.Stream.Null,
+                stderr: std.sys.Stream.Null,
+                own_group: true,
+                reset_sigpipe: false,
+                detached: false,
+            }
+            let child = std.sys.spawn_io(cmd, opts)?
+            let r = tb.execute("read", read_args(name))
+            child.abort()
+            assert r.ok
+            assert std.sys.Fs.stat(grow_path)?.len >= initial
+            assert r.text.contains("of ${initial} bytes shown")
+        }
+        tb.shutdown()
+    }
+}
+
+test "read offset plus limit never wraps on file, directory or virtual paths" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, FakeVirtualFiles } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/lines.txt", "a\nb\nc\n")?
+        let tb = mem_toolbox(config.Mode.AutoEdit)
+        assert add_u64_sat(std.u64.MAX, 2000u64) == std.u64.MAX
+        assert add_u64_sat(std.u64.MAX - 5u64, 10u64) == std.u64.MAX
+        assert add_u64_sat(std.u64.MAX - 5u64, 5u64) == std.u64.MAX
+        assert add_u64_sat(10u64, 5u64) == 15u64
+        for off in [std.u64.MAX, std.u64.MAX - 5u64] {
+            let rf = tb.execute("read", read_range_args("lines.txt", off, 2000u64))
+            assert rf.ok
+            let rd = tb.execute("read", read_range_args(".", off, 2000u64))
+            assert rd.ok
+            let rv = tb.execute("read", read_range_args("docs:manual.md", off, 2000u64))
+            assert rv.ok
+        }
+    }
+}
+
+test "a finished background job leaves no timeout process behind" {
+    provide { std.sys.Host, VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("brtools-bgsleep-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let spill: str = std.path.join(dir, "spill")
+        let s: config.Settings = settings_for(config.Mode.AutoEdit, ["shell(*)"], [], [])
+        let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), spill)
+        let bg = tb.execute("shell", shell_bg_args("true", 47_123u64))
+        assert bg.ok
+        let left = true
+        for _ in 0..50u64 {
+            wait_seconds("0.1")
+            let ps = std.sys.command("/bin/ps")
+            ps.args = ["-axo", "command"]
+            let listed = std.sys.Process.run(ps)?
+            left = listed.stdout.contains("sleep 47.123")
+            let jobs = tb.execute("shell", shell_action_args("jobs"))
+            if !left && jobs.text.contains("exited code 0") {
+                break
+            }
+        }
+        assert !left
+        tb.shutdown()
+    }
+}

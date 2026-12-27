@@ -1,0 +1,205 @@
+namespace tools
+
+/// Largest file `edit` will load into memory.
+pub const EDIT_MAX_BYTES: u64 = 8 * 1024 * 1024
+
+priv struct EditOp {
+    old: str
+    new: str
+}
+
+priv struct EditArgs {
+    path: str
+    edits: Vec<EditOp>
+}
+
+priv fn parse_edit_args(args_json: str) -> Result<EditArgs, str> {
+    let raw: Vec<u8> = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let kind: Result<std.json.Kind, std.json.Bad> = try cur.kind()
+    let k = match move kind {
+        .Ok(v) => v,
+        .Err(_) => return .Err("edit: arguments must be a JSON object"),
+    }
+    if k != std.json.Kind.Object {
+        return .Err("edit: arguments must be a JSON object")
+    }
+    let path_res: Result<str, std.json.Bad> = try {
+        let p = cur.field("path")?
+        p.as_str()?
+    }
+    let path: str = match move path_res {
+        .Ok(v) => v,
+        .Err(_) => return .Err("edit: arguments need a string field \"path\""),
+    }
+    let edits_res: Result<std.json.Cursor, std.json.Bad> = try cur.field("edits")
+    let ecur = match move edits_res {
+        .Ok(c) => c,
+        .Err(_) => return .Err("edit: arguments need an array field \"edits\""),
+    }
+    let ekind_res: Result<std.json.Kind, std.json.Bad> = try ecur.kind()
+    let ekind = match move ekind_res {
+        .Ok(v) => v,
+        .Err(_) => return .Err("edit: arguments need an array field \"edits\""),
+    }
+    if ekind != std.json.Kind.Array {
+        return .Err("edit: arguments need an array field \"edits\"")
+    }
+    let parsed: Result<Vec<EditOp>, std.json.Bad> = try {
+        let ops: Vec<EditOp> = []
+        while true {
+            match ecur.next_elem()? {
+                .None => break,
+                .Some(el) => {
+                    let old = el.field("old")?.as_str()?
+                    let new = el.field("new")?.as_str()?
+                    ops.push(EditOp { old, new })
+                },
+            }
+        }
+        ops
+    }
+    let edits: Vec<EditOp> = match move parsed {
+        .Ok(v) => v,
+        .Err(_) => return .Err("edit: each edit needs string fields \"old\" and \"new\""),
+    }
+    .Ok(EditArgs { path, edits })
+}
+
+priv fn pick_needle_bytes(content: [u8], old_text: str, style: Eol) -> Result<(u64, u64), str> {
+    let converted: str = match style {
+        Eol.Crlf => convert_eol(old_text, true),
+        Eol.Lf => convert_eol(old_text, false),
+        _ => old_text.clone(),
+    }
+    let old_bytes: Vec<u8> = std.bytes.of_str(converted)
+    let (count, first) = count_occurrences_bytes(content, old_bytes.view_of())
+    if count == 1u64 {
+        return .Ok((first, old_bytes.len()))
+    }
+    if count > 1u64 {
+        return .Err("edit: old text matches ${count} times; make it match exactly once")
+    }
+    if converted != old_text {
+        let exact_bytes: Vec<u8> = std.bytes.of_str(old_text)
+        let (exact_count, exact_first) = count_occurrences_bytes(content, exact_bytes.view_of())
+        if exact_count == 1u64 {
+            return .Ok((exact_first, exact_bytes.len()))
+        }
+        if exact_count > 1u64 {
+            return .Err("edit: old text matches ${exact_count} times; make it match exactly once")
+        }
+    }
+    .Err("edit: old text was not found in the file")
+}
+
+pub fn run_edit(mut tb: Toolbox, args_json: str) -> ToolResult needs { std.sys.Fs } {
+    let args = match parse_edit_args(args_json) {
+        .Ok(v) => v,
+        .Err(msg) => return result_error(msg),
+    }
+    if args.edits.is_empty() {
+        return result_error("edit: at least one edit is required")
+    }
+    let real: str = match resolve_for_tool(tb, "edit", args.path) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(real)
+    let st = match move st_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return result_error("edit: file not found: ${real}")
+            }
+            return result_error("edit: cannot stat ${real}: ${io_text(e)}")
+        },
+    }
+    if st.kind == std.sys.FileKind.Dir {
+        return result_error("edit: ${real} is a directory")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return result_error("edit: ${real} is not a regular file")
+    }
+    if is_read_only(st) {
+        return result_error("edit: ${real} is read-only; make it writable first")
+    }
+    if st.len > EDIT_MAX_BYTES {
+        return result_error("edit: ${real} is too large to edit (${st.len} bytes; limit ${EDIT_MAX_BYTES} bytes)")
+    }
+    let expected_read: str = match tb.expected_hash(real) {
+        .Some(h) => h,
+        .None => return result_error("edit: ${real} was not read; read it before editing"),
+    }
+    let opened: Result<std.os.Fd, str> = open_regular_checked(real, st)
+    let fd = match move opened {
+        .Ok(v) => v,
+        .Err(msg) => return result_error("edit: ${real}: ${msg}"),
+    }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len + 1u64)
+    let offset: u64 = 0u64
+    let failed: Option<str> = .None
+    while true {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+        let read: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, offset, 65536u64, mut chunk)
+        let n: u64 = match move read {
+            .Ok(v) => v,
+            .Err(e) => {
+                failed = .Some(io_text(e))
+                break
+            },
+        }
+        if n == 0u64 {
+            break
+        }
+        if bytes.len() + n > EDIT_MAX_BYTES {
+            failed = .Some("file grew past the edit size limit while reading")
+            break
+        }
+        bytes.push_bytes(chunk.view_of()[0..n])
+        offset += n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match failed {
+        .Some(msg) => return result_error("edit: cannot read ${real}: ${msg}"),
+        .None => {},
+    }
+    let actual_hash: str = hash_bytes(bytes.view_of())
+    if expected_read != actual_hash {
+        return result_error("edit: ${real} changed since it was read; read it again before writing")
+    }
+    let style: Eol = eol_style(bytes.view_of())
+    let mut_content: Vec<u8> = std.bytes.Bytes.into_vec(move bytes)
+    for op in args.edits.clone() {
+        if op.old.is_empty() {
+            return result_error("edit: old text must not be empty")
+        }
+        let picked: Result<(u64, u64), str> = pick_needle_bytes(mut_content.view_of(), op.old, style)
+        let (pos, needle_len): (u64, u64) = match move picked {
+            .Ok(v) => v,
+            .Err(msg) => return result_error(msg),
+        }
+        let new_text: str = match style {
+            Eol.Crlf => convert_eol(op.new, true),
+            Eol.Lf => convert_eol(op.new, false),
+            _ => op.new.clone(),
+        }
+        let new_bytes: Vec<u8> = std.bytes.of_str(new_text)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(mut_content.len() - needle_len + new_bytes.len())
+        out.push_bytes(mut_content.view_of()[0..pos])
+        out.push_bytes(new_bytes.view_of())
+        out.push_bytes(mut_content.view_of()[pos + needle_len..mut_content.len()])
+        mut_content = std.bytes.Bytes.into_vec(move out)
+    }
+    let mut_mode: u32 = 420u32
+    if st.mode != 0u16 {
+        mut_mode = st.mode.to_u32() & 4095u32
+    }
+    match atomic_replace(real, mut_content.view_of(), mut_mode) {
+        .Ok(_) => {},
+        .Err(msg) => return result_error("edit: cannot write ${real}: ${msg}"),
+    }
+    let hash: str = hash_bytes(mut_content.view_of())
+    tb.remember_read(real, hash)
+    result_ok("edited ${real}: ${args.edits.len()} edits applied\n")
+}

@@ -1,0 +1,285 @@
+namespace tools
+
+priv const SEARCH_MAX_LINE: u64 = 64 * 1024
+
+priv struct SearchArgs {
+    pattern: str
+    path: str
+    glob: str
+    content: bool
+}
+
+priv fn parse_search_args(args_json: str) -> Result<SearchArgs, str> {
+    let raw: Vec<u8> = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let kind: Result<std.json.Kind, std.json.Bad> = try cur.kind()
+    let k = match move kind {
+        .Ok(v) => v,
+        .Err(_) => return .Err("search: arguments must be a JSON object"),
+    }
+    if k != std.json.Kind.Object {
+        return .Err("search: arguments must be a JSON object")
+    }
+    let parsed: Result<(str, Option<str>, Option<str>, Option<bool>), std.json.Bad> = try {
+        let p = cur.field("pattern")?
+        let pattern = p.as_str()?
+        let path = cur.opt_str("path")?
+        let glob = cur.opt_str("glob")?
+        let content = cur.opt_bool("content")?
+        (pattern, path, glob, content)
+    }
+    let parts: (str, Option<str>, Option<str>, Option<bool>) = match move parsed {
+        .Ok(v) => v,
+        .Err(_) => return .Err("search: arguments need a string field \"pattern\" and optional path, glob and content fields"),
+    }
+    let path: str = match parts.1 {
+        .Some(v) => v,
+        .None => ".",
+    }
+    let glob: str = match parts.2 {
+        .Some(v) => v,
+        .None => "",
+    }
+    let content: bool = match parts.3 {
+        .Some(v) => v,
+        .None => true,
+    }
+    .Ok(SearchArgs { pattern: parts.0, path, glob, content })
+}
+
+priv fn report_match(display: str, line_no: u64, line: str, mut out: Output) needs { std.sys.Fs } {
+    let text: str = ""
+    text.push(display)
+    text.push(":")
+    std.text.push_u64(mut text, line_no)
+    text.push(": ")
+    text.push(line)
+    text.push("\n")
+    out.push_str(text)
+}
+
+priv fn file_has_nul(path: str, ctx: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, str> = open_regular_checked(path, ctx)
+    let fd = match move opened {
+        .Ok(v) => v,
+        .Err(_) => return true,
+    }
+    let offset: u64 = 0u64
+    let found: bool = false
+    while true {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let read: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, offset, 8192u64, mut chunk)
+        let n: u64 = match move read {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        let data = chunk.view_of()[0..n]
+        for i in 0..n {
+            if data[i] == 0u8 {
+                found = true
+                break
+            }
+        }
+        if found {
+            break
+        }
+        offset += n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    found
+}
+
+priv fn scan_file(real: str, display: str, ctx: std.sys.Stat, matcher: regex.Matcher, mut out: Output) -> bool needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, str> = open_regular_checked(real, ctx)
+    let fd = match move opened {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let offset: u64 = 0u64
+    let line_no: u64 = 0u64
+    let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let overflow: bool = false
+    let any_data: bool = false
+    while true {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let read: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, offset, 8192u64, mut chunk)
+        let n: u64 = match move read {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        any_data = true
+        let data = chunk.view_of()[0..n]
+        for i in 0..n {
+            let b: u8 = data[i]
+            if b == 10u8 {
+                line_no += 1u64
+                let line_text: str = std.text.from_utf8_lossy(line.view_of())
+                if regex.is_match(matcher, line_text) {
+                    report_match(display, line_no, line_text, mut out)
+                }
+                if overflow {
+                    let note: str = "${display}:${line_no}: [line too long (over ${SEARCH_MAX_LINE} bytes); not searched fully]\n"
+                    out.push_str(note)
+                }
+                line.clear()
+                overflow = false
+            } else if b == 13u8 {
+                // CR is dropped from CRLF display; the LF still ends the line.
+            } else if line.len() < SEARCH_MAX_LINE {
+                line.push_byte(b)
+            } else {
+                overflow = true
+            }
+        }
+        offset += n
+    }
+    if any_data && (line.len() > 0u64 || overflow) {
+        line_no += 1u64
+        let line_text: str = std.text.from_utf8_lossy(line.view_of())
+        if regex.is_match(matcher, line_text) {
+            report_match(display, line_no, line_text, mut out)
+        }
+        if overflow {
+            let note: str = "${display}:${line_no}: [line too long (over ${SEARCH_MAX_LINE} bytes); not searched fully]\n"
+            out.push_str(note)
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+pub fn run_search(mut tb: Toolbox, args_json: str) -> ToolResult needs { std.sys.Fs, std.sys.Env } {
+    let args = match parse_search_args(args_json) {
+        .Ok(v) => v,
+        .Err(msg) => return result_error(msg),
+    }
+    let real: str = match resolve_for_tool(tb, "search", args.path) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let compiled: Result<regex.Matcher, regex.Refused> = try regex.Matcher.compile(args.pattern, regex.CompileOptions {})
+    let matcher: regex.Matcher = match move compiled {
+        .Ok(m) => m,
+        .Err(e) => return result_error("search: invalid regular expression: ${e.why}"),
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(real)
+    let st = match move st_res {
+        .Ok(v) => v,
+        .Err(e) => return result_error("search: cannot stat ${real}: ${io_text(e)}"),
+    }
+    let glob: Option<walk.Glob> = if args.glob.is_empty() { .None } else { .Some(walk.Glob.parse(args.glob)) }
+    let out: Output = tb.new_output()
+    let skipped_perm: u64 = 0u64
+    let skipped_bin: u64 = 0u64
+    if st.kind == std.sys.FileKind.File {
+        let allowed: bool = match glob {
+            .Some(g) => g.matches(args.path, walk.EntryKind.File),
+            .None => true,
+        }
+        if allowed {
+            if file_has_nul(real, st) {
+                skipped_bin += 1u64
+            } else {
+                if regex.is_match(matcher, args.path) {
+                    let line: str = "${args.path}\n"
+                    out.push_str(line)
+                }
+                if args.content {
+                    if !scan_file(real, args.path, st, matcher, mut out) {
+                        skipped_bin += 1u64
+                    }
+                }
+            }
+        }
+    } else if st.kind == std.sys.FileKind.Dir {
+        let req_base: str = if args.path.starts_with("/") {
+            args.path.clone()
+        } else if tb.context.project.is_empty() {
+            args.path.clone()
+        } else {
+            std.path.join(tb.context.project, args.path)
+        }
+        let roots: Vec<str> = [real.clone()]
+        let opts: walk.Options = walk.Options.new(roots)
+        opts.gitignore = walk.GitIgnorePolicy.Always
+        opts.sorted = true
+        let walker = walk.Walk.new(opts)
+        while true {
+            match walker.next() {
+                .None => break,
+                .Some(entry) => {
+                    if entry.kind != std.sys.FileKind.File {
+                        continue
+                    }
+                    let allowed: bool = match glob {
+                        .Some(g) => g.matches(entry.rel, walk.EntryKind.File),
+                        .None => true,
+                    }
+                    if !allowed {
+                        continue
+                    }
+                    let mut_perm: core.Decision = entry_permission(tb, "read", entry.path)
+                    let requested: str = std.path.join(req_base, entry.rel)
+                    let req_perm: core.Decision = original_permission(tb, "read", requested)
+                    let mut_rank: u8 = match mut_perm {
+                        core.Decision.Allow => 0u8,
+                        core.Decision.Ask { .. } => 1u8,
+                        core.Decision.Deny { .. } => 2u8,
+                    }
+                    let req_rank: u8 = match req_perm {
+                        core.Decision.Allow => 0u8,
+                        core.Decision.Ask { .. } => 1u8,
+                        core.Decision.Deny { .. } => 2u8,
+                    }
+                    let denied: bool = if mut_rank >= req_rank { mut_rank > 0u8 } else { req_rank > 0u8 }
+                    if denied {
+                        skipped_perm += 1u64
+                        continue
+                    }
+                    let fst_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(entry.path)
+                    let fst = match move fst_res {
+                        .Ok(v) => v,
+                        .Err(_) => {
+                            skipped_bin += 1u64
+                            continue
+                        },
+                    }
+                    if fst.kind != std.sys.FileKind.File {
+                        skipped_bin += 1u64
+                        continue
+                    }
+                    if file_has_nul(entry.path, fst) {
+                        skipped_bin += 1u64
+                        continue
+                    }
+                    let rel: str = entry.rel.clone()
+                    if regex.is_match(matcher, rel) {
+                        let line: str = "${rel}\n"
+                        out.push_str(line)
+                    }
+                    if args.content {
+                        if !scan_file(entry.path, rel, fst, matcher, mut out) {
+                            skipped_bin += 1u64
+                        }
+                    }
+                },
+            }
+        }
+    } else {
+        return result_error("search: ${real} is not a regular file or folder")
+    }
+    let done: OutputDone = out.finish()
+    tb.record_spill(done.spill_path, done.spill_bytes)
+    let text: str = done.text
+    let skipped_total: u64 = skipped_perm + skipped_bin
+    if skipped_total > 0u64 {
+        text.push("\n[search skipped ${skipped_total} files: ${skipped_perm} not allowed, ${skipped_bin} binary]\n")
+    }
+    result_ok(text)
+}

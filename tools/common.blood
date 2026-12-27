@@ -1,0 +1,692 @@
+namespace tools
+
+/// The outcome kind of one tool call.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Ok
+    Ask
+    Deny
+    Error
+    Timeout
+    Cancelled
+}
+
+/// One virtual text file supplied by the caller for `docs:` or `skill:` paths.
+@derive(Eq, Show)
+pub struct VirtualFile {
+    pub text: str
+}
+
+/// Small caller-provided source for `docs:` and `skill:` paths. There is no
+/// docs or skill package yet; the app provides a layer over them.
+pub service VirtualFiles default VirtualFiles.Empty {
+    fn read(path: str) -> Option<VirtualFile>;
+}
+
+pub layer VirtualFiles.Empty: VirtualFiles {
+    fn read(path: str) -> Option<VirtualFile> {
+        let _ = path
+        .None
+    }
+}
+
+/// One tool call's result. `text` is bounded; Ask and Deny carry the reason.
+@derive(Eq, Show)
+pub struct ToolResult {
+    pub ok: bool
+    pub status: Status
+    pub text: str
+    pub blocks: Vec<core.Block> = []
+}
+
+pub fn result_ok(text: str) -> ToolResult {
+    ToolResult { ok: true, status: Status.Ok, text: text.clone() }
+}
+
+pub fn result_error(text: str) -> ToolResult {
+    ToolResult { ok: false, status: Status.Error, text: text.clone() }
+}
+
+pub fn result_media(text: str, blocks: Vec<core.Block>) -> ToolResult {
+    ToolResult { ok: true, status: Status.Ok, text: text.clone(), blocks: blocks.clone() }
+}
+
+/// One background shell job.
+@derive(Eq, Show)
+priv struct ShellJob {
+    pub id: u64
+    pub pid: u32
+    pub pgid: u32
+    pub command: str
+    pub output_path: str
+    pub status_path: str
+    pub pid_path: str
+    pub read_offset: u64
+    pub cap: u64
+    pub accounted: u64
+    pub running: bool
+    pub stopped: bool
+    pub exit_code: Option<i32> = .None
+}
+
+/// State shared across tool calls in one session.
+pub struct Toolbox {
+    pub settings: config.Settings
+    pub context: perm.Context
+    pub spill_dir: str
+    priv reads: Map<str, str>
+    priv spill_files: Vec<str>
+    priv spill_total: u64
+    priv jobs: Vec<ShellJob>
+    priv next_job: u64
+}
+
+pub fn Toolbox.new(settings: config.Settings, context: perm.Context, spill_dir: str) -> Toolbox {
+    Toolbox {
+        settings: settings.clone(),
+        context: context.clone(),
+        spill_dir: spill_dir.clone(),
+        reads: Map.new(),
+        spill_files: Vec.new(),
+        spill_total: 0u64,
+        jobs: Vec.new(),
+        next_job: 1u64,
+    }
+}
+
+pub fn Toolbox.set_permission(mut tb: Toolbox, settings: config.Settings, context: perm.Context) {
+    tb.settings = settings.clone()
+    tb.context = context.clone()
+}
+
+/// Run one tool by name with raw JSON arguments. Parsing is pure; permission
+/// is checked before any file or process is touched.
+pub fn Toolbox.execute(mut tb: Toolbox, name: str, args_json: str) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, VirtualFiles } {
+    tb.execute_stream(name, args_json, { move _ => () })
+}
+
+/// Like `execute`, but shell output is also passed to `on_output` in bounded
+/// chunks while the command runs.
+pub fn Toolbox.execute_stream(mut tb: Toolbox, name: str, args_json: str, on_output: (move str) -> ()) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, VirtualFiles } {
+    if name == "read" {
+        run_read(mut tb, args_json)
+    } else if name == "write" {
+        run_write(mut tb, args_json)
+    } else if name == "edit" {
+        run_edit(mut tb, args_json)
+    } else if name == "shell" {
+        run_shell_stream(mut tb, args_json, on_output)
+    } else if name == "search" {
+        run_search(mut tb, args_json)
+    } else {
+        result_error("unknown tool: ${name}")
+    }
+}
+
+/// Alias for callers that name the operation `call`.
+pub fn Toolbox.call(mut tb: Toolbox, name: str, args_json: str) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, VirtualFiles } {
+    tb.execute(name, args_json)
+}
+
+priv fn io_text(e: std.sys.IoError) -> str {
+    if e.path.is_empty() {
+        std.sys.IoKind.message(e.kind)
+    } else {
+        "${e.path}: ${std.sys.IoKind.message(e.kind)}"
+    }
+}
+
+pub fn hex_digest(d: [u8; 32]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for b in d {
+        let n: u64 = b.to_u64()
+        let hi: u64 = n / 16u64
+        let lo: u64 = n % 16u64
+        out.push(digits[hi..hi + 1u64].clone())
+        out.push(digits[lo..lo + 1u64].clone())
+    }
+    out
+}
+
+pub fn hash_bytes(bytes: [u8]) -> str {
+    hex_digest(std.hash.blake3(bytes))
+}
+
+/// `a + b` capped at `std.u64.MAX`, so line offsets plus limits never wrap.
+pub fn add_u64_sat(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Stream a file through BLAKE3 without holding it in memory.
+pub fn hash_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    let st = match move st_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(io_text(e)),
+    }
+    let opened: Result<std.os.Fd, str> = open_regular_checked(path, st)
+    let fd = match move opened {
+        .Ok(f) => f,
+        .Err(msg) => return .Err(msg),
+    }
+    let h = std.hash.Blake3.new()
+    let offset: u64 = 0u64
+    let failure: Option<str> = .None
+    while true {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let read: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, offset, 8192u64, mut chunk)
+        match move read {
+            .Ok(0u64) => break,
+            .Ok(n) => {
+                h.update(chunk.view_of()[0..n])
+                offset += n
+            },
+            .Err(e) => {
+                failure = .Some(io_text(e))
+                break
+            },
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match failure {
+        .Some(msg) => .Err(msg),
+        .None => .Ok(hex_digest(h.finish())),
+    }
+}
+
+/// Key for the read-tracking map: device and inode identify the file even
+/// when its name is spelled differently (case, hard link); when a file system
+/// has no inode, fall back to the path.
+priv fn read_path_key(real: str) -> str {
+    // ASCII case-folded path spelling for the fallback key: APFS is
+    // case-insensitive by default, and hash checks still guard mismatches.
+    "path:${perm.lower_ascii_str(real)}"
+}
+
+priv fn read_identity_key(real: str, st: std.sys.Stat) -> str {
+    if st.inode == 0u64 && st.inode_hi == 0u64 {
+        return read_path_key(real)
+    }
+    "id:${st.dev}:${st.inode}:${st.inode_hi}"
+}
+
+/// Record a file's content hash by its current inode identity (and by its
+/// resolved path as a secondary spelling). After an atomic replace this
+/// records the new inode, so later writes by any name find it.
+pub fn Toolbox.remember_read(mut tb: Toolbox, real: str, hash: str) needs { std.sys.Fs } {
+    tb.reads.insert(read_path_key(real), hash.clone())
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(real)
+    match move st_res {
+        .Ok(st) => {
+            let key: str = read_identity_key(real, st)
+            if !key.starts_with("path:") {
+                tb.reads.insert(key, hash.clone())
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+/// Hash last read for `real`. Identity lookup finds case variants and links;
+/// the path fallback catches external replacement (new inode) so the caller's
+/// hash comparison reports a changed file. Reused inodes fail safe because the
+/// caller still compares the stored hash against current content.
+pub fn Toolbox.expected_hash(tb: Toolbox, real: str) -> Option<str> needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(real)
+    match move st_res {
+        .Ok(st) => {
+            let key: str = read_identity_key(real, st)
+            match tb.reads.lookup(key) {
+                .Some(h) => return .Some(h),
+                .None => {},
+            }
+        },
+        .Err(_) => {},
+    }
+    tb.reads.lookup(read_path_key(real))
+}
+
+/// Returns a clear error when the file is tracked as read and its content has
+/// changed since then.
+pub fn Toolbox.changed_message(tb: Toolbox, real: str, tool: str) -> Option<str> needs { std.sys.Fs } {
+    match tb.expected_hash(real) {
+        .None => .None,
+        .Some(expected) => {
+            match hash_file(real) {
+                .Ok(actual) => {
+                    if actual != expected {
+                        .Some("${tool}: ${real} changed since it was read; read it again before writing")
+                    } else {
+                        .None
+                    }
+                },
+                .Err(_) => .Some("${tool}: ${real} changed since it was read (it is missing or unreadable); read it again before writing"),
+            }
+        },
+    }
+}
+
+/// Ask `perm` about a tool call's path. None means Allow.
+priv fn perm_block(decision: core.Decision) -> Option<ToolResult> {
+    match decision {
+        core.Decision.Allow => .None,
+        core.Decision.Ask { why } => .Some(ToolResult {
+            ok: false,
+            status: Status.Ask,
+            text: "permission required: ${why}",
+        }),
+        core.Decision.Deny { why } => .Some(ToolResult {
+            ok: false,
+            status: Status.Deny,
+            text: "denied: ${why}",
+        }),
+    }
+}
+
+pub fn permission_block(decision: core.Decision) -> Option<ToolResult> {
+    perm_block(decision)
+}
+
+priv fn decision_rank(d: core.Decision) -> u8 {
+    match d {
+        core.Decision.Allow => 0u8,
+        core.Decision.Ask { .. } => 1u8,
+        core.Decision.Deny { .. } => 2u8,
+    }
+}
+
+fn stricter(a: core.Decision, b: core.Decision) -> core.Decision {
+    if decision_rank(a) >= decision_rank(b) {
+        a.clone()
+    } else {
+        b.clone()
+    }
+}
+
+/// The project root resolved through symlinks, so resolved paths compare
+/// against the same spelling on macOS (/tmp -> /private/tmp).
+pub fn resolved_project(tb: Toolbox) -> str needs { std.sys.Fs } {
+    if tb.context.project.is_empty() {
+        return ""
+    }
+    let r: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(tb.context.project)
+    match move r {
+        .Ok(p) => p,
+        .Err(_) => perm.normalize_path(tb.context.project),
+    }
+}
+
+pub fn resolved_context(tb: Toolbox) -> perm.Context needs { std.sys.Fs } {
+    perm.Context { mode: tb.context.mode, project: resolved_project(tb) }
+}
+
+/// Permission for one concrete path using the resolved project root.
+pub fn entry_permission(tb: Toolbox, tool: str, path: str) -> core.Decision needs { std.sys.Fs } {
+    let rctx: perm.Context = resolved_context(tb)
+    perm.decide_tool(tb.settings, rctx, tool, path, "")
+}
+
+/// Permission using the project root exactly as the caller spelled it.
+pub fn original_permission(tb: Toolbox, tool: str, path: str) -> core.Decision {
+    perm.decide_tool(tb.settings, tb.context, tool, path, "")
+}
+
+priv fn abs_path(project: str, raw_path: str) -> str {
+    if raw_path.starts_with("/") {
+        raw_path.clone()
+    } else if project.is_empty() {
+        raw_path.clone()
+    } else {
+        std.path.join(project, raw_path)
+    }
+}
+
+/// Ask `perm` about the requested path AND the resolved real path (including
+/// protecting deny/ask rules on in-project symlink targets); the stricter
+/// answer wins. A dangling link is refused.
+priv fn resolve_for_tool(tb: Toolbox, tool: str, raw_path: str) -> Result<str, ToolResult> needs { std.sys.Fs } {
+    let first: core.Decision = perm.decide_tool(tb.settings, tb.context, tool, raw_path, "")
+    if decision_rank(first) == 2u8 {
+        return .Err(perm_block(first) ?? result_error("denied"))
+    }
+    let abs: str = abs_path(tb.context.project, raw_path)
+    let resolved: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(abs)
+    let real: str = match move resolved {
+        .Ok(p) => p,
+        .Err(e) => {
+            match perm_block(first) {
+                .Some(r) => return .Err(r),
+                .None => return .Err(result_error("cannot resolve ${raw_path}: ${io_text(e)}")),
+            }
+        },
+    }
+    // Refuse a final or ancestor link whose target does not exist instead of
+    // creating through it.
+    if has_dangling_link(abs) {
+        return .Err(result_error("refusing dangling symbolic link: ${raw_path}"))
+    }
+    let rctx: perm.Context = resolved_context(tb)
+    let second: core.Decision = perm.decide_tool(tb.settings, rctx, tool, real.clone(), "")
+    let combined: core.Decision = stricter(first, second)
+    match combined {
+        core.Decision.Allow => .Ok(real),
+        _ => .Err(perm_block(combined) ?? result_error("denied")),
+    }
+}
+
+priv fn has_dangling_link(abs: str) -> bool needs { std.sys.Fs } {
+    let cur: str = abs.clone()
+    let rounds: u64 = 0u64
+    while rounds < 4096u64 {
+        rounds += 1u64
+        if cur.is_empty() || cur == "/" || cur == "." {
+            return false
+        }
+        let lst: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(cur)
+        match move lst {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    let resolved: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(cur)
+                    match move resolved {
+                        .Ok(real) => {
+                            let ex: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(real)
+                            match move ex {
+                                .Ok(true) => return false,
+                                .Ok(false) => return true,
+                                .Err(_) => return true,
+                            }
+                        },
+                        .Err(_) => return true,
+                    }
+                }
+                return false
+            },
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.NotFound {
+                    return false
+                }
+            },
+        }
+        match std.path.parent_view(cur) {
+            .Some(p) => cur = p.to_owned(),
+            .None => return false,
+        }
+    }
+    false
+}
+
+/// True when a real file mode has no write bits for anyone.
+pub fn is_read_only(st: std.sys.Stat) -> bool {
+    st.mode != 0u16 && (st.mode.to_u32() & 146u32) == 0u32
+}
+
+/// A line-ending style across a whole file.
+@derive(Copy, Eq, Show)
+pub enum Eol {
+    None
+    Lf
+    Crlf
+    Mixed
+}
+
+/// Classify every newline in the file; mixed files are never rewritten.
+pub fn eol_style(bytes: [u8]) -> Eol {
+    let saw_lf: bool = false
+    let saw_crlf: bool = false
+    let n: u64 = bytes.len()
+    for i in 0..n {
+        if bytes[i] == 10u8 {
+            if i > 0u64 && bytes[i - 1u64] == 13u8 {
+                saw_crlf = true
+            } else {
+                saw_lf = true
+            }
+        }
+    }
+    if saw_lf && saw_crlf {
+        Eol.Mixed
+    } else if saw_crlf {
+        Eol.Crlf
+    } else if saw_lf {
+        Eol.Lf
+    } else {
+        Eol.None
+    }
+}
+
+/// True when the file has a single CRLF style throughout.
+pub fn uses_crlf(bytes: [u8]) -> bool {
+    eol_style(bytes) == Eol.Crlf
+}
+
+/// Rewrite every newline in `text` to `\r\n` or `\n`, preserving lone CRs and
+/// all other bytes.
+pub fn convert_eol(text: str, crlf: bool) -> str {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len() + 16u64)
+    let i: u64 = 0u64
+    while i < src.len() {
+        let b: u8 = src[i]
+        if b == 13u8 && i + 1u64 < src.len() && src[i + 1u64] == 10u8 {
+            if crlf {
+                out.push_byte(13u8)
+                out.push_byte(10u8)
+            } else {
+                out.push_byte(10u8)
+            }
+            i += 2u64
+        } else if b == 10u8 {
+            if crlf {
+                out.push_byte(13u8)
+            }
+            out.push_byte(10u8)
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Count non-overlapping occurrences of `needle` in `hay`, returning
+/// `(count, first byte index)`.
+pub fn count_occurrences(hay: str, needle: str) -> (u64, u64) {
+    if needle.is_empty() {
+        return (0u64, 0u64)
+    }
+    let count: u64 = 0u64
+    let first: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= hay.len() {
+        let found: Option<u64> = try { .Some(hay.find_from(needle, pos)?) } catch { std.NotFound { .. } => .None }
+        match found {
+            .Some(at) => {
+                if count == 0u64 {
+                    first = at
+                }
+                count += 1u64
+                pos = at + needle.len()
+            },
+            .None => break,
+        }
+    }
+    (count, first)
+}
+
+/// Byte-level count and first offset, so editing works even when other bytes
+/// in the file are not valid UTF-8.
+pub fn count_occurrences_bytes(hay: [u8], needle: [u8]) -> (u64, u64) {
+    let hlen: u64 = hay.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 || nlen > hlen {
+        return (0u64, 0u64)
+    }
+    let count: u64 = 0u64
+    let first: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos + nlen <= hlen {
+        let at: u64 = std.bytes.find(hay, pos, hlen, needle)
+        if at > hlen - nlen {
+            break
+        }
+        if count == 0u64 {
+            first = at
+        }
+        count += 1u64
+        pos = at + nlen
+    }
+    (count, first)
+}
+
+/// Replace `path` atomically, preserving the given permission mode.
+pub fn atomic_replace(path: str, bytes: [u8], mode: u32) -> Result<(), str> needs { std.sys.Fs } {
+    let created: Result<std.sys.AtomicFile, std.sys.IoError> = try std.sys.AtomicFile.create(path, mode)
+    let f = match move created {
+        .Ok(v) => v,
+        .Err(e) => return .Err(io_text(e)),
+    }
+    let wrote: Result<(), std.sys.IoError> = try std.sys.AtomicFile.write_all(f, bytes)
+    match move wrote {
+        .Ok(_) => {},
+        .Err(e) => {
+            std.sys.AtomicFile.abort(f)
+            return .Err(io_text(e))
+        },
+    }
+    let committed: Result<(), std.sys.IoError> = try std.sys.AtomicFile.commit(f)
+    match move committed {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(io_text(e)),
+    }
+}
+
+/// Existing mode bits, or 0644 for a new file. Virtual file systems report 0.
+pub fn mode_for(path: str) -> u32 needs { std.sys.Fs } {
+    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match move st {
+        .Ok(s) => {
+            if s.mode != 0u16 {
+                s.mode.to_u32() & 4095u32
+            } else {
+                420u32
+            }
+        },
+        .Err(_) => 420u32,
+    }
+}
+
+/// Open a regular file without following a final symlink and without blocking
+/// on a FIFO, then check that the opened file is the one just stat'ed. The
+/// caller closes the returned descriptor.
+pub fn open_regular_checked(path: str, expected: std.sys.Stat) -> Result<std.os.Fd, str> needs { std.sys.Fs } {
+    if expected.kind != std.sys.FileKind.File {
+        return .Err("not a regular file")
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(f) => f,
+        .Err(e) => return .Err(io_text(e)),
+    }
+    let fst: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let actual = match move fst {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(io_text(e))
+        },
+    }
+    let same: bool = actual.kind == std.sys.FileKind.File && actual.inode == expected.inode && actual.inode_hi == expected.inode_hi && actual.dev == expected.dev && actual.len == expected.len && actual.modified == expected.modified
+    if !same {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("file changed or was replaced while opening")
+    }
+    .Ok(fd)
+}
+
+/// Make the parent folders of `path`, if needed.
+pub fn ensure_parent(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    match std.path.parent_view(path) {
+        .Some(p) => {
+            let dir: str = p.to_owned()
+            if dir.is_empty() || dir == "/" || dir == "." {
+                return .Ok(())
+            }
+            let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+            match move made {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(io_text(e)),
+            }
+        },
+        .None => .Ok(()),
+    }
+}
+
+/// Stop all background jobs and remove their files, then remove every spill
+/// file. Sessions call this when they end.
+pub fn Toolbox.shutdown(mut tb: Toolbox) needs { std.sys.Fs, std.sys.Process } {
+    for job in tb.jobs.clone() {
+        // A finished job's group number may belong to someone else by now.
+        if job_still_running(job) {
+            stop_process_group(job.pgid)
+        }
+        let r1: Result<(), std.sys.IoError> = try std.sys.Fs.remove(job.output_path)
+        match move r1 {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        let r2: Result<(), std.sys.IoError> = try std.sys.Fs.remove(job.status_path)
+        match move r2 {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        let r3: Result<(), std.sys.IoError> = try std.sys.Fs.remove(job.pid_path)
+        match move r3 {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    tb.jobs.clear()
+    tb.cleanup_spills()
+}
+
+pub fn Toolbox.close(mut tb: Toolbox) needs { std.sys.Fs, std.sys.Process } {
+    tb.shutdown()
+}
+
+/// Stop one background process group. Uses the system `kill` via `sh` because
+/// the Process service only signals single pids.
+pub fn stop_process_group(pid: u32) needs { std.sys.Process } {
+    if pid == 0u32 {
+        return
+    }
+    let cmd = std.sys.command("/bin/sh")
+    let script: str = "kill -KILL -- -${pid} 2>/dev/null || kill -KILL ${pid} 2>/dev/null; true"
+    cmd.args = ["-c", script]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    match move spawned {
+        .Ok(child) => {
+            let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(1_000_000_000u64)
+            match move w {
+                .Ok(_) => child.abort(),
+                .Err(_) => child.abort(),
+            }
+        },
+        .Err(_) => {},
+    }
+}

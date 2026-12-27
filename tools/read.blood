@@ -1,0 +1,463 @@
+namespace tools
+
+/// Read limit: 2,000 lines or 50 KB (section 7).
+pub const READ_MAX_LINES: u64 = 2000
+pub const READ_MAX_BYTES: u64 = 50 * 1024
+/// Largest image/PDF read into a media block.
+pub const MEDIA_MAX_BYTES: u64 = 16 * 1024 * 1024
+priv const READ_CONTENT_BUDGET: u64 = 48 * 1024
+
+priv struct ReadArgs {
+    path: str
+    offset: u64
+    limit: u64
+}
+
+priv fn parse_read_args(args_json: str) -> Result<ReadArgs, str> {
+    let raw: Vec<u8> = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let kind: Result<std.json.Kind, std.json.Bad> = try cur.kind()
+    let k = match move kind {
+        .Ok(v) => v,
+        .Err(_) => return .Err("read: arguments must be a JSON object"),
+    }
+    if k != std.json.Kind.Object {
+        return .Err("read: arguments must be a JSON object")
+    }
+    let parsed: Result<(str, Option<u64>, Option<u64>), std.json.Bad> = try {
+        let p = cur.field("path")?
+        let path = p.as_str()?
+        let offset = cur.opt_u64("offset")?
+        let limit = cur.opt_u64("limit")?
+        (path, offset, limit)
+    }
+    let parts: (str, Option<u64>, Option<u64>) = match move parsed {
+        .Ok(v) => v,
+        .Err(_) => return .Err("read: arguments need a string field \"path\" and optional integer offset and limit"),
+    }
+    let offset: u64 = match parts.1 {
+        .Some(v) => v,
+        .None => 1u64,
+    }
+    let limit_raw: u64 = match parts.2 {
+        .Some(v) => v,
+        .None => READ_MAX_LINES,
+    }
+    if offset == 0u64 || limit_raw == 0u64 {
+        return .Err("read: offset and limit must be at least 1")
+    }
+    let limit: u64 = if limit_raw > READ_MAX_LINES { READ_MAX_LINES } else { limit_raw }
+    .Ok(ReadArgs { path: parts.0, offset, limit })
+}
+
+priv fn media_by_name(path: str) -> Option<(core.Modality, str)> {
+    let low: str = perm.lower_ascii_str(path)
+    if low.ends_with(".png") {
+        .Some((core.Modality.Image, "image/png"))
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        .Some((core.Modality.Image, "image/jpeg"))
+    } else if low.ends_with(".gif") {
+        .Some((core.Modality.Image, "image/gif"))
+    } else if low.ends_with(".webp") {
+        .Some((core.Modality.Image, "image/webp"))
+    } else if low.ends_with(".bmp") {
+        .Some((core.Modality.Image, "image/bmp"))
+    } else if low.ends_with(".tif") || low.ends_with(".tiff") {
+        .Some((core.Modality.Image, "image/tiff"))
+    } else if low.ends_with(".pdf") {
+        .Some((core.Modality.Pdf, "application/pdf"))
+    } else {
+        .None
+    }
+}
+
+priv fn media_by_magic(prefix: [u8]) -> Option<(core.Modality, str)> {
+    let n: u64 = prefix.len()
+    if n >= 8u64 && prefix[0] == 137u8 && prefix[1] == 80u8 && prefix[2] == 78u8 && prefix[3] == 71u8 && prefix[4] == 13u8 && prefix[5] == 10u8 && prefix[6] == 26u8 && prefix[7] == 10u8 {
+        return .Some((core.Modality.Image, "image/png"))
+    }
+    if n >= 3u64 && prefix[0] == 255u8 && prefix[1] == 216u8 && prefix[2] == 255u8 {
+        return .Some((core.Modality.Image, "image/jpeg"))
+    }
+    if n >= 5u64 && prefix[0] == 37u8 && prefix[1] == 80u8 && prefix[2] == 68u8 && prefix[3] == 70u8 && prefix[4] == 45u8 {
+        return .Some((core.Modality.Pdf, "application/pdf"))
+    }
+    if n >= 6u64 && prefix[0] == 71u8 && prefix[1] == 73u8 && prefix[2] == 70u8 && prefix[3] == 56u8 {
+        return .Some((core.Modality.Image, "image/gif"))
+    }
+    if n >= 12u64 && prefix[0] == 82u8 && prefix[1] == 73u8 && prefix[2] == 70u8 && prefix[3] == 70u8 && prefix[8] == 87u8 && prefix[9] == 69u8 && prefix[10] == 66u8 && prefix[11] == 80u8 {
+        return .Some((core.Modality.Image, "image/webp"))
+    }
+    if n >= 2u64 && prefix[0] == 66u8 && prefix[1] == 77u8 {
+        return .Some((core.Modality.Image, "image/bmp"))
+    }
+    if n >= 4u64 && ((prefix[0] == 73u8 && prefix[1] == 73u8 && prefix[2] == 42u8 && prefix[3] == 0u8) || (prefix[0] == 77u8 && prefix[1] == 77u8 && prefix[2] == 0u8 && prefix[3] == 42u8)) {
+        return .Some((core.Modality.Image, "image/tiff"))
+    }
+    .None
+}
+
+priv fn preview_hex(bytes: [u8], max: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    let n: u64 = if bytes.len() > max { max } else { bytes.len() }
+    for i in 0..n {
+        if i > 0u64 {
+            out.push(" ")
+        }
+        let v: u64 = bytes[i].to_u64()
+        let hi: u64 = v / 16u64
+        let lo: u64 = v % 16u64
+        out.push(digits[hi..hi + 1u64].clone())
+        out.push(digits[lo..lo + 1u64].clone())
+    }
+    out
+}
+
+priv fn push_read_line(mut out: str, line_bytes: [u8], overflow: bool, line_no: u64, start_line: u64, max_lines: u64, mut shown_lines: u64, mut shown_raw: u64, mut cut: bool, mut invalid_utf8: bool) -> () {
+    if line_no < start_line || line_no >= add_u64_sat(start_line, max_lines) || shown_lines >= max_lines || cut {
+        return
+    }
+    let mut_end: u64 = line_bytes.len()
+    if mut_end > 0u64 && line_bytes[mut_end - 1u64] == 13u8 {
+        mut_end -= 1u64
+    }
+    let slice: [u8] = line_bytes[0..mut_end]
+    let decoded: Result<str, std.Malformed> = try std.text.from_utf8_slice(slice)
+    let text: str = match move decoded {
+        .Ok(t) => t,
+        .Err(_) => {
+            invalid_utf8 = true
+            std.text.from_utf8_lossy(slice)
+        },
+    }
+    let text_bytes: Vec<u8> = std.bytes.of_str(text)
+    let text_len: u64 = text_bytes.len()
+    if overflow || out.len() + text_len + 24u64 > READ_CONTENT_BUDGET {
+        cut = true
+        let room: u64 = if READ_CONTENT_BUDGET > out.len() + 24u64 {
+            READ_CONTENT_BUDGET - out.len() - 24u64
+        } else {
+            0u64
+        }
+        if room > 0u64 && text_len > 0u64 {
+            let take_raw: u64 = if text_len < room { text_len } else { room }
+            let take: u64 = std.bytes.utf8_safe_prefix_len(text_bytes.view_of(), take_raw)
+            if take > 0u64 {
+                std.text.push_u64(mut out, line_no)
+                out.push(": ")
+                out.push(std.text.from_utf8_lossy(text_bytes.view_of()[0..take]))
+                out.push("\n")
+                shown_lines += 1u64
+                shown_raw += take
+            }
+        }
+        return
+    }
+    std.text.push_u64(mut out, line_no)
+    out.push(": ")
+    out.push(text)
+    out.push("\n")
+    shown_lines += 1u64
+    shown_raw += mut_end + 1u64
+}
+
+priv fn cut_message(out: str, start_line: u64, shown_lines: u64, total_lines: u64, shown_raw: u64, total_bytes: u64, real: str) -> str {
+    let omitted_lines: u64 = if total_lines > shown_lines { total_lines - shown_lines } else { 0u64 }
+    let omitted_bytes: u64 = if total_bytes > shown_raw { total_bytes - shown_raw } else { 0u64 }
+    let text: str = out.clone()
+    if start_line == 1u64 {
+        text.push("\n[read cut: ${shown_lines} of ${total_lines} lines shown (${omitted_lines} lines omitted); ${shown_raw} of ${total_bytes} bytes shown (${omitted_bytes} bytes omitted); full text: ${real}; limits: ${READ_MAX_LINES} lines or ${READ_MAX_BYTES} bytes]\n")
+    } else {
+        let last_line: u64 = if shown_lines > 0u64 { add_u64_sat(start_line, shown_lines) - 1u64 } else { start_line }
+        text.push("\n[read cut: lines ${start_line}-${last_line} shown (${shown_lines} of ${total_lines} lines); ${shown_raw} of ${total_bytes} bytes shown (${omitted_bytes} bytes omitted); full text: ${real}; limits: ${READ_MAX_LINES} lines or ${READ_MAX_BYTES} bytes]\n")
+    }
+    text
+}
+
+priv fn read_directory(real: str, offset: u64, limit: u64) -> ToolResult needs { std.sys.Fs } {
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(real)
+    let entries = match move listed {
+        .Ok(v) => v,
+        .Err(e) => return result_error("read: cannot list ${real}: ${io_text(e)}"),
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        let name = if e.kind == std.sys.FileKind.Dir {
+            "${e.name}/"
+        } else {
+            e.name.clone()
+        }
+        names.push(name)
+    }
+    names.sort()
+    let total: u64 = names.len()
+    let out: str = ""
+    let shown: u64 = 0u64
+    let index: u64 = 0u64
+    for name in names {
+        index += 1u64
+        if index < offset || shown >= limit || out.len() + name.len() + 1u64 > READ_CONTENT_BUDGET {
+            continue
+        }
+        out.push(name)
+        out.push("\n")
+        shown += 1u64
+    }
+    if add_u64_sat(offset - 1u64, shown) < total && shown > 0u64 {
+        out.push("[listing cut: ${shown} of ${total} entries shown; full folder: ${real}]\n")
+    }
+    result_ok(out)
+}
+
+priv fn read_media(mut tb: Toolbox, fd: std.os.Fd, st: std.sys.Stat, real: str, kind: core.Modality, mime: str) -> ToolResult needs { std.sys.Fs } {
+    if st.len > MEDIA_MAX_BYTES {
+        return result_error("read: media file is too large (${st.len} bytes; limit ${MEDIA_MAX_BYTES} bytes)")
+    }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len + 1u64)
+    let offset: u64 = 0u64
+    let failed: Option<str> = .None
+    while offset < st.len {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+        let want: u64 = if st.len - offset > 65536u64 { 65536u64 } else { st.len - offset }
+        let read: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, offset, want, mut chunk)
+        let n: u64 = match move read {
+            .Ok(v) => v,
+            .Err(e) => {
+                failed = .Some(io_text(e))
+                break
+            },
+        }
+        if n == 0u64 {
+            break
+        }
+        bytes.push_bytes(chunk.view_of()[0..n])
+        offset += n
+    }
+    match failed {
+        .Some(msg) => return result_error("read: cannot read ${real}: ${msg}"),
+        .None => {},
+    }
+    let hash: str = hash_bytes(bytes.view_of())
+    tb.remember_read(real, hash)
+    let block: core.Block = core.Block.Media { kind: kind, mime: mime.clone(), blob: hash.clone() }
+    let summary: str = "[media: ${real} (${mime}, ${bytes.len()} bytes, blob ${hash})]\n"
+    result_media(summary, [block])
+}
+
+priv fn read_file(mut tb: Toolbox, real: str, st: std.sys.Stat, offset: u64, limit: u64) -> ToolResult needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, str> = open_regular_checked(real, st)
+    let fd = match move opened {
+        .Ok(v) => v,
+        .Err(msg) => return result_error("read: ${real}: ${msg}"),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    // Media needs matching magic bytes for its extension (SVG stays text).
+    let named: Option<(core.Modality, str)> = media_by_name(real)
+    let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let head_n: u64 = match try std.sys.Fs.read_at(fd, 0u64, 16u64, mut head) {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+    let magic: Option<(core.Modality, str)> = media_by_magic(head.view_of()[0..head_n])
+    let mut_media: Option<(core.Modality, str)> = .None
+    match named {
+        .Some(np) => {
+            if magic is .Some(mp) && np.1 == mp.1 {
+                mut_media = .Some(np)
+            }
+        },
+        .None => mut_media = magic,
+    }
+    match mut_media {
+        .Some(pair) => return read_media(mut tb, fd, st, real, pair.0, pair.1),
+        .None => {},
+    }
+    let h = std.hash.Blake3.new()
+    let preview: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let current: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let out: str = ""
+    let line_index: u64 = 0u64
+    let total_lines: u64 = 0u64
+    let shown_lines: u64 = 0u64
+    let shown_raw: u64 = 0u64
+    let cut: bool = false
+    let invalid_utf8: bool = false
+    let line_overflow: bool = false
+    let has_nul: bool = false
+    let has_data: bool = false
+    let last_byte: u8 = 0u8
+    let total_bytes: u64 = 0u64
+    let read_offset: u64 = 0u64
+    let failed: Option<str> = .None
+    let line_cap: u64 = READ_CONTENT_BUDGET + 64u64
+    // Read at most the size seen at stat time: a file that keeps growing while
+    // we read it still reaches a bound instead of chasing EOF forever.
+    let max_read: u64 = st.len
+    let line_end: u64 = add_u64_sat(offset, limit)
+    while read_offset < max_read {
+        let remaining_bytes: u64 = max_read - read_offset
+        let want_bytes: u64 = if remaining_bytes < 8192u64 { remaining_bytes } else { 8192u64 }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want_bytes)
+        let read: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, read_offset, want_bytes, mut chunk)
+        let n: u64 = match move read {
+            .Ok(v) => v,
+            .Err(e) => {
+                failed = .Some(io_text(e))
+                break
+            },
+        }
+        if n == 0u64 {
+            break
+        }
+        let data = chunk.view_of()[0..n]
+        h.update(data)
+        read_offset += n
+        total_bytes += n
+        has_data = true
+        last_byte = data[n - 1u64]
+        if preview.len() < 32u64 {
+            let take: u64 = if preview.len() + n > 32u64 { 32u64 - preview.len() } else { n }
+            preview.push_bytes(data[0..take])
+        }
+        for i in 0..n {
+            let b: u8 = data[i]
+            if b == 0u8 {
+                has_nul = true
+            }
+            if b == 10u8 {
+                total_lines += 1u64
+                let line_no: u64 = line_index + 1u64
+                let want: bool = line_no >= offset && line_no < line_end
+                let bytes_view = if want { current.view_of() } else { [] }
+                push_read_line(mut out, bytes_view, line_overflow, line_no, offset, limit, mut shown_lines, mut shown_raw, mut cut, mut invalid_utf8)
+                current.clear()
+                line_overflow = false
+                line_index += 1u64
+            } else {
+                let line_no: u64 = line_index + 1u64
+                let want: bool = line_no >= offset && line_no < line_end
+                if want && !cut {
+                    if current.len() < line_cap {
+                        current.push_byte(b)
+                    } else {
+                        line_overflow = true
+                    }
+                }
+            }
+        }
+    }
+    match failed {
+        .Some(msg) => return result_error("read: cannot read ${real}: ${msg}"),
+        .None => {},
+    }
+    if has_data && last_byte != 10u8 {
+        total_lines += 1u64
+        let line_no: u64 = line_index + 1u64
+        push_read_line(mut out, current.view_of(), line_overflow, line_no, offset, limit, mut shown_lines, mut shown_raw, mut cut, mut invalid_utf8)
+    }
+    let hash: str = hex_digest(h.finish())
+    tb.remember_read(real, hash)
+    if has_nul {
+        return result_ok("binary file: ${real} (${total_bytes} bytes, contains NUL bytes); content not shown as text\nfirst bytes: ${preview_hex(preview.view_of(), 32u64)}\n")
+    }
+    if total_lines > add_u64_sat(offset - 1u64, shown_lines) || cut {
+        cut = true
+    }
+    if cut {
+        let final_out: str = cut_message(out, offset, shown_lines, total_lines, shown_raw, total_bytes, real)
+        if invalid_utf8 {
+            let noted: str = final_out.clone()
+            noted.push("[read: invalid UTF-8 bytes were shown as replacement characters]\n")
+            return result_ok(noted)
+        }
+        return result_ok(final_out)
+    }
+    if invalid_utf8 {
+        out.push("[read: invalid UTF-8 bytes were shown as replacement characters]\n")
+    }
+    result_ok(out)
+}
+
+priv fn read_virtual(args: ReadArgs) -> ToolResult needs { VirtualFiles } {
+    let got: Option<VirtualFile> = VirtualFiles.read(args.path)
+    let file: VirtualFile = match got {
+        .Some(v) => v,
+        .None => return result_error("read: virtual path not found: ${args.path}"),
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(file.text)
+    let text: str = std.text.from_utf8_slice(bytes.view_of()) ?? std.text.from_utf8_lossy(bytes.view_of())
+    let lines: Vec<str> = text.split("\n")
+    let line_count: u64 = if !lines.is_empty() && lines[lines.len() - 1u64].is_empty() {
+        lines.len() - 1u64
+    } else {
+        lines.len()
+    }
+    let out: str = ""
+    let shown_lines: u64 = 0u64
+    let shown_raw: u64 = 0u64
+    let cut: bool = false
+    let mut_invalid: bool = false
+    let index: u64 = 0u64
+    while index < line_count {
+        let raw: str = lines[index].clone()
+        let line_bytes: Vec<u8> = std.bytes.of_str(raw)
+        let line_no: u64 = index + 1u64
+        if line_no >= args.offset && line_no < add_u64_sat(args.offset, args.limit) {
+            push_read_line(mut out, line_bytes.view_of(), false, line_no, args.offset, args.limit, mut shown_lines, mut shown_raw, mut cut, mut mut_invalid)
+        }
+        index += 1u64
+    }
+    if line_count > add_u64_sat(args.offset - 1u64, shown_lines) || cut {
+        let final_out: str = cut_message(out, args.offset, shown_lines, line_count, shown_raw, bytes.len(), args.path)
+        return result_ok(final_out)
+    }
+    result_ok(out)
+}
+
+pub fn run_read(mut tb: Toolbox, args_json: str) -> ToolResult needs { std.sys.Fs, VirtualFiles } {
+    let args = match parse_read_args(args_json) {
+        .Ok(v) => v,
+        .Err(msg) => return result_error(msg),
+    }
+    if args.path.starts_with("docs:") || args.path.starts_with("skill:") {
+        let rel: str = if args.path.starts_with("docs:") {
+            args.path[5u64..args.path.len()].clone()
+        } else {
+            args.path[6u64..args.path.len()].clone()
+        }
+        if rel.is_empty() || rel.starts_with("/") {
+            return result_error("read: virtual path must be non-empty and relative after its prefix: ${args.path}")
+        }
+        for part in rel.split("/") {
+            if part.is_empty() || part == "." || part == ".." {
+                return result_error("read: virtual path has an empty, '.' or '..' part: ${args.path}")
+            }
+        }
+        // Check the stripped path so secret and protected guards see the real name.
+        // Rules may also name the path with its prefix, so check that too: the stricter one wins.
+        let d: core.Decision = perm.decide_tool(tb.settings, tb.context, "read", rel, "")
+        let full: core.Decision = perm.decide_tool(tb.settings, tb.context, "read", args.path, "")
+        match permission_block(stricter(d, full)) {
+            .Some(r) => return r,
+            .None => {},
+        }
+        return read_virtual(args)
+    }
+    let real: str = match resolve_for_tool(tb, "read", args.path) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(real)
+    let st = match move st_res {
+        .Ok(s) => s,
+        .Err(e) => return result_error("read: cannot stat ${real}: ${io_text(e)}"),
+    }
+    if st.kind == std.sys.FileKind.Dir {
+        read_directory(real, args.offset, args.limit)
+    } else if st.kind == std.sys.FileKind.File {
+        read_file(mut tb, real, st, args.offset, args.limit)
+    } else {
+        result_error("read: ${real} is not a regular file or folder")
+    }
+}

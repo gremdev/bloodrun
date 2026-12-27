@@ -1,0 +1,815 @@
+namespace tools
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000
+priv const JOB_OUTPUT_READ_MAX: u64 = 32 * 1024
+pub const MAX_RUNNING_JOBS: u64 = 8
+pub const MAX_FINISHED_JOBS: u64 = 16
+priv const JOB_COMMAND_MAX: u64 = 80
+
+priv struct ShellArgs {
+    command: Option<str>
+    background: bool
+    timeout_ms: u64
+    action: str
+    job: Option<u64>
+}
+
+priv fn parse_shell_args(args_json: str) -> Result<ShellArgs, str> {
+    let raw: Vec<u8> = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let kind: Result<std.json.Kind, std.json.Bad> = try cur.kind()
+    let k = match move kind {
+        .Ok(v) => v,
+        .Err(_) => return .Err("shell: arguments must be a JSON object"),
+    }
+    if k != std.json.Kind.Object {
+        return .Err("shell: arguments must be a JSON object")
+    }
+    let parsed: Result<(Option<str>, Option<bool>, Option<u64>, Option<str>, Option<u64>), std.json.Bad> = try {
+        let command = cur.opt_str("command")?
+        let background = cur.opt_bool("background")?
+        let timeout = cur.opt_u64("timeout_ms")?
+        let action = cur.opt_str("action")?
+        let job = cur.opt_u64("job")?
+        (command, background, timeout, action, job)
+    }
+    let parts: (Option<str>, Option<bool>, Option<u64>, Option<str>, Option<u64>) = match move parsed {
+        .Ok(v) => v,
+        .Err(_) => return .Err("shell: invalid arguments"),
+    }
+    let timeout_raw: u64 = match parts.2 {
+        .Some(v) => v,
+        .None => DEFAULT_TIMEOUT_MS,
+    }
+    if timeout_raw == 0u64 {
+        return .Err("shell: timeout_ms must be at least 1")
+    }
+    let timeout_ms: u64 = if timeout_raw > 86_400_000u64 { 86_400_000u64 } else { timeout_raw }
+    let raw_action: str = match parts.3 {
+        .Some(v) => v,
+        .None => "",
+    }
+    let action: str = if raw_action == "list" {
+        "jobs"
+    } else if raw_action == "read" {
+        "output"
+    } else if raw_action == "kill" {
+        "stop"
+    } else {
+        raw_action.clone()
+    }
+    if !action.is_empty() && action != "jobs" && action != "output" && action != "stop" {
+        return .Err("shell: unknown action: ${raw_action}")
+    }
+    if (action == "output" || action == "stop") && parts.4 is .None {
+        return .Err("shell: action ${action} needs a job number")
+    }
+    .Ok(ShellArgs {
+        command: parts.0,
+        background: parts.1 ?? false,
+        timeout_ms,
+        action,
+        job: parts.4,
+    })
+}
+
+priv fn upper_ascii_chars(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+            i += 1u64
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, i)
+            out.push(std.text.from_scalar(d.c))
+            i += d.len
+        }
+    }
+    out
+}
+
+priv fn env_is_secret(key: str) -> bool {
+    let u: str = upper_ascii_chars(key)
+    // Keep ordinary shell variables and SSH_AUTH_SOCK: git over SSH needs it
+    // to find the agent; it is a socket path, not a credential value.
+    if u == "PATH" || u == "PWD" || u == "OLDPWD" || u == "SSH_AUTH_SOCK" {
+        return false
+    }
+    if u == "KEY" || u == "API_KEY" || u == "APIKEY" || u == "DOCKER_AUTH_CONFIG" || u == "GPG_AGENT_INFO" || u == "PGPASSFILE" || u == "KUBECONFIG" || u == "DATABASE_URL" {
+        return true
+    }
+    if u.contains("APIKEY") || u.contains("ACCESS_KEY") || u.contains("SECRET") || u.contains("TOKEN") || u.contains("PASSWORD") || u.contains("PASSWD") || u.contains("CREDENTIAL") || u.contains("COOKIE") || u.contains("AUTHORIZATION") || u.contains("BEARER") {
+        return true
+    }
+    if u.ends_with("_PASS") || u == "PASS" || u.ends_with("_KEY") || u.ends_with("_KEY_ID") || u.ends_with("_PWD") || u.ends_with("_PAT") || u.ends_with("_AUTH") || u.ends_with("_AUTH_CONFIG") {
+        return true
+    }
+    if u.starts_with("BLOODRUN_") {
+        return true
+    }
+    false
+}
+
+/// A cleaned copy of the child environment: API keys, tokens and Bloodrun's
+/// own variables are removed; PATH, HOME, USER and SSH_AUTH_SOCK survive.
+priv fn child_env(tb: Toolbox) -> Vec<str> needs { std.sys.Env } {
+    let drop_names: Set<str> = Set.new()
+    for provider_name in tb.settings.providers.keys_view() {
+        match tb.settings.providers.lookup(provider_name.clone()) {
+            .Some(p) => {
+                if p.key.starts_with("env:") {
+                    let name: str = p.key[4u64..p.key.len()].clone()
+                    if !name.is_empty() {
+                        drop_names.insert(name)
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if !env_is_secret(pair.0) && !drop_names.contains(pair.0.clone()) {
+            out.push("${pair.0}=${pair.1}")
+        }
+    }
+    out
+}
+
+/// The cleaned child environment for shell commands (exposed for tests and
+/// callers that need to inspect the filter).
+pub fn shell_env(tb: Toolbox) -> Vec<str> needs { std.sys.Env } {
+    child_env(tb)
+}
+
+priv fn effective_spill_dir(tb: Toolbox) -> str needs { std.sys.Env } {
+    if tb.spill_dir.is_empty() {
+        std.sys.temp_dir()
+    } else {
+        tb.spill_dir.clone()
+    }
+}
+
+priv fn exit_code_of(exit: std.sys.Exit) -> i32 {
+    match exit {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        std.sys.Exit.Signal { number } => -number.to_i32(),
+        std.sys.Exit.Unknown => -1,
+    }
+}
+
+priv fn make_private_file(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384u32)
+    match move opened {
+        .Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Ok(())
+        },
+        .Err(e) => .Err(io_text(e)),
+    }
+}
+
+priv fn job_status_code(job: ShellJob) -> Option<i32> needs { std.sys.Fs } {
+    if job.stopped {
+        return .None
+    }
+    let ex: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(job.status_path)
+    let exists: bool = match move ex {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    if !exists {
+        return .None
+    }
+    let text: str = std.sys.Fs.read_text(job.status_path) ?? ""
+    let trimmed: str = text.trim().clone()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: i64 = std.num.parse_i64(trimmed) ?? 999999999999i64
+    if parsed == 999999999999i64 {
+        return .None
+    }
+    .Some(parsed.to_i32())
+}
+
+/// True when a process with `pid` still exists (signal 0 probe).
+priv fn pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// True while a job that is marked running has not written its exit status and its process exists.
+fn job_still_running(job: ShellJob) -> bool needs { std.sys.Fs, std.sys.Process } {
+    job.running && job_status_code(job.clone()).is_none() && pid_alive(job.pid)
+}
+
+priv fn refresh_job(mut tb: Toolbox, id: u64) needs { std.sys.Fs, std.sys.Process } {
+    for i in 0..tb.jobs.len() {
+        if tb.jobs[i].id == id && tb.jobs[i].running {
+            let code: Option<i32> = job_status_code(tb.jobs[i].clone())
+            let finished_now: bool = false
+            if code is .Some(c) {
+                tb.jobs[i].exit_code = .Some(c)
+                tb.jobs[i].running = false
+                finished_now = true
+            } else if !pid_alive(tb.jobs[i].pid) {
+                // Died without writing a status (for example killed by the
+                // background timeout watchdog).
+                tb.jobs[i].exit_code = .Some(137)
+                tb.jobs[i].running = false
+                finished_now = true
+            }
+            if finished_now {
+                // Replace the reservation with the bytes actually written so
+                // small jobs do not eat the session spill budget.
+                let actual: u64 = job_output_size_capped(tb.jobs[i].clone())
+                if tb.jobs[i].accounted > actual {
+                    tb.spill_total -= tb.jobs[i].accounted - actual
+                } else if actual > tb.jobs[i].accounted {
+                    tb.spill_total += actual - tb.jobs[i].accounted
+                }
+                tb.jobs[i].accounted = actual
+            }
+        }
+    }
+}
+
+priv fn remove_three_paths(output_path: str, status_path: str, pid_path: str) needs { std.sys.Fs } {
+    let r1: Result<(), std.sys.IoError> = try std.sys.Fs.remove(output_path)
+    let r2: Result<(), std.sys.IoError> = try std.sys.Fs.remove(status_path)
+    let r3: Result<(), std.sys.IoError> = try std.sys.Fs.remove(pid_path)
+    match move r1 { .Ok(_) => {}, .Err(_) => {} }
+    match move r2 { .Ok(_) => {}, .Err(_) => {} }
+    match move r3 { .Ok(_) => {}, .Err(_) => {} }
+}
+
+priv fn remove_job_files(job: ShellJob) needs { std.sys.Fs } {
+    remove_three_paths(job.output_path, job.status_path, job.pid_path)
+}
+
+/// Drop the oldest finished jobs beyond `MAX_FINISHED_JOBS` along with their
+/// files, so finished history and its commands stay bounded in memory.
+priv fn prune_finished_jobs(mut tb: Toolbox) needs { std.sys.Fs } {
+    let finished: u64 = 0u64
+    for job in tb.jobs {
+        if !job.running {
+            finished += 1u64
+        }
+    }
+    if finished <= MAX_FINISHED_JOBS {
+        return
+    }
+    let excess: u64 = finished - MAX_FINISHED_JOBS
+    let removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tb.jobs.len() && removed < excess {
+        if !tb.jobs[i].running {
+            let gone: Option<ShellJob> = tb.jobs.try_remove(i)
+            match move gone {
+                .Some(job) => {
+                    remove_job_files(job)
+                    if job.accounted <= tb.spill_total {
+                        tb.spill_total -= job.accounted
+                    } else {
+                        tb.spill_total = 0u64
+                    }
+                    removed += 1u64
+                },
+                .None => {},
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn shorten_command(command: str) -> str {
+    if command.len() <= JOB_COMMAND_MAX {
+        return command.clone()
+    }
+    let end: u64 = command.floor_char_boundary(JOB_COMMAND_MAX)
+    "${command[0..end]}..."
+}
+
+priv fn job_output_size_capped(job: ShellJob) -> u64 needs { std.sys.Fs } {
+    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(job.output_path)
+    match move st {
+        .Ok(s) => if s.len < job.cap { s.len } else { job.cap },
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn job_output_capped(job: ShellJob) -> bool needs { std.sys.Fs } {
+    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(job.output_path)
+    match move st {
+        .Ok(s) => s.len >= job.cap,
+        .Err(_) => false,
+    }
+}
+
+/// Seconds string with milliseconds for POSIX `sleep` (for example 0.150).
+priv fn timeout_seconds_arg(timeout_ms: u64) -> str {
+    let secs: u64 = timeout_ms / 1000u64
+    let ms: u64 = timeout_ms % 1000u64
+    let s: str = ""
+    s.push("${secs}.")
+    if ms < 100u64 {
+        s.push("0")
+    }
+    if ms < 10u64 {
+        s.push("0")
+    }
+    s.push("${ms}")
+    s
+}
+
+priv fn job_find(tb: Toolbox, id: u64) -> Option<u64> {
+    for i in 0..tb.jobs.len() {
+        if tb.jobs[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn action_jobs(mut tb: Toolbox) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    for i in 0..tb.jobs.len() {
+        let id: u64 = tb.jobs[i].id
+        refresh_job(mut tb, id)
+    }
+    prune_finished_jobs(mut tb)
+    if tb.jobs.is_empty() {
+        return result_ok("no jobs\n")
+    }
+    let out: str = ""
+    for job in tb.jobs.clone() {
+        out.push("${job.id} ")
+        if job.stopped {
+            out.push("stopped")
+        } else if job.exit_code is .Some(c) {
+            out.push("exited code ${c}")
+        } else if job.running {
+            out.push("running")
+        } else {
+            out.push("done")
+        }
+        out.push(" pid ${job.pid} ")
+        out.push(job.command)
+        if job_output_capped(job) {
+            out.push(" [output capped]")
+        }
+        out.push("\n")
+    }
+    result_ok(out)
+}
+
+fn action_output(mut tb: Toolbox, id: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let idx_opt: Option<u64> = job_find(tb, id)
+    let idx: u64 = match idx_opt {
+        .Some(v) => v,
+        .None => return result_error("shell: no such job: ${id}"),
+    }
+    refresh_job(mut tb, id)
+    let job: ShellJob = tb.jobs[idx].clone()
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(job.output_path)
+    let st_opt: Option<std.sys.Stat> = match move st_res {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+    let new_text: str = ""
+    let consumed: u64 = 0u64
+    let pending: bool = false
+    match st_opt {
+        .Some(st) => {
+            let size: u64 = st.len
+            if size > job.read_offset {
+                let want_total: u64 = size - job.read_offset
+                let want: u64 = if want_total > JOB_OUTPUT_READ_MAX { JOB_OUTPUT_READ_MAX } else { want_total }
+                let opened: Result<std.os.Fd, str> = open_regular_checked(job.output_path, st)
+                let fd = match move opened {
+                    .Ok(v) => v,
+                    .Err(msg) => return result_error("shell: cannot read job ${id} output: ${msg}"),
+                }
+                let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want + 1u64)
+                let r: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, job.read_offset, want, mut buf)
+                std.sys.Fs.close_quiet(move fd)
+                let read_n: u64 = match move r {
+                    .Ok(v) => v,
+                    .Err(e) => return result_error("shell: cannot read job ${id} output: ${io_text(e)}"),
+                }
+                let raw = buf.view_of()
+                let safe: u64 = std.bytes.utf8_safe_prefix_len(raw, read_n)
+                let take: u64 = if safe == 0u64 && read_n > 0u64 { read_n } else { safe }
+                new_text.push(std.text.from_utf8_lossy(raw[0..take]))
+                consumed = take
+                pending = read_n < want_total || take < read_n
+            }
+        },
+        .None => {},
+    }
+    tb.jobs[idx].read_offset = job.read_offset + consumed
+    let text: str = new_text.clone()
+    if text.is_empty() {
+        text.push("(no new output)\n")
+    }
+    if pending {
+        text.push("[more output pending; read job ${id} again]\n")
+    }
+    if job_output_capped(job) {
+        text.push("[job ${id} output capped at ${job.cap} bytes; further output discarded]\n")
+    }
+    if job.stopped {
+        text.push("[job ${id} stopped]\n")
+    } else if job.exit_code is .Some(c) {
+        text.push("[job ${id} exited code ${c}]\n")
+    } else if job.running {
+        text.push("[job ${id} running]\n")
+    } else {
+        text.push("[job ${id} done]\n")
+    }
+    result_ok(text)
+}
+
+fn action_stop(mut tb: Toolbox, id: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    let idx_opt: Option<u64> = job_find(tb, id)
+    let idx: u64 = match idx_opt {
+        .Some(v) => v,
+        .None => return result_error("shell: no such job: ${id}"),
+    }
+    refresh_job(mut tb, id)
+    if tb.jobs[idx].running {
+        stop_process_group(tb.jobs[idx].pgid)
+        tb.jobs[idx].running = false
+        tb.jobs[idx].stopped = true
+        return result_ok("stopped job ${id}\n")
+    }
+    if tb.jobs[idx].stopped {
+        return result_ok("job ${id} already stopped\n")
+    }
+    result_ok("job ${id} is not running\n")
+}
+
+// Wrapper for background jobs. Paths and command arrive ONLY as positional
+// arguments ($1 out, $2 status, $3 pid file, $4 byte cap, $5 timeout in seconds,
+// $6 command), never interpolated into shell text.
+// Output flows through `head -c LIMIT` and then `cat >/dev/null` so the command
+// is never cut off by SIGPIPE and keeps running to its own exit status, which
+// the subshell records in $2. A watchdog kills the job's process group after
+// the timeout even when nobody polls. Once the job finishes it is told to stop,
+// and takes its own `sleep` with it, so nothing is left waiting for the timeout.
+priv const BACKGROUND_SCRIPT: str = r#"(
+  (
+    trap 'kill $! 2>/dev/null; exit 0' TERM
+    sleep "$5" &
+    wait $!
+    kill -KILL -- "-$$" 2>/dev/null || kill -KILL "$$" 2>/dev/null
+  ) &
+  wd=$!
+  (
+    /bin/sh -c "$6" 2>&1
+    rc=$?
+    printf '%s' "$rc" > "$2"
+  ) | {
+    if [ "$4" -gt 0 ] 2>/dev/null; then
+      head -c "$4" > "$1"
+    else
+      : > "$1"
+    fi
+    cat >/dev/null
+  }
+  kill "$wd" 2>/dev/null
+  wait "$wd" 2>/dev/null
+) &
+echo $! > "$3"
+exit 0
+"#
+
+fn start_background(mut tb: Toolbox, command: str, timeout_ms: u64) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let known_ids: Vec<u64> = []
+    for job in tb.jobs {
+        known_ids.push(job.id)
+    }
+    for id0 in known_ids {
+        refresh_job(mut tb, id0)
+    }
+    let running_count: u64 = 0u64
+    for job in tb.jobs {
+        if job.running {
+            running_count += 1u64
+        }
+    }
+    if running_count >= MAX_RUNNING_JOBS {
+        return result_error("shell: at most ${MAX_RUNNING_JOBS} background jobs may run at once; stop or wait for one to finish")
+    }
+    let dir: str = effective_spill_dir(tb)
+    match ensure_private_dir(dir) {
+        .Ok(_) => {},
+        .Err(msg) => return result_error("shell: cannot create spill folder: ${msg}"),
+    }
+    // Reserve the job's output allowance against the session spill budget.
+    let remaining: u64 = tb.spill_remaining()
+    let job_cap: u64 = if SPILL_FILE_MAX_BYTES < remaining { SPILL_FILE_MAX_BYTES } else { remaining }
+    let id: u64 = tb.next_job
+    let (seed_pid, nonce) = std.sys.Fs.temp_seed("tool-job")
+    let base: str = "tool-job-${id}-${seed_pid}-${nonce}"
+    let output_path: str = std.path.join(dir, "${base}.out")
+    let status_path: str = std.path.join(dir, "${base}.status")
+    let pid_path: str = std.path.join(dir, "${base}.pid")
+    match make_private_file(output_path) {
+        .Ok(_) => {},
+        .Err(msg) => return result_error("shell: cannot create job output file: ${msg}"),
+    }
+    match make_private_file(status_path) {
+        .Ok(_) => {},
+        .Err(msg) => {
+            remove_three_paths(output_path, status_path, pid_path)
+            return result_error("shell: cannot create job status file: ${msg}")
+        },
+    }
+    match make_private_file(pid_path) {
+        .Ok(_) => {},
+        .Err(msg) => {
+            remove_three_paths(output_path, status_path, pid_path)
+            return result_error("shell: cannot create job pid file: ${msg}")
+        },
+    }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", BACKGROUND_SCRIPT.clone(), "job-sh", output_path.clone(), status_path.clone(), pid_path.clone(), "${job_cap}", timeout_seconds_arg(timeout_ms), command.clone()]
+    if !tb.context.project.is_empty() {
+        cmd.cwd = tb.context.project.clone()
+    }
+    cmd.env = .Some(child_env(tb))
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 0u64
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let child = match move spawned {
+        .Ok(c) => c,
+        .Err(e) => {
+            remove_three_paths(output_path, status_path, pid_path)
+            return result_error("shell: cannot start background job: ${io_text(e)}")
+        },
+    }
+    let pgid: u32 = child.pid()
+    let waited: Result<std.sys.Exit, std.sys.IoError> = try child.close_exit()
+    match move waited {
+        .Ok(_) => {},
+        .Err(e) => {
+            stop_process_group(pgid)
+            remove_three_paths(output_path, status_path, pid_path)
+            return result_error("shell: cannot start background job: ${io_text(e)}")
+        },
+    }
+    let pid_text: str = std.sys.Fs.read_text(pid_path) ?? ""
+    let actual_num: u64 = std.num.parse_u64(pid_text.trim().clone()) ?? pgid.to_u64()
+    let actual_pid: u32 = actual_num.to_u32()
+    tb.next_job = id + 1u64
+    tb.spill_total += job_cap
+    tb.jobs.push(ShellJob {
+        id,
+        pid: actual_pid,
+        pgid,
+        command: shorten_command(command),
+        output_path,
+        status_path,
+        pid_path,
+        read_offset: 0u64,
+        cap: job_cap,
+        accounted: job_cap,
+        running: true,
+        stopped: false,
+        exit_code: .None,
+    })
+    prune_finished_jobs(mut tb)
+    result_ok("started job ${id} (pid ${actual_pid})\n")
+}
+
+pub fn run_shell_stream(mut tb: Toolbox, args_json: str, on_output: (move str) -> ()) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let args = match parse_shell_args(args_json) {
+        .Ok(v) => v,
+        .Err(msg) => return result_error(msg),
+    }
+    if args.action == "jobs" {
+        return action_jobs(mut tb)
+    }
+    if args.action == "output" {
+        let id: u64 = args.job ?? 0u64
+        return action_output(mut tb, id)
+    }
+    if args.action == "stop" {
+        let id: u64 = args.job ?? 0u64
+        return action_stop(mut tb, id)
+    }
+    let command: str = match args.command {
+        .Some(c) => c,
+        .None => return result_error("shell: command is required unless action is set"),
+    }
+    let decision: core.Decision = perm.decide_tool(tb.settings, tb.context, "shell", "", command)
+    match permission_block(decision) {
+        .Some(r) => return r,
+        .None => {},
+    }
+    if args.background {
+        return start_background(mut tb, command, args.timeout_ms)
+    }
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", command.clone()]
+    if !tb.context.project.is_empty() {
+        cmd.cwd = tb.context.project.clone()
+    }
+    cmd.env = .Some(child_env(tb))
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.MergeStdout
+    cmd.timeout_ns = 0u64
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let child = match move spawned {
+        .Ok(c) => c,
+        .Err(e) => return result_error("shell: cannot start sh: ${io_text(e)}"),
+    }
+    let out: Output = tb.new_output()
+    let timeout_ns: u64 = args.timeout_ms * 1_000_000u64
+    let deadline: u64 = std.perf.now_ns() + timeout_ns
+    // Hold back at most 3 trailing bytes of an incomplete UTF-8 sequence so
+    // live `on_output` chunks never split a character across reads.
+    let pending_utf8: std.bytes.Bytes = std.bytes.Bytes.new()
+    let exit: Option<std.sys.Exit> = .None
+    let timed_out: bool = false
+    let cancelled: bool = false
+    let failed: Option<str> = .None
+    while true {
+        if std.tasks.scope_cancelled() {
+            cancelled = true
+            break
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            timed_out = true
+            break
+        }
+        let remaining: u64 = deadline - now
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.try_wait()
+        match move waited {
+            .Ok(.Some(ex)) => {
+                exit = .Some(ex)
+                break
+            },
+            .Ok(.None) => {},
+            .Err(e) => {
+                failed = .Some(io_text(e))
+                break
+            },
+        }
+        let slice: u64 = if remaining > 10_000_000u64 { 10_000_000u64 } else { remaining }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let read: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, slice)
+        match move read {
+            .Ok(0u64) => {
+                let waited2: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(5_000_000u64)
+                match move waited2 {
+                    .Ok(.Some(ex)) => {
+                        exit = .Some(ex)
+                        break
+                    },
+                    .Ok(.None) => {},
+                    .Err(e) => {
+                        failed = .Some(io_text(e))
+                        break
+                    },
+                }
+            },
+            .Ok(n) => {
+                let bytes = buf.view_of()[0..n]
+                out.push_bytes(bytes)
+                let comb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pending_utf8.len() + n)
+                comb.push_bytes(pending_utf8.view_of())
+                comb.push_bytes(bytes)
+                let safe: u64 = std.bytes.utf8_safe_prefix_len(comb.view_of(), comb.len())
+                if safe > 0u64 {
+                    on_output(std.text.from_utf8_lossy(comb.view_of()[0..safe]))
+                }
+                pending_utf8.clear()
+                if safe < comb.len() {
+                    pending_utf8.push_bytes(comb.view_of()[safe..comb.len()])
+                }
+            },
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.TimedOut || e.kind == std.sys.IoKind.WouldBlock {
+                    // Wait slice elapsed; loop checks cancel and the full deadline.
+                } else if std.tasks.scope_cancelled() {
+                    cancelled = true
+                    break
+                } else {
+                    failed = .Some(io_text(e))
+                    break
+                }
+            },
+        }
+    }
+    if exit is .Some(_) {
+        while true {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+            let read: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 0u64)
+            match move read {
+                .Ok(0u64) => break,
+                .Ok(n) => {
+                    let bytes = buf.view_of()[0..n]
+                    out.push_bytes(bytes)
+                    let comb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pending_utf8.len() + n)
+                    comb.push_bytes(pending_utf8.view_of())
+                    comb.push_bytes(bytes)
+                    let safe: u64 = std.bytes.utf8_safe_prefix_len(comb.view_of(), comb.len())
+                    if safe > 0u64 {
+                        on_output(std.text.from_utf8_lossy(comb.view_of()[0..safe]))
+                    }
+                    pending_utf8.clear()
+                    if safe < comb.len() {
+                        pending_utf8.push_bytes(comb.view_of()[safe..comb.len()])
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+    if pending_utf8.len() > 0u64 {
+        on_output(std.text.from_utf8_lossy(pending_utf8.view_of()))
+        pending_utf8.clear()
+    }
+    // Always kill the child's process group and reap or close the handle, so
+    // timeout, cancel and normal exit leave nothing running.
+    child.abort()
+    let done: OutputDone = out.finish()
+    tb.record_spill(done.spill_path, done.spill_bytes)
+    let rendered: str = done.text
+    if cancelled {
+        let text: str = rendered.clone()
+        text.push("\n[shell cancelled; process group killed]\n")
+        return ToolResult { ok: false, status: Status.Cancelled, text }
+    }
+    if timed_out {
+        let text: str = rendered.clone()
+        text.push("\n[shell timed out after ${args.timeout_ms} ms; process group killed]\n")
+        return ToolResult { ok: false, status: Status.Timeout, text }
+    }
+    match failed {
+        .Some(msg) => {
+            let text: str = rendered.clone()
+            text.push("\n[shell failed: ${msg}]\n")
+            return result_error(text)
+        },
+        .None => {},
+    }
+    match exit {
+        .Some(ex) => {
+            let code: i32 = exit_code_of(ex)
+            if code == 0 {
+                result_ok(rendered)
+            } else {
+                let text: str = rendered.clone()
+                match ex {
+                    std.sys.Exit.Code { code: c } => text.push("\n[exit code ${c}]\n"),
+                    std.sys.Exit.Signal { number } => text.push("\n[killed by signal ${number}]\n"),
+                    std.sys.Exit.Unknown => text.push("\n[unknown exit status]\n"),
+                }
+                ToolResult { ok: false, status: Status.Error, text }
+            }
+        },
+        .None => {
+            let text: str = rendered.clone()
+            text.push("\n[shell ended without an exit status]\n")
+            result_error(text)
+        },
+    }
+}
+
+pub fn run_shell(mut tb: Toolbox, args_json: str) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    run_shell_stream(mut tb, args_json, { move _ => () })
+}
