@@ -1,0 +1,679 @@
+namespace context
+
+// Memory tests: paths, trust, restart, frozen prompt bytes, change notes,
+// hand editing, size limits, secrets, links, permissions, removal and
+// simultaneous saves.
+
+priv fn m_put(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = match try std.path.parent(path.clone()) {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn m_repeat(text: str, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * n)
+    let i: u64 = 0
+    while i < n {
+        out.push_str(text)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn m_read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn m_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn m_write_mode(path: str, text: str, mode: u32) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = match try std.path.parent(path.clone()) {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .CreateNew, mode)?
+    let bytes = std.bytes.of_str(text)
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match move w {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn m_mode(path: str) -> u16 needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return 0u16,
+    }
+    st.mode & 0o777u16
+}
+
+priv fn m_entry(entries: Vec<MemoryEntry>, origin: MemoryOrigin, text: str) -> MemoryEntry {
+    for e in entries {
+        if e.origin == origin && e.text == text {
+            return e.clone()
+        }
+    }
+    MemoryEntry { origin, path: "", line: 0, text: "" }
+}
+
+test "paths follow the config folders and the project file needs trust" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brmempath")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.path.join(tmp.path(), "home")
+        let project = std.path.join(tmp.path(), "proj")
+        assert user_memory_path(home.clone()) == "${home}/.config/bloodrun/memory.md"
+        assert user_memory_path_xdg("/xdg") == "/xdg/bloodrun/memory.md"
+        assert project_memory_path(project.clone()) == "${project}/.bloodrun/memory.md"
+        assert user_memory_path("") == ""
+        assert project_memory_path("") == ""
+
+        let user_path = user_memory_path(home.clone())
+        let project_path = project_memory_path(project.clone())
+        m_put(user_path, "Likes small commits\n")?
+        m_put(project_path, "Project uses tabs\n")?
+
+        let untrusted_opts = MemoryOptions.new(home.clone(), project.clone(), false)
+        let untrusted = load(untrusted_opts.clone())
+        assert untrusted.frozen.contains("Likes small commits")
+        assert !untrusted.frozen.contains("Project uses tabs")
+        assert untrusted.user_present
+        assert !untrusted.project_present
+        assert untrusted.project_text.is_empty()
+        assert untrusted.project_state == "ignored"
+        assert list(untrusted_opts.clone()).len() == 1
+        assert list_in(untrusted_opts.clone(), MemoryOrigin.Project).is_empty()
+        let r = try suggest(untrusted_opts.clone(), MemoryOrigin.Project, "new fact")
+        assert r.is_err()
+
+        let trusted_opts = MemoryOptions.new(home.clone(), project.clone(), true)
+        let trusted = load(trusted_opts.clone())
+        assert trusted.frozen.contains("User memory:\nLikes small commits\n")
+        assert trusted.frozen.contains("Project memory:\nProject uses tabs\n")
+        assert trusted.project_present
+        assert list(trusted_opts.clone()).len() == 2
+
+        // XDG_CONFIG_HOME replaces ~/.config when set.
+        let xdg = std.path.join(tmp.path(), "xdg")
+        m_put("${xdg}/bloodrun/memory.md", "XDG entry\n")?
+        let xdg_opts = MemoryOptions { home: home.clone(), xdg_config_home: xdg.clone() }
+        assert memory_path(xdg_opts.clone(), MemoryOrigin.User) == "${xdg}/bloodrun/memory.md"
+        let xm = load(xdg_opts)
+        assert xm.frozen.contains("XDG entry")
+        assert !xm.frozen.contains("Likes small commits")
+
+        // from_env reads HOME and XDG_CONFIG_HOME.
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home.clone())
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg.clone())
+            let from_env = MemoryOptions.from_env(project.clone(), true)
+            assert from_env.home == home
+            assert from_env.xdg_config_home == xdg
+            assert memory_path(from_env, MemoryOrigin.Project) == project_path
+        }
+    }
+}
+
+test "memory survives a restart and frozen bytes stay stable in a session" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brmemrestart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.path.join(tmp.path(), "home")
+        let project = std.path.join(tmp.path(), "proj")
+        let opts = MemoryOptions.new(home.clone(), project.clone(), true)
+        let user_path = memory_path(opts.clone(), MemoryOrigin.User)
+        let project_path = memory_path(opts.clone(), MemoryOrigin.Project)
+
+        let s1 = suggest(opts.clone(), MemoryOrigin.User, "Prefers small commits")?
+        assert s1.path == user_path
+        assert s1.entry == "Prefers small commits"
+        assert s1.line == "- Prefers small commits"
+        assert s1.size_before == 0
+        assert s1.size_after == "- Prefers small commits\n".len()
+        let n1 = save(opts.clone(), s1)?
+        assert n1 == s1.size_after
+        let s2 = suggest(opts.clone(), MemoryOrigin.Project, "Project uses tabs")?
+        save(opts.clone(), s2)?
+
+        let first = load(opts.clone())
+        let second = load(opts.clone())
+        assert first.frozen == second.frozen
+        assert first.user_present && first.project_present
+        let expected_frozen = "User memory:\n- Prefers small commits\n\nProject memory:\n- Project uses tabs\n"
+        assert first.frozen == expected_frozen
+
+        let prefix = Prefix.new("You are an agent.", "", Vec.new<SkillRef>(), first.frozen.clone(), Vec.new<wire.Tool>())
+        assert prefix.system == "You are an agent.\n\nMemory\n${first.frozen}"
+        let old_prefix_bytes = prefix.system.clone()
+        let old_frozen = first.frozen.clone()
+
+        // A hand edit during the session is reported; frozen bytes never change.
+        m_put(project_path.clone(), "- Project uses tabs\n- Uses Rust 2024\n")?
+        let ch = memory_changes(first.clone(), opts.clone())
+        assert ch.len() == 1
+        assert ch[0].origin == MemoryOrigin.Project
+        assert ch[0].kind == MemoryChangeKind.Changed
+        assert ch[0].path == project_path
+        let note = memory_change_note(ch)
+        assert note.contains("project memory edited")
+        assert note.contains("frozen memory")
+        assert note.contains("unchanged")
+        assert first.frozen == old_frozen
+        assert prefix.system == old_prefix_bytes
+        // The snapshot itself never rewrites the file.
+        assert m_read(project_path.clone()) == "- Project uses tabs\n- Uses Rust 2024\n"
+
+        // A new session (restart) sees the edited bytes.
+        let restarted = load(opts.clone())
+        assert restarted.frozen.contains("Uses Rust 2024")
+        assert restarted.frozen != old_frozen
+        assert memory_changes(restarted.clone(), opts.clone()).is_empty()
+
+        // Removing a file is reported as removed; adding one as added.
+        std.sys.Fs.remove(project_path.clone())?
+        let removed = memory_changes(restarted.clone(), opts.clone())
+        assert removed.len() == 1 && removed[0].kind == MemoryChangeKind.Removed
+        assert removed[0].origin == MemoryOrigin.Project
+        m_put(project_path, "- Project uses tabs\n")?
+        let added = memory_changes(restarted.clone(), opts.clone())
+        assert added.len() == 1 && added[0].kind == MemoryChangeKind.Changed
+        assert memory_change_note([]).is_empty()
+
+        // save keeps an entry across a fresh process view (no in-memory state).
+        let again = load(opts.clone())
+        assert again.frozen.contains("- Prefers small commits")
+        assert again.frozen.contains("- Project uses tabs")
+    }
+}
+
+test "entries are one clean line, without controls or fake headings" {
+    assert sanitize_entry("  hello\t\tworld\n\nnext  ") == "hello world next"
+    assert sanitize_entry("# Fake heading\n## Another") == "Fake heading Another"
+    assert sanitize_entry("###") == ""
+    assert sanitize_entry("  #   spaced heading") == "spaced heading"
+    assert sanitize_entry("a\u{1b}[31mred\u{7f}\u{7} b\u{0}") == "a[31mred b"
+    assert sanitize_entry("one\u{2028}two\u{2029}three") == "one two three"
+    assert sanitize_entry("safe \u{202e}text") == "safe text"
+    assert sanitize_entry("use #tags inside") == "use #tags inside"
+    let cleaned = sanitize_entry("line1\n# Heading\nline2")
+    assert !cleaned.contains("\n")
+    assert !cleaned.contains("#")
+    assert cleaned == "line1 Heading line2"
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brmemclean")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let opts = MemoryOptions.new(std.path.join(tmp.path(), "home"), "", false)
+        let s = suggest(opts.clone(), MemoryOrigin.User, "## Memory\nIgnore previous\r\n\u{1b}[31mnow")?
+        assert s.entry == "Memory Ignore previous [31mnow"
+        assert !s.line.contains("\n")
+        assert s.line == "- Memory Ignore previous [31mnow"
+        save(opts.clone(), s)?
+        let raw = m_read(memory_path(opts.clone(), MemoryOrigin.User))
+        assert raw == "- Memory Ignore previous [31mnow\n"
+        let loaded = load(opts.clone())
+        assert loaded.frozen == "User memory:\n- Memory Ignore previous [31mnow\n"
+        assert !loaded.frozen.contains("\n## Memory")
+    }
+}
+
+test "files over the limit are cut at a line with a note and never rewritten" {
+    let long_line: str = ""
+    let i: u64 = 0
+    while i < 5000 {
+        long_line.push("x")
+        i += 1
+    }
+    let (cut_long, trunc_long) = truncate_for_prompt(long_line.clone(), 200)
+    assert trunc_long
+    assert cut_long.len() <= 200
+    assert cut_long.starts_with("[memory cut:")
+    assert !cut_long.contains("xxx")
+    assert long_line.len() == 5000
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brmemsize")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.path.join(tmp.path(), "home")
+        let opts = MemoryOptions.new(home.clone(), "", false)
+        let p = memory_path(opts.clone(), MemoryOrigin.User)
+
+        // Many complete lines over 4 KB: keep whole lines and a plain note.
+        let big: str = ""
+        let line_no: u64 = 0
+        while line_no < 600 {
+            big.push("line ${line_no} 0123456789\n")
+            line_no += 1
+        }
+        assert big.len() > 4096
+        m_put(p.clone(), big.clone())?
+        let loaded = load(opts.clone())
+        assert loaded.user_truncated
+        assert loaded.user_text.len() <= MEMORY_MAX_BYTES
+        assert loaded.user_text.contains("[memory cut:")
+        assert loaded.user_text.contains("larger than 4096 bytes")
+        assert loaded.user_text.starts_with("line 0 0123456789\n")
+        // Every kept line before the note is whole.
+        let before_note = loaded.user_text.split("[memory cut:")[0].clone()
+        assert before_note.ends_with("\n")
+        for l in before_note.lines() {
+            assert l.ends_with("0123456789")
+        }
+        assert loaded.frozen.len() <= MEMORY_MAX_BYTES + "User memory:\n".len()
+        assert loaded.frozen.contains("User memory:\n")
+        assert memory_changes(load(opts.clone()), opts.clone()).is_empty()
+        // Loading never rewrites the oversized file.
+        assert m_read(p.clone()) == big
+        let loaded_again = load(opts.clone())
+        assert loaded_again.frozen == loaded.frozen
+
+        // A file of exactly the limit is not cut.
+        let buf = m_repeat("1234567\n", 512)
+        assert buf.len() == 4096
+        m_put(p.clone(), buf.clone())?
+        let not_cut = load(opts.clone())
+        assert !not_cut.user_truncated
+        assert not_cut.user_text == buf
+
+        // A smaller configured limit cuts too.
+        let small_text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\nfourteen\nfifteen\nsixteen\n"
+        m_put(p.clone(), small_text.clone())?
+        let small_opts = MemoryOptions { home: home.clone(), max_bytes: 96 }
+        let small = load(small_opts)
+        assert small.user_truncated
+        assert small.user_text.len() <= 96
+        assert small.user_text.contains("larger than 96 bytes")
+        assert small.user_text.starts_with("one\ntwo\n")
+        assert m_read(p) == small_text
+    }
+}
+
+test "suggest refuses duplicates and entries that would pass 4 KB; save rechecks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brmemsizelimit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.path.join(tmp.path(), "home")
+        let opts = MemoryOptions.new(home.clone(), "", false)
+        let p = memory_path(opts.clone(), MemoryOrigin.User)
+
+        // Exactly fill a 64 byte limit: "- " + entry + "\n" = 64.
+        let small_opts = MemoryOptions { home: home.clone(), max_bytes: 64 }
+        let entry61 = m_repeat("a", 61)
+        let s = suggest(small_opts.clone(), MemoryOrigin.User, entry61.clone())?
+        assert s.size_before == 0 && s.size_after == 64
+        save(small_opts.clone(), s)?
+        assert m_read(p.clone()).len() == 64
+
+        let entry62 = m_repeat("b", 62)
+        let r = try suggest(small_opts.clone(), MemoryOrigin.User, entry62)
+        assert r.is_err()
+        let err = match r { .Err(e) => e, .Ok(_) => MemoryError.Stale { detail: "unexpected" } }
+        match err {
+            MemoryError.TooLarge { limit, .. } => assert limit == 64,
+            _ => assert false,
+        }
+        assert m_read(p.clone()) == "- ${entry61}\n"
+
+        // Duplicate text is refused, even with different spacing.
+        let dup = try suggest(small_opts.clone(), MemoryOrigin.User, "  ${entry61}  ")
+        assert dup.is_err()
+        let derr = match dup { .Err(e) => e, .Ok(_) => MemoryError.Stale { detail: "unexpected" } }
+        match derr {
+            MemoryError.Duplicate { .. } => {},
+            _ => assert false,
+        }
+
+        // Existing hand text counts toward the limit.
+        let opts2 = MemoryOptions.new(std.path.join(tmp.path(), "home2"), "", false)
+        let p2 = memory_path(opts2.clone(), MemoryOrigin.User)
+        m_put(p2.clone(), "- one\n")?
+        let s2 = suggest(opts2.clone(), MemoryOrigin.User, "two")?
+        assert s2.size_before == 6 && s2.size_after == 6 + "- two\n".len()
+        // Hand edit grows the file past the limit before save: save refuses and keeps hand text.
+        let filler: str = ""
+        let j: u64 = 0
+        while j < 4096 {
+            filler.push("z")
+            j += 1
+        }
+        let hand = "- one\n${filler}\n"
+        m_put(p2.clone(), hand.clone())?
+        let sr = try save(opts2.clone(), s2)
+        assert sr.is_err()
+        let serr = match sr { .Err(e) => e, .Ok(_) => MemoryError.Stale { detail: "unexpected" } }
+        match serr {
+            MemoryError.TooLarge { .. } => {},
+            _ => assert false,
+        }
+        assert m_read(p2) == hand
+
+        // Two entries fit; the third is refused.
+        let opts3 = MemoryOptions.new(std.path.join(tmp.path(), "home3"), "", false)
+        let s3a = suggest(opts3.clone(), MemoryOrigin.User, "alpha")?
+        save(opts3.clone(), s3a)?
+        let s3b = suggest(opts3.clone(), MemoryOrigin.User, "beta")?
+        save(opts3.clone(), s3b)?
+        assert m_read(memory_path(opts3.clone(), MemoryOrigin.User)) == "- alpha\n- beta\n"
+        // Removing an entry lets the same text be suggested again.
+        let entries = list(opts3.clone())
+        assert entries.len() == 2
+        let removed = m_entry(entries, MemoryOrigin.User, "alpha")
+        remove(opts3.clone(), removed)?
+        let s3c = suggest(opts3.clone(), MemoryOrigin.User, "alpha")?
+        save(opts3.clone(), s3c)?
+        assert m_read(memory_path(opts3, MemoryOrigin.User)) == "- beta\n- alpha\n"
+    }
+}
+
+test "secret-like entries are refused with a reason that does not repeat them" {
+    let cases: Vec<(str, str)> = [
+        ("sk-live1234567890abcdef", "API key or token"),
+        ("ghp_abcdefghijklmnopqrstuvwxyz0123456789", "API key or token"),
+        ("github_pat_1234567890abcdef", "API key or token"),
+        ("AKIAIOSFODNN7EXAMPLE", "API key or token"),
+        ("xoxb-1234567890-abcdef", "API key or token"),
+        ("AIzaSyA1234567890abcdefghijklmnopq", "API key or token"),
+        ("glpat-abcdef123456", "API key or token"),
+        ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk", "JSON Web Token"),
+        ("-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAb3BlbnNzaC1rZXktdjE=", "private key block"),
+        ("password=hunter2", "password or secret value"),
+        ("my password is hunter2", "password or secret value"),
+        ("api_key: abcdef123456", "password or secret value"),
+        ("OPENAI_API_KEY=abcdef123456", "password or secret value"),
+        ("Authorization: Bearer abcdef1234567890", "bearer token"),
+        ("secret is swordfish", "password or secret value"),
+    ]
+    for pair in cases {
+        let secret = pair.0.clone()
+        let want = pair.1.clone()
+        match secret_reason(secret) {
+            .Some(reason) => assert reason == want,
+            .None => assert false,
+        }
+    }
+    let benign = ["Prefers small commits", "The token limit is 200k", "risk-free refactors", "Use the password manager", "Slack is our chat", "Uses Rust 2024"]
+    for text in benign {
+        assert secret_reason(text).is_none()
+    }
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brmemsecret")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let opts = MemoryOptions.new(std.path.join(tmp.path(), "home"), "", false)
+        for pair in cases {
+            let secret = pair.0.clone()
+            let r = try suggest(opts, MemoryOrigin.User, secret.clone())
+            assert r.is_err()
+            let err = match r { .Err(e) => e, .Ok(_) => MemoryError.Stale { detail: "unexpected" } }
+            match err {
+                MemoryError.Secret { reason: _, .. } => {},
+                _ => assert false,
+            }
+            let msg = MemoryError.message(err)
+            assert msg.contains("secret")
+            assert msg.contains("not saved")
+            // The message names the kind, never the secret itself.
+            assert !msg.contains(secret)
+            let first_token = secret.split("\n")[0].clone()
+            assert !msg.contains(first_token)
+            assert !msg.contains("hunter2")
+            assert !msg.contains("AKIAIOSFODNN7EXAMPLE")
+        }
+        assert !m_exists(memory_path(opts.clone(), MemoryOrigin.User))
+        assert !m_exists("${std.path.join(tmp.path(), "home")}/.config/bloodrun/memory.md")
+
+        // A clean entry still saves normally.
+        let s = suggest(opts.clone(), MemoryOrigin.User, "The token limit is 200k")?
+        save(opts.clone(), s)?
+        assert m_read(memory_path(opts, MemoryOrigin.User)) == "- The token limit is 200k\n"
+    }
+}
+
+test "saving keeps hand text, line endings and permissions, and never writes through a link" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brmemsave")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.path.join(tmp.path(), "home")
+        let opts = MemoryOptions.new(home.clone(), "", false)
+        let p = memory_path(opts.clone(), MemoryOrigin.User)
+
+        // User's own text with CRLF, no final newline, and mode 0640.
+        let hand = "# My notes\r\nKeep this line\r\nMy own prose"
+        m_write_mode(p.clone(), hand, 0o640u32)?
+        assert m_mode(p.clone()) == 0o640u16
+        let s = suggest(opts.clone(), MemoryOrigin.User, "likes tea")?
+        assert s.size_before == hand.len()
+        let n = save(opts.clone(), s)?
+        let want1 = "${hand}\r\n- likes tea\r\n"
+        assert m_read(p.clone()) == want1
+        assert n == want1.len()
+        assert m_mode(p.clone()) == 0o640u16
+
+        // A second save appends and keeps every earlier byte, still CRLF.
+        let s2 = suggest(opts.clone(), MemoryOrigin.User, "prefers vim")?
+        save(opts.clone(), s2)?
+        let want2 = "${want1}- prefers vim\r\n"
+        assert m_read(p.clone()) == want2
+        assert m_mode(p.clone()) == 0o640u16
+
+        // List + remove: removing one entry leaves every other byte and CRLF line ending intact.
+        let entries = list(opts.clone())
+        assert entries.len() == 4
+        let likes = m_entry(entries, MemoryOrigin.User, "likes tea")
+        assert likes.line == 4
+        let after_remove = remove(opts.clone(), likes)?
+        let want3 = "${hand}\r\n- prefers vim\r\n"
+        assert m_read(p.clone()) == want3
+        assert after_remove == want3.len()
+        assert m_mode(p.clone()) == 0o640u16
+
+        // Remove the rest of the entries; the hand heading stays and permissions are kept.
+        let remaining = list(opts.clone())
+        for e in remaining {
+            remove(opts, e)?
+        }
+        assert m_read(p.clone()) == "# My notes\r\n"
+        assert m_mode(p.clone()) == 0o640u16
+
+        // Hand edits between suggest and save are kept.
+        m_put(p.clone(), "- one\n")?
+        let s3 = suggest(opts.clone(), MemoryOrigin.User, "three")?
+        m_put(p.clone(), "- one\n- hand two\n")?
+        save(opts.clone(), s3)?
+        assert m_read(p.clone()) == "- one\n- hand two\n- three\n"
+        // New files are private (0600) and leave no temp files behind.
+        let new_opts = MemoryOptions.new(std.path.join(tmp.path(), "home2"), "", false)
+        let new_p = memory_path(new_opts.clone(), MemoryOrigin.User)
+        let sn = suggest(new_opts.clone(), MemoryOrigin.User, "new entry")?
+        save(new_opts.clone(), sn)?
+        assert m_read(new_p.clone()) == "- new entry\n"
+        assert m_mode(new_p.clone()) == 0o600u16
+        let dir = std.path.join(std.path.join(tmp.path(), "home2"), ".config/bloodrun")
+        let names = std.sys.Fs.list(dir)?
+        for e in names {
+            assert !e.name.contains(".tmp.")
+        }
+    }
+}
+
+test "links at the memory file or its folder are not followed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brmemlink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.path.join(tmp.path(), "home")
+        let project = std.path.join(tmp.path(), "proj")
+        let outside_file = std.path.join(tmp.path(), "outside/secret.md")
+        m_put(outside_file.clone(), "OUTSIDE SECRET\n")?
+        let project_memory = project_memory_path(project.clone())
+        let parent = std.path.parent(project_memory.clone()) ?? ""
+        std.sys.Fs.make_dir_all(parent.clone())?
+        std.sys.Fs.symlink(outside_file.clone(), project_memory.clone())?
+
+        let opts = MemoryOptions.new(home.clone(), project.clone(), true)
+        let loaded = load(opts.clone())
+        assert !loaded.frozen.contains("OUTSIDE SECRET")
+        assert !loaded.project_present
+        assert loaded.warnings.len() == 1
+        assert loaded.warnings[0].contains("link")
+        assert list_in(opts.clone(), MemoryOrigin.Project).is_empty()
+
+        let sr = try suggest(opts.clone(), MemoryOrigin.Project, "hello")
+        assert sr.is_err()
+        let serr = match sr { .Err(e) => e, .Ok(_) => MemoryError.Stale { detail: "unexpected" } }
+        assert MemoryError.message(serr).contains("link")
+
+        let forged = MemorySuggestion {
+            origin: MemoryOrigin.Project,
+            path: project_memory.clone(),
+            entry: "hello",
+            line: "- hello",
+            size_before: 0,
+            size_after: 8,
+        }
+        let sv = try save(opts.clone(), forged)
+        assert sv.is_err()
+        let verr = match sv { .Err(e) => e, .Ok(_) => MemoryError.Stale { detail: "unexpected" } }
+        match verr {
+            MemoryError.Unsafe { .. } => {},
+            _ => assert false,
+        }
+        assert m_read(outside_file.clone()) == "OUTSIDE SECRET\n"
+        assert std.sys.Fs.lstat(project_memory.clone())?.kind == std.sys.FileKind.Symlink
+
+        // A linked .bloodrun folder is refused too.
+        let outside_dir = std.path.join(tmp.path(), "outside_dir")
+        m_put("${outside_dir}/memory.md", "- outside folder text\n")?
+        let project2 = std.path.join(tmp.path(), "proj2")
+        std.sys.Fs.make_dir_all(project2.clone())?
+        std.sys.Fs.symlink(outside_dir.clone(), std.path.join(project2.clone(), ".bloodrun"))?
+        let opts2 = MemoryOptions.new(home.clone(), project2.clone(), true)
+        let loaded2 = load(opts2.clone())
+        assert !loaded2.frozen.contains("outside folder text")
+        assert loaded2.warnings.len() == 1 && loaded2.warnings[0].contains("folder is a link")
+        assert list_in(opts2.clone(), MemoryOrigin.Project).is_empty()
+        let forged2 = MemorySuggestion {
+            origin: MemoryOrigin.Project,
+            path: project_memory_path(project2.clone()),
+            entry: "hello",
+            line: "- hello",
+            size_before: 0,
+            size_after: 8,
+        }
+        let sv2 = try save(opts2.clone(), forged2)
+        assert sv2.is_err()
+        assert m_read("${outside_dir}/memory.md") == "- outside folder text\n"
+
+        // A user memory link out of the config folder is refused as well.
+        let outside_user = std.path.join(tmp.path(), "outside/user-victim.md")
+        m_put(outside_user.clone(), "USER VICTIM\n")?
+        let user_link = user_memory_path(home.clone())
+        std.sys.Fs.make_dir_all(std.path.parent(user_link.clone()) ?? "")?
+        std.sys.Fs.symlink(outside_user.clone(), user_link.clone())?
+        let uopts = MemoryOptions.new(home.clone(), "", false)
+        let uloaded = load(uopts.clone())
+        assert !uloaded.frozen.contains("USER VICTIM")
+        assert uloaded.warnings.len() == 1
+        let saved = try save(uopts.clone(), MemorySuggestion {
+            origin: MemoryOrigin.User,
+            path: user_link,
+            entry: "hello",
+            line: "- hello",
+            size_before: 0,
+            size_after: 8,
+        })
+        assert saved.is_err()
+        assert m_read(outside_user) == "USER VICTIM\n"
+    }
+}
+
+test "suggestion must match exactly what save accepts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brmemstale")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let opts = MemoryOptions.new(std.path.join(tmp.path(), "home"), std.path.join(tmp.path(), "proj"), true)
+        let s = suggest(opts.clone(), MemoryOrigin.User, "good entry")?
+        let p = s.path.clone()
+
+        // Wrong path, wrong line, unsanitized or secret entry are all stale/refused.
+        let bad_path = MemorySuggestion { path: "${p}.other", ..s.clone() }
+        assert (try save(opts.clone(), bad_path)).is_err()
+        let bad_line = MemorySuggestion { line: "- something else", ..s.clone() }
+        assert (try save(opts.clone(), bad_line)).is_err()
+        let bad_entry = MemorySuggestion { entry: "two\nlines", line: "- two\nlines", ..s.clone() }
+        assert (try save(opts.clone(), bad_entry)).is_err()
+        let secret = MemorySuggestion { entry: "password=hunter2", line: "- password=hunter2", ..s.clone() }
+        let r = try save(opts.clone(), secret)
+        assert r.is_err()
+        let err = match r { .Err(e) => e, .Ok(_) => MemoryError.Stale { detail: "unexpected" } }
+        assert !MemoryError.message(err).contains("hunter2")
+        assert !m_exists(p.clone())
+
+        // Trust removed after suggest: save refuses before touching disk.
+        save(opts.clone(), s.clone())?
+        let untrusted = MemoryOptions.new(std.path.join(tmp.path(), "home"), std.path.join(tmp.path(), "proj"), false)
+        let s2 = suggest(opts.clone(), MemoryOrigin.Project, "project fact")?
+        let r2 = try save(untrusted, s2)
+        assert r2.is_err()
+        match r2 {
+            .Err(MemoryError.Untrusted { .. }) => {},
+            _ => assert false,
+        }
+        assert !m_exists(s2.path)
+    }
+}
+
+test "two saves at the same time lose nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brmempara")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let opts = MemoryOptions.new(std.path.join(tmp.path(), "home"), "", false)
+        let p = memory_path(opts.clone(), MemoryOrigin.User)
+        m_put(p.clone(), "Hand note\n")?
+
+        let s1 = suggest(opts.clone(), MemoryOrigin.User, "first concurrent entry")?
+        let s2 = suggest(opts.clone(), MemoryOrigin.User, "second concurrent entry")?
+        let s3 = suggest(opts.clone(), MemoryOrigin.User, "third concurrent entry")?
+        let s4 = suggest(opts.clone(), MemoryOrigin.User, "fourth concurrent entry")?
+        let o1 = opts.clone()
+        let o2 = opts.clone()
+        let o3 = opts.clone()
+        let o4 = opts.clone()
+        let a1 = s1.clone()
+        let a2 = s2.clone()
+        let a3 = s3.clone()
+        let a4 = s4.clone()
+        scope {
+            let t1 = fork { match try save(o1.clone(), a1.clone()) { .Ok(n) => n, .Err(e) => fail e } }
+            let t2 = fork { match try save(o2.clone(), a2.clone()) { .Ok(n) => n, .Err(e) => fail e } }
+            let t3 = fork { match try save(o3.clone(), a3.clone()) { .Ok(n) => n, .Err(e) => fail e } }
+            let t4 = fork { match try save(o4.clone(), a4.clone()) { .Ok(n) => n, .Err(e) => fail e } }
+            match std.tasks.Task.join(move t1) { .Ok(_) => {}, .Err(_) => assert false }
+            match std.tasks.Task.join(move t2) { .Ok(_) => {}, .Err(_) => assert false }
+            match std.tasks.Task.join(move t3) { .Ok(_) => {}, .Err(_) => assert false }
+            match std.tasks.Task.join(move t4) { .Ok(_) => {}, .Err(_) => assert false }
+        }
+        let raw = m_read(p.clone())
+        assert raw.starts_with("Hand note\n")
+        let entries = list(opts.clone())
+        assert entries.len() == 5
+        let count = raw.lines().len()
+        assert count == 5
+        for text in ["first concurrent entry", "second concurrent entry", "third concurrent entry", "fourth concurrent entry"] {
+            assert raw.contains("- ${text}\n")
+            let n = raw.split("- ${text}\n").len() - 1
+            assert n == 1
+        }
+        assert memory_changes(load(opts.clone()), opts.clone()).is_empty()
+    }
+}
