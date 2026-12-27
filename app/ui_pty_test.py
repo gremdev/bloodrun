@@ -5328,6 +5328,26 @@ def test_question_tool_flow_and_copy(srv):
     print("PASS question-tool-flow-copy-reopen")
 
 
+def test_one_shot_reads_piped_text(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port, with_provider=True)
+        open(os.path.join(proj, "a.txt"), "w").write("file text\n")
+        srv.set_script([
+            ("fast", reply(calls=[("r1", "read", {"path": "a.txt"})])),
+            ("fast", reply("PIPED_OK")),
+            ("fast", reply("ONLY_PIPED_OK")),
+        ])
+        base = len(srv.seen)
+        cmd = [BIN, "-p", "sum it up", "--model", "local/m1"]
+        r = subprocess.run(cmd, env=env, cwd=proj, input="piped words\n", capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0 and r.stdout.strip() == "PIPED_OK", (r.returncode, r.stdout, r.stderr)
+        assert "read a.txt" in r.stderr and "file text" not in r.stderr, r.stderr
+        assert "Text piped in" in srv.seen[base][1] and "piped words" in srv.seen[base][1], srv.seen[base][1][-600:]
+        r = subprocess.run([BIN, "-p", "", "--model", "local/m1"], env=env, cwd=proj, input="just this", capture_output=True, text=True, timeout=15)
+        assert r.returncode == 0 and "ONLY_PIPED_OK" in r.stdout, (r.returncode, r.stdout, r.stderr)
+    print("PASS one-shot-reads-piped-text")
+
+
 def test_question_wide_headless_and_old_session(srv):
     # Wide 120x40 question box with a long description and multiple choices.
     with tempfile.TemporaryDirectory() as td:
@@ -5724,6 +5744,7 @@ def main():
         ("test_plugins_screen_empty_broken_mouse_and_untrusted", test_plugins_screen_empty_broken_mouse_and_untrusted),
         ("test_web_search_and_fetch_rows", test_web_search_and_fetch_rows),
         ("test_question_tool_flow_and_copy", test_question_tool_flow_and_copy),
+        ("test_one_shot_reads_piped_text", test_one_shot_reads_piped_text),
         ("test_question_wide_headless_and_old_session", test_question_wide_headless_and_old_session),
         ("test_question_cancel_quit_new", test_question_cancel_quit_new),
         ("test_help_manual_and_model_reads_docs", test_help_manual_and_model_reads_docs),
