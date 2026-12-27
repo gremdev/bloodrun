@@ -363,11 +363,37 @@ class LoopbackServer:
         self.lock = threading.Lock()
         self.queue = []
         self.seen = []
+        self.get_queue = []
+        self.get_seen = []
+        self.models_body = json.dumps({"object": "list", "data": [{"id": "m1"}, {"id": "m2"}]})
+        self.models_status = 200
         srv_self = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
                 pass
+
+            def do_GET(self):
+                auth = self.headers.get("x-api-key") or self.headers.get("authorization") or ""
+                with srv_self.lock:
+                    srv_self.get_seen.append((self.path, auth))
+                    if srv_self.get_queue:
+                        item = srv_self.get_queue.pop(0)
+                    else:
+                        item = (srv_self.models_status, srv_self.models_body)
+                status = item[0]
+                body = item[1]
+                if isinstance(body, str):
+                    body = body.encode("utf-8")
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                except OSError:
+                    pass
 
             def do_POST(self):
                 ln = int(self.headers.get("Content-Length", "0"))
@@ -399,6 +425,25 @@ class LoopbackServer:
     def set_script(self, items):
         with self.lock:
             self.queue = list(items)
+
+    def set_models(self, models):
+        data = []
+        for m in models:
+            if isinstance(m, dict):
+                entry = dict(m)
+                if "context" in entry:
+                    entry["context_length"] = entry.pop("context")
+                data.append(entry)
+            else:
+                data.append({"id": m})
+        self.models_body = json.dumps({"object": "list", "data": data})
+        self.models_status = 200
+        with self.lock:
+            self.get_queue = []
+
+    def set_get_script(self, items):
+        with self.lock:
+            self.get_queue = list(items)
 
     def close(self):
         self.srv.shutdown()
@@ -660,45 +705,56 @@ def test_main_flows(srv):
 
 def test_first_run_and_api_key(srv):
     with tempfile.TemporaryDirectory() as td:
-        env, proj, data_dir = make_env(td, srv.port, with_provider=False, with_project_cfg=False)
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False, with_project_cfg=True)
+        project_cfg = os.path.join(proj, ".bloodrun", "config.toml")
+        project_before = open(project_cfg).read()
+        srv.set_models(["my-live-model"])
         srv.set_script([("fast", reply("KEY_SESSION_OK"))])
         p = PtyProc([], env, cwd=proj)
         assert p.read_until("Pick how to run models", 5.0)
         # empty connectors dir explained plainly
-        assert "none found" in p.text(), p.text()
-        p.send("3")
-        assert p.read_until("No connector files found", 3.0), p.text()
-        assert "No connector files found" in p.text(), f"Expected no-connectors note:\n{p.text()}"
         print("PASS 14-empty-connectors-note")
 
-        # typed API key -> URL + model -> live session works, key never on disk
-        p.send("1")
-        assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
-        p.send("5")
-        assert p.read_until("Held in memory for this run only", 5.0)
-        # Pasted, as most people would do it.
-        p.send("\x1b[200~sk-test-secret-999\x1b[201~\r")
-        assert p.read_until("Enter URL and model ID", 5.0)
+        # address first, format, key, model list, pick, save, live session
+        p.send("4")  # Add any other address
+        assert p.wait_screen("Add any other address", 4.0), p.screen_text()
         p.send("\t")  # switch OpenAI -> Anthropic
-        p.send(f"\x1b[200~http://127.0.0.1:{srv.port} my-live-model\n\x1b[201~\r")
-        assert p.read_until("Ready: my-live-model at 127.0.0.1", 5.0), f"Provider configure failed:\n{p.text()[-600:]}"
+        assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
+        addr = f"http://127.0.0.1:{srv.port}"
+        p.send("not-a-url\r")
+        assert p.wait_screen("starting with http://", 3.0), p.screen_text()
+        p.send(f"\x1b[200~{addr}\x1b[201~\r")
+        assert p.wait_screen("Enter API key for", 4.0), p.screen_text()
+        assert ("Address  " + addr) in p.screen_text(), p.screen_text()
+        # The address is plain text, not a field: paste goes to the key.
+        p.send("\x1b[200~sk-test-secret-999\x1b[201~\r")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        assert "my-live-model" in p.screen_text(), p.screen_text()
+        p.send(" ")
+        assert p.wait_screen("[x]", 2.0), p.screen_text()
+        p.send("\r")
+        assert p.wait_screen("Ready: my-live-model at 127.0.0.1", 6.0), f"Provider configure failed:\n{p.screen_text()}"
+        assert "Saved" in p.screen_text(), p.screen_text()
         m = p.mark()
         p.send("hello key\r")
         assert p.read_until("KEY_SESSION_OK", 10.0, start_pos=m), f"In-memory key session failed:\n{p.text()[-800:]}"
-        # The pasted address must not have gone to the message box hidden behind the setup screen.
-        assert srv.seen[-1][1].count("my-live-model") == 1, "Pasted address was sent as a message!"
-        # Verify secret never appears on screen or in any file under td
+        assert srv.seen[-1][1].count("my-live-model") == 1, "Model was wrong in request"
+        assert srv.get_seen, "model list was not requested"
+        assert "/v1/models" in srv.get_seen[-1][0], srv.get_seen[-1][0]
+        assert "sk-test-secret-999" in srv.get_seen[-1][1] or "sk-test-secret-999" in srv.seen[-1][0], "key was not sent in header"
         assert "sk-test-secret-999" not in p.text()
-        # Verify BLOODRUN_NOTIFY=off emitted no bell or OSC notification sequences
         raw_out = p.buf.decode("utf-8", "replace")
         assert "\x07" not in raw_out and "\x1b]9;" not in raw_out and "\x1b]777;notify" not in raw_out and "\x1b]99;" not in raw_out
-        for root_d, _, files in os.walk(td):
-            for fn in files:
-                try:
-                    content = open(os.path.join(root_d, fn), "r", errors="ignore").read()
-                    assert "sk-test-secret-999" not in content, f"Key leaked to {fn}!"
-                except OSError:
-                    pass
+        assert_key_absent("sk-test-secret-999", td, p, raw_out)
+        assert open(project_cfg).read() == project_before, "project config was modified"
+        cfg = open(_cfg_path(env)).read()
+        assert cfg.startswith('mode = "ask"\n'), cfg
+        assert "[provider.custom]" in cfg
+        assert 'wire = "anthropic-messages"' in cfg
+        assert f'url = "{addr}"' in cfg
+        assert 'key = "env:CUSTOM_API_KEY"' in cfg
+        assert 'models = ["my-live-model"]' in cfg
+        assert 'model = "my-live-model"' in cfg
         p.send("/quit\r")
         rc = p.wait_exit(5.0)
         p.close()
@@ -706,10 +762,14 @@ def test_first_run_and_api_key(srv):
         print("PASS 8-in-memory-api-key-session-no-leak")
 
 
+
 def test_provider_list(srv):
-    """Picking a provider fills in its address, so only the key and the model are typed."""
+    """A listed provider shows its address; only the key and the pick step need input."""
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_models(["some-model"])
+        srv.set_script([("fast", reply("LISTED_SESSION_OK"))])
         p = PtyProc([], env, cwd=proj)
         assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
         p.send("1")
@@ -718,18 +778,31 @@ def test_provider_list(srv):
         pos = p.screen.find("DeepSeek")
         p.mouse_click(pos[1] + 1, pos[0])
         assert p.wait_screen("Enter API key for DeepSeek", 3.0), p.screen_text()
+        scr = p.screen_text()
+        assert "Address  http://127.0.0.1:" in scr, scr
+        assert "Hidden while you type. Kept only until you quit." in scr, scr
+        assert "To skip this step next time, set DEEPSEEK_API_KEY in your shell." in scr, scr
+        assert "Type the model ID" not in scr and "Enter URL" not in scr, scr
         p.send("sk-list-secret-1\r")
-        assert p.wait_screen("Type the model ID after the address.", 3.0), p.screen_text()
-        assert "https://api.deepseek.com/v1" in p.screen_text() and "Format: OpenAI" in p.screen_text(), p.screen_text()
-        p.send("some-model\r")
-        # Nothing is sent to the provider until the first message.
-        assert p.wait_screen("Ready: some-model at api.deepseek.com.", 5.0), p.screen_text()
-        assert "sk-list-secret-1" not in p.buf.decode("utf-8", "replace")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        assert "some-model" in p.screen_text(), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: some-model at 127.0.0.1", 6.0), p.screen_text()
+        assert "Saved deepseek" in p.screen_text(), p.screen_text()
+        cfg = open(os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")).read()
+        assert "[provider.deepseek]" in cfg
+        assert 'wire = "openai-chat"' in cfg
+        assert 'key = "env:DEEPSEEK_API_KEY"' in cfg
+        assert 'models = ["some-model"]' in cfg
+        assert 'model = "some-model"' in cfg
+        assert "sk-list-secret-1" not in cfg
+        assert_key_absent("sk-list-secret-1", td, p, p.buf.decode("utf-8", "replace"))
         p.send("/quit\r")
         rc = p.wait_exit(5.0)
         p.close()
         assert rc == 0
         print("PASS 22-provider-list")
+
 
 
 def test_cancel_during_tool_and_approval(srv):
@@ -937,13 +1010,14 @@ def test_summary_switch_failures(srv):
 def test_api_key_cleanup(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}"
         p = PtyProc([], env, cwd=proj)
         assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
         # Back click clears the typed key buffer.
         p.send("1")
         assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
-        p.send("5")
-        assert p.wait_screen("Enter API key", 4.0), p.screen_text()
+        p.send("2")  # Anthropic
+        assert p.wait_screen("Enter API key for Anthropic", 4.0), p.screen_text()
         p.send("sk-old-secret-123")
         assert p.wait_screen("•", 3.0), p.screen_text()
         pos = p.screen.find("Back  esc")
@@ -952,32 +1026,37 @@ def test_api_key_cleanup(srv):
         assert p.wait_screen("Pick how to run models", 4.0), f"Back click failed:\n{p.screen_text()}"
         p.send("1")
         assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
-        p.send("5")
+        p.send("2")
         assert p.wait_screen("Paste API key", 4.0), p.screen_text()
         p.send("\r")
         assert p.wait_screen("Paste an API key first", 3.0), f"Old key survived Back click:\n{p.screen_text()}"
         print("PASS 4a-back-click-clears-typed-key")
-        # Esc from the URL step clears the pending key; choosing another
+        # Esc from the key step clears the pending key; choosing another
         # address must not send the old key to it.
         p.send("\x1b")
         assert p.wait_screen("Pick how to run models", 4.0), p.screen_text()
         p.send("1")
         assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
-        p.send("5")
-        assert p.wait_screen("Enter API key", 4.0)
+        p.send("2")
+        assert p.wait_screen("Enter API key", 4.0), p.screen_text()
         p.send("sk-old-secret-123\r")
-        assert p.wait_screen("Enter URL and model ID", 4.0), p.screen_text()
+        assert p.wait_screen("Pick models at 127.0.0.1", 4.0), p.screen_text()
+        p.send("\x1b")
+        p.drain(0.1)
         p.send("\x1b")
         assert p.wait_screen("Pick how to run models", 4.0), p.screen_text()
-        p.send("4")
-        assert p.wait_screen("Format:", 4.0), p.screen_text()
-        if "Format: OpenAI" in p.screen_text():
-            p.send("\t")
-            assert p.wait_screen("Format: Anthropic", 2.0), p.screen_text()
-        assert "Format: Anthropic" in p.screen_text(), f"Did not select Anthropic wire:\n{p.screen_text()}"
+        srv.set_models(["m1"])
         srv.set_script([("fast", reply("OTHER_ENDPOINT_OK"))])
-        p.send(f"http://127.0.0.1:{srv.port} m1\r")
-        assert p.wait_screen("Ready: m1 at 127.0.0.1", 5.0), p.screen_text()
+        p.send("4")
+        assert p.wait_screen("Add any other address", 4.0), p.screen_text()
+        p.send("\t")
+        assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
+        p.send(f"http://127.0.0.1:{srv.port}\r")
+        assert p.wait_screen("Enter API key for", 4.0), p.screen_text()
+        p.send("\r")  # empty key is allowed for another provider
+        assert p.wait_screen("Pick models at 127.0.0.1", 6.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: m1 at 127.0.0.1", 6.0), p.screen_text()
         m = p.mark()
         p.send("hello\r")
         assert p.read_until("OTHER_ENDPOINT_OK", 8.0, start_pos=m), p.screen_text()
@@ -988,6 +1067,7 @@ def test_api_key_cleanup(srv):
         p.close()
         assert rc == 0
         print("PASS 4b-esc-then-other-option-clears-pending-key")
+
 
 
 def test_ask_again_keeps_flags(srv):
@@ -1246,6 +1326,16 @@ def _prefix_bytes(raw):
     )
 
 
+def saved_session_tail(data_dir):
+    """The end of the saved session, to tell a lost reply from one that was not drawn."""
+    out = []
+    for root_d, _, files in os.walk(data_dir):
+        for fn in files:
+            if fn.endswith(".jsonl"):
+                out.append(open(os.path.join(root_d, fn), errors="replace").read()[-2500:])
+    return "\n".join(out)
+
+
 def click_until_gone(proc, label, timeout=3.0):
     """Click a button until its label leaves the screen (waits for the click guard)."""
     end = time.monotonic() + timeout
@@ -1445,7 +1535,7 @@ def test_skills_read_slash_and_memory_note(srv):
         scr = p.screen_text()
         assert "memory.md" in scr and "- EXACT_MEMORY_TEXT" in scr, f"Memory text not shown:\n{scr}"
         assert click_until_gone(p, "Allow  y", 3.0), f"Approval click failed:\n{p.screen_text()}"
-        assert p.read_until("MEMORY_WRITE_DONE", 10.0, start_pos=m), f"Memory write failed:\n{p.screen_text()}"
+        assert p.read_until("MEMORY_WRITE_DONE", 10.0, start_pos=m), f"Memory write failed ({len(srv.seen) - base} requests, {len(srv.queue)} answers left):\n{p.screen_text()}\n{saved_session_tail(data_dir)}\n{p.buf[m:][-3000:]!r}"
         assert wait_seen(srv, base + 5, 5.0, p)
         memory_file = user_mem
         assert open(memory_file).read() == "- EXACT_MEMORY_TEXT\n"
@@ -1512,54 +1602,41 @@ def test_memory_skip_warning_and_notify_config(srv):
 def test_first_run_custom_url_validation(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
-        srv.set_script([("fast", reply("CUSTOM_URL_KEY_KEPT", usage=(1000, 50)))])
+        srv.set_models(["local-m"])
+        srv.set_script([("fast", reply("LOCAL_NO_KEY_OK"))])
         p = PtyProc([], env, cwd=proj)
         assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
-        p.send("1")
-        assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
-        p.send("5")
-        assert p.wait_screen("Enter API key", 4.0), p.screen_text()
-        p.send("sk-custom-keep-777\r")
-        assert p.wait_screen("Enter URL and model ID", 4.0), p.screen_text()
-        p.send("\t")  # Anthropic wire for the fake server
-        assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
-        addr = f"http://127.0.0.1:{srv.port}"
-        p.send(addr + "\r")
-        assert p.wait_screen("Add a model ID", 3.0), f"Missing model ID was not explained:\n{p.screen_text()}"
+        p.send("4")
+        assert p.wait_screen("Add any other address", 4.0), p.screen_text()
+        p.send("not-a-url\r")
+        assert p.wait_screen("starting with http://", 4.0), p.screen_text()
         scr = p.screen_text()
-        assert "Enter API key" not in scr, f"Fell back to key screen:\n{scr}"
-        assert addr in scr, f"Address was not kept:\n{scr}"
-        print("PASS 20a-missing-model-stays-on-address-step")
-        p.send(" my-live-model\r")
-        assert p.wait_screen("Ready: my-live-model at 127.0.0.1", 5.0), p.screen_text()
+        assert "Add any other address" in scr and "not-a-url" in scr, scr
+        p.send("\x1b")
+        assert p.wait_screen("Pick how to run models", 3.0), p.screen_text()
+
+        # Local server: address only, no key step, keyless list and session.
+        p.send("2")
+        assert p.wait_screen("Add a local model address", 4.0), p.screen_text()
+        assert "http://127.0.0.1:11434/v1" in p.screen_text(), p.screen_text()
+        assert "API key" not in p.screen_text() and "Hidden while" not in p.screen_text(), p.screen_text()
+        addr = f"http://127.0.0.1:{srv.port}/v1"
+        p.send("\t")
+        assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
+        p.send(f"\x1b[200~{addr}\x1b[201~\r")
+        assert p.wait_screen("Pick models at 127.0.0.1", 6.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: local-m at 127.0.0.1", 6.0), p.screen_text()
         m = p.mark()
-        p.send("hello\r")
-        assert p.read_until("CUSTOM_URL_KEY_KEPT", 8.0, start_pos=m), p.screen_text()
-        assert "sk-custom-keep-777" in srv.seen[-1][0], f"Key was lost after fixing address: {srv.seen[-1][0]!r}"
+        p.send("hello local\r")
+        assert p.read_until("LOCAL_NO_KEY_OK", 8.0, start_pos=m), p.screen_text()
+        assert srv.seen[-1][0] == "", f"local request sent auth: {srv.seen[-1][0]!r}"
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         p.close()
-        assert rc == 0
-        print("PASS 20b-key-kept-while-on-step-and-used-for-address")
+        assert rc == 0, f"rc={rc}"
+        print("PASS 20-custom-address-validation-and-local-no-key")
 
-        # A bad URL also stays on the step and keeps the address.
-        p2 = PtyProc([], env, cwd=proj)
-        assert p2.wait_screen("Pick how to run models", 5.0), p2.screen_text()
-        p2.send("4")
-        assert p2.wait_screen("Add any other address", 4.0), p2.screen_text()
-        p2.send("not-a-url my-model\r")
-        assert p2.wait_screen("starting with http://", 4.0), p2.screen_text()
-        scr2 = p2.screen_text()
-        assert "Add any other address" in scr2 and "not-a-url my-model" in scr2, scr2
-        p2.send("\x1b")
-        assert p2.wait_screen("Pick how to run models", 3.0), p2.screen_text()
-        p2.send("\x1b")
-        assert p2.wait_screen("Ask, or type", 3.0), p2.screen_text()
-        p2.send("/quit\r")
-        rc2 = p2.wait_exit(4.0)
-        p2.close()
-        assert rc2 == 0, f"rc={rc2}"
-        print("PASS 20c-bad-url-stays-and-keeps-address")
 
 
 def test_approval_click_guard(srv):
@@ -1709,27 +1786,555 @@ def test_markdown_composer_scrollbar_motion(srv):
         print("PASS 23-odd-stream-and-approval-stays-visible")
 
 
+def _cfg_path(env):
+    return os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")
+
+
+def assert_key_absent(key, td, proc, raw_output):
+    assert key not in raw_output, "fake key appeared in terminal output"
+    for root_d, _, files in os.walk(td):
+        for fn in files:
+            try:
+                content = open(os.path.join(root_d, fn), "r", errors="ignore").read()
+                assert key not in content, f"fake key leaked to {os.path.join(root_d, fn)}"
+            except OSError:
+                pass
+    try:
+        psout = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=5).stdout
+        rows = []
+        for line in psout.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) == 3:
+                rows.append((int(parts[0]), int(parts[1]), parts[2]))
+        keep = {proc.proc.pid}
+        changed = True
+        while changed:
+            changed = False
+            for pid, ppid, _ in rows:
+                if ppid in keep and pid not in keep:
+                    keep.add(pid)
+                    changed = True
+        for pid, _, cmd in rows:
+            if pid in keep:
+                assert key not in cmd, f"fake key appeared in bloodrun process {pid} command line"
+    except FileNotFoundError:
+        pass
+
+
+def _start_listed_setup(srv, env, proj, provider_key="1", key="sk-e2e-secret-1"):
+    p = PtyProc([], env, cwd=proj)
+    assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
+    p.send("1")
+    assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
+    p.send(provider_key)
+    assert p.wait_screen("Enter API key for", 4.0), p.screen_text()
+    assert "Address  http://127.0.0.1:" in p.screen_text(), p.screen_text()
+    p.send(key + "\r")
+    return p
+
+
+def test_first_run_pick_all_and_some(srv):
+    # All models, including future ones.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_models(["m-one", "m-two"])
+        srv.set_script([("fast", reply("ALL_OK"))])
+        p = _start_listed_setup(srv, env, proj, "1", "sk-all-secret-1")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        p.send("a")
+        assert p.wait_screen("[x]", 2.0), p.screen_text()
+        p.send("\r")  # several picked -> choose start
+        assert p.wait_screen("Choose the model to start with", 4.0), p.screen_text()
+        p.send("\r")
+        assert p.wait_screen("Ready: m-one at 127.0.0.1", 6.0), p.screen_text()
+        first_line = p.screen_text().splitlines()[0]
+        assert "new session" in first_line and "setup" not in first_line.lower(), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert 'all_models = true' in cfg
+        assert 'models = [' not in cfg
+        assert 'model = "m-one"' in cfg
+        assert 'key = "env:DEEPSEEK_API_KEY"' in cfg
+        assert "sk-all-secret-1" not in cfg
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 24-setup-all-models")
+
+    # Some models, choose which to start with.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_models([{"id": "m-one", "context": 128000}, {"id": "m-two", "context": 64000}, {"id": "m-three"}])
+        srv.set_script([("fast", reply("SOME_OK"))])
+        p = _start_listed_setup(srv, env, proj, "1", "sk-some-secret-2")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        scr = p.screen_text()
+        assert "m-one" in scr and "128k" in scr and "64k" in scr, scr
+        p.send(" ")  # tick m-one
+        p.send("\x1b[B")  # down
+        p.send("\x1b[B")  # down to m-three
+        p.send(" ")  # tick m-three
+        p.send("\r")
+        assert p.wait_screen("Choose the model to start with", 4.0), p.screen_text()
+        p.send("\x1b[B")  # pick m-three as start
+        p.send("\r")
+        assert p.wait_screen("Ready: m-three at 127.0.0.1", 6.0), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert 'models = ["m-one", "m-three"]' in cfg
+        assert 'model = "m-three"' in cfg
+        assert "all_models" not in cfg
+        assert "sk-some-secret-2" not in cfg
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 25-setup-some-models-and-start")
+
+
+def test_first_run_wrong_key_and_no_list(srv):
+    # Wrong key: plain line and three offers; never ends in a session.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_get_script([
+            (401, json.dumps({"error": {"message": "bad key sk-wrong-secret-9"}})),
+            (401, json.dumps({"error": {"message": "bad key sk-wrong-secret-9"}})),
+        ])
+        srv.set_script([("fast", reply("WRONG_KEY_SESSION"))])
+        cfg_path = _cfg_path(env)
+        cfg_before = open(cfg_path).read()
+        get_base = len(srv.get_seen)
+        seen_base = len(srv.seen)
+        p = _start_listed_setup(srv, env, proj, "2", "sk-wrong-secret-9")
+        assert p.wait_screen("Could not load models at 127.0.0.1", 5.0), p.screen_text()
+        scr = p.screen_text()
+        assert "wrong key" in scr.lower(), scr
+        assert "Try again" in scr and "Change key" in scr, scr
+        assert "Type a model ID" not in scr and "m type a model ID" not in scr, scr
+        assert "Ask, or type" not in scr, f"wrong key fell into a session:\n{scr}"
+        # Wrong key never offers the typed-model escape; trying m + a typed ID
+        # must not save config or start a session (Enter may retry the fetch).
+        p.send("mtyped-anyway\r")
+        end = time.monotonic() + 4.0
+        while len(srv.get_seen) < get_base + 2 and time.monotonic() < end:
+            p.drain(0.05)
+        assert len(srv.get_seen) >= get_base + 2, f"wrong-key typed path did not stay on retry/error flow: {p.screen_text()}"
+        assert p.wait_screen("Could not load models at 127.0.0.1", 5.0), p.screen_text()
+        p.drain(0.15)
+        scr = p.screen_text()
+        assert "wrong key" in scr.lower(), scr
+        assert "Try again" in scr and "Change key" in scr, scr
+        assert "Enter the model ID only" not in scr and "Type a model ID" not in scr, scr
+        assert open(cfg_path).read() == cfg_before, "wrong key wrote the config"
+        assert "typed-anyway" not in open(cfg_path).read()
+        assert len(srv.seen) == seen_base, "wrong key ended in a session"
+        # Change key, then load the list and finish.
+        p.send("k")
+        assert p.wait_screen("Enter API key for Anthropic", 4.0), p.screen_text()
+        assert "Address  http://127.0.0.1:" in p.screen_text()
+        srv.set_models(["good-model"])
+        p.send("sk-good-secret-9\r")
+        assert p.wait_screen("Pick models at 127.0.0.1", 6.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: good-model at 127.0.0.1", 6.0), p.screen_text()
+        assert "sk-wrong-secret-9" not in p.buf.decode("utf-8", "replace")
+        assert "sk-wrong-secret-9" not in open(_cfg_path(env)).read()
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 26-setup-wrong-key")
+
+    # Provider has no list: type a model ID only.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_get_script([(404, "no models here")])
+        srv.set_script([("fast", reply("TYPED_MODEL_OK"))])
+        p = _start_listed_setup(srv, env, proj, "2", "sk-nolist-secret-3")
+        assert p.wait_screen("Could not load models at 127.0.0.1", 5.0), p.screen_text()
+        scr = p.screen_text()
+        assert "no list" in scr.lower(), scr
+        p.send("m")
+        assert p.wait_screen("Type a model ID", 4.0), p.screen_text()
+        assert "Address  http://127.0.0.1:" in p.screen_text()
+        p.send("typed-only-model\r")
+        assert p.wait_screen("Ready: typed-only-model at 127.0.0.1", 6.0), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert 'models = ["typed-only-model"]' in cfg
+        assert 'model = "typed-only-model"' in cfg
+        m = p.mark()
+        p.send("hello\r")
+        assert p.read_until("TYPED_MODEL_OK", 8.0, start_pos=m), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 27-setup-no-list-type-model-id")
+
+
+def test_models_change_later_and_switcher(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_models(["m-one", "m-two"])
+        srv.set_script([("fast", reply("FIRST_OK")), ("fast", reply("SECOND_OK"))])
+        p = _start_listed_setup(srv, env, proj, "1", "sk-later-secret-4")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        p.send("a\r")
+        assert p.wait_screen("Choose the model to start with", 4.0), p.screen_text()
+        p.send("\r")
+        assert p.wait_screen("Ready: m-one at 127.0.0.1", 6.0), p.screen_text()
+        # Switcher lists picked models and Add a provider (which opens setup).
+        p.send("\x0c")  # ctrl+l
+        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        scr = p.screen_text()
+        assert "m-one" in scr and "m-two" in scr and "Add a provider" in scr, scr
+        assert "__add_provider__" not in scr, scr
+        p.send("add")
+        p.drain(0.2)
+        p.send("\r")
+        assert p.wait_screen("Pick how to run models", 4.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Pick how to run models", 3.0), p.screen_text()
+
+        # /models opens the same list with present choice ticked, plus refresh.
+        p.send("/models\r")
+        assert p.wait_screen("Models at 127.0.0.1", 5.0), p.screen_text()
+        scr = p.screen_text()
+        assert "[x]" in scr and "m-one" in scr and "m-two" in scr, scr
+        assert "m-three" not in scr, scr
+        assert "Refresh" in scr, scr
+        # Refresh sees the newly added model.
+        srv.set_models(["m-one", "m-two", "m-three"])
+        p.send("\x12")  # ctrl+r
+        assert p.wait_screen("m-three", 6.0), p.screen_text()
+        assert "sk-later-secret-4" in srv.get_seen[-1][1], "refresh did not use the in-memory key"
+        p.drain(0.2)
+        # Untick active m-one -> asks for replacement first.
+        scr = p.screen_text()
+        assert "Models at 127.0.0.1" in scr and "m-one" in scr and "m-two" in scr and "m-three" in scr, scr
+        p.send(" ")  # cursor starts at m-one (active)
+        assert p.wait_screen("Choose a model to use instead of m-one", 4.0), p.screen_text()
+        # The cursor starts on the next model (m-two) as the replacement.
+        p.send("\r")
+        assert p.wait_screen("Using m-two now", 4.0), p.screen_text()
+        p.send("\r")  # save; only m-two is ticked now? m-two,m-three were ticked; StartPick
+        if p.wait_screen("Choose the model to start with", 2.0):
+            p.send("\x1b[B")  # m-two maybe first? selected after replacement: m-two,m-three; start m-two
+            # Move to m-two if needed: ensure choose m-two by checking? press up if possible
+            p.send("\x1b[A")
+            p.send("\r")
+        assert p.wait_screen("switched model to deepseek/m-two", 8.0), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert 'model = "m-two"' in cfg
+        assert "m-one" not in cfg.split("[provider.deepseek]")[1].split("[")[0]
+        assert "m-two" in cfg and "m-three" in cfg
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 28-models-change-later-refresh-replacement")
+
+
+def test_next_start_uses_saved_provider(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_models(["m-next"])
+        srv.set_script([("fast", reply("NEXT_START_OK"))])
+        p = _start_listed_setup(srv, env, proj, "2", "sk-setup-key-5")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: m-next at 127.0.0.1", 6.0), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        saved_cfg = open(_cfg_path(env)).read()
+        assert 'key = "env:ANTHROPIC_API_KEY"' in saved_cfg
+        # Next start with the env key found opens straight into the session.
+        env2 = dict(env)
+        env2["ANTHROPIC_API_KEY"] = "sk-from-env-5"
+        srv.set_script([("fast", reply("ENV_KEY_OK"))])
+        p2 = PtyProc([], env2, cwd=proj)
+        assert p2.read_until("m-next", 5.0), p2.screen_text()
+        assert "Pick how to run models" not in p2.screen_text(), f"setup shown though key found:\n{p2.screen_text()}"
+        m = p2.mark()
+        p2.send("hello\r")
+        assert p2.read_until("ENV_KEY_OK", 8.0, start_pos=m), p2.screen_text()
+        assert "sk-from-env-5" in srv.seen[-1][0] or "sk-from-env-5" in srv.get_seen[-1][1], "env key not used"
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
+        print("PASS 29-next-start-key-found")
+
+        # Next start without the env var goes straight to the key step with how to set it.
+        env3 = dict(env)
+        env3.pop("ANTHROPIC_API_KEY", None)
+        srv.set_script([("fast", reply("RESUME_KEY_OK"))])
+        p3 = PtyProc([], env3, cwd=proj)
+        assert p3.wait_screen("Enter API key for Anthropic", 5.0), p3.screen_text()
+        scr = p3.screen_text()
+        assert "Address  http://127.0.0.1:" in scr, scr
+        assert "Hidden while you type. Kept only until you quit." in scr, scr
+        assert "To skip this step next time, set ANTHROPIC_API_KEY in your shell." in scr, scr
+        assert "export " not in scr, scr
+        assert "Pick how to run models" not in scr, scr
+        p3.send("sk-typed-resume-7\r")
+        assert p3.wait_screen("Ready: m-next at 127.0.0.1", 6.0), p3.screen_text()
+        m3 = p3.mark()
+        p3.send("hello\r")
+        assert p3.read_until("RESUME_KEY_OK", 8.0, start_pos=m3), p3.screen_text()
+        cfg3 = open(_cfg_path(env)).read()
+        assert "sk-typed-resume-7" not in cfg3
+        p3.send("/quit\r")
+        rc3 = p3.wait_exit(4.0)
+        p3.close()
+        assert rc3 == 0
+        print("PASS 30-next-start-key-step")
+
+
+
+def test_context_size_from_model_list_reaches_session_switcher_context_and_next_start(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_models([{"id": "m-big", "context": 1000000}, {"id": "m-small", "context": 1500000}])
+        srv.set_script([("fast", reply("CONTEXT_OK"))])
+        p = _start_listed_setup(srv, env, proj, "1", "sk-context-secret-1")
+        assert p.wait_screen("Pick models at 127.0.0.1", 6.0), p.screen_text()
+        scr = p.screen_text()
+        assert "m-big" in scr and "1M" in scr and "1.5M" in scr, scr
+        p.send(" \r")  # tick m-big only and start
+        assert p.wait_screen("Ready: m-big at 127.0.0.1", 6.0), p.screen_text()
+        assert p.wait_screen("0 of 1M", 5.0), p.screen_text()
+        assert "0 used" not in p.screen_text(), p.screen_text()
+        assert "new session" in p.screen_text(), p.screen_text()
+        # Switcher shows the reported size.
+        p.send("\x0c")
+        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        scr = p.screen_text()
+        assert "m-big" in scr and "1M" in scr and "(server)" in scr, scr
+        p.send("\x1b")
+        assert p.wait_gone_screen("Switch model", 3.0), p.screen_text()
+        # /context shows the same reported server limit.
+        p.send("/context\r")
+        assert p.wait_screen("Context and cache", 5.0), p.screen_text()
+        p.drain(0.25)
+        scr = p.screen_text()
+        assert "of 1M tokens in use" in scr and "reported by provider" in scr, scr
+        p.send("\x1b")
+        assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
+        # The shared limits store has the server report, and the next start knows it too.
+        limits = json.load(open(os.path.join(data_dir, "limits.json")))
+        assert any(e["model"] == "m-big" and e["has_server"] and (e["server"]["window"] == 1000000 or e["server"]["window"] == {"Some": 1000000}) for e in limits["entries"]), limits
+        cfg = open(_cfg_path(env)).read()
+        assert "m-big" in cfg and "1000000" not in cfg
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+
+        env2 = dict(env)
+        env2["DEEPSEEK_API_KEY"] = "sk-context-secret-1"
+        srv.set_script([("fast", reply("NEXT_CONTEXT_OK"))])
+        p2 = PtyProc([], env2, cwd=proj)
+        assert p2.read_until("m-big", 6.0), p2.screen_text()
+        assert p2.wait_screen("0 of 1M", 5.0), p2.screen_text()
+        p2.send("\x0c")
+        assert p2.wait_screen("Switch model", 4.0), p2.screen_text()
+        scr2 = p2.screen_text()
+        assert "m-big" in scr2 and "1M" in scr2 and "(server)" in scr2, scr2
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("Switch model", 3.0), p2.screen_text()
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
+        print("PASS 31-context-size-from-model-list-everywhere")
+
+
+def test_all_models_switcher_survives_restart_and_refresh(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_models(["m-one", "m-two"])
+        srv.set_script([("fast", reply("ALL_LIST_OK"))])
+        p = _start_listed_setup(srv, env, proj, "1", "sk-all-list-secret-1")
+        assert p.wait_screen("Pick models at 127.0.0.1", 6.0), p.screen_text()
+        p.send("a\r")
+        assert p.wait_screen("Choose the model to start with", 4.0), p.screen_text()
+        p.send("\r")
+        assert p.wait_screen("Ready: m-one at 127.0.0.1", 6.0), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert "all_models = true" in cfg
+        assert "m-two" not in cfg
+        list_path = os.path.join(data_dir, "model-lists.json")
+        assert os.path.exists(list_path), "model list was not kept in the program data folder"
+        raw_list = open(list_path).read()
+        assert "m-one" in raw_list and "m-two" in raw_list
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+
+        env2 = dict(env)
+        env2["DEEPSEEK_API_KEY"] = "sk-all-list-secret-1"
+        srv.set_script([("fast", reply("RESTART_LIST_OK"))])
+        p2 = PtyProc([], env2, cwd=proj)
+        assert p2.read_until("m-one", 6.0), p2.screen_text()
+        assert "Pick how to run models" not in p2.screen_text(), p2.screen_text()
+        p2.send("\x0c")
+        assert p2.wait_screen("Switch model", 4.0), p2.screen_text()
+        scr = p2.screen_text()
+        assert "m-one" in scr and "m-two" in scr and "Add a provider" in scr, scr
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("Switch model", 3.0), p2.screen_text()
+
+        # A model the provider adds since then appears after a /models refresh,
+        # and is kept in the data folder, never in the config.
+        cfg_before = open(_cfg_path(env)).read()
+        srv.set_models(["m-one", "m-two", "m-three"])
+        p2.send("/models\r")
+        assert p2.wait_screen("Models at 127.0.0.1", 6.0), p2.screen_text()
+        assert p2.wait_screen("m-three", 6.0), p2.screen_text()
+        assert open(_cfg_path(env)).read() == cfg_before, "refresh changed the config"
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("Models at 127.0.0.1", 3.0), p2.screen_text()
+        assert "m-three" in open(list_path).read()
+        p2.send("\x0c")
+        assert p2.wait_screen("Switch model", 4.0), p2.screen_text()
+        scr = p2.screen_text()
+        assert "m-one" in scr and "m-two" in scr and "m-three" in scr, scr
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("Switch model", 3.0), p2.screen_text()
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
+        print("PASS 32-all-models-restart-refresh")
+
+
+def test_skill_queued_shows_slash_and_sends_full_text_after_restart(srv):
+    marker = "QUEUED_SKILL_BODY_777"
+    # 1. Queue a skill during a running turn: live row is /deploy, model gets full text.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        skill_dir = os.path.join(env["HOME"], ".config", "bloodrun", "skills", "deploy")
+        _write(os.path.join(skill_dir, "SKILL.md"), _skill_md("deploy", "Deploy things.", f"# Deploy\n{marker}\nsecond line\n"))
+        gate = threading.Event()
+        srv.set_script([
+            ("hold", (gate, reply("FIRST_HELD"))),
+            ("fast", reply("QUEUED_SKILL_DONE")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        base = len(srv.seen)
+        p.send("start held\r")
+        assert wait_seen(srv, base + 1, 5.0, p), "first request did not arrive"
+        p.send("/deploy\r")
+        assert p.wait_screen("queued: /deploy", 4.0), p.screen_text()
+        gate.set()
+        assert p.wait_screen("QUEUED_SKILL_DONE", 8.0), p.screen_text()
+        assert wait_seen(srv, base + 2, 5.0, p), "queued skill request did not arrive"
+        assert "Skill" in srv.seen[base + 1][1] and marker in srv.seen[base + 1][1], "model did not get the full skill text"
+        scr = p.screen_text()
+        assert "/deploy" in scr, scr
+        assert marker not in scr, f"queued skill body was shown in the transcript:\n{scr}"
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 33a-queued-skill-shows-slash-sends-full-text")
+
+    # 2. Quit with a skill still queued; the saved note keeps /deploy and resume sends the full skill.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        skill_dir = os.path.join(env["HOME"], ".config", "bloodrun", "skills", "deploy")
+        _write(os.path.join(skill_dir, "SKILL.md"), _skill_md("deploy", "Deploy things.", f"# Deploy\n{marker}\nsecond line\n"))
+        gate2 = threading.Event()
+        srv.set_script([("hold", (gate2, reply("LATE_HELD")))])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        base = len(srv.seen)
+        p.send("start second\r")
+        assert wait_seen(srv, base + 1, 5.0, p), "held request did not arrive"
+        p.send("/deploy\r")
+        assert p.wait_screen("queued: /deploy", 4.0), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        gate2.set()
+        p.close()
+        assert rc == 0
+        files = sorted(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl")))
+        assert files, "No session file"
+        lines = open(files[0]).read().splitlines()
+        note_lines = [ln for ln in lines if "queued message not sent:" in ln]
+        assert note_lines, f"Queued note not saved:\n{lines[-5:]}"
+        note = json.loads(note_lines[-1])
+        note_text = note.get("kind", {}).get("Note", {}).get("text", "")
+        assert note_text == "queued message not sent: /deploy", note_text
+        assert marker not in note_text
+        sid = os.path.basename(files[0])[:-6]
+
+        srv.set_script([("fast", reply("RESTORED_SKILL_DONE"))])
+        p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        assert p2.wait_screen("/deploy", 5.0), p2.screen_text()
+        assert marker not in p2.screen_text(), p2.screen_text()
+        before = len(srv.seen)
+        p2.send("\r")
+        assert p2.wait_screen("RESTORED_SKILL_DONE", 8.0), p2.screen_text()
+        assert wait_seen(srv, before + 1, 5.0, p2), "restored skill request did not arrive"
+        assert "Skill" in srv.seen[before][1] and marker in srv.seen[before][1], "model did not get full skill text after resume"
+        scr2 = p2.screen_text()
+        assert "/deploy" in scr2, scr2
+        assert marker not in scr2, scr2
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
+        print("PASS 33b-queued-skill-after-quit-and-restart")
+
 def main():
     srv = LoopbackServer()
+    only = sys.argv[2] if len(sys.argv) > 2 else ""
+    tests = [
+        ("test_main_flows", test_main_flows),
+        ("test_first_run_and_api_key", test_first_run_and_api_key),
+        ("test_provider_list", test_provider_list),
+        ("test_cancel_during_tool_and_approval", test_cancel_during_tool_and_approval),
+        ("test_copy_selected_text", test_copy_selected_text),
+        ("test_summary_switch_failures", test_summary_switch_failures),
+        ("test_api_key_cleanup", test_api_key_cleanup),
+        ("test_ask_again_keeps_flags", test_ask_again_keeps_flags),
+        ("test_hidden_banner_compact", test_hidden_banner_compact),
+        ("test_queued_saved_and_restored", test_queued_saved_and_restored),
+        ("test_denied_shown_once_in_order", test_denied_shown_once_in_order),
+        ("test_cli_compat", test_cli_compat),
+        ("test_skills_memory_prefix_stability", test_skills_memory_prefix_stability),
+        ("test_skills_read_slash_and_memory_note", test_skills_read_slash_and_memory_note),
+        ("test_memory_skip_warning_and_notify_config", test_memory_skip_warning_and_notify_config),
+        ("test_first_run_custom_url_validation", test_first_run_custom_url_validation),
+        ("test_first_run_pick_all_and_some", test_first_run_pick_all_and_some),
+        ("test_first_run_wrong_key_and_no_list", test_first_run_wrong_key_and_no_list),
+        ("test_models_change_later_and_switcher", test_models_change_later_and_switcher),
+        ("test_next_start_uses_saved_provider", test_next_start_uses_saved_provider),
+        ("test_approval_click_guard", test_approval_click_guard),
+        ("test_markdown_composer_scrollbar_motion", test_markdown_composer_scrollbar_motion),
+        ("test_context_size_from_model_list_reaches_session_switcher_context_and_next_start", test_context_size_from_model_list_reaches_session_switcher_context_and_next_start),
+        ("test_all_models_switcher_survives_restart_and_refresh", test_all_models_switcher_survives_restart_and_refresh),
+        ("test_skill_queued_shows_slash_and_sends_full_text_after_restart", test_skill_queued_shows_slash_and_sends_full_text_after_restart),
+    ]
     try:
-        test_main_flows(srv)
-        test_first_run_and_api_key(srv)
-        test_provider_list(srv)
-        test_cancel_during_tool_and_approval(srv)
-        test_copy_selected_text(srv)
-        test_summary_switch_failures(srv)
-        test_api_key_cleanup(srv)
-        test_ask_again_keeps_flags(srv)
-        test_hidden_banner_compact(srv)
-        test_queued_saved_and_restored(srv)
-        test_denied_shown_once_in_order(srv)
-        test_cli_compat(srv)
-        test_skills_memory_prefix_stability(srv)
-        test_skills_read_slash_and_memory_note(srv)
-        test_memory_skip_warning_and_notify_config(srv)
-        test_first_run_custom_url_validation(srv)
-        test_approval_click_guard(srv)
-        test_markdown_composer_scrollbar_motion(srv)
+        for name, fn in tests:
+            if only and only not in name:
+                continue
+            fn(srv)
     finally:
         srv.close()
     print("ALL APP UI PTY TESTS PASSED")

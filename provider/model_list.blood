@@ -1,0 +1,643 @@
+namespace provider
+
+// Discover the models a provider offers, using the same models endpoint
+// helper and transport as limit lookups. The response is untrusted: bounds
+// apply to bytes, entries, pages and id text, repeats are dropped, and a
+// next-page address on another origin is never followed. The key is only
+// placed in the request header by `add_headers`.
+
+pub const MODEL_LIST_TIMEOUT_NS: u64 = 10_000_000_000u64
+pub const MODEL_LIST_MAX_BYTES: u64 = 2_097_152u64
+pub const MODEL_LIST_MAX_ENTRIES: u64 = 2000u64
+pub const MODEL_LIST_MAX_PAGES: u64 = 8u64
+pub const MODEL_LIST_MAX_ID_BYTES: u64 = 256u64
+
+/// One model offered by a provider. `context` is present only when the list
+/// itself reports a usable window; unknown stays unknown.
+@derive(Eq, Show, std.Json)
+pub struct ModelInfo {
+    pub id: str
+    pub context: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ModelListEntry {
+    pub provider_url: str,
+    pub models: Vec<ModelInfo>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ModelListFile {
+    pub version: u64,
+    pub providers: Vec<ModelListEntry>,
+}
+
+/// Last known model list per provider address, stored in the program's own
+/// data folder (never in the user's config). Missing or damaged files read as
+/// empty, like the limit cache.
+@derive(Eq, Show)
+pub struct ModelListStore {
+    pub path: str,
+    providers: Map<str, Vec<ModelInfo>>,
+}
+
+pub const MODEL_LIST_MAX_PROVIDERS: u64 = 256u64
+
+pub fn model_list_path(data_root: str) -> str {
+    std.path.join(data_root, "model-lists.json")
+}
+
+priv fn provider_list_key(url: str) -> str {
+    let base = core.address_without_login(strip_url_query(url))
+    let out = base.trim().clone()
+    while out.ends_with("/") && !out.ends_with("://") {
+        let cut = out.len() - 1u64
+        out = out[0u64..cut].clone()
+    }
+    out
+}
+
+pub fn ModelListStore.new(path: str) -> ModelListStore {
+    ModelListStore { path: path.clone(), providers: Map.new() }
+}
+
+pub fn ModelListStore.open(path: str) -> ModelListStore needs { std.sys.Fs } {
+    let store = ModelListStore.new(path.clone())
+    let read: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if read is .Some(text) {
+        let decoded: Option<ModelListFile> = try {
+            .Some(std.json.decode<ModelListFile>(text)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if decoded is .Some(file) && file.version == 1u64 {
+            for e in file.providers {
+                if store.providers.len() >= MODEL_LIST_MAX_PROVIDERS && !store.providers.contains(provider_list_key(e.provider_url)) {
+                    continue
+                }
+                let key = provider_list_key(e.provider_url)
+                if key.is_empty() {
+                    continue
+                }
+                let clean: Vec<ModelInfo> = []
+                let seen: Set<str> = Set.new()
+                for m in e.models {
+                    if clean.len() >= MODEL_LIST_MAX_ENTRIES {
+                        break
+                    }
+                    let id = clean_model_id(m.id)
+                    if id.is_empty() || seen.contains(id.clone()) {
+                        continue
+                    }
+                    let _ = seen.insert(id.clone())
+                    clean.push(ModelInfo { id, context: m.context })
+                }
+                store.providers.insert(key, clean)
+            }
+        }
+    }
+    store
+}
+
+pub fn ModelListStore.get(l: ModelListStore, provider_url: str) -> Vec<ModelInfo> {
+    match l.providers.lookup(provider_list_key(provider_url)) {
+        .Some(v) => v.clone(),
+        .None => [],
+    }
+}
+
+pub fn ModelListStore.record(mut l: ModelListStore, provider_url: str, models: Vec<ModelInfo>) {
+    let key = provider_list_key(provider_url)
+    if key.is_empty() {
+        return
+    }
+    if l.providers.len() >= MODEL_LIST_MAX_PROVIDERS && !l.providers.contains(key.clone()) {
+        return
+    }
+    let clean: Vec<ModelInfo> = []
+    let seen: Set<str> = Set.new()
+    for m in models {
+        if clean.len() >= MODEL_LIST_MAX_ENTRIES {
+            break
+        }
+        let id = clean_model_id(m.id)
+        if id.is_empty() || seen.contains(id.clone()) {
+            continue
+        }
+        let _ = seen.insert(id.clone())
+        clean.push(ModelInfo { id, context: m.context })
+    }
+    l.providers.insert(key, clean)
+}
+
+priv fn write_model_list_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent is .Some(dir) {
+        if !dir.is_empty() {
+            let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+            if made.is_err() {
+                return false
+            }
+        }
+    }
+    let written: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    written.is_ok()
+}
+
+pub fn ModelListStore.save(l: ModelListStore) needs { std.sys.Fs } {
+    if l.path.is_empty() {
+        return
+    }
+    let out: Vec<ModelListEntry> = []
+    for k in l.providers.keys_view() {
+        if l.providers.lookup(k) is .Some(v) {
+            out.push(ModelListEntry { provider_url: k.clone(), models: v.clone() })
+        }
+    }
+    let file = ModelListFile { version: 1u64, providers: out }
+    let ok = write_model_list_file(l.path.clone(), std.json.encode(file))
+    let _ = ok
+}
+
+/// Record each context size reported in a fetched model list as a fresh
+/// server report in the shared limit cache. Models without a size stay absent
+/// from the limit cache (the list cache still remembers them for "All models").
+pub fn LimitCache.record_listed_models(mut l: LimitCache, provider_url: str, models: Vec<ModelInfo>, at_ms: u64) {
+    for m in models {
+        if m.context is .Some(win) {
+            l.record_server(provider_url, m.id, .Some(win), .None, .None, [], at_ms)
+        }
+    }
+}
+
+/// Why a model list could not be loaded, in terms safe to show to a person.
+@derive(Copy, Eq, Show)
+pub enum ListError {
+    Cancelled
+    WrongKey
+    NoConnection
+    NoList
+    TooLarge
+}
+
+/// The host part of an address, for display only. Never includes a query or key.
+pub fn model_host(url: str) -> str {
+    let trimmed = url.trim()
+    let marker = if trimmed.starts_with("https://") {
+        8u64
+    } else if trimmed.starts_with("http://") {
+        7u64
+    } else {
+        0u64
+    }
+    let rest = trimmed[marker..trimmed.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let query = rest.find("?") ?? rest.len()
+    let hash = rest.find("#") ?? rest.len()
+    let end = slash
+    if query < end { end = query }
+    if hash < end { end = hash }
+    let authority = rest[0u64..end].clone()
+    let clean = if authority.contains("@") {
+        let parts = authority.split("@")
+        if parts.len() > 0 { parts[parts.len() - 1u64].clone() } else { authority }
+    } else {
+        authority
+    }
+    clean
+}
+
+pub fn ListError.allows_typed_model(e: ListError) -> bool {
+    match e {
+        .WrongKey => false,
+        .Cancelled => false,
+        .NoConnection => true,
+        .NoList => true,
+        .TooLarge => true,
+    }
+}
+
+pub fn ListError.line(e: ListError, host: str) -> str {
+    match e {
+        .Cancelled => "cancelled",
+        .WrongKey => "wrong key: the provider did not accept it",
+        .NoConnection => if host.is_empty() { "no connection to the provider" } else { "no connection to ${host}" },
+        .NoList => "provider has no list",
+        .TooLarge => "provider has no usable list: it is too large",
+    }
+}
+
+priv fn strip_url_query(base: str) -> str {
+    let text = base.trim()
+    let q = text.find("?") ?? text.len()
+    let h = text.find("#") ?? text.len()
+    let end = if q < h { q } else { h }
+    text[0u64..end].trim().clone()
+}
+
+priv fn origin_of(url: str) -> str {
+    let t = url.trim()
+    let scheme_end = t.find("://") ?? t.len()
+    if scheme_end >= t.len() {
+        return ""
+    }
+    let rest = t[scheme_end + 3u64..t.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let query = rest.find("?") ?? rest.len()
+    let hash = rest.find("#") ?? rest.len()
+    let end = slash
+    if query < end { end = query }
+    if hash < end { end = hash }
+    let authority = rest[0u64..end].clone()
+    if authority.contains("@") {
+        return ""
+    }
+    let scheme = std.text.lower(t[0u64..scheme_end].clone())
+    "${scheme}://${std.text.lower(authority)}"
+}
+
+/// Resolve a next-page address only when it stays on the same origin as the
+/// address that produced it. Returns `None` for another host, a scheme change,
+/// or an address that cannot be understood.
+priv fn same_origin_next(current: str, next: str) -> Option<str> {
+    let n = next.trim()
+    if n.is_empty() {
+        return .None
+    }
+    if n.starts_with("http://") || n.starts_with("https://") {
+        let a = origin_of(current)
+        let b = origin_of(n)
+        if a.is_empty() || b.is_empty() || a != b {
+            return .None
+        }
+        .Some(n.clone())
+    } else if n.starts_with("/") {
+        // A scheme-relative //host/... link is not a path on this origin.
+        if n.starts_with("//") {
+            return .None
+        }
+        let a = origin_of(current)
+        if a.is_empty() {
+            return .None
+        }
+        .Some("${a}${n}")
+    } else if n.starts_with("?") {
+        let t = strip_url_query(current)
+        .Some("${t}${n}")
+    } else {
+        let t = strip_url_query(current)
+        let slash = t.rfind("/") ?? t.len()
+        let root = t[0u64..slash].clone()
+        .Some("${root}/${n}")
+    }
+}
+
+priv fn friendly_host(url: str) -> str {
+    model_host(url)
+}
+
+priv fn map_transport_error(e: transport.Error) -> ListError {
+    match e {
+        .Cancelled => .Cancelled,
+        _ => if std.tasks.scope_cancelled() { .Cancelled } else { .NoConnection },
+    }
+}
+
+priv struct PageBody {
+    status: u64
+    body: str
+}
+
+priv fn fetch_page(
+    w: core.Wire,
+    url: str,
+    key: Option<str>,
+    timeout_ns: u64,
+) -> Result<PageBody, ListError> needs { transport.Transport } {
+    if std.tasks.scope_cancelled() {
+        return .Err(.Cancelled)
+    }
+    let req = transport.Request.new(url)
+    req.method = "GET"
+    add_headers(mut req, w, key)
+    // The models endpoint returns JSON, not an event stream.
+    let i: u64 = 0
+    while i < req.headers.len() {
+        if std.text.eq_ignore_ascii_case(req.headers[i].name, "accept") {
+            req.headers[i].value = "application/json"
+        }
+        i += 1u64
+    }
+    let opts = transport.Options { timeout_ns }
+    let started: Result<transport.Exchange, transport.Error> = try transport.Transport.start(req, opts)
+    let ex = match move started {
+        .Ok(v) => v,
+        .Err(e) => return .Err(map_transport_error(e)),
+    }
+    let head_out: Result<transport.ResponseHead, transport.Error> = try transport.Transport.read_head(mut ex)
+    let head = match move head_out {
+        .Ok(h) => h,
+        .Err(e) => {
+            transport.Transport.cancel(move ex)
+            return .Err(map_transport_error(e))
+        },
+    }
+    let status = head.status
+    if status < 200u64 || status > 299u64 {
+        transport.Transport.cancel(move ex)
+        if status == 401u64 || status == 403u64 {
+            return .Err(.WrongKey)
+        }
+        if status >= 500u64 {
+            return .Err(.NoConnection)
+        }
+        return .Err(.NoList)
+    }
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    let read_err: Option<ListError> = .None
+    let deadline = std.perf.now_ns() + timeout_ns
+    loop {
+        if std.tasks.scope_cancelled() {
+            read_err = .Some(.Cancelled)
+            break
+        }
+        if std.perf.now_ns() >= deadline {
+            read_err = .Some(.NoConnection)
+            break
+        }
+        let chunk_out: Result<u64, transport.Error> = try transport.Transport.read_body_some(mut ex, mut buf)
+        match move chunk_out {
+            .Ok(0) => break,
+            .Ok(_) => {
+                if buf.len() > MODEL_LIST_MAX_BYTES {
+                    read_err = .Some(.TooLarge)
+                    break
+                }
+            },
+            .Err(e) => {
+                read_err = .Some(map_transport_error(e))
+                break
+            },
+        }
+    }
+    match move read_err {
+        .Some(e) => {
+            transport.Transport.cancel(move ex)
+            return .Err(e)
+        },
+        .None => {},
+    }
+    let fin: Result<transport.Finished, transport.Error> = try transport.Transport.finish(move ex)
+    match move fin {
+        .Ok(_) => {},
+        .Err(e) => return .Err(map_transport_error(e)),
+    }
+    let body = std.text.from_utf8_lossy(buf.view_of())
+    .Ok(PageBody { status, body })
+}
+
+priv fn clean_model_id(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        // Drop C0 controls, DEL and UTF-8 C1 controls (U+0080..U+009F).
+        if b == 0xC2u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] >= 0x80u8 && bytes[i + 1u64] <= 0x9Fu8 {
+            i += 2u64
+            continue
+        }
+        if b == 0x09u8 || b == 0x0Au8 || (b >= 0x20u8 && b != 0x7Fu8) {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    // Take the first line only and trim surrounding whitespace.
+    let lines = text.split("\n")
+    let first = if lines.len() > 0u64 { lines[0].trim().clone() } else { "" }
+    if first.len() > MODEL_LIST_MAX_ID_BYTES {
+        return ""
+    }
+    first
+}
+
+priv fn node_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        if v.is_str() {
+            return v.as_str()
+        }
+    }
+    .None
+}
+
+priv fn node_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(v) {
+        if v.is_number() {
+            if v.as_u64() is .Some(n) {
+                if n > 0u64 {
+                    return .Some(n)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn context_from_item(kind: ServerKind, item: std.json.DocNode) -> Option<u64> {
+    if kind is ServerKind.Anthropic {
+        if node_u64(item, "max_input_tokens") is .Some(n) {
+            return .Some(n)
+        }
+        return node_u64(item, "max_tokens")
+    }
+    if kind is ServerKind.Gemini {
+        if node_u64(item, "inputTokenLimit") is .Some(n) {
+            return .Some(n)
+        }
+        return node_u64(item, "context_length")
+    }
+    if item.get("top_provider") is .Some(tp) {
+        if tp.is_object() {
+            if node_u64(tp, "context_length") is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    for key in ["context_length", "max_model_len", "max_input_tokens", "max_context_length", "n_ctx", "context_window"] {
+        if node_u64(item, key) is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+priv struct ParsedPage {
+    models: Vec<ModelInfo>
+    next_cursor: str
+    next_link: str
+    next_page_token: str
+    has_more: bool
+}
+
+priv fn parse_page(kind: ServerKind, body: str) -> Result<ParsedPage, ListError> {
+    let doc_opt: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse_bytes(body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let doc = match move doc_opt {
+        .Some(d) => d,
+        .None => return .Err(.NoList),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err(.NoList)
+    }
+    let array_node: Option<std.json.DocNode> = if root.get("data") is .Some(a) {
+        if a.is_array() { .Some(a) } else { .None }
+    } else if root.get("models") is .Some(a) {
+        if a.is_array() { .Some(a) } else { .None }
+    } else {
+        .None
+    }
+    let arr = match array_node {
+        .Some(a) => a,
+        .None => return .Err(.NoList),
+    }
+    let models: Vec<ModelInfo> = []
+    let it = arr.elems()
+    while it.next(arr) is .Some(item) {
+        if models.len() >= MODEL_LIST_MAX_ENTRIES {
+            break
+        }
+        if !item.is_object() {
+            continue
+        }
+        let raw = if kind is ServerKind.Gemini {
+            let name = node_str(item, "name") ?? node_str(item, "id") ?? ""
+            if name.starts_with("models/") { name[7u64..name.len()].clone() } else { name }
+        } else {
+            node_str(item, "id") ?? node_str(item, "name") ?? ""
+        }
+        let id = clean_model_id(raw)
+        if id.is_empty() {
+            continue
+        }
+        models.push(ModelInfo { id, context: context_from_item(kind, item) })
+    }
+    let has_more = match root.get("has_more") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let next_cursor = node_str(root, "last_id") ?? ""
+    let next_link = node_str(root, "next") ?? node_str(root, "next_url") ?? node_str(root, "next_page") ?? ""
+    let next_page_token = node_str(root, "nextPageToken") ?? ""
+    .Ok(ParsedPage { models, next_cursor, next_link, next_page_token, has_more })
+}
+
+priv fn add_query(url: str, key: str, value: str) -> str {
+    let out = url.clone()
+    if out.contains("?") {
+        out.push("&")
+    } else {
+        out.push("?")
+    }
+    out.push(key)
+    out.push("=")
+    out.push(percent_encode_value(value))
+    out
+}
+
+priv fn percent_encode_value(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(text)
+    let digits = "0123456789ABCDEF"
+    for b in bytes {
+        let unreserved = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            let hi = (b >> 4) & 15u8
+            let lo = b & 15u8
+            out.push_byte(digits.byte(hi.to_u64()))
+            out.push_byte(digits.byte(lo.to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Fetch the model list for a provider with an explicit key. Uses the same
+/// model-list address derivation as limit probing, follows only same-origin
+/// paging, and never puts the key in the address or an error.
+pub fn fetch_models(
+    p: Provider,
+    key: Option<str>,
+    timeout_ns: u64,
+) -> Result<Vec<ModelInfo>, ListError> needs { transport.Transport } {
+    let effective = if timeout_ns == 0u64 { MODEL_LIST_TIMEOUT_NS } else { timeout_ns }
+    let deadline = std.perf.now_ns() + effective
+    let kind = ServerKind.detect(p)
+    let base = strip_url_query(p.url)
+    let endpoint = models_endpoint_url(kind, base)
+    if kind is ServerKind.Anthropic {
+        endpoint = add_query(endpoint, "limit", "1000")
+    }
+    let out: Vec<ModelInfo> = []
+    let seen: Map<str, bool> = Map.new()
+    let page_url = endpoint.clone()
+    let pages: u64 = 0u64
+    let done = false
+    while pages < MODEL_LIST_MAX_PAGES && !done {
+        if std.tasks.scope_cancelled() {
+            return .Err(.Cancelled)
+        }
+        let now_ns = std.perf.now_ns()
+        if now_ns >= deadline {
+            return .Err(.NoConnection)
+        }
+        let remaining = deadline - now_ns
+        let page = fetch_page(p.wire, page_url.clone(), key.clone(), remaining)?
+        pages += 1u64
+        let parsed = parse_page(kind, page.body)?
+        let mi: u64 = 0u64
+        while mi < parsed.models.len() && out.len() < MODEL_LIST_MAX_ENTRIES {
+            let mid = parsed.models[mi].id.clone()
+            if seen.lookup(mid.clone()).is_none() {
+                seen.insert(mid.clone(), true)
+                out.push(ModelInfo { id: mid, context: parsed.models[mi].context })
+            }
+            mi += 1u64
+        }
+        if parsed.next_link.len() > 0u64 {
+            match same_origin_next(page_url.clone(), parsed.next_link.clone()) {
+                .Some(next) => {
+                    if next == page_url {
+                        done = true
+                    } else {
+                        page_url = next
+                    }
+                },
+                .None => done = true,
+            }
+        } else if kind is ServerKind.Anthropic && parsed.has_more && parsed.next_cursor.len() > 0u64 {
+            page_url = add_query(endpoint.clone(), "after_id", parsed.next_cursor.clone())
+        } else if kind is ServerKind.Gemini && parsed.next_page_token.len() > 0u64 {
+            page_url = add_query(endpoint.clone(), "pageToken", parsed.next_page_token.clone())
+        } else {
+            done = true
+        }
+    }
+    .Ok(out)
+}

@@ -29,7 +29,9 @@ pub enum UiEvent {
     ModeApplied { mode: config.Mode }
     AutoCompactApplied { enabled: bool }
     ModelSwitched { provider: str, model: str, limits: core.Limits, price: Option<core.Price>, ok: bool, message: str }
-    ProviderConfigured { provider: str, model: str, limits: core.Limits, price: Option<core.Price>, ok: bool, message: str }
+    ProviderConfigured { provider: str, model: str, limits: core.Limits, price: Option<core.Price>, ok: bool, message: str, saved_line: str }
+    ModelsFetched { fetch_id: u64, provider_name: str, url: str, ok: bool, models: Vec<provider.ModelInfo>, error_line: str, allow_typed_model: bool }
+    ModelsSaved { provider: str, model: str, ok: bool, message: str, switch_to: str }
     ContextSynced { limits: core.Limits, last_usage: Option<core.Usage>, approx_system: u64, estimated_tokens: Option<u64> }
 }
 
@@ -39,7 +41,10 @@ pub enum WorkerJob {
     SetMode { mode: config.Mode }
     SetAutoCompact { enabled: bool }
     SwitchModel { provider: str, model: str, summarize_first: bool }
-    ConfigureProvider { provider_name: str, wire: core.Wire, url: str, key: str, model_id: str }
+    FetchModels { fetch_id: u64, provider_name: str, wire: core.Wire, url: str, key: str, local: bool }
+    SaveProviderSetup { provider_id: str, provider_name: str, wire: core.Wire, url: str, key_ref: str, models: Vec<str>, all_models: bool, model: str, key_for_run: str }
+    StartSavedProvider { provider_name: str, key: str }
+    SaveModels { provider_id: str, provider_name: str, wire: core.Wire, url: str, key_ref: str, models: Vec<str>, all_models: bool, model: str, switch_active: bool }
     SyncContext
     Shutdown { note: str }
 }
@@ -123,7 +128,7 @@ pub layer Approver.Ui(
 pub fn build_palette_commands() -> Vec<bloodrun_tui.PaletteCommand> {
     let out: Vec<bloodrun_tui.PaletteCommand> = []
     for c in bloodrun_tui.default_palette_commands() {
-        if c.id == "model" || c.id == "context" || c.id == "compact" || c.id == "quit" || c.id == "first-run" {
+        if c.id == "model" || c.id == "models" || c.id == "context" || c.id == "compact" || c.id == "quit" || c.id == "first-run" {
             out.push(c.clone())
         }
     }
@@ -366,9 +371,7 @@ priv fn text_has_space(s: str) -> bool {
 /// What the setup screen says once a provider is ready: the model and the host
 /// the key goes to, and that nothing was saved.
 pub fn connected_note(url: str, model_id: str, has_key: bool) -> str {
-    let rest = if url.starts_with("https://") { url[8u64..url.len()].clone() } else if url.starts_with("http://") { url[7u64..url.len()].clone() } else { url.clone() }
-    let end = rest.find("/") ?? rest.len()
-    let host = rest[0u64..end].clone()
+    let host = setup_provider_host(url.clone())
     let saved = if has_key { "Your key is not saved, so Bloodrun asks for it again next time." } else { "This is not saved, so Bloodrun asks again next time." }
     "Ready: ${model_id} at ${host}. ${saved}"
 }
@@ -408,11 +411,45 @@ pub fn parse_custom_address(raw: str) -> Result<(str, str), str> {
     .Ok((url, model))
 }
 
-/// Build the model list from configured providers, settings overrides, and
-/// the limit cache. Unknown limits and prices stay unknown — nothing invented.
+priv fn model_entry_for_model(
+    settings: config.Settings,
+    cache: provider.LimitCache,
+    now: u64,
+    pk: str,
+    pe: config.Provider,
+    mid: str,
+    active_provider: str,
+    active_model: str,
+) -> bloodrun_tui.ModelEntry {
+    let p = provider.Provider.from_config(pk, pe)
+    let res = provider.LimitCache.resolve(cache, settings, p, mid, now)
+    let lim = if res.limits.source == core.LimitSource.Unknown {
+        config.limits_of(settings, pk, mid)
+    } else {
+        res.limits
+    }
+    let mods_opt: Option<Vec<core.Modality>> = if res.inputs.len() > 0u64 { .Some(res.inputs) } else { .None }
+    bloodrun_tui.ModelEntry {
+        id: mid.clone(),
+        name: mid.clone(),
+        provider: pk.clone(),
+        limits: lim,
+        limit_age_ms: res.age_ms,
+        limit_stale: res.stale,
+        price: res.price,
+        modalities: mods_opt,
+        tools: .None,
+        active: pk == active_provider && mid == active_model,
+    }
+}
+
+/// Build the model list from configured providers, settings overrides, the
+/// limit cache and each provider address's last known model list. Unknown
+/// limits and prices stay unknown — nothing invented.
 pub fn build_model_entries(
     settings: config.Settings,
     cache: provider.LimitCache,
+    model_lists: provider.ModelListStore,
     active_provider: str,
     active_model: str,
 ) -> Vec<bloodrun_tui.ModelEntry> needs { std.sys.Clock } {
@@ -512,54 +549,115 @@ pub fn build_model_entries(
         prov_keys.push(pk.clone())
     }
     prov_keys.sort()
+    // Models picked for each configured provider are the main list.
+    for pk in prov_keys.clone() {
+        if settings.providers.lookup(pk.clone()) is .Some(pe) {
+            for picked_mid in pe.models.clone() {
+                if picked_mid.is_empty() {
+                    continue
+                }
+                let full = "${pk}/${picked_mid}"
+                let dup = for s in seen {
+                    if s == full { break true }
+                } else {
+                    false
+                }
+                if dup {
+                    continue
+                }
+                seen.push(full)
+                let p = provider.Provider.from_config(pk.clone(), pe.clone())
+                let res = provider.LimitCache.resolve(cache.clone(), settings.clone(), p, picked_mid.clone(), now)
+                let lim = if res.limits.source == core.LimitSource.Unknown {
+                    config.limits_of(settings.clone(), pk.clone(), picked_mid.clone())
+                } else {
+                    res.limits
+                }
+                let mods_opt: Option<Vec<core.Modality>> = if res.inputs.len() > 0u64 { .Some(res.inputs) } else { .None }
+                out.push(bloodrun_tui.ModelEntry {
+                    id: picked_mid.clone(),
+                    name: picked_mid.clone(),
+                    provider: pk.clone(),
+                    limits: lim,
+                    limit_age_ms: res.age_ms,
+                    limit_stale: res.stale,
+                    price: res.price,
+                    modalities: mods_opt,
+                    tools: .None,
+                    active: pk == active_provider && picked_mid == active_model,
+                })
+            }
+        }
+    }
     for pk in prov_keys {
         match settings.providers.lookup(pk.clone()) {
             .Some(pe) => {
+                if !pe.all_models {
+                    continue
+                }
                 let url = pe.url.clone()
-                for ck in cache.entries.keys_view() {
-                    let prefix = "${url}|"
-                    if !ck.starts_with(prefix) {
-                        continue
+                let known = model_lists.get(url.clone())
+                if known.len() > 0u64 {
+                    for mi in known {
+                        let mid = mi.id.clone()
+                        if mid.is_empty() {
+                            continue
+                        }
+                        let full = "${pk}/${mid}"
+                        let dup = for s in seen {
+                            if s == full { break true }
+                        } else {
+                            false
+                        }
+                        if dup {
+                            continue
+                        }
+                        seen.push(full)
+                        out.push(model_entry_for_model(settings, cache, now, pk, pe, mid, active_provider, active_model))
                     }
-                    let mid = ck[prefix.len()..ck.len()].clone()
-                    if mid.is_empty() {
-                        continue
+                } else {
+                    // Older caches without a saved model list fall back to
+                    // limit-cache entries that have a size or price.
+                    for ck in cache.entries.keys_view() {
+                        let prefix = "${provider.limit_key(url.clone(), "")}"
+                        if !ck.starts_with(prefix) {
+                            continue
+                        }
+                        let mid = ck[prefix.len()..ck.len()].clone()
+                        if mid.is_empty() {
+                            continue
+                        }
+                        let full = "${pk}/${mid}"
+                        let dup = for s in seen {
+                            if s == full { break true }
+                        } else {
+                            false
+                        }
+                        if dup {
+                            continue
+                        }
+                        seen.push(full)
+                        out.push(model_entry_for_model(settings, cache, now, pk, pe, mid, active_provider, active_model))
                     }
-                    let full = "${pk}/${mid}"
-                    let dup = for s in seen {
-                        if s == full { break true }
-                    } else {
-                        false
-                    }
-                    if dup {
-                        continue
-                    }
-                    seen.push(full)
-                    let p = provider.Provider.from_config(pk.clone(), pe.clone())
-                    let res = provider.LimitCache.resolve(cache.clone(), settings.clone(), p, mid.clone(), now)
-                    let lim = if res.limits.source == core.LimitSource.Unknown {
-                        config.limits_of(settings.clone(), pk.clone(), mid.clone())
-                    } else {
-                        res.limits
-                    }
-                    let mods_opt: Option<Vec<core.Modality>> = if res.inputs.len() > 0u64 { .Some(res.inputs) } else { .None }
-                    out.push(bloodrun_tui.ModelEntry {
-                        id: mid.clone(),
-                        name: mid.clone(),
-                        provider: pk.clone(),
-                        limits: lim,
-                        limit_age_ms: res.age_ms,
-                        limit_stale: res.stale,
-                        price: res.price,
-                        modalities: mods_opt,
-                        tools: .None,
-                        active: pk == active_provider && mid == active_model,
-                    })
                 }
             },
             .None => {},
         }
     }
+    out.push(bloodrun_tui.ModelEntry {
+        id: "add-provider",
+        name: "Add a provider",
+        provider: "",
+        limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+        limit_age_ms: 0u64,
+        limit_stale: false,
+        // Negative sentinel hides the price/capability detail line for this action row.
+        price: .Some(core.Price { input: -1.0, output: -1.0, cache_read: -1.0, cache_write: -1.0 }),
+        modalities: .None,
+        tools: .None,
+        active: false,
+        add_provider: true,
+    })
     out
 }
 
@@ -995,6 +1093,37 @@ priv fn put_lp_opt(mut slot: Option<Loop>, move lp: Loop) needs { std.sys.Fs, st
     }
 }
 
+priv fn exec_fetch_models(
+    p: provider.Provider,
+    key: Option<str>,
+    timeout_ns: u64,
+    move cancel_src: std.tasks.CancelSource,
+    cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> Result<Vec<provider.ModelInfo>, provider.ListError> needs { transport.Transport, std.tasks.Tasks } {
+    let outcome: Result<Vec<provider.ModelInfo>, provider.ListError> = .Ok([])
+    scope {
+        let tok = std.tasks.scope_token()
+        let cwatch = fork {
+            let csrc_w = cancel_src.share()
+            let ctok = csrc_w.token()
+            let _ = std.tasks.CancelToken.wait(ctok)
+            std.tasks.CancelToken.cancel(tok)
+            std.tasks.CancelSource.close(move csrc_w)
+        }
+        if flag_get(cancel_req) {
+            cancel_src.cancel()
+        }
+        outcome = provider.fetch_models(p, key, timeout_ns)
+        cancel_src.cancel()
+        match std.tasks.Task.join(move cwatch) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+    outcome
+}
+
 /// Single-owner worker task: exclusively owns `lp_opt` and handles every job in order.
 priv fn ui_worker_loop(
     job_ch: std.sync.Channel<WorkerJob>,
@@ -1007,9 +1136,10 @@ priv fn ui_worker_loop(
     settings_init: config.Settings,
     cwd: str,
     root: str,
-    cache: provider.LimitCache,
+    cache_init: provider.LimitCache,
     store: session.Store,
     sess_id_arg: str,
+    user_cfg: str,
     max_steps: u64,
     resources_init: SessionResources,
     waker: terminal.Waker,
@@ -1031,6 +1161,8 @@ priv fn ui_worker_loop(
         match move o { .Some(prev) => close_loop_session(move prev), .None => {} }
     }
     let settings = settings_init.clone()
+    let cache = cache_init.clone()
+    let model_lists = provider.ModelListStore.open(provider.model_list_path(root.clone()))
     let last_usage: Option<core.Usage> = .None
     let approx_sys: u64 = (SYSTEM_PROMPT.len().to_f64() / 4.0).to_u64()
 
@@ -1257,53 +1389,234 @@ priv fn ui_worker_loop(
                 }
                 let _ = waker.wake()
             },
-            WorkerJob.ConfigureProvider { provider_name, wire, url, key, model_id } => {
-                let entry = config.Provider { wire, url: url.clone(), key: key.clone() }
-                let prov = provider.Provider.from_config(provider_name.clone(), entry.clone())
-                let (model, price, _) = build_model(settings, cache, prov.clone(), provider_name.clone(), model_id.clone(), session.now_ms())
-                match try open_or_create(store, sess_id_arg, cwd, model_id.clone()) {
-                    .Ok(sess) => {
-                        match try session.Session.set_model(mut sess, "${provider_name}/${model_id}") {
-                            .Ok(_) => {
-                                settings.providers.insert(provider_name.clone(), entry.clone())
-                                let new_lp = build_loop(settings, cwd, root, prov, model.clone(), price, cache, move sess, max_steps, false, 64u64, resources_init.clone())
-                                match move std.mem.replace(mut lp_opt, .Some(move new_lp)) {
-                                    .Some(old_lp) => close_loop_session(move old_lp),
-                                    .None => {},
+            WorkerJob.FetchModels { fetch_id, provider_name, wire, url, key, local } => {
+                let csrc = std.tasks.CancelSource.new()
+                let csrc_task = csrc.share()
+                set_csrc_slot(csrc_slot, .Some(move csrc))
+                let p = provider.Provider.from_config(provider_name.clone(), config.Provider { wire, url: url.clone(), key: "".clone() })
+                let key_opt: Option<str> = if key.is_empty() { .None } else { .Some(key.clone()) }
+                let result = exec_fetch_models(p, key_opt, provider.MODEL_LIST_TIMEOUT_NS, move csrc_task, cancel_req)
+                set_csrc_slot(csrc_slot, .None)
+                flag_set(cancel_req, false)
+                let ok_flag = false
+                let models_out: Vec<provider.ModelInfo> = []
+                let error_line = ""
+                let allow_typed_model = false
+                let host = provider.model_host(url.clone())
+                match move result {
+                    .Ok(v) => {
+                        if v.len() == 0u64 {
+                            error_line = provider.ListError.line(provider.ListError.NoList, host)
+                            allow_typed_model = true
+                        } else {
+                            let fetched = v.clone()
+                            cache.record_listed_models(url.clone(), fetched.clone(), session.now_ms())
+                            cache.save()
+                            model_lists.record(url.clone(), fetched)
+                            model_lists.save()
+                            ok_flag = true
+                            models_out = move v
+                        }
+                    },
+                    .Err(e) => {
+                        error_line = provider.ListError.line(e, host)
+                        allow_typed_model = provider.ListError.allows_typed_model(e)
+                    },
+                }
+                let _ = local
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelsFetched {
+                    fetch_id,
+                    provider_name,
+                    url,
+                    ok: ok_flag,
+                    models: move models_out,
+                    error_line,
+                    allow_typed_model,
+                })
+                let _ = waker.wake()
+            },
+            WorkerJob.SaveProviderSetup { provider_id, provider_name, wire, url, key_ref, models, all_models, model, key_for_run } => {
+                let save = config.ProviderSave { name: provider_id.clone(), wire, url: url.clone(), key: key_ref.clone(), models: models.clone(), all_models, model: model.clone() }
+                let saved = config.save_provider(user_cfg.clone(), save)
+                match move saved {
+                    .Err(msg) => {
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
+                            provider: provider_id,
+                            model,
+                            limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                            price: .None,
+                            ok: false,
+                            message: msg,
+                            saved_line: "",
+                        })
+                    },
+                    .Ok(saved_line) => {
+                        let runtime_entry = config.Provider { wire, url: url.clone(), key: key_for_run.clone(), models: models.clone(), all_models, model: model.clone() }
+                        settings.providers.insert(provider_id.clone(), runtime_entry.clone())
+                        let prov = provider.Provider.from_config(provider_id.clone(), runtime_entry)
+                        let (new_model, price, _) = build_model(settings, cache, prov.clone(), provider_id.clone(), model.clone(), session.now_ms())
+                        match try open_or_create(store, sess_id_arg, cwd, model.clone()) {
+                            .Ok(sess) => {
+                                match try session.Session.set_model(mut sess, "${provider_id}/${model}") {
+                                    .Ok(_) => {
+                                        let new_lp = build_loop(settings, cwd, root, prov, new_model.clone(), price, cache, move sess, max_steps, false, 64u64, resources_init.clone())
+                                        match move std.mem.replace(mut lp_opt, .Some(move new_lp)) {
+                                            .Some(old_lp) => close_loop_session(move old_lp),
+                                            .None => {},
+                                        }
+                                        let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
+                                            provider: provider_id.clone(),
+                                            model: model.clone(),
+                                            limits: new_model.limits,
+                                            price,
+                                            ok: true,
+                                            message: setup_ready_note(url.clone(), model.clone()),
+                                            saved_line,
+                                        })
+                                    },
+                                    .Err(se) => {
+                                        session.Session.close(move sess)
+                                        let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
+                                            provider: provider_id,
+                                            model,
+                                            limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                                            price: .None,
+                                            ok: false,
+                                            message: "could not record the provider model: ${session.Error.message(se)}",
+                                            saved_line,
+                                        })
+                                    },
                                 }
-                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
-                                    provider: provider_name.clone(),
-                                    model: model_id.clone(),
-                                    limits: model.limits,
-                                    price,
-                                    ok: true,
-                                    message: connected_note(url.clone(), model_id.clone(), !key.is_empty()),
-                                })
                             },
                             .Err(se) => {
-                                session.Session.close(move sess)
                                 let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
-                                    provider: provider_name,
-                                    model: model_id,
+                                    provider: provider_id,
+                                    model,
                                     limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
                                     price: .None,
                                     ok: false,
-                                    message: "could not record the provider model: ${session.Error.message(se)}",
+                                    message: "could not open session: ${session.Error.message(se)}",
+                                    saved_line,
                                 })
                             },
                         }
                     },
-                    .Err(se) => {
+                }
+                let _ = provider_name
+                let _ = waker.wake()
+            },
+            WorkerJob.StartSavedProvider { provider_name, key } => {
+                match settings.providers.lookup(provider_name.clone()) {
+                    .Some(entry_orig) => {
+                        let model_id = if entry_orig.model.is_empty() && !entry_orig.models.is_empty() { entry_orig.models[0].clone() } else { entry_orig.model.clone() }
+                        if model_id.is_empty() {
+                            let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
+                                provider: provider_name,
+                                model: model_id,
+                                limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                                price: .None,
+                                ok: false,
+                                message: "No model is saved for this provider. Pick one with Models.",
+                                saved_line: "",
+                            })
+                        } else {
+                            let runtime_key = if key.is_empty() { entry_orig.key.clone() } else { key.clone() }
+                            let runtime_entry = config.Provider { wire: entry_orig.wire, url: entry_orig.url.clone(), key: runtime_key, models: entry_orig.models.clone(), all_models: entry_orig.all_models, model: entry_orig.model.clone() }
+                            settings.providers.insert(provider_name.clone(), runtime_entry.clone())
+                            let prov = provider.Provider.from_config(provider_name.clone(), runtime_entry)
+                            let (new_model, price, _) = build_model(settings, cache, prov.clone(), provider_name.clone(), model_id.clone(), session.now_ms())
+                            match try open_or_create(store, sess_id_arg, cwd, model_id.clone()) {
+                                .Ok(sess) => {
+                                    match try session.Session.set_model(mut sess, "${provider_name}/${model_id}") {
+                                        .Ok(_) => {
+                                            let new_lp = build_loop(settings, cwd, root, prov, new_model.clone(), price, cache, move sess, max_steps, false, 64u64, resources_init.clone())
+                                            match move std.mem.replace(mut lp_opt, .Some(move new_lp)) {
+                                                .Some(old_lp) => close_loop_session(move old_lp),
+                                                .None => {},
+                                            }
+                                            let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
+                                                provider: provider_name.clone(),
+                                                model: model_id.clone(),
+                                                limits: new_model.limits,
+                                                price,
+                                                ok: true,
+                                                message: setup_ready_note(entry_orig.url.clone(), model_id.clone()),
+                                                saved_line: "",
+                                            })
+                                        },
+                                        .Err(se) => {
+                                            session.Session.close(move sess)
+                                            let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
+                                                provider: provider_name,
+                                                model: model_id,
+                                                limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                                                price: .None,
+                                                ok: false,
+                                                message: "could not record the provider model: ${session.Error.message(se)}",
+                                                saved_line: "",
+                                            })
+                                        },
+                                    }
+                                },
+                                .Err(se) => {
+                                    let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
+                                        provider: provider_name,
+                                        model: model_id,
+                                        limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                                        price: .None,
+                                        ok: false,
+                                        message: "could not open session: ${session.Error.message(se)}",
+                                        saved_line: "",
+                                    })
+                                },
+                            }
+                        }
+                    },
+                    .None => {
                         let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
                             provider: provider_name,
-                            model: model_id,
+                            model: "",
                             limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
                             price: .None,
                             ok: false,
-                            message: "could not open session: ${session.Error.message(se)}",
+                            message: "unknown provider",
+                            saved_line: "",
                         })
                     },
                 }
+                let _ = waker.wake()
+            },
+            WorkerJob.SaveModels { provider_id, provider_name, wire, url, key_ref, models, all_models, model, switch_active } => {
+                let save = config.ProviderSave { name: provider_id.clone(), wire, url: url.clone(), key: key_ref.clone(), models: models.clone(), all_models, model: model.clone() }
+                match config.save_provider(user_cfg.clone(), save) {
+                    .Err(msg) => {
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelsSaved {
+                            provider: provider_id,
+                            model,
+                            ok: false,
+                            message: msg,
+                            switch_to: "",
+                        })
+                    },
+                    .Ok(saved_line) => {
+                        match settings.providers.lookup(provider_id.clone()) {
+                            .Some(existing) => {
+                                let updated = config.Provider { wire, url: url.clone(), key: existing.key.clone(), models: models.clone(), all_models, model: model.clone() }
+                                settings.providers.insert(provider_id.clone(), updated)
+                            },
+                            .None => {},
+                        }
+                        let switch_to = if switch_active { model.clone() } else { "".clone() }
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelsSaved {
+                            provider: provider_id,
+                            model,
+                            ok: true,
+                            message: saved_line,
+                            switch_to,
+                        })
+                    },
+                }
+                let _ = provider_name
                 let _ = waker.wake()
             },
             WorkerJob.SyncContext => {
@@ -1509,6 +1822,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     let cwd = setup.cwd.clone()
     let root = setup.root.clone()
     let cache = setup.cache.clone()
+    let model_lists = provider.ModelListStore.open(provider.model_list_path(root.clone()))
     let store = setup.store.clone()
 
     let caps = terminal.caps_from_env()
@@ -1556,7 +1870,36 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     let restored_queue = ""
     let session_catalog = setup.resources.catalog.clone()
 
+    // Next start with a saved env: key: when that variable is absent, go
+    // straight to the key step for this provider instead of opening a session.
+    let saved_key_missing = false
+    let saved_env_name = ""
+    let saved_key_ref = ""
+    if setup.prov is .Some(pv) && setup.model is .Some(_) {
+        let local = provider.is_local_url(pv.url.clone())
+        let key_ok = match settings.providers.lookup(setup.provider_name.clone()) {
+            .Some(pe) => {
+                if pe.key.is_empty() {
+                    local
+                } else {
+                    resolve_config_key(pe).is_some()
+                }
+            },
+            .None => false,
+        }
+        if !key_ok {
+            saved_key_missing = true
+            if settings.providers.lookup(setup.provider_name.clone()) is .Some(pe) {
+                saved_key_ref = pe.key.clone()
+                if pe.key.starts_with("env:") {
+                    saved_env_name = pe.key[4u64..pe.key.len()].trim().clone()
+                }
+            }
+        }
+    }
+
     if setup.prov is .Some(prov) && setup.model is .Some(model) {
+        if !saved_key_missing {
         match try open_or_create(store.clone(), setup.sess_id.clone(), cwd.clone(), setup.model_id.clone()) {
             .Ok(sess) => {
                 let _ = try session.Session.set_model(mut sess, "${setup.provider_name}/${setup.model_id}")
@@ -1614,6 +1957,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                 let _ = bloodrun_tui.push_inline_row(mut state, "could not open session: ${session.Error.message(se)}", bloodrun_tui.KIND_ERROR)
             },
         }
+        }
     }
 
     state.palette_screen = bloodrun_tui.PaletteState.new(build_palette_commands_for(session_catalog.clone(), cwd.clone()))
@@ -1644,7 +1988,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
         let _ = bloodrun_tui.push_inline_row(mut state, "AGENTS.md skipped: this folder is not trusted. Open ^k -> First run setup to review.", bloodrun_tui.KIND_NOTE)
     }
 
-    let model_entries = build_model_entries(settings.clone(), cache.clone(), setup.provider_name.clone(), setup.model_id.clone())
+    let model_entries = build_model_entries(settings.clone(), cache.clone(), model_lists.clone(), setup.provider_name.clone(), setup.model_id.clone())
     let ms = bloodrun_tui.ModelSwitchState.new(model_entries)
     ms.current_provider = setup.provider_name.clone()
     ms.current_model = setup.model_id.clone()
@@ -1656,8 +2000,29 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     fr.agents = fr_agents
     fr.agents_dir_note = fr_agents_note
     fr.trust = trust_opt
+    fr.listed_url_override = env_or("BLOODRUN_PROVIDER_URL")
     state.first_run_screen = fr
-    if !has_loop && setup.prov.is_none() {
+    if saved_key_missing {
+        active_tab_title = "setup".clone()
+        bloodrun_tui.open_first_run(mut state)
+        state.first_run_screen.resume_key_for_existing = true
+        state.first_run_screen.step = .ApiKeyInput
+        state.first_run_screen.provider_id = setup.provider_name.clone()
+        state.first_run_screen.api_key_provider = setup_provider_display(setup.provider_name.clone())
+        state.first_run_screen.provider_env_name = saved_env_name.clone()
+        state.first_run_screen.provider_listed = !saved_key_ref.is_empty()
+        state.first_run_screen.key_ref = saved_key_ref.clone()
+        state.first_run_screen.key_entered = false
+        match setup.prov.clone() {
+            .Some(pv) => {
+                state.first_run_screen.provider_wire = pv.wire
+                state.first_run_screen.custom_url = pv.url.clone()
+                state.first_run_screen.custom_openai_format = pv.wire == core.Wire.OpenAiChat
+            },
+            .None => {},
+        }
+        state.input_dirty = true
+    } else if !has_loop && setup.prov.is_none() {
         bloodrun_tui.open_first_run(mut state)
     }
 
@@ -1697,6 +2062,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     let secret_key_buf = ""
     let pending_api_key = ""
     let pending_api_provider = ""
+    let runtime_keys: Map<str, str> = Map.new()
     let focus_state: notify.FocusState = .Unknown
     let notify_enabled = notifications_enabled_for(env_or("BLOODRUN_NOTIFY"))
     let notify_target = notify.detect_target(notify.env_from_host())
@@ -1737,6 +2103,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                 cache_w,
                 store_w,
                 sid_w,
+                setup.user_cfg.clone(),
                 setup.max_steps,
                 setup.resources.clone(),
                 waker,
@@ -1841,7 +2208,8 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                         state.status_note = "streaming"
                                         active_turn_running = true
                                         bloodrun_tui.refresh_viewport_h(mut state)
-                                        let _ = job_sink.try_send(WorkerJob.RunTurn { prompt: next_txt })
+                                        let send_prompt = expand_skill_slash(next_txt.clone(), session_catalog.clone())
+                                        let _ = job_sink.try_send(WorkerJob.RunTurn { prompt: send_prompt })
                                     }
                                 } else {
                                     state.queued_count = queued.len().to_u32()
@@ -1903,26 +2271,96 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                         state.status_note = "streaming"
                                         active_turn_running = true
                                         bloodrun_tui.refresh_viewport_h(mut state)
-                                        let _ = job_sink.try_send(WorkerJob.RunTurn { prompt: next_txt })
+                                        let send_prompt = expand_skill_slash(next_txt.clone(), session_catalog.clone())
+                                        let _ = job_sink.try_send(WorkerJob.RunTurn { prompt: send_prompt })
                                     }
                                 }
                                 state.input_dirty = true
                             },
-                            UiEvent.ProviderConfigured { provider: sp, model: sm, limits, price, ok, message } => {
+                            UiEvent.ProviderConfigured { provider: sp, model: sm, limits, price, ok, message, saved_line } => {
                                 model_switch_running = false
                                 active_turn_running = false
                                 state.working = false
                                 state.status_note = "idle"
                                 if ok {
                                     has_loop = true
+                                    if active_tab_title == "setup" {
+                                        active_tab_title = "new session"
+                                    }
+                                    for ti in 0u64..state.tabs.len() {
+                                        if state.tabs[ti].active && state.tabs[ti].title == "setup" {
+                                            state.tabs[ti].title = "new session"
+                                        }
+                                    }
                                     bloodrun_tui.set_limits(mut state, limits)
                                     state.model_label = bloodrun_tui.clean_text(sm)
                                     state.model_screen.current_provider = sp.clone()
                                     state.model_screen.current_model = sm.clone()
                                     state.model_screen.current_price = price
+                                    state.first_run_screen.resume_key_for_existing = false
+                                    clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+                                    if state.active_screen == .FirstRun {
+                                        bloodrun_tui.close_screen(mut state, 0u64)
+                                    }
+                                    if !saved_line.is_empty() {
+                                        let _ = bloodrun_tui.push_inline_row(mut state, plain_text(saved_line), bloodrun_tui.KIND_NOTE)
+                                    }
                                     let _ = bloodrun_tui.push_inline_row(mut state, plain_text(message), bloodrun_tui.KIND_NOTE)
                                 } else {
-                                    let _ = bloodrun_tui.push_inline_row(mut state, plain_text(message), bloodrun_tui.KIND_ERROR)
+                                    let safe = plain_text(message)
+                                    if state.active_screen == .FirstRun {
+                                        if state.first_run_screen.step == .FindingModels {
+                                            state.first_run_screen.step = if state.first_run_screen.resume_key_for_existing { .ApiKeyInput } else { .ModelPick }
+                                            state.first_run_screen.key_error = safe.clone()
+                                        }
+                                        state.first_run_screen.notice = safe.clone()
+                                        state.first_run_screen.key_error = safe.clone()
+                                    } else {
+                                        let _ = bloodrun_tui.push_inline_row(mut state, safe, bloodrun_tui.KIND_ERROR)
+                                    }
+                                }
+                                state.input_dirty = true
+                            },
+                            UiEvent.ModelsFetched { fetch_id, provider_name: _, url, ok, models, error_line, allow_typed_model } => {
+                                if ok {
+                                    cache.record_listed_models(url.clone(), models.clone(), session.now_ms())
+                                    model_lists.record(url.clone(), models.clone())
+                                }
+                                let current = state.active_screen == .FirstRun && state.first_run_screen.step == .FindingModels && state.first_run_screen.fetch_id == fetch_id
+                                if current {
+                                    if ok {
+                                        let picks: Vec<bloodrun_tui.PickModel> = []
+                                        for mi in models {
+                                            picks.push(bloodrun_tui.PickModel { id: bloodrun_tui.clean_text(mi.id), context: mi.context, selected: false })
+                                        }
+                                        bloodrun_tui.set_picked_models(mut state, picks)
+                                    } else {
+                                        let line = if error_line.is_empty() { "provider has no list".clone() } else { plain_text(error_line) }
+                                        bloodrun_tui.first_run_list_error(mut state, line, allow_typed_model)
+                                    }
+                                    state.input_dirty = true
+                                }
+                            },
+                            UiEvent.ModelsSaved { provider: sp, model: sm, ok, message, switch_to } => {
+                                model_switch_running = false
+                                if ok {
+                                    if state.active_screen == .FirstRun {
+                                        bloodrun_tui.close_screen(mut state, 0u64)
+                                    }
+                                    let _ = bloodrun_tui.push_inline_row(mut state, plain_text(message), bloodrun_tui.KIND_NOTE)
+                                    if !switch_to.is_empty() && has_loop {
+                                        model_switch_running = true
+                                        let _ = job_sink.try_send(WorkerJob.SwitchModel { provider: sp.clone(), model: switch_to.clone(), summarize_first: false })
+                                    } else if !sm.is_empty() {
+                                        state.model_label = bloodrun_tui.clean_text(sm)
+                                    }
+                                } else {
+                                    let safe = plain_text(message)
+                                    if state.active_screen == .FirstRun {
+                                        state.first_run_screen.notice = safe.clone()
+                                    } else {
+                                        let _ = bloodrun_tui.push_inline_row(mut state, safe, bloodrun_tui.KIND_ERROR)
+                                    }
                                 }
                                 state.input_dirty = true
                             },
@@ -2083,7 +2521,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                 let send_text = expand_skill_slash(text.clone(), session_catalog.clone())
                                 let shown = text.clone()
                                 if active_turn_running {
-                                    queued.enqueue(send_text.clone())
+                                    queued.enqueue(shown.clone())
                                     state.queued_count = queued.len().to_u32()
                                     let _ = bloodrun_tui.push_inline_row(mut state, "queued: ${plain_text(shown)}", bloodrun_tui.KIND_NOTE)
                                 } else if has_loop {
@@ -2100,19 +2538,91 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                 changed = true
                             },
                             .QueuePrompt { text } => {
-                                let send_text = expand_skill_slash(text.clone(), session_catalog.clone())
                                 let shown = text.clone()
-                                queued.enqueue(send_text.clone())
+                                queued.enqueue(shown.clone())
                                 state.queued_count = queued.len().to_u32()
                                 let _ = bloodrun_tui.push_inline_row(mut state, "queued: ${plain_text(shown)}", bloodrun_tui.KIND_NOTE)
                                 changed = true
                             },
                             .RunCommand { id, slash } => {
-                                if id.starts_with("skill:") {
+                                if id == "models" {
+                                    let prov_keys: Vec<str> = []
+                                    for pk in settings.providers.keys_view() {
+                                        prov_keys.push(pk.clone())
+                                    }
+                                    prov_keys.sort()
+                                    let saved_provs: Vec<bloodrun_tui.PickProvider> = []
+                                    for pk in prov_keys {
+                                        match settings.providers.lookup(pk.clone()) {
+                                            .Some(pe) => {
+                                                let first_model = if !pe.model.is_empty() { pe.model.clone() } else if !pe.models.is_empty() { pe.models[0].clone() } else { "".clone() }
+                                                saved_provs.push(bloodrun_tui.PickProvider {
+                                                    id: pk.clone(),
+                                                    name: setup_provider_display(pk.clone()),
+                                                    url: pe.url.clone(),
+                                                    wire: pe.wire,
+                                                    key_ref: pe.key.clone(),
+                                                    models: pe.models.clone(),
+                                                    all_models: pe.all_models,
+                                                    model: first_model,
+                                                })
+                                            },
+                                            .None => {},
+                                        }
+                                    }
+                                    if saved_provs.is_empty() {
+                                        bloodrun_tui.close_screen(mut state, ev_t0)
+                                        let _ = bloodrun_tui.push_inline_row(mut state, "no provider is configured yet; open Setup from the command palette (^k)", bloodrun_tui.KIND_NOTE)
+                                    } else {
+                                        if state.active_screen != .FirstRun {
+                                            bloodrun_tui.open_models_screen(mut state)
+                                        }
+                                        let active_p = state.model_screen.current_provider.clone()
+                                        let active_m = state.model_screen.current_model.clone()
+                                        let pix: u64 = 0u64
+                                        for i in 0u64..saved_provs.len() {
+                                            if saved_provs[i].id == active_p {
+                                                pix = i
+                                                break
+                                            }
+                                        }
+                                        state.first_run_screen.saved_providers = saved_provs
+                                        state.first_run_screen.provider_ix = pix
+                                        state.first_run_screen.active_provider = active_p.clone()
+                                        state.first_run_screen.active_model = active_m.clone()
+                                        let prov = state.first_run_screen.saved_providers[pix].clone()
+                                        state.first_run_screen.provider_id = prov.id.clone()
+                                        state.first_run_screen.api_key_provider = prov.name.clone()
+                                        state.first_run_screen.provider_wire = prov.wire
+                                        state.first_run_screen.custom_url = prov.url.clone()
+                                        state.first_run_screen.key_ref = prov.key_ref.clone()
+                                        state.first_run_screen.provider_local = prov.key_ref.is_empty()
+                                        state.first_run_screen.provider_listed = !prov.key_ref.is_empty()
+                                        state.first_run_screen.provider_env_name = if prov.key_ref.starts_with("env:") { prov.key_ref[4u64..prov.key_ref.len()].trim().clone() } else { "".clone() }
+                                        state.first_run_screen.editing_models = true
+                                        let fid = bloodrun_tui.start_setup_fetch(mut state, .ModelPick)
+                                        let key = match resolve_key_ref(prov.key_ref.clone()) {
+                                            .Some(k) => k,
+                                            .None => match runtime_keys.lookup(prov.id.clone()) {
+                                                .Some(k) => k.clone(),
+                                                .None => "".clone(),
+                                            },
+                                        }
+                                        let _ = job_sink.try_send(WorkerJob.FetchModels {
+                                            fetch_id: fid,
+                                            provider_name: prov.name.clone(),
+                                            wire: prov.wire,
+                                            url: prov.url.clone(),
+                                            key,
+                                            local: prov.key_ref.is_empty(),
+                                        })
+                                    }
+                                    changed = true
+                                } else if id.starts_with("skill:") {
                                     let send_text = expand_skill_slash(slash.clone(), session_catalog.clone())
                                     let shown = slash.clone()
                                     if active_turn_running {
-                                        queued.enqueue(send_text.clone())
+                                        queued.enqueue(shown.clone())
                                         state.queued_count = queued.len().to_u32()
                                         let _ = bloodrun_tui.push_inline_row(mut state, "queued: ${plain_text(shown)}", bloodrun_tui.KIND_NOTE)
                                     } else if has_loop {
@@ -2162,7 +2672,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                 changed = true
                             },
                             .SwitchModel => {
-                                let entries = build_model_entries(settings.clone(), cache.clone(), state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
+                                let entries = build_model_entries(settings, cache, model_lists, state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
                                 let ms_new = bloodrun_tui.ModelSwitchState.new(entries)
                                 ms_new.current_provider = state.model_screen.current_provider.clone()
                                 ms_new.current_model = state.model_screen.current_model.clone()
@@ -2217,6 +2727,16 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                 }
                                 changed = true
                             },
+                            .CloseScreen => {
+                                clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+                                cancel_csrc_slot(csrc_slot)
+                                changed = true
+                            },
+                            .OpenAddProvider => {
+                                bloodrun_tui.open_first_run(mut state)
+                                state.input_dirty = true
+                                changed = true
+                            },
                             .FirstRunBack => {
                                 clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
                                 changed = true
@@ -2250,47 +2770,108 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                 changed = true
                             },
                             .FirstRunApiKey { provider: pname, key } => {
-                                // Keep key in memory for this run only; move to URL + model step.
                                 pending_api_key = key.clone()
                                 pending_api_provider = pname.clone()
-                                bloodrun_tui.open_first_run(mut state)
-                                state.first_run_screen.step = .CustomUrlInput
-                                state.first_run_screen.key_error = if state.first_run_screen.custom_url.is_empty() {
-                                    "Type the address, a space, and the model ID."
+                                if !key.is_empty() {
+                                    runtime_keys.insert(pname.clone(), key.clone())
+                                }
+                                if state.first_run_screen.resume_key_for_existing {
+                                    let _ = job_sink.try_send(WorkerJob.StartSavedProvider { provider_name: pname.clone(), key: key.clone() })
+                                }
+                                changed = true
+                            },
+                            .FirstRunFetchModels { fetch_id, provider_id, provider_name, wire, url, local } => {
+                                let key = if state.first_run_screen.editing_models {
+                                    match resolve_key_ref(state.first_run_screen.key_ref.clone()) {
+                                        .Some(k) => k,
+                                        .None => match runtime_keys.lookup(provider_id.clone()) {
+                                            .Some(k) => k.clone(),
+                                            .None => "".clone(),
+                                        },
+                                    }
                                 } else {
-                                    "Type the model ID after the address."
+                                    pending_api_key.clone()
+                                }
+                                let _ = job_sink.try_send(WorkerJob.FetchModels {
+                                    fetch_id,
+                                    provider_name: provider_name.clone(),
+                                    wire,
+                                    url: url.clone(),
+                                    key,
+                                    local,
+                                })
+                                changed = true
+                            },
+                            .FirstRunCancelFetch => {
+                                cancel_csrc_slot(csrc_slot)
+                                changed = true
+                            },
+                            .FirstRunSaveProvider { fetch_id: _, provider_id, provider_name, wire, url, key_ref, models, all_models, model, editing, switch_active } => {
+                                if editing {
+                                    let keep_key = match settings.providers.lookup(provider_id.clone()) {
+                                        .Some(pe) => pe.key.clone(),
+                                        .None => key_ref.clone(),
+                                    }
+                                    settings.providers.insert(provider_id.clone(), config.Provider { wire, url: url.clone(), key: keep_key, models: models.clone(), all_models, model: model.clone() })
+                                    let _ = job_sink.try_send(WorkerJob.SaveModels {
+                                        provider_id: provider_id.clone(),
+                                        provider_name: provider_name.clone(),
+                                        wire,
+                                        url: url.clone(),
+                                        key_ref: key_ref.clone(),
+                                        models: models.clone(),
+                                        all_models,
+                                        model: model.clone(),
+                                        switch_active,
+                                    })
+                                } else {
+                                    settings.providers.insert(provider_id.clone(), config.Provider { wire, url: url.clone(), key: key_ref.clone(), models: models.clone(), all_models, model: model.clone() })
+                                    if !pending_api_key.is_empty() {
+                                        runtime_keys.insert(provider_id.clone(), pending_api_key.clone())
+                                    }
+                                    let _ = job_sink.try_send(WorkerJob.SaveProviderSetup {
+                                        provider_id: provider_id.clone(),
+                                        provider_name: provider_name.clone(),
+                                        wire,
+                                        url: url.clone(),
+                                        key_ref: key_ref.clone(),
+                                        models: models.clone(),
+                                        all_models,
+                                        model: model.clone(),
+                                        key_for_run: pending_api_key.clone(),
+                                    })
                                 }
                                 changed = true
                             },
                             .FirstRunLocal => {
-                                clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
-                                bloodrun_tui.open_first_run(mut state)
-                                state.first_run_screen.step = .CustomUrlInput
-                                state.first_run_screen.custom_url = "http://127.0.0.1:11434/v1 "
-                                state.first_run_screen.custom_openai_format = true
-                                state.first_run_screen.key_error = "Add the local model ID after the URL."
                                 changed = true
                             },
                             .FirstRunCustomUrl { url, openai_format } => {
-                                match parse_custom_address(url.clone()) {
-                                    .Ok(pair) => {
-                                        let (parsed_url, parsed_model) = pair
+                                match parse_provider_address(url.clone()) {
+                                    .Ok(parsed_url) => {
                                         let w = if openai_format { core.Wire.OpenAiChat } else { core.Wire.AnthropicMessages }
-                                        let pname = if !pending_api_provider.is_empty() { pending_api_provider.clone() } else { "custom" }
-                                        let k = pending_api_key.clone()
-                                        clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
-                                        bloodrun_tui.close_screen(mut state, ev_t0)
-                                        let _ = job_sink.try_send(WorkerJob.ConfigureProvider {
-                                            provider_name: pname,
-                                            wire: w,
-                                            url: parsed_url,
-                                            key: k,
-                                            model_id: parsed_model,
-                                        })
+                                        state.first_run_screen.custom_url = parsed_url.clone()
+                                        state.first_run_screen.custom_openai_format = openai_format
+                                        state.first_run_screen.provider_wire = w
+                                        state.first_run_screen.key_error = ""
+                                        state.first_run_screen.notice = ""
+                                        if state.first_run_screen.provider_local {
+                                            let fid = bloodrun_tui.start_setup_fetch(mut state, .CustomUrlInput)
+                                            let _ = job_sink.try_send(WorkerJob.FetchModels {
+                                                fetch_id: fid,
+                                                provider_name: state.first_run_screen.api_key_provider.clone(),
+                                                wire: w,
+                                                url: parsed_url,
+                                                key: "".clone(),
+                                                local: true,
+                                            })
+                                        } else {
+                                            state.first_run_screen.step = .ApiKeyInput
+                                            state.first_run_screen.api_key_mask_len = 0u64
+                                        }
+                                        state.input_dirty = true
                                     },
                                     .Err(msg) => {
-                                        // Stay on this step and keep the address (and the key, if any,
-                                        // only while the person stays here).
                                         state.first_run_screen.step = .CustomUrlInput
                                         state.first_run_screen.custom_url = url.clone()
                                         state.first_run_screen.custom_openai_format = openai_format

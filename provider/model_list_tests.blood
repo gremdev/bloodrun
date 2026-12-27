@@ -1,0 +1,365 @@
+namespace provider
+
+// Offline tests for model-list discovery. All responses are invented.
+
+const ML_KEY: str = "sk-ml-FAKE-review-key-91c2"
+
+priv fn ml_provider(name: str, w: core.Wire, url: str, key: str) -> Provider {
+    Provider.from_config(name, config.Provider { wire: w, url: url.clone(), key: key.clone() })
+}
+
+priv fn ml_json(status: u64, body: str) -> transport.FakeResponse {
+    let r = transport.FakeResponse.text(status, body)
+    r.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+    r
+}
+
+priv fn ml_error_is(got: Result<Vec<ModelInfo>, ListError>, want: ListError) -> bool {
+    match got {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+test "model list parses an OpenAI-format list, cleans ids, drops repeats and reads windows" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = ml_provider("openai", core.Wire.OpenAiChat, "https://api.example.test/v1", ML_KEY)
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(200, "{\"object\":\"list\",\"data\":[{\"id\":\"alpha\",\"context_length\":128000},{\"id\":\"alpha\",\"context_length\":1},{\"id\":\"bad\\u001b[31m\\nname\",\"max_model_len\":64000},{\"id\":\"  spaced  \",\"max_input_tokens\":32000},{\"id\":\"\",\"context_length\":5},{\"id\":\"top\",\"top_provider\":{\"context_length\":200000},\"context_length\":1},{\"id\":\"unknown\"}]}"))
+        let models = match fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert models.len() == 5u64
+        assert models[0].id == "alpha"
+        assert models[0].context == .Some(128000)
+        assert models[1].id == "bad[31m"
+        assert !models[1].id.contains("\u{001b}")
+        assert !models[1].id.contains("\n")
+        assert models[1].context == .Some(64000)
+        assert models[2].id == "spaced"
+        assert models[2].context == .Some(32000)
+        assert models[3].id == "top"
+        assert models[3].context == .Some(200000)
+        assert models[4].id == "unknown"
+        assert models[4].context is .None
+        let seen = transport.FakeControl.requests()
+        assert seen.len() == 1
+        assert seen[0].url == "https://api.example.test/v1/models"
+        assert header_value(seen[0].headers.clone(), "authorization") == .Some("Bearer ${ML_KEY}")
+        assert !seen[0].url.contains(ML_KEY)
+    }
+}
+
+test "model list queries Anthropic with paging and keeps the key only in the header" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = ml_provider("anthropic", core.Wire.AnthropicMessages, "https://api.anthropic.test/v1/messages?key=${ML_KEY}", ML_KEY)
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(200, "{\"data\":[{\"id\":\"claude-a\",\"max_input_tokens\":200000,\"max_tokens\":8192}],\"has_more\":true,\"last_id\":\"claude-a\"}"))
+        transport.FakeControl.push(ml_json(200, "{\"data\":[{\"id\":\"claude-b\"}],\"has_more\":false,\"last_id\":\"claude-b\"}"))
+        let models = match fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert models.len() == 2u64
+        assert models[0].id == "claude-a"
+        assert models[0].context == .Some(200000)
+        assert models[1].id == "claude-b"
+        assert models[1].context is .None
+        let seen = transport.FakeControl.requests()
+        assert seen.len() == 2
+        assert seen[0].url == "https://api.anthropic.test/v1/models?limit=1000"
+        assert seen[1].url == "https://api.anthropic.test/v1/models?limit=1000&after_id=claude-a"
+        for r in seen {
+            assert !r.url.contains(ML_KEY)
+            assert header_value(r.headers.clone(), "x-api-key") == .Some(ML_KEY)
+        }
+    }
+}
+
+test "model list never follows a next page on another host" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = ml_provider("anthropic", core.Wire.AnthropicMessages, "https://api.anthropic.test", ML_KEY)
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(200, "{\"data\":[{\"id\":\"first\"}],\"has_more\":true,\"last_id\":\"first\",\"next\":\"https://evil.example.test/steal?key=1\"}"))
+        transport.FakeControl.push(ml_json(200, "{\"data\":[{\"id\":\"should-not-be-read\"}]}"))
+        let models = match fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert models.len() == 1u64
+        assert models[0].id == "first"
+        let seen = transport.FakeControl.requests()
+        assert seen.len() == 1
+        assert !seen[0].url.contains("evil.example.test")
+
+        // A relative next link on the same host is allowed, but not a different scheme/port.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(200, "{\"data\":[{\"id\":\"a\"}],\"next\":\"/v1/models?after=1\"}"))
+        transport.FakeControl.push(ml_json(200, "{\"data\":[{\"id\":\"b\"}]}"))
+        let same = match fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert same.len() == 2u64
+        assert transport.FakeControl.requests().len() == 2
+    }
+}
+
+test "model list reports plain reasons and never echoes the key" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = ml_provider("openai", core.Wire.OpenAiChat, "https://api.example.test/v1", ML_KEY)
+        let host = model_host("https://api.example.test/v1")
+        assert host == "api.example.test"
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(401, "{\"error\":{\"message\":\"bad key ${ML_KEY}\"}}"))
+        match fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e == ListError.WrongKey
+                let line = ListError.line(e, host)
+                assert line.contains("wrong key")
+                assert !line.contains(ML_KEY)
+            },
+        }
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(404, "not found ${ML_KEY}"))
+        match fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e == ListError.NoList
+                assert ListError.line(e, host).contains("no list")
+            },
+        }
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(200, "not json ${ML_KEY}"))
+        assert ml_error_is(fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS), ListError.NoList)
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(200, "{\"data\":\"nope\"}"))
+        assert ml_error_is(fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS), ListError.NoList)
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(503, "down ${ML_KEY}"))
+        match fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e == ListError.NoConnection
+                assert ListError.line(e, host).contains("no connection")
+            },
+        }
+
+        transport.FakeControl.reset()
+        let slow = ml_json(200, "{\"data\":[]}")
+        slow.head_delay_ns = 11_000_000_000u64
+        transport.FakeControl.push(slow)
+        assert ml_error_is(fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS), ListError.NoConnection)
+    }
+}
+
+test "model list bounds huge bodies, many entries and cancelled scopes" {
+    provide { TestProcess, transport.Transport.Fake, std.tasks.Tasks.Deterministic, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = ml_provider("openai", core.Wire.OpenAiChat, "https://api.example.test/v1", ML_KEY)
+        // Many entries are capped at the entry limit.
+        let body = std.bytes.Bytes.with_capacity(65536u64)
+        body.push_str("{\"data\":[")
+        let i: u64 = 0u64
+        while i < 2100u64 {
+            if i > 0u64 { body.push_str(",") }
+            body.push_str("{\"id\":\"m${i}\"}")
+            i += 1u64
+        }
+        body.push_str("]}")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(200, body.to_str() ?? ""))
+        let models = match fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert models.len() == MODEL_LIST_MAX_ENTRIES
+
+        // An oversized body is refused before it can grow without bound.
+        let huge = std.bytes.Bytes.with_capacity(MODEL_LIST_MAX_BYTES + 1024u64)
+        huge.push_str("{\"data\":[")
+        let j: u64 = 0u64
+        while huge.len() < MODEL_LIST_MAX_BYTES + 500u64 {
+            if j > 0u64 { huge.push_str(",") }
+            huge.push_str("{\"id\":\"padding-padding-padding-padding-${j}\"}")
+            j += 1u64
+        }
+        huge.push_str("]}")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(200, huge.to_str() ?? ""))
+        assert ml_error_is(fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS), ListError.TooLarge)
+
+        // Local provider with no key works and sends no auth headers.
+        let lp = ml_provider("local", core.Wire.OpenAiChat, "http://127.0.0.1:4567/v1", "")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(200, "{\"data\":[{\"id\":\"local-a\"}]}"))
+        let local = match fetch_models(lp, .None, MODEL_LIST_TIMEOUT_NS) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert local.len() == 1u64
+        let seen = transport.FakeControl.requests()
+        assert seen[0].url == "http://127.0.0.1:4567/v1/models"
+        assert header_value(seen[0].headers.clone(), "authorization") is .None
+        assert header_value(seen[0].headers.clone(), "x-api-key") is .None
+
+        // A cancelled scope reports Cancelled without a request.
+        transport.FakeControl.reset()
+        scope {
+            let tok = std.tasks.scope_token()
+            std.tasks.CancelToken.cancel(tok)
+            assert ml_error_is(fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS), ListError.Cancelled)
+        }
+        assert transport.FakeControl.requests().len() == 0
+    }
+}
+
+test "model list parses Gemini names and input limits" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = ml_provider("gemini", core.Wire.Gemini, "https://generativelanguage.test", ML_KEY)
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(200, "{\"models\":[{\"name\":\"models/gemini-a\",\"inputTokenLimit\":1048576},{\"name\":\"models/gemini-b\"}]}"))
+        let models = match fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert models.len() == 2u64
+        assert models[0].id == "gemini-a"
+        assert models[0].context == .Some(1048576)
+        assert models[1].id == "gemini-b"
+        let seen = transport.FakeControl.requests()
+        assert seen[0].url == "https://generativelanguage.test/v1beta/models"
+        assert header_value(seen[0].headers.clone(), "x-goog-api-key") == .Some(ML_KEY)
+    }
+}
+
+test "model list stops after the page limit" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = ml_provider("anthropic", core.Wire.AnthropicMessages, "https://api.anthropic.test", ML_KEY)
+        transport.FakeControl.reset()
+        let i: u64 = 0u64
+        while i < 12u64 {
+            transport.FakeControl.push(ml_json(200, "{\"data\":[{\"id\":\"p${i}\"}],\"has_more\":true,\"last_id\":\"p${i}\"}"))
+            i += 1u64
+        }
+        let models = match fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert models.len() == MODEL_LIST_MAX_PAGES
+        assert transport.FakeControl.requests().len() == MODEL_LIST_MAX_PAGES
+    }
+}
+
+test "token formatting uses M for millions and k below" {
+    assert core.fmt_tokens(999u64) == "999"
+    assert core.fmt_tokens(1500u64) == "1.5k"
+    assert core.fmt_tokens(128000u64) == "128k"
+    assert core.fmt_tokens(1000000u64) == "1M"
+    assert core.fmt_tokens(1500000u64) == "1.5M"
+    assert provider.fmt_tokens(1000000u64) == "1M"
+}
+
+test "saved model lists persist per provider address and record server context in the limit store" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ml-store-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let list_path = model_list_path(root.clone())
+        let store = ModelListStore.new(list_path.clone())
+        store.record("https://api.example.test/v1?key=FAKE-SECRET", [
+            ModelInfo { id: "alpha", context: .Some(1000000) },
+            ModelInfo { id: "beta", context: .None },
+            ModelInfo { id: "alpha", context: .Some(1) },
+            ModelInfo { id: "  spaced  ", context: .None },
+        ])
+        store.save()
+        let reopened = ModelListStore.open(list_path.clone())
+        let got = reopened.get("https://api.example.test/v1/")
+        assert got.len() == 3u64
+        assert got[0].id == "alpha" && got[0].context == .Some(1000000)
+        assert got[1].id == "beta" && got[1].context is .None
+        assert got[2].id == "spaced"
+        // A different address keeps its own list.
+        assert reopened.get("https://other.example.test/v1").is_empty()
+        // The stored list never contains the key or address query.
+        let raw = std.sys.Fs.read_text(list_path)?
+        assert !raw.contains("FAKE-SECRET")
+        assert raw.contains("api.example.test/v1")
+
+        // Recording the fetched contexts fills the shared limit cache with Server limits.
+        let limit_path = std.path.join(root.clone(), "limits.json")
+        let cache = LimitCache.new(limit_path.clone())
+        cache.record_listed_models("https://api.example.test/v1", got.clone(), 1234u64)
+        cache.save()
+        let reopened_cache = LimitCache.open(limit_path)
+        let settings = config.Settings.defaults()
+        let p = ml_provider("p", core.Wire.OpenAiChat, "https://api.example.test/v1", "")
+        let ra = reopened_cache.resolve(settings.clone(), p.clone(), "alpha", 1234u64)
+        assert ra.limits.window == .Some(1000000)
+        assert ra.limits.source == core.LimitSource.Server
+        let rb = reopened_cache.resolve(settings, p, "beta", 1234u64)
+        assert rb.limits.window is .None
+        assert rb.limits.source == core.LimitSource.Unknown
+
+        // A damaged list cache reads as empty rather than failing.
+        std.sys.write_text(list_path.clone(), "not json {")?
+        assert ModelListStore.open(list_path).get("https://api.example.test/v1").is_empty()
+    }
+}
+
+test "a login in a saved address reaches neither the model list nor the limits file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("address-login-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let url = "https://user:SECRET_PASS@api.example.test/v1?key=QUERY_KEY"
+        let models: Vec<ModelInfo> = [ModelInfo { id: "m1", context: .Some(128000u64) }]
+        let list_path = std.path.join(dir.path(), "model-lists.json")
+        let store = ModelListStore.new(list_path.clone())
+        store.record(url, models)
+        store.save()
+        let limits_path = std.path.join(dir.path(), "limits.json")
+        let limits = LimitCache.new(limits_path.clone())
+        limits.record_listed_models(url, models, 1u64)
+        limits.save()
+        for path in [list_path.clone(), limits_path] {
+            let text = std.sys.Fs.read_text(path)?
+            assert text.contains("api.example.test")
+            assert !text.contains("SECRET_PASS")
+            assert !text.contains("QUERY_KEY")
+        }
+        assert ModelListStore.open(list_path).get(url).len() == 1u64
+    }
+}
+
+test "model list rejects scheme-relative next links and hides credentials in host labels" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = ml_provider("openai", core.Wire.OpenAiChat, "https://api.example.test/v1", ML_KEY)
+        transport.FakeControl.reset()
+        transport.FakeControl.push(ml_json(200, "{\"data\":[{\"id\":\"first\"}],\"next\":\"//evil.example.test/steal\"}"))
+        transport.FakeControl.push(ml_json(200, "{\"data\":[{\"id\":\"should-not-be-read\"}]}"))
+        let models = match fetch_models(p, .Some(ML_KEY), MODEL_LIST_TIMEOUT_NS) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        assert models.len() == 1u64
+        assert models[0].id == "first"
+        assert transport.FakeControl.requests().len() == 1u64
+
+        let host = model_host("https://user:secret@api.example.test/v1?key=FAKE-SECRET")
+        assert host == "api.example.test"
+        let line = ListError.line(ListError.NoConnection, host)
+        assert !line.contains("secret") && !line.contains("FAKE-SECRET")
+        assert !ListError.allows_typed_model(ListError.WrongKey)
+        assert !ListError.allows_typed_model(ListError.Cancelled)
+        assert ListError.allows_typed_model(ListError.NoList)
+        assert ListError.allows_typed_model(ListError.NoConnection)
+        assert ListError.allows_typed_model(ListError.TooLarge)
+    }
+}
