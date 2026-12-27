@@ -568,3 +568,477 @@ test "headless flags: missing prompt exits non-zero with usage on stderr" {
         assert out.is_empty()
     }
 }
+
+// --- Compaction tests ---
+
+priv fn repeat_bytes(seed: str, n: u64) -> str {
+    let out = seed.clone()
+    while out.len() < n {
+        out.push(seed.clone())
+    }
+    out
+}
+
+priv fn json_text_sse(text: str, stop: str) -> str {
+    let enc = std.json.encode(text)
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_txt\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-1\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":200,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":${enc}}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"${stop}\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":10}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+}
+
+priv fn good_summary() -> str {
+    "## Goal\nFinish the feature.\n## Decisions\nUse the cache.\n## Files changed\n- /wrong/by/model.txt\n## Current state\nIn progress.\n## Next step\nRun tests.\n## Things the user said to remember\nKeep it small."
+}
+
+priv fn big_history_loop(project: str, root: str, compact_at: str, keep: u64, auto: bool, wire: core.Wire, window: u64, limits_kind: u64) -> (Loop, session.Store) needs { std.sys.Fs, std.sys.Clock } fails { session.Error } {
+    let settings: config.Settings = test_settings()
+    let prov = provider.Provider.from_config("fake", config.Provider { wire: wire, url: "http://127.0.0.1:11434/v1", key: "" })
+    let cache_mode = if wire is core.Wire.AnthropicMessages { core.CacheMode.Explicit } else { core.CacheMode.Automatic }
+    let lim = if limits_kind == 1u64 {
+        core.Limits { window: .None, input: .None, output: .Some(4096), source: core.LimitSource.Unknown, checked_at: 0 }
+    } else {
+        core.Limits { window: .Some(window), input: .Some(window), output: .Some(4096), source: core.LimitSource.Server, checked_at: 0 }
+    }
+    let model = core.Model {
+        id: "fake-1",
+        provider: "fake",
+        wire: wire,
+        limits: lim,
+        r#in: [core.Modality.Text],
+        tools: true,
+        price: core.Price { input: 4.0, output: 20.0, cache_read: 0.2, cache_write: 5.0 },
+        cache: core.Cache { mode: cache_mode, min_tokens: 0, ttls: [300] },
+        thinking: core.ThinkingSupport.Supported,
+    }
+    let store = session.Store.new(root.clone())
+    let sess = session.Store.create(store, "compact-test", project.clone())?
+    let sid: str = sess.meta.id.clone()
+    let prefix = context.Prefix.new("You are a test assistant.", "", Vec.new<context.SkillRef>(), "", Vec.new<wire.Tool>())
+    let opts = context.Options.new(sid.clone())
+    opts.cwd = project.clone()
+    opts.date = "2026-12-27"
+    opts.compact_at = compact_at.clone()
+    opts.compact_keep = keep
+    opts.reply_reserve = 1024
+    let ctx = context.Session.new(model.clone(), prefix, opts)
+    let pctx = perm.Context { mode: config.Mode.AutoEdit, project: project.clone() }
+    let tb = tools.Toolbox.new(settings, pctx, std.path.join(root.clone(), "spill"))
+    let ch = std.sync.Channel.new<LoopEvent>(64u64)
+    let sink = ch.sink()
+    let sink2 = sink.share()
+    let lp = Loop.new(prov, model, sess, move ctx, tb, LoopConfig { max_steps: 10, json: false, compact_auto: auto, compact_model: "same" }, Queued.new(), sink2, .Some(ch))
+    std.sync.Sink.release(move sink)
+    (lp, store)
+}
+
+priv fn seed_big_history(mut lp: Loop, dir: str) -> () needs { std.sys.Fs, std.sys.Clock } {
+    // About 10k tokens of older history, then a small recent answer/user.
+    let _ = session.Session.add(mut lp.store_session, core.EntryKind.User { blocks: [core.Block.Text { text: "old ${repeat_bytes("abcdefghij", 40_000)}" }] }) ?? core.Entry { id: "", parent: .None, time: 0, kind: core.EntryKind.Note { text: "" } }
+    let _ = session.Session.add(mut lp.store_session, core.EntryKind.Assistant { blocks: [core.Block.Text { text: "old answer ${repeat_bytes("klmnopqrst", 10_000)}" }] }) ?? core.Entry { id: "", parent: .None, time: 0, kind: core.EntryKind.Note { text: "" } }
+    let _ = dir
+}
+
+priv fn count_compacts(entries: [core.Entry]) -> u64 {
+    let n: u64 = 0
+    for e in entries {
+        if e.kind is core.EntryKind.Compact { summary: _ } {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn shadow_entry(move kind: core.EntryKind) -> core.Entry {
+    core.Entry { id: "", parent: .None, time: 0, kind }
+}
+
+priv fn add_test_entry(mut lp: Loop, move kind: core.EntryKind) -> core.Entry needs { std.sys.Fs, std.sys.Clock } {
+    match try session.Session.add(mut lp.store_session, kind) {
+        .Ok(e) => e,
+        .Err(_) => shadow_entry(core.EntryKind.Note { text: "" }),
+    }
+}
+
+test "auto compact works at 40%, 80%, max, token count and with auto false" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brcompact-at-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path().clone())?
+        // Due: 40% (8000) and token count 9000.
+        for at in ["40%", "9000"] {
+            transport.FakeControl.reset()
+            transport.FakeControl.push(sse(200, json_text_sse(good_summary(), "end_turn")))
+            transport.FakeControl.push(sse(200, done_sse("Answered.")))
+            let root = std.path.join(dir.clone(), "data-${at}")
+            let (lp, _store) = big_history_loop(dir.clone(), root.clone(), at, 500, true, core.Wire.AnthropicMessages, 20_000, 0)?
+            seed_big_history(mut lp, dir.clone())
+            let before_entries = session.Session.entries(lp.store_session) ?? Vec.new()
+            let result = Loop.run_turn(mut lp, "go")
+            assert result.outcome is TurnOutcome.Done
+            assert result.text == "Answered."
+            let seen = transport.FakeControl.requests()
+            assert seen.len() == 2u64
+            let first_body = std.text.from_utf8_lossy(seen[0].body.view_of())
+            let second_body = std.text.from_utf8_lossy(seen[1].body.view_of())
+            assert first_body.contains("Write a compact summary")
+            assert first_body.contains("abcdefghij")
+            assert second_body.contains("Summary of earlier conversation:")
+            let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+            assert count_compacts(entries.view_of()) == 1u64
+            assert entries.len() == before_entries.len() + 3u64
+            match result.session_usage {
+                .Some(u) => assert u.output >= 15u64,
+                .None => assert false,
+            }
+            close_loop_session(move lp)
+        }
+        // Not due: 80% (lowered to usable 14880), max (14880), token count 14000.
+        for at in ["80%", "max", "14000"] {
+            transport.FakeControl.reset()
+            transport.FakeControl.push(sse(200, done_sse("Direct.")))
+            let root = std.path.join(dir.clone(), "data-n-${at}")
+            let (lp, _store) = big_history_loop(dir.clone(), root.clone(), at, 500, true, core.Wire.AnthropicMessages, 20_000, 0)?
+            seed_big_history(mut lp, dir.clone())
+            let result = Loop.run_turn(mut lp, "go")
+            assert result.outcome is TurnOutcome.Done
+            let seen = transport.FakeControl.requests()
+            assert seen.len() == 1u64
+            let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+            assert count_compacts(entries.view_of()) == 0u64
+            close_loop_session(move lp)
+        }
+        // auto = false: threshold ignored, only the main request is sent.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, done_sse("Off.")))
+        let root = std.path.join(dir.clone(), "data-off")
+        let (lp, _store) = big_history_loop(dir.clone(), root.clone(), "40%", 500, false, core.Wire.AnthropicMessages, 20_000, 0)?
+        seed_big_history(mut lp, dir.clone())
+        let result = Loop.run_turn(mut lp, "go")
+        assert result.outcome is TurnOutcome.Done
+        assert transport.FakeControl.requests().len() == 1u64
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        assert count_compacts(entries.view_of()) == 0u64
+        close_loop_session(move lp)
+    }
+}
+
+test "unknown limit compacts on provider refusal, saves the real limit and retries once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brcompact-overflow-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path().clone())?
+        transport.FakeControl.reset()
+        let overflow = transport.FakeResponse.text(400, "{\"error\":{\"message\":\"213462 tokens > 200000 maximum\"}}")
+        overflow.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+        transport.FakeControl.push(overflow)
+        transport.FakeControl.push(sse(200, json_text_sse(good_summary(), "end_turn")))
+        transport.FakeControl.push(sse(200, done_sse("Recovered.")))
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = big_history_loop(dir.clone(), root.clone(), "80%", 500, true, core.Wire.AnthropicMessages, 0, 1)?
+        lp.limit_cache = .Some(provider.LimitCache.open(std.path.join(root.clone(), "limits.json")))
+        seed_big_history(mut lp, dir.clone())
+        let result = Loop.run_turn(mut lp, "go")
+        assert result.outcome is TurnOutcome.Done
+        assert result.text == "Recovered."
+        assert transport.FakeControl.requests().len() == 3u64
+        // The refused request is not sent again inside the summary request.
+        let sent = transport.FakeControl.requests()
+        assert sent[1].body.len() < sent[0].body.len()
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        assert count_compacts(entries.view_of()) == 1u64
+        assert lp.ctx.current_limits().source == core.LimitSource.Learned
+        assert lp.ctx.current_limits().window == .Some(200_000u64)
+        let saved: str = match try std.sys.Fs.read(std.path.join(root.clone(), "limits.json")) { .Ok(b) => std.text.from_utf8_lossy(b.view_of()), .Err(_) => "" }
+        assert saved.contains("200000")
+        close_loop_session(move lp)
+
+        // Second overflow after one compaction stops clearly with no third request.
+        transport.FakeControl.reset()
+        let o1 = transport.FakeResponse.text(400, "{\"error\":{\"message\":\"213462 tokens > 200000 maximum\"}}")
+        o1.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+        let o2 = transport.FakeResponse.text(400, "{\"error\":{\"message\":\"213462 tokens > 200000 maximum\"}}")
+        o2.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+        transport.FakeControl.push(o1)
+        transport.FakeControl.push(sse(200, json_text_sse(good_summary(), "end_turn")))
+        transport.FakeControl.push(o2)
+        let root2 = std.path.join(dir.clone(), "data2")
+        let (lp2, _store2) = big_history_loop(dir.clone(), root2.clone(), "80%", 500, true, core.Wire.AnthropicMessages, 0, 1)?
+        seed_big_history(mut lp2, dir.clone())
+        let result2 = Loop.run_turn(mut lp2, "go")
+        assert result2.outcome is TurnOutcome.Failed { message: _ }
+        match result2.outcome {
+            TurnOutcome.Failed { message } => {
+                assert message.contains("after compacting and retrying once")
+                assert message.contains("context window exceeded")
+            },
+            _ => assert false,
+        }
+        assert transport.FakeControl.requests().len() == 3u64
+        close_loop_session(move lp2)
+    }
+}
+
+test "summary tool call is never run, asked once more and then fails clearly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brcompact-tool-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path().clone())?
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = big_history_loop(dir.clone(), root.clone(), "80%", 500, true, core.Wire.AnthropicMessages, 200_000, 0)?
+        seed_big_history(mut lp, dir.clone())
+        // First summary answer calls write; must never run. Second answers with text.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, calls_sse([("ctool", "write", "{\"path\":\"should_not_exist.txt\",\"content\":\"x\"}")])))
+        transport.FakeControl.push(sse(200, json_text_sse(good_summary(), "end_turn")))
+        let out = Loop.compact(mut lp, "the API design")
+        assert out.ok
+        assert !(std.sys.Fs.exists(std.path.join(dir.clone(), "should_not_exist.txt")) ?? false)
+        let seen = transport.FakeControl.requests()
+        assert seen.len() == 2u64
+        let b0 = std.text.from_utf8_lossy(seen[0].body.view_of())
+        let b1 = std.text.from_utf8_lossy(seen[1].body.view_of())
+        assert b0.contains("the API design")
+        assert b1.contains("Tool calls are not run while making a summary")
+        assert b1.contains("Do not call any tools. Reply with only the summary text")
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        assert count_compacts(entries.view_of()) == 1u64
+        match entries[entries.len() - 1u64].kind {
+            core.EntryKind.Compact { summary } => assert summary.contains("the API design"),
+            _ => assert false,
+        }
+        // Tool call in the second answer fails clearly and changes nothing.
+        let before_n = entries.len()
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, calls_sse([("ctool2", "write", "{\"path\":\"nope2.txt\",\"content\":\"x\"}")])))
+        transport.FakeControl.push(sse(200, calls_sse([("ctool3", "write", "{\"path\":\"nope3.txt\",\"content\":\"x\"}")])))
+        let out2 = Loop.compact(mut lp, "")
+        assert !out2.ok
+        assert out2.message.contains("called a tool again")
+        assert transport.FakeControl.requests().len() == 2u64
+        assert !(std.sys.Fs.exists(std.path.join(dir.clone(), "nope2.txt")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(dir.clone(), "nope3.txt")) ?? false)
+        let after_entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        assert after_entries.len() == before_n
+        close_loop_session(move lp)
+    }
+}
+
+test "failed empty or cut-off summary changes nothing and does not repeat in the turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brcompact-fail-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path().clone())?
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = big_history_loop(dir.clone(), root.clone(), "80%", 500, true, core.Wire.AnthropicMessages, 200_000, 0)?
+        seed_big_history(mut lp, dir.clone())
+        let before = session.Session.entries(lp.store_session) ?? Vec.new()
+        let before_n = before.len()
+        // Empty summary.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, json_text_sse("   ", "end_turn")))
+        let o1 = Loop.compact(mut lp, "")
+        assert !o1.ok
+        assert o1.message.contains("empty")
+        // Cut-off summary.
+        transport.FakeControl.push(sse(200, json_text_sse("partial summary", "max_tokens")))
+        let o2 = Loop.compact(mut lp, "")
+        assert !o2.ok
+        assert o2.message.contains("cut off")
+        // Provider error.
+        let bad = transport.FakeResponse.text(400, "{\"error\":{\"message\":\"bad request\"}}")
+        bad.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+        transport.FakeControl.push(bad)
+        let o3 = Loop.compact(mut lp, "")
+        assert !o3.ok
+        assert o3.message.contains("summary request failed")
+        let after = session.Session.entries(lp.store_session) ?? Vec.new()
+        assert after.len() == before_n
+        assert count_compacts(after.view_of()) == 0u64
+        close_loop_session(move lp)
+
+        // Auto compaction with an empty summary does not try again on the next
+        // step of the same turn: one summary attempt, then the tool step and final answer.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, json_text_sse("", "end_turn")))
+        transport.FakeControl.push(sse(200, read_args_sse("call-read-1")))
+        transport.FakeControl.push(sse(200, done_sse("Done.")))
+        let root2 = std.path.join(dir.clone(), "data2")
+        std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "src"))?
+        std.sys.write_text(std.path.join(dir.clone(), "src/calc.txt"), "2 + 2 = 5\n")?
+        let (lp2, _store2) = big_history_loop(dir.clone(), root2.clone(), "40%", 500, true, core.Wire.AnthropicMessages, 20_000, 0)?
+        seed_big_history(mut lp2, dir.clone())
+        lp2.cfg.max_steps = 5
+        let r = Loop.run_turn(mut lp2, "fix it")
+        assert r.outcome is TurnOutcome.Done
+        let seen = transport.FakeControl.requests()
+        assert seen.len() == 3u64
+        let b0 = std.text.from_utf8_lossy(seen[0].body.view_of())
+        let b1 = std.text.from_utf8_lossy(seen[1].body.view_of())
+        assert b0.contains("Write a compact summary")
+        assert !b1.contains("Write a compact summary")
+        let e2 = session.Session.entries(lp2.store_session) ?? Vec.new()
+        assert count_compacts(e2.view_of()) == 0u64
+        close_loop_session(move lp2)
+    }
+}
+
+test "compaction price comparison chooses the cheaper model and unknown price keeps the same model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brcompact-price-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path().clone())?
+        let cases: Vec<(str, f64, bool, bool)> = [
+            ("cheap", 0.05, true, true),
+            ("cachewins", 1.0, true, false),
+            ("expensive", 50.0, true, false),
+            ("unknown", 0.05, false, false),
+        ]
+        for (case_name, other_input, other_price_known, expect_other) in cases {
+            let root = std.path.join(dir.clone(), "data-${case_name}")
+            let (lp, _store) = big_history_loop(dir.clone(), root.clone(), "80%", 500, true, core.Wire.AnthropicMessages, 200_000, 0)?
+            seed_big_history(mut lp, dir.clone())
+            lp.ctx.set_thinking("high")
+            lp.ctx.set_tool_choice(.Some(wire.ToolChoice.auto()))
+            let other = lp.model.clone()
+            other.id = "cheap-model"
+            lp.summary_model = .Some(other)
+            lp.model_price = .Some(core.Price { input: 8.0, output: 20.0, cache_read: 0.4, cache_write: 10.0 })
+            lp.summary_price = if other_price_known { .Some(core.Price { input: other_input, output: 2.0, cache_read: 0.0, cache_write: 0.0 }) } else { .None }
+            transport.FakeControl.reset()
+            transport.FakeControl.push(sse(200, json_text_sse(good_summary(), "end_turn")))
+            let out = Loop.compact(mut lp, "")
+            assert out.ok
+            let seen = transport.FakeControl.requests()
+            assert seen.len() == 1u64
+            let body = std.text.from_utf8_lossy(seen[0].body.view_of())
+            if expect_other {
+                assert body.contains("\"model\":\"cheap-model\"")
+                // Same frozen prompt, thinking and tool choice as the live session.
+                assert body.contains("You are a test assistant.")
+                assert body.contains("\"effort\":\"high\"")
+                assert body.contains("\"tool_choice\":{\"type\":\"auto\"}")
+            } else {
+                assert body.contains("\"model\":\"fake-1\"")
+            }
+            close_loop_session(move lp)
+        }
+    }
+}
+
+test "manual compact keeps newest text, appends only, counts usage and supports undo and resume" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brcompact-manual-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path().clone())?
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, store) = big_history_loop(dir.clone(), root.clone(), "80%", 500, true, core.Wire.AnthropicMessages, 200_000, 0)?
+        seed_big_history(mut lp, dir.clone())
+        // A tool call and its result saved, then a small recent answer.
+        let a = add_test_entry(mut lp, core.EntryKind.Assistant { blocks: [
+            core.Block.ToolUse { id: "call_1", name: "edit", args: "{\"path\":\"src/calc.blood\"}" },
+        ] })
+        let _t = add_test_entry(mut lp, core.EntryKind.Tool { call: "call_1", blocks: [core.Block.Text { text: "edited" }], error: false })
+        let last_user = add_test_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: "newest kept text exactly" }] })
+        let before_entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        let before_ids: Vec<str> = []
+        for e in before_entries.clone() {
+            before_ids.push(e.id.clone())
+        }
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, json_text_sse(good_summary(), "end_turn")))
+        let out = Loop.compact(mut lp, "the API design")
+        assert out.ok
+        assert out.before_tokens > out.after_tokens
+        match out.usage {
+            .Some(u) => {
+                assert u.fresh == 100u64 && u.cache_read == 200u64 && u.output == 10u64
+                assert lp.session_usage.fresh == 100u64
+                assert lp.ctx.total_usage.output == 10u64
+            },
+            .None => assert false,
+        }
+        match lp.session_cost {
+            .Some(c) => assert c > 0.0,
+            .None => assert false,
+        }
+        let after_entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        assert after_entries.len() == before_entries.len() + 1u64
+        // Full history stays in order, old ids intact; only a Compact was appended.
+        for i in 0..before_entries.len() {
+            assert after_entries[i].id == before_entries[i].id
+        }
+        let last_compact = after_entries[after_entries.len() - 1u64].kind
+        match last_compact {
+            core.EntryKind.Compact { summary } => {
+                assert summary.contains("src/calc.blood")
+                assert !summary.contains("/wrong/by/model.txt")
+                assert summary.contains("Kept messages continue verbatim from entry ")
+            },
+            _ => assert false,
+        }
+        // Undo can target an entry before the compaction.
+        match try session.Session.record_undo(mut lp.store_session, before_ids[0].clone()) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        // Build the post-compaction request; a fresh Session (restart) gives the same bytes.
+        let entries_now = session.Session.entries(lp.store_session) ?? Vec.new()
+        let p1 = lp.ctx.preview(entries_now.view_of(), 5000) ?? context.Built { request: wire.Request.new("x"), body: "", reset: .None, estimated_input_tokens: 0, fits: true, needs_compact: false }
+        assert p1.body.contains("newest kept text exactly")
+        assert p1.body.contains("Summary of earlier conversation:")
+        // Kept newest user message is word for word after the summary.
+        let parts = context.prompt_parts(p1.body) ?? context.PromptParts { system: "", tools: "", messages: [], tool_choice: "", thinking: "", model: "", prompt_cache_key: "" }
+        let last_msg = parts.messages[parts.messages.len() - 1u64]
+        assert last_msg.contains("newest kept text exactly")
+        // Resumed store sees the same entries and the undo entry.
+        let sid = lp.store_session.meta.id.clone()
+        close_loop_session(move lp)
+        let reopened = match try session.Store.resume(store, sid.clone()) { .Ok(v) => v, .Err(_) => assert false }
+        let resumed_entries = session.Session.entries(reopened) ?? Vec.new()
+        assert resumed_entries.len() == after_entries.len() + 1u64
+        session.Session.close(move reopened)
+    }
+}
+
+test "compaction emits a json event and a stderr line with sizes before and after" {
+    provide { std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("brcompact-event-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path().clone())?
+        // Non-json (-p): stderr gets one short line with sizes.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, json_text_sse(good_summary(), "end_turn")))
+        transport.FakeControl.push(sse(200, done_sse("Plain.")))
+        let root = std.path.join(dir.clone(), "data-p")
+        let (lp, _store) = big_history_loop(dir.clone(), root.clone(), "40%", 500, true, core.Wire.AnthropicMessages, 20_000, 0)?
+        seed_big_history(mut lp, dir.clone())
+        let (result, broken) = run_scoped(mut lp, "go")
+        assert result.outcome is TurnOutcome.Done
+        assert !broken
+        let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("compacted:")
+        assert err.contains("tokens")
+        close_loop_session(move lp)
+        // JSON: a compacted event on stdout with before and after sizes.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, json_text_sse(good_summary(), "end_turn")))
+        transport.FakeControl.push(sse(200, done_sse("Json.")))
+        let root2 = std.path.join(dir.clone(), "data-json")
+        let (lp2, _store2) = big_history_loop(dir.clone(), root2.clone(), "40%", 500, true, core.Wire.AnthropicMessages, 20_000, 0)?
+        lp2.cfg.json = true
+        seed_big_history(mut lp2, dir.clone())
+        let (result2, _broken2) = run_scoped(mut lp2, "go")
+        assert result2.outcome is TurnOutcome.Done
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let found = false
+        for line in out.lines() {
+            if line.contains("\"type\":\"compacted\"") {
+                let doc = match try std.json.Doc.parse(line) { .Ok(d) => d, .Err(_) => continue }
+                let root_node = doc.root()
+                assert root_node.get("before") is .Some(_)
+                assert root_node.get("after") is .Some(_)
+                found = true
+            }
+        }
+        assert found
+        close_loop_session(move lp2)
+    }
+}

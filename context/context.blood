@@ -298,7 +298,52 @@ fn close_open_calls(mut open: Vec<str>, mut results: Vec<core.Block>) {
     open.clear()
 }
 
-/// Project session entries to wire messages from the latest `Compact` onward.
+/// Indices of the entries currently in the conversation, in order: the kept
+/// suffix referenced by the latest compaction (if any) plus everything saved
+/// after it, excluding metadata entries (`Compact`, `Model`, `Undo`).
+pub fn active_entry_indices(entries: [core.Entry]) -> Vec<u64> {
+    let latest: Option<u64> = .None
+    let latest_summary: str = ""
+    for i in 0..entries.len() {
+        if entries[i].kind is core.EntryKind.Compact { summary } {
+            latest = .Some(i)
+            latest_summary = summary.clone()
+        }
+    }
+    let range_start: u64 = match latest {
+        .Some(c) => match kept_start_index(entries, c, latest_summary) {
+            .Some(k) => k,
+            .None => c + 1u64,
+        },
+        .None => 0u64,
+    }
+    let out: Vec<u64> = []
+    for i in range_start..entries.len() {
+        match entries[i].kind {
+            core.EntryKind.Compact { .. } | core.EntryKind.Model { .. } | core.EntryKind.Undo { .. } => {},
+            _ => out.push(i),
+        }
+    }
+    out
+}
+
+priv fn kept_start_index(entries: [core.Entry], compact_index: u64, summary: str) -> Option<u64> {
+    match parse_kept_from(summary) {
+        .Some(kid) => {
+            let found: Option<u64> = .None
+            for i in 0..compact_index {
+                if entries[i].id == kid {
+                    found = .Some(i)
+                }
+            }
+            found
+        },
+        .None => .None,
+    }
+}
+
+/// Project session entries to wire messages from the latest `Compact` onward,
+/// plus the verbatim kept suffix recorded in that summary when present.
 /// The output depends only on the saved entries, never on session memory:
 /// - A call is open from its `Assistant` entry until a result for it arrives.
 ///   `Model`/`Undo` metadata entries do not close a call.
@@ -314,17 +359,25 @@ fn close_open_calls(mut open: Vec<str>, mut results: Vec<core.Block>) {
 /// - Results of one answer are grouped into one `Role.Tool` message (one
 ///   Anthropic user message, one OpenAI tool run) preserving result order.
 fn project_entries(entries: [core.Entry], options: Options) -> Projection fails { Error } {
-    let start_idx: u64 = 0
+    let latest: Option<u64> = .None
     let summary_text: Option<str> = .None
     let compact_ids: Vec<str> = []
     for i in 0..entries.len() {
-        if entries[i].kind is core.EntryKind.Compact { summary: _ } {
-            start_idx = i + 1
+        if entries[i].kind is core.EntryKind.Compact { summary } {
+            latest = .Some(i)
             compact_ids.push(entries[i].id.clone())
-            if entries[i].kind is core.EntryKind.Compact { summary } {
-                summary_text = .Some(summary.clone())
-            }
+            summary_text = .Some(summary.clone())
         }
+    }
+    let start_idx: u64 = match latest {
+        .Some(c) => match summary_text {
+            .Some(text) => match kept_start_index(entries, c, text) {
+                .Some(k) => k,
+                .None => c + 1u64,
+            },
+            .None => c + 1u64,
+        },
+        .None => 0u64,
     }
 
     let out: Vec<wire.Message> = []
@@ -463,6 +516,22 @@ fn estimate_upto_block_tokens(messages: [wire.Message], last_global_block: u64, 
     base_tokens + (bytes.to_f64() / bpt).to_u64()
 }
 
+/// Size of a request in text bytes. A picture or file counts as a fixed
+/// amount: its encoded data is large but costs few tokens.
+fn request_size(req: wire.Request) -> u64 {
+    let total = req.system.len()
+    for t in req.tools {
+        total += t.name.len() + t.description.len() + t.parameters.len() + 32
+    }
+    for m in req.messages {
+        total += 8
+        for b in m.blocks {
+            total += estimate_block_bytes(b) + 4
+        }
+    }
+    total
+}
+
 fn estimate_tools_tokens(tools: [wire.Tool], bpt: f64) -> u64 {
     let total: u64 = 0
     for t in tools {
@@ -535,10 +604,10 @@ pub struct Session {
     priv frozen_system_point: Option<bool>
     priv last_frontier_pos: u64
     priv bytes_per_token: f64
-    priv exact_total: u64
     priv has_exact: bool
-    priv pending_bytes: u64
-    priv overflow_refused: bool,
+    priv last_size: u64
+    priv overflow_refused: bool
+    pub total_usage: core.Usage = core.Usage { fresh: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 },
 }
 
 pub fn Session.new(model: core.Model, prefix: Prefix, options: Options) -> Session {
@@ -570,9 +639,8 @@ pub fn Session.new(model: core.Model, prefix: Prefix, options: Options) -> Sessi
         frozen_system_point: .None,
         last_frontier_pos: 0,
         bytes_per_token: options.bytes_per_token,
-        exact_total: 0,
         has_exact: false,
-        pending_bytes: 0,
+        last_size: 0,
         overflow_refused: false,
     }
 }
@@ -676,19 +744,39 @@ pub fn Session.set_tool_choice(mut s: Session, choice: Option<wire.ToolChoice>) 
 }
 
 pub fn Session.note_usage(mut s: Session, usage: core.Usage) {
-    let total = sat_add_u64(sat_add_u64(sat_add_u64(usage.fresh, usage.cache_read), usage.cache_write), usage.output)
-    if s.pending_bytes > 0 {
-        let base = if s.has_exact { s.exact_total } else { 0 }
-        if total > base {
-            let ratio = s.pending_bytes.to_f64() / (total - base).to_f64()
-            if ratio >= 0.5 && ratio <= 64.0 {
-                s.bytes_per_token = ratio
-            }
+    // The provider counted the whole last request, so compare it with all of
+    // that request. The answer is not part of it: it is counted next time.
+    let input = sat_add_u64(sat_add_u64(usage.fresh, usage.cache_read), usage.cache_write)
+    if s.last_size > 0 && input > 0 {
+        let ratio = s.last_size.to_f64() / input.to_f64()
+        if ratio >= 1.0 && ratio <= 16.0 {
+            s.bytes_per_token = ratio
         }
     }
-    s.exact_total = total
     s.has_exact = true
-    s.pending_bytes = 0
+    s.add_usage(usage)
+}
+
+/// Add usage to the session's cumulative totals without touching request
+/// calibration. Used for summary requests (including a different summary
+/// model) so their tokens count in the session's usage.
+pub fn Session.add_usage(mut s: Session, usage: core.Usage) {
+    s.total_usage.fresh = sat_add_u64(s.total_usage.fresh, usage.fresh)
+    s.total_usage.cache_read = sat_add_u64(s.total_usage.cache_read, usage.cache_read)
+    s.total_usage.cache_write = sat_add_u64(s.total_usage.cache_write, usage.cache_write)
+    s.total_usage.output = sat_add_u64(s.total_usage.output, usage.output)
+    s.total_usage.reasoning = sat_add_u64(s.total_usage.reasoning, usage.reasoning)
+}
+
+/// Whether a request has been built and committed for this session yet.
+pub fn Session.has_sent_request(s: Session) -> bool {
+    s.has_sent
+}
+
+/// A compaction was saved, so an earlier refusal no longer says anything about
+/// the next request.
+pub fn Session.note_compacted(mut s: Session) {
+    s.overflow_refused = false
 }
 
 /// Record a provider context-overflow refusal with a parsed numeric limit when
@@ -773,13 +861,10 @@ pub fn Session.build(mut s: Session, entries: [core.Entry], now_ms: u64) -> Buil
     let body = wire.encode(s.model.wire, planned.request) catch {
         e => fail Error.Wire { cause: e },
     }
-    let prev_len = s.last_body.len()
     s.commit_from(planned.next)
-    if body.len() > prev_len {
-        s.pending_bytes = sat_add_u64(s.pending_bytes, body.len() - prev_len)
-    }
+    s.last_size = request_size(planned.request)
     s.last_body = body.clone()
-    let est_in = (body.len().to_f64() / s.bytes_per_token).to_u64()
+    let est_in = (request_size(planned.request).to_f64() / s.bytes_per_token).to_u64()
     let fits = fits_limits(est_in, s.limits, s.options.reply_reserve)
     let view = s.usage_view(est_in)
     Built {
@@ -811,6 +896,33 @@ fn Session.commit_from(mut s: Session, next: Session) {
     s.frozen_system_point = next.frozen_system_point
     s.last_frontier_pos = next.last_frontier_pos
     s.overflow_refused = next.overflow_refused
+    s.total_usage = next.total_usage
+    s.bytes_per_token = next.bytes_per_token
+    s.has_exact = next.has_exact
+    s.last_size = next.last_size
+}
+
+/// Build and encode the request for `entries` without committing anything to
+/// `s`: same body, token estimate and `needs_compact` signal as `build`, but
+/// `s` (history tracking, cache points, resets, timestamps, usage state) is
+/// untouched. Used to check compaction due before deciding to send.
+pub fn Session.preview(s: Session, entries: [core.Entry], now_ms: u64) -> Built needs { wire.MediaSource } fails { Error } {
+    let planned = compute_plan(s, entries, now_ms)?
+    let body = wire.encode(s.model.wire, planned.request) catch {
+        e => fail Error.Wire { cause: e },
+    }
+    let est_in = (request_size(planned.request).to_f64() / s.bytes_per_token).to_u64()
+    let fits = fits_limits(est_in, s.limits, s.options.reply_reserve)
+    let view = s.usage_view(est_in)
+    Built {
+        request: planned.request,
+        body,
+        reset: planned.reset,
+        estimated_input_tokens: est_in,
+        fits,
+        needs_compact: view.needs_compact || s.overflow_refused,
+        thinking_omitted: planned.thinking_omitted,
+    }
 }
 
 struct StepPlan {

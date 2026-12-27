@@ -29,11 +29,14 @@ namespace app
 
 pub const DEFAULT_MAX_STEPS: u64 = 50
 
-/// One event from a running turn: a core stream event, or one tool's output.
+/// One event from a running turn: a core stream event, one tool's output, a
+/// compaction notice with sizes before and after, or a plain notice.
 @derive(Eq, Show)
 pub enum LoopEvent {
     Core(core.Event)
     ToolOutput { id: str, text: str, error: bool }
+    Compacted { before_tokens: u64, after_tokens: u64 }
+    Notice { text: str }
 }
 
 /// One approval question for a tool call: the toolbox's decision and reason,
@@ -74,6 +77,19 @@ pub enum TurnOutcome {
 pub struct LoopConfig {
     pub max_steps: u64 = DEFAULT_MAX_STEPS
     pub json: bool = false
+    pub compact_auto: bool = true
+    pub compact_model: str = "same",
+}
+
+/// The result of a compaction request (`Loop.compact` / auto compaction).
+@derive(Eq, Show)
+pub struct CompactOutcome {
+    pub ok: bool
+    pub message: str
+    pub before_tokens: u64
+    pub after_tokens: u64
+    pub usage: Option<core.Usage>
+    pub cost: Option<f64>,
 }
 
 /// What a finished turn reports to its caller.
@@ -84,6 +100,8 @@ pub struct TurnResult {
     pub final_reason: Option<core.StopReason>
     pub usage: Option<core.Usage>
     pub steps: u64
+    pub session_usage: Option<core.Usage> = .None
+    pub session_cost: Option<f64> = .None,
 }
 
 /// One queued message, as typed by the user during a turn.
@@ -144,11 +162,20 @@ pub struct Loop {
     pub queued: Queued
     pub sink: std.sync.Sink<LoopEvent>
     pub evt_ch: Option<std.sync.Channel<LoopEvent>>
+    pub summary_provider: Option<provider.Provider>
+    pub summary_model: Option<core.Model>
+    pub summary_price: Option<core.Price>
+    pub model_price: Option<core.Price>
+    pub limit_cache: Option<provider.LimitCache>
+    pub history_path: str
+    pub session_usage: core.Usage
+    pub session_cost: Option<f64>
     priv last_reason: Option<core.StopReason>
     priv last_usage: Option<core.Usage>
     priv answer_text: str
     priv step_count: u64
     priv unsent: Vec<LoopEvent>
+    priv compact_blocked: Option<str>
 }
 
 /// Build a loop ready to run turns against `prov`/`model` in session `sess`.
@@ -163,6 +190,7 @@ pub fn Loop.new(
     move sink: std.sync.Sink<LoopEvent>,
     move evt_ch: Option<std.sync.Channel<LoopEvent>>,
 ) -> Loop {
+    let model_price = model.price
     Loop {
         prov: prov.clone(),
         model: model.clone(),
@@ -173,11 +201,20 @@ pub fn Loop.new(
         queued,
         sink,
         evt_ch,
+        summary_provider: .None,
+        summary_model: .None,
+        summary_price: .None,
+        model_price: .Some(model_price),
+        limit_cache: .None,
+        history_path: "",
+        session_usage: core.Usage { fresh: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 },
+        session_cost: .None,
         last_reason: .None,
         last_usage: .None,
         answer_text: "",
         step_count: 0,
         unsent: [],
+        compact_blocked: .None,
     }
 }
 
@@ -396,18 +433,501 @@ priv fn settle_pending(mut lp: Loop, blocks: [core.Block], what: str) -> Result<
     .Ok(written)
 }
 
-/// Seam for auto compact: when context says compaction is due, a later step
-/// will append a summary turn and a Compact entry here and retry once.
-/// Today this only records the signal as a note and lets the loop continue,
-/// so nothing is built here and the history is never rewritten mid-turn.
-priv fn maybe_compact(mut lp: Loop, built: context.Built) -> Result<(), session.Error> needs { std.sys.Fs, std.sys.Clock } {
-    if built.needs_compact {
-        let plan = lp.ctx.compact_plan(built.estimated_input_tokens)
-        if plan.due {
-            let _ = save_note(mut lp, "auto compact is due; it runs between turns, not mid-turn")?
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn add_usage(a: core.Usage, b: core.Usage) -> core.Usage {
+    core.Usage {
+        fresh: sat_add_u64(a.fresh, b.fresh),
+        cache_read: sat_add_u64(a.cache_read, b.cache_read),
+        cache_write: sat_add_u64(a.cache_write, b.cache_write),
+        output: sat_add_u64(a.output, b.output),
+        reasoning: sat_add_u64(a.reasoning, b.reasoning),
+    }
+}
+
+priv fn merge_usage_opt(a: Option<core.Usage>, b: Option<core.Usage>) -> Option<core.Usage> {
+    match b {
+        .Some(u) => match a {
+            .Some(prev) => .Some(add_usage(prev, u)),
+            .None => .Some(u),
+        },
+        .None => a,
+    }
+}
+
+priv fn merge_cost_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match b {
+        .Some(c) => match a {
+            .Some(prev) => .Some(prev + c),
+            .None => .Some(c),
+        },
+        .None => a,
+    }
+}
+
+priv fn add_session_cost(mut lp: Loop, cost: Option<f64>) {
+    match cost {
+        .Some(c) => match lp.session_cost {
+            .Some(prev) => lp.session_cost = .Some(prev + c),
+            .None => lp.session_cost = .Some(c),
+        },
+        .None => {},
+    }
+}
+
+priv fn emit_summary_usage(mut lp: Loop, usage: Option<core.Usage>) {
+    match usage {
+        .Some(u) => emit_core(mut lp, core.Event.Usage { usage: u }),
+        .None => {},
+    }
+}
+
+priv fn credit_summary_usage(mut lp: Loop, usage: Option<core.Usage>, cost: Option<f64>) {
+    match usage {
+        .Some(u) => {
+            lp.session_usage = add_usage(lp.session_usage, u)
+            lp.ctx.add_usage(u)
+        },
+        .None => {},
+    }
+    add_session_cost(mut lp, cost)
+}
+
+priv fn emit_notice(mut lp: Loop, text: str) {
+    emit(mut lp, LoopEvent.Notice { text: text.clone() })
+}
+
+priv struct SummaryAttempt {
+    ok: bool
+    message: str
+    text: str
+    usage: Option<core.Usage>
+    cost: Option<f64>
+    too_long: bool = false,
+}
+
+priv fn summary_stream(
+    p: provider.Provider,
+    req: wire.Request,
+    price: Option<core.Price>,
+) -> (Result<provider.Reply, provider.Error>, Option<core.StopReason>) needs {
+    wire.MediaSource,
+    transport.Transport,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let reason: Option<core.StopReason> = .None
+    let got: Result<provider.Reply, provider.Error> = try provider.stream(p, req, price, { move ev => {
+        match ev {
+            core.Event.Done { reason: r } => {
+                reason = .Some(r)
+            },
+            _ => {},
+        }
+    } })
+    (got, reason)
+}
+
+/// Send the summary request on `ctx` (the live session for the same model, or
+/// a fresh session for the other model with the same prefix, tools, thinking
+/// and tool choice). A reply that calls a tool is never executed: the tool
+/// gets a "not run" result and the model is asked once more, then it fails.
+priv fn summary_attempts(
+    mut ctx: context.Session,
+    entries: [core.Entry],
+    focus: str,
+    p: provider.Provider,
+    price: Option<core.Price>,
+    now_ms: u64,
+) -> SummaryAttempt needs {
+    wire.MediaSource,
+    transport.Transport,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+} {
+    let att = SummaryAttempt { ok: false, message: "", text: "", usage: .None, cost: .None }
+    let done = false
+    let first_entries = context.summary_request_entries(entries, focus)
+    match try ctx.build(first_entries, now_ms) {
+        .Err(ce) => {
+            att.message = "could not build the summary request: ${context.Error.message(ce)}"
+            done = true
+        },
+        .Ok(built1) => {
+            let (got1, reason1) = summary_stream(p, built1.request, price)
+            match got1 {
+                .Err(pe) => {
+                    att.message = "summary request failed: ${provider.Error.message(pe)}"
+                    att.too_long = pe is provider.Error.ContextOverflow { .. }
+                    done = true
+                },
+                .Ok(reply1) => {
+                    att.usage = merge_usage_opt(att.usage, reply1.usage)
+                    att.cost = merge_cost_opt(att.cost, reply1.cost)
+                    if reply1.failed is .Some(fm) {
+                        att.message = "summary failed: ${fm}"
+                        done = true
+                    } else if reason1 == .Some(core.StopReason.MaxTokens) {
+                        att.message = "summary was cut off at the output limit"
+                        done = true
+                    } else if reason1 == .Some(core.StopReason.Refusal) {
+                        att.message = "summary was refused"
+                        done = true
+                    } else if context.blocks_have_tool_use(reply1.blocks.view_of()) {
+                        let follow = context.summary_followup_entries(entries, focus, reply1.blocks.view_of())
+                        match try ctx.build(follow, now_ms) {
+                            .Err(ce2) => {
+                                att.message = "could not build the follow-up summary request: ${context.Error.message(ce2)}"
+                                done = true
+                            },
+                            .Ok(built2) => {
+                                let (got2, reason2) = summary_stream(p, built2.request, price)
+                                match got2 {
+                                    .Err(pe2) => {
+                                        att.message = "summary follow-up failed: ${provider.Error.message(pe2)}"
+                                        done = true
+                                    },
+                                    .Ok(reply2) => {
+                                        att.usage = merge_usage_opt(att.usage, reply2.usage)
+                                        att.cost = merge_cost_opt(att.cost, reply2.cost)
+                                        if reply2.failed is .Some(fm2) {
+                                            att.message = "summary failed: ${fm2}"
+                                            done = true
+                                        } else if reason2 == .Some(core.StopReason.MaxTokens) {
+                                            att.message = "summary was cut off at the output limit"
+                                            done = true
+                                        } else if reason2 == .Some(core.StopReason.Refusal) {
+                                            att.message = "summary was refused"
+                                            done = true
+                                        } else if context.blocks_have_tool_use(reply2.blocks.view_of()) {
+                                            att.message = "summary model called a tool again after being asked not to; compaction failed"
+                                            done = true
+                                        } else {
+                                            let text2 = context.blocks_text(reply2.blocks.view_of())
+                                            if text2.trim().is_empty() {
+                                                att.message = "summary was empty"
+                                                done = true
+                                            } else {
+                                                att.text = text2
+                                                att.ok = true
+                                                done = true
+                                            }
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    } else {
+                        let text1 = context.blocks_text(reply1.blocks.view_of())
+                        if text1.trim().is_empty() {
+                            att.message = "summary was empty"
+                            done = true
+                        } else {
+                            att.text = text1
+                            att.ok = true
+                            done = true
+                        }
+                    }
+                },
+            }
+        },
+    }
+    let _ = done
+    att
+}
+
+/// Save an overflow refusal's real limit through the existing function and
+/// remember the refusal in the context session.
+priv fn save_learned_limit(mut lp: Loop, limit: Option<u64>, now_ms: u64) needs { std.sys.Fs } {
+    match limit {
+        .Some(n) => {
+            if n > 0u64 {
+                match lp.limit_cache.clone() {
+                    .Some(lc) => {
+                        let updated = lc
+                        updated.record_learned(lp.prov.url, lp.model.id, n, .None, now_ms)
+                        updated.save()
+                        lp.limit_cache = .Some(updated)
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    lp.ctx.note_overflow(limit, now_ms)
+    lp.model.limits = lp.ctx.current_limits()
+}
+
+/// Ask for and append one compact summary. Nothing is written to disk until
+/// the complete, non-empty, non-cut-off summary is ready; the single Compact
+/// entry append is the commit point. A failed attempt rolls back the context
+/// session's request state and only credits spent usage.
+priv fn run_compaction(
+    mut lp: Loop,
+    entries: [core.Entry],
+    plan: context.CompactPlan,
+    focus: str,
+    before_tokens: u64,
+    now_ms: u64,
+    refused: bool = false,
+) -> CompactOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+} {
+    let pending = lp.ctx.pending_tool_calls(entries)
+    if !pending.is_empty() {
+        return CompactOutcome {
+            ok: false,
+            message: "cannot compact while a tool call has no result (${pending[0]})",
+            before_tokens: before_tokens,
+            after_tokens: before_tokens,
+            usage: .None,
+            cost: .None,
         }
     }
-    .Ok(())
+    // The live conversation is what a same-model summary request reuses from
+    // the prompt cache; the appended prompt is fresh. The other model has no
+    // cache for this conversation, so it pays full input for all of it.
+    let cached_tokens = before_tokens
+    let prompt_tokens = (context.summary_prompt(focus).len().to_f64() / 4.0).to_u64()
+    let choice = context.compare_summary_models(lp.model, lp.model_price, lp.summary_model.clone(), lp.summary_price, cached_tokens, prompt_tokens, 0u64)
+    let other_fits = match lp.summary_model.clone() {
+        .Some(m) => match lp.ctx.summary_session(m).room() {
+            .Some(room) => before_tokens + prompt_tokens <= room,
+            .None => true,
+        },
+        .None => false,
+    }
+    let use_other = choice.use_other && other_fits
+    let stream_model: core.Model = if use_other {
+        match lp.summary_model.clone() {
+            .Some(m) => m,
+            .None => lp.model.clone(),
+        }
+    } else {
+        lp.model.clone()
+    }
+    let stream_prov: provider.Provider = if use_other {
+        match lp.summary_provider.clone() {
+            .Some(p) => p,
+            .None => lp.prov.clone(),
+        }
+    } else {
+        lp.prov.clone()
+    }
+    let stream_price: Option<core.Price> = if use_other { lp.summary_price } else { lp.model_price }
+    let work_ctx = if use_other { lp.ctx.summary_session(stream_model.clone()) } else { lp.ctx.clone() }
+    // The size is an estimate. If the provider refuses the summary request as
+    // too long, ask once more with clearly less of the conversation.
+    let start_ctx = work_ctx.clone()
+    let cut_entry: Option<str> = .None
+    let att = SummaryAttempt { ok: false, message: "", text: "", usage: .None, cost: .None }
+    let less = refused
+    loop {
+        let scope = match start_ctx.summary_scope(entries, plan.cut_entry.clone(), before_tokens, prompt_tokens, less) {
+            .Some(sc) => sc,
+            .None => {
+                att.message = "the conversation is too long to summarize with this model; switch to a model with a larger context window"
+                break
+            },
+        }
+        cut_entry = scope.cut_entry.clone()
+        work_ctx = start_ctx.clone()
+        att = summary_attempts(mut work_ctx, entries[0..scope.end], focus, stream_prov, stream_price, now_ms)
+        if !att.too_long || less {
+            break
+        }
+        less = true
+    }
+    if !att.ok {
+        credit_summary_usage(mut lp, att.usage, att.cost)
+        emit_summary_usage(mut lp, att.usage)
+        return CompactOutcome {
+            ok: false,
+            message: att.message.clone(),
+            before_tokens: before_tokens,
+            after_tokens: before_tokens,
+            usage: att.usage,
+            cost: att.cost,
+        }
+    }
+    let history_ref: str = if lp.history_path.is_empty() {
+        "session ${lp.store_session.meta.id}"
+    } else {
+        lp.history_path.clone()
+    }
+    let summary = context.compose_summary(att.text.trim().clone(), entries, cut_entry, history_ref, focus)
+    match add_entry(mut lp, core.EntryKind.Compact { summary: summary }) {
+        .Err(se) => {
+            credit_summary_usage(mut lp, att.usage, att.cost)
+            emit_summary_usage(mut lp, att.usage)
+            return CompactOutcome {
+                ok: false,
+                message: "could not save the summary: ${session.Error.message(se)}",
+                before_tokens: before_tokens,
+                after_tokens: before_tokens,
+                usage: att.usage,
+                cost: att.cost,
+            }
+        },
+        .Ok(_) => {},
+    }
+    if !use_other {
+        lp.ctx = work_ctx
+    }
+    lp.ctx.note_compacted()
+    credit_summary_usage(mut lp, att.usage, att.cost)
+    emit_summary_usage(mut lp, att.usage)
+    let entries_after = match fresh_entries(lp) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new(),
+    }
+    let after_tokens: u64 = if entries_after.len() > 0u64 {
+        match try lp.ctx.preview(entries_after.view_of(), now_ms) {
+            .Ok(b) => b.estimated_input_tokens,
+            .Err(_) => plan.kept_tokens,
+        }
+    } else {
+        plan.kept_tokens
+    }
+    emit(mut lp, LoopEvent.Compacted { before_tokens: before_tokens, after_tokens: after_tokens })
+    CompactOutcome {
+        ok: true,
+        message: "compacted: ${before_tokens} -> ${after_tokens} tokens",
+        before_tokens: before_tokens,
+        after_tokens: after_tokens,
+        usage: att.usage,
+        cost: att.cost,
+    }
+}
+
+/// Before sending a request at a safe point, compact if auto compact is due.
+/// A second round runs only when the first one helped but was not enough.
+/// Returns Some(error) only when the request itself cannot be built.
+priv fn auto_compact_before_request(mut lp: Loop, entries: [core.Entry], now_ms: u64) -> Option<str> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+} {
+    if !lp.cfg.compact_auto || lp.compact_blocked is .Some(_) {
+        return .None
+    }
+    let now_entries: Vec<core.Entry> = []
+    for e in entries {
+        now_entries.push(e.clone())
+    }
+    let last_size: Option<u64> = .None
+    let rounds: u64 = 0
+    loop {
+        let preview = match try lp.ctx.preview(now_entries.view_of(), now_ms) {
+            .Ok(b) => b,
+            .Err(ce) => return .Some("could not build the request: ${context.Error.message(ce)}"),
+        }
+        let size = preview.estimated_input_tokens
+        let plan = lp.ctx.compact_plan_for(now_entries.view_of(), size)
+        if !plan.due {
+            return .None
+        }
+        let helped = match last_size {
+            .Some(before) => size < before - before / 10u64,
+            .None => true,
+        }
+        if rounds == 2u64 || !helped || plan.summarized_entries == 0u64 {
+            let why = plan.cannot_fit ?? (if plan.summarized_entries == 0u64 { "there are no older messages to summarize" } else { "the kept messages plus the summary still exceed the compaction target (${size} tokens)" })
+            lp.compact_blocked = .Some(why.clone())
+            emit_notice(mut lp, if rounds == 0u64 { "cannot compact: ${why}" } else { "compacted, but it still does not fit: ${why}" })
+            return .None
+        }
+        if rounds == 0u64 {
+            if plan.lowered_message is .Some(msg) {
+                emit_notice(mut lp, msg)
+            }
+        }
+        let outcome = run_compaction(mut lp, now_entries.view_of(), plan.clone(), "", size, now_ms)
+        if !outcome.ok {
+            lp.compact_blocked = .Some(outcome.message.clone())
+            emit_notice(mut lp, "compaction failed: ${outcome.message}")
+            return .None
+        }
+        rounds += 1
+        last_size = .Some(size)
+        match fresh_entries(lp) {
+            .Ok(v) => now_entries = v,
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+/// The screen's `/compact [focus]` entry point: compact now, even when auto
+/// compact is off, with optional focus text. Rejects an unsafe point where a
+/// tool call has no result yet. No disk history changes when it fails.
+pub fn Loop.compact(mut lp: Loop, focus: str) -> CompactOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+} {
+    let now = now_ms()
+    let entries = match fresh_entries(lp) {
+        .Ok(v) => v,
+        .Err(se) => return CompactOutcome {
+            ok: false,
+            message: "could not read the session: ${session.Error.message(se)}",
+            before_tokens: 0,
+            after_tokens: 0,
+            usage: .None,
+            cost: .None,
+        },
+    }
+    let before = match try lp.ctx.preview(entries.view_of(), now) {
+        .Ok(b) => b,
+        .Err(ce) => return CompactOutcome {
+            ok: false,
+            message: "could not build the request: ${context.Error.message(ce)}",
+            before_tokens: 0,
+            after_tokens: 0,
+            usage: .None,
+            cost: .None,
+        },
+    }
+    let plan = lp.ctx.compact_plan_for(entries.view_of(), before.estimated_input_tokens)
+    if plan.lowered_message is .Some(msg) {
+        emit_notice(mut lp, msg)
+    }
+    let outcome = run_compaction(mut lp, entries.view_of(), plan, focus, before.estimated_input_tokens, now)
+    if !outcome.ok {
+        emit_notice(mut lp, "compaction failed: ${outcome.message}")
+    } else {
+        lp.compact_blocked = .None
+    }
+    outcome
+}
+
+/// Alias with an explicit name for callers that prefer it.
+pub fn Loop.compact_now(mut lp: Loop, focus: str) -> CompactOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+} {
+    Loop.compact(mut lp, focus)
 }
 
 priv fn save_queued(mut lp: Loop, queued: [QueuedMessage]) -> Result<(), session.Error> needs { std.sys.Fs, std.sys.Clock } {
@@ -634,96 +1154,82 @@ priv fn settle_text(pe: provider.Error) -> str {
     }
 }
 
-/// Run one user turn to completion. Queued messages already waiting are
-/// saved first, in order; messages queued during the turn are saved at the
-/// next safe point (after all results of a step, before the next request).
-/// Every save failure stops the turn with a clear error.
-pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
+priv struct StepSend {
+    failure: Option<str>
+    entries_before: Vec<core.Entry>
+    reply_blocks: Vec<core.Block>
+    reply_failed: Option<str>
+    reply_usage: Option<core.Usage>
+    reply_cost: Option<f64>
+    seen_reason: Option<core.StopReason>
+    stream_error: Option<provider.Error>
+    partial_blocks: Vec<core.Block>,
+}
+
+/// Check auto compact at the safe point, build and stream one request, and on
+/// a provider overflow learn the real limit, compact, and retry exactly once.
+priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64) -> StepSend needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Process,
     std.sys.Env,
     transport.Transport,
     wire.MediaSource,
-    tools.VirtualFiles,
-    Approver,
-    std.tasks.Tasks,
 } {
-    lp.answer_text = ""
-    lp.last_reason = .None
-    lp.last_usage = .None
-    lp.step_count = 0
-    let cancelled = std.tasks.scope_cancelled()
-
-    let queued_now = lp.queued.drain()
-    match save_queued(mut lp, queued_now.view_of()) {
-        .Ok(_) => {},
-        .Err(se) => {
-            let msg = "could not save queued messages: ${session.Error.message(se)}"
-            emit_core(mut lp, core.Event.Failed { message: msg.clone() })
-            return TurnResult { outcome: .Failed { message: msg }, text: "", final_reason: .None, usage: .None, steps: 0 }
-        },
+    let entries: Vec<core.Entry> = []
+    for e in entries_in {
+        entries.push(e.clone())
     }
-    match add_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: text.clone() }] }) {
-        .Ok(_) => {},
-        .Err(se) => {
-            let msg = "could not save the user message: ${session.Error.message(se)}"
-            emit_core(mut lp, core.Event.Failed { message: msg.clone() })
-            return TurnResult { outcome: .Failed { message: msg }, text: "", final_reason: .None, usage: .None, steps: 0 }
-        },
-    }
-
-    if cancelled {
-        emit_core(mut lp, core.Event.Failed { message: "cancelled".clone() })
-        return TurnResult { outcome: .Cancelled, text: "", final_reason: .None, usage: .None, steps: 0 }
-    }
-
-    let max_steps = if lp.cfg.max_steps == 0 { DEFAULT_MAX_STEPS } else { lp.cfg.max_steps }
-    let step: u64 = 0
-    let outcome: TurnOutcome = .Done
-    let failed_message: str = ""
-
-    while step < max_steps {
-        step += 1
-        lp.step_count = step
-
-        let entries = match try session.Session.entries(lp.store_session) {
-            .Ok(v) => v,
-            .Err(se) => {
-                failed_message = "could not read the session: ${session.Error.message(se)}"
-                outcome = .Failed { message: failed_message.clone() }
-                break
-            },
+    let overflow_retried = false
+    let now = start_now
+    loop {
+        if lp.cfg.compact_auto && lp.compact_blocked is .None {
+            match auto_compact_before_request(mut lp, entries.view_of(), now_ms()) {
+                .Some(fm) => {
+                    return StepSend {
+                        failure: .Some(fm),
+                        entries_before: entries.clone(),
+                        reply_blocks: [],
+                        reply_failed: .None,
+                        reply_usage: .None,
+                        reply_cost: .None,
+                        seen_reason: .None,
+                        stream_error: .None,
+                        partial_blocks: [],
+                    }
+                },
+                .None => {},
+            }
+            match fresh_entries(lp) {
+                .Ok(v) => entries = v,
+                .Err(_) => {},
+            }
         }
         let built = match try lp.ctx.build(entries.view_of(), now_ms()) {
             .Ok(b) => b,
             .Err(ce) => {
-                failed_message = "could not build the request: ${context.Error.message(ce)}"
-                outcome = .Failed { message: failed_message.clone() }
-                break
-            },
-        }
-        match maybe_compact(mut lp, built.clone()) {
-            .Ok(_) => {},
-            .Err(se) => {
-                failed_message = "could not save a compaction note: ${session.Error.message(se)}"
-                outcome = .Failed { message: failed_message.clone() }
-                break
+                return StepSend {
+                    failure: .Some("could not build the request: ${context.Error.message(ce)}"),
+                    entries_before: entries.clone(),
+                    reply_blocks: [],
+                    reply_failed: .None,
+                    reply_usage: .None,
+                    reply_cost: .None,
+                    seen_reason: .None,
+                    stream_error: .None,
+                    partial_blocks: [],
+                }
             },
         }
 
-        let reply_blocks: Vec<core.Block> = []
         let reply_failed: Option<str> = .None
         let reply_usage: Option<core.Usage> = .None
         let seen_reason: Option<core.StopReason> = .None
-        let stream_error: Option<provider.Error> = .None
         let stream_sink = lp.sink.share()
         let partial_blocks: Vec<core.Block> = []
-        // Calls get their final ids as they arrive, so the events, the saved
-        // answer and the results all use the same one.
         let taken: Vec<str> = used_call_ids(entries.view_of())
         let given: Vec<(str, str)> = []
-        let got = try provider.stream(lp.prov, built.request.clone(), .Some(lp.model.price), { move raw => {
+        let got = try provider.stream(lp.prov, built.request.clone(), lp.model_price, { move raw => {
             let e: core.Event = match raw {
                 core.Event.ToolStart { id, name } => {
                     let new_id = unique_call_id(taken.view_of(), id)
@@ -775,25 +1281,187 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
         std.sync.Sink.release(move stream_sink)
         match got {
             .Ok(reply) => {
-                reply_blocks = reply.blocks.clone()
-                if reply_usage is .None {
-                    reply_usage = reply.usage
+                let ru = match reply_usage {
+                    Option.Some(v) => Option.Some(v),
+                    Option.None => reply.usage,
                 }
-                if reply_failed is .None {
-                    reply_failed = reply.failed
+                let rf = match reply_failed {
+                    Option.Some(v) => Option.Some(v),
+                    Option.None => reply.failed,
+                }
+                return StepSend {
+                    failure: .None,
+                    entries_before: entries.clone(),
+                    reply_blocks: reply.blocks.clone(),
+                    reply_failed: rf,
+                    reply_usage: ru,
+                    reply_cost: reply.cost,
+                    seen_reason: seen_reason,
+                    stream_error: .None,
+                    partial_blocks: partial_blocks.clone(),
                 }
             },
             .Err(pe) => {
-                stream_error = .Some(pe)
+                match pe {
+                    provider.Error.ContextOverflow { limit, message } => {
+                        let now2 = now_ms()
+                        save_learned_limit(mut lp, limit, now2)
+                        if lp.cfg.compact_auto && !overflow_retried && lp.compact_blocked is .None {
+                            overflow_retried = true
+                            let plan = lp.ctx.compact_plan_for(entries.view_of(), built.estimated_input_tokens)
+                            if plan.lowered_message is .Some(msg) {
+                                emit_notice(mut lp, msg)
+                            }
+                            let out = run_compaction(mut lp, entries.view_of(), plan, "", built.estimated_input_tokens, now2, true)
+                            if out.ok {
+                                match fresh_entries(lp) {
+                                    .Ok(v) => entries = v,
+                                    .Err(_) => {},
+                                }
+                                continue
+                            }
+                            lp.compact_blocked = .Some(out.message.clone())
+                            let fm = "context window exceeded and compaction failed: ${out.message}"
+                            return StepSend {
+                                failure: .Some(fm),
+                                entries_before: entries.clone(),
+                                reply_blocks: [],
+                                reply_failed: .None,
+                                reply_usage: reply_usage,
+                                reply_cost: .None,
+                                seen_reason: seen_reason,
+                                stream_error: .None,
+                                partial_blocks: partial_blocks.clone(),
+                            }
+                        }
+                        let suffix = if overflow_retried { " after compacting and retrying once" } else { "" }
+                        let detail = provider.Error.message(provider.Error.ContextOverflow { limit: limit, message: message.clone() })
+                        let fm = "context window exceeded${suffix}: ${detail}"
+                        return StepSend {
+                            failure: .Some(fm),
+                            entries_before: entries.clone(),
+                            reply_blocks: [],
+                            reply_failed: .None,
+                            reply_usage: reply_usage,
+                            reply_cost: .None,
+                            seen_reason: seen_reason,
+                            stream_error: .None,
+                            partial_blocks: partial_blocks.clone(),
+                        }
+                    },
+                    other => {
+                        return StepSend {
+                            failure: .None,
+                            entries_before: entries.clone(),
+                            reply_blocks: [],
+                            reply_failed: reply_failed,
+                            reply_usage: reply_usage,
+                            reply_cost: .None,
+                            seen_reason: seen_reason,
+                            stream_error: .Some(other),
+                            partial_blocks: partial_blocks.clone(),
+                        }
+                    },
+                }
             },
         }
+    }
+    StepSend {
+        failure: .Some("unreachable request loop"),
+        entries_before: entries.clone(),
+        reply_blocks: [],
+        reply_failed: .None,
+        reply_usage: .None,
+        reply_cost: .None,
+        seen_reason: .None,
+        stream_error: .None,
+        partial_blocks: [],
+    }
+}
+
+/// Run one user turn to completion. Queued messages already waiting are
+/// saved first, in order; messages queued during the turn are saved at the
+/// next safe point (after all results of a step, before the next request).
+/// Every save failure stops the turn with a clear error.
+pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    Approver,
+    std.tasks.Tasks,
+} {
+    lp.answer_text = ""
+    lp.last_reason = .None
+    lp.last_usage = .None
+    lp.step_count = 0
+    lp.compact_blocked = .None
+    let cancelled = std.tasks.scope_cancelled()
+
+    let queued_now = lp.queued.drain()
+    match save_queued(mut lp, queued_now.view_of()) {
+        .Ok(_) => {},
+        .Err(se) => {
+            let msg = "could not save queued messages: ${session.Error.message(se)}"
+            emit_core(mut lp, core.Event.Failed { message: msg.clone() })
+            return TurnResult { outcome: .Failed { message: msg }, text: "", final_reason: .None, usage: .None, steps: 0 }
+        },
+    }
+    match add_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: text.clone() }] }) {
+        .Ok(_) => {},
+        .Err(se) => {
+            let msg = "could not save the user message: ${session.Error.message(se)}"
+            emit_core(mut lp, core.Event.Failed { message: msg.clone() })
+            return TurnResult { outcome: .Failed { message: msg }, text: "", final_reason: .None, usage: .None, steps: 0 }
+        },
+    }
+
+    if cancelled {
+        emit_core(mut lp, core.Event.Failed { message: "cancelled".clone() })
+        return TurnResult { outcome: .Cancelled, text: "", final_reason: .None, usage: .None, steps: 0 }
+    }
+
+    let max_steps = if lp.cfg.max_steps == 0 { DEFAULT_MAX_STEPS } else { lp.cfg.max_steps }
+    let step: u64 = 0
+    let outcome: TurnOutcome = .Done
+    let failed_message: str = ""
+
+    while step < max_steps {
+        step += 1
+        lp.step_count = step
+
+        let entries = match try session.Session.entries(lp.store_session) {
+            .Ok(v) => v,
+            .Err(se) => {
+                failed_message = "could not read the session: ${session.Error.message(se)}"
+                outcome = .Failed { message: failed_message.clone() }
+                break
+            },
+        }
+        let sent = send_step_request(mut lp, entries.view_of(), now_ms())
+        if sent.failure is .Some(fm) {
+            failed_message = fm.clone()
+            outcome = .Failed { message: fm }
+            break
+        }
+        let entries_before = sent.entries_before.clone()
+        let reply_blocks: Vec<core.Block> = sent.reply_blocks.clone()
+        let reply_failed: Option<str> = sent.reply_failed
+        let reply_usage: Option<core.Usage> = sent.reply_usage
+        let reply_cost: Option<f64> = sent.reply_cost
+        let seen_reason: Option<core.StopReason> = sent.seen_reason
+        let stream_error: Option<provider.Error> = sent.stream_error
+        let partial_blocks = sent.partial_blocks.clone()
         if seen_reason is .Some(r) {
             lp.last_reason = .Some(r)
         }
         if reply_blocks.is_empty() && partial_blocks.len() > 0 {
             reply_blocks = partial_blocks.clone()
         }
-        let (norm_blocks, bad_args) = normalize_blocks(reply_blocks.view_of(), used_call_ids(entries.view_of()).view_of())
+        let (norm_blocks, bad_args) = normalize_blocks(reply_blocks.view_of(), used_call_ids(entries_before.view_of()).view_of())
 
         if stream_error is .Some(pe) {
             if norm_blocks.len() > 0 {
@@ -853,6 +1521,8 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
         if reply_usage is .Some(u) {
             lp.last_usage = .Some(u)
             lp.ctx.note_usage(u)
+            lp.session_usage = add_usage(lp.session_usage, u)
+            add_session_cost(mut lp, reply_cost)
         }
 
         // Save the assistant entry before running any tool, so a kill here
@@ -929,6 +1599,8 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
         final_reason: lp.last_reason,
         usage: lp.last_usage,
         steps: step,
+        session_usage: .Some(lp.session_usage),
+        session_cost: lp.session_cost,
     }
 }
 

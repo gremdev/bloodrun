@@ -16,6 +16,8 @@ priv fn json_loop_line(ev: LoopEvent) -> str {
     match ev {
         LoopEvent.Core(inner) => json_line(inner),
         LoopEvent.ToolOutput { id, text, error } => "{\"type\":\"tool_output\",\"id\":${std.json.encode(id)},\"text\":${std.json.encode(text)},\"error\":${error}}",
+        LoopEvent.Compacted { before_tokens, after_tokens } => "{\"type\":\"compacted\",\"before\":${before_tokens},\"after\":${after_tokens}}",
+        LoopEvent.Notice { text } => "{\"type\":\"notice\",\"text\":${std.json.encode(text)}}",
     }
 }
 
@@ -230,6 +232,12 @@ priv fn event_consumer(ch: std.sync.Channel<LoopEvent>, json: bool, move stop: s
                         },
                         LoopEvent.ToolOutput { id: _, text, error } => {
                             std.sys.Stdio.eprintln("tool output${if error { " (error)" } else { "" }}: ${plain_text(text)}")
+                        },
+                        LoopEvent.Compacted { before_tokens, after_tokens } => {
+                            std.sys.Stdio.eprintln("compacted: ${before_tokens} -> ${after_tokens} tokens")
+                        },
+                        LoopEvent.Notice { text } => {
+                            std.sys.Stdio.eprintln("${plain_text(text)}")
                         },
                         _ => {},
                     }
@@ -515,7 +523,68 @@ priv fn headless_run(args: Vec<str>) -> u8 needs {
     let ch = std.sync.Channel.new<LoopEvent>(64u64)
     let sink = ch.sink()
     let max_steps_cfg = if extra.max_steps > 0 { extra.max_steps } else { DEFAULT_MAX_STEPS }
-    let lp = Loop.new(prov, model.clone(), sess, move ctx, tb, LoopConfig { max_steps: max_steps_cfg, json: flags.json }, Queued.new(), sink, .Some(ch))
+    let stored_sid = sess.meta.id.clone()
+    let lp = Loop.new(prov.clone(), model.clone(), sess, move ctx, tb, LoopConfig { max_steps: max_steps_cfg, json: flags.json, compact_auto: settings.compact.auto, compact_model: settings.compact.model.clone() }, Queued.new(), sink, .Some(ch))
+    lp.limit_cache = .Some(cache.clone())
+    lp.model_price = resolved.price
+    lp.history_path = std.path.join(std.path.join(root.clone(), "sessions"), "${stored_sid}.jsonl")
+    // Optional summary model: resolve its limits, price and provider. Unknown
+    // price keeps the same model (the loop's price comparison checks both).
+    let compact_model_name = settings.compact.model.trim()
+    if !compact_model_name.is_empty() && compact_model_name != "same" {
+        let slash = compact_model_name.find("/") ?? compact_model_name.len()
+        let sp_name = provider_name.clone()
+        let sm_id = compact_model_name.clone()
+        if slash > 0u64 && slash + 1u64 < compact_model_name.len() {
+            let pref = compact_model_name[0..slash].clone()
+            let known_provider = pref == provider_name || settings.providers.lookup(pref.clone()).is_some()
+            if known_provider {
+                sp_name = pref.clone()
+                sm_id = compact_model_name[slash + 1u64..compact_model_name.len()].clone()
+            }
+        }
+        let sp_prov_opt: Option<provider.Provider> = if sp_name == provider_name {
+            .Some(prov.clone())
+        } else {
+            match settings.providers.lookup(sp_name.clone()) {
+                .Some(sp_entry) => .Some(provider.Provider.from_config(sp_name.clone(), sp_entry.clone())),
+                .None => .None,
+            }
+        }
+        match sp_prov_opt {
+            .Some(sp) => {
+                match probe_wire_supported(sp.wire) {
+                    .Ok(_) => {
+                        let at_ms = session.now_ms()
+                        let sres = provider.LimitCache.resolve(cache.clone(), settings.clone(), sp.clone(), sm_id.clone(), at_ms)
+                        let slimits: core.Limits = if sres.limits.source == core.LimitSource.Unknown {
+                            config.limits_of(settings.clone(), sp_name.clone(), sm_id.clone())
+                        } else {
+                            sres.limits.clone()
+                        }
+                        let sprice = sres.price ?? core.Price { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 }
+                        let sinputs: Vec<core.Modality> = if sres.inputs.len() > 0 { sres.inputs.clone() } else { [core.Modality.Text] }
+                        let smodel = core.Model {
+                            id: sm_id.clone(),
+                            provider: sp_name.clone(),
+                            wire: sp.wire,
+                            limits: slimits,
+                            r#in: sinputs,
+                            tools: true,
+                            price: sprice,
+                            cache: core.Cache { mode: cache_mode_for(sp.wire), min_tokens: 1024, ttls: [300] },
+                            thinking: sres.thinking,
+                        }
+                        lp.summary_provider = .Some(sp)
+                        lp.summary_model = .Some(smodel)
+                        lp.summary_price = sres.price
+                    },
+                    .Err(_) => {},
+                }
+            },
+            .None => {},
+        }
+    }
     match repair_pending(mut lp) {
         .Ok(_) => {},
         .Err(se) => {
@@ -573,7 +642,7 @@ priv fn open_or_create(store: session.Store, id: str, cwd: str, model_id: str) -
 }
 
 priv fn close_loop_session(move lp: Loop) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let Loop { prov: _, model: _, ctx: _, store_session: sess, toolbox: tb, cfg: _, queued: q, sink: sk, evt_ch: ch_opt, last_reason: _, last_usage: _, answer_text: _, step_count: _, unsent: _ } = move lp
+    let Loop { prov: _, model: _, ctx: _, store_session: sess, toolbox: tb, cfg: _, queued: q, sink: sk, evt_ch: ch_opt, summary_provider: _, summary_model: _, summary_price: _, model_price: _, limit_cache: _, history_path: _, session_usage: _, session_cost: _, last_reason: _, last_usage: _, answer_text: _, step_count: _, unsent: _, compact_blocked: _ } = move lp
     tb.shutdown()
     session.Session.close(move sess)
     std.sync.Sink.release(move sk)
