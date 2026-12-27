@@ -278,6 +278,7 @@ pub struct Loop {
     pub resource_warnings: Vec<str>
     pub orch_tool: Option<OrchToolBridge>
     pub mcp: Option<McpHost>
+    pub plugins: PluginHost
     pub todos: Vec<core.TodoItem>
     priv stuck: StuckTracker
     priv stuck_note: str
@@ -335,6 +336,7 @@ pub fn Loop.new(
         resource_warnings: [],
         orch_tool: .None,
         mcp: .None,
+        plugins: PluginHost.empty(),
         todos: [],
         stuck: StuckTracker.new(),
         stuck_note: "",
@@ -636,6 +638,12 @@ priv fn credit_summary_usage(mut lp: Loop, usage: Option<core.Usage>, cost: Opti
 
 priv fn emit_notice(mut lp: Loop, text: str) {
     emit(mut lp, LoopEvent.Notice { text: text.clone() })
+}
+
+priv fn emit_plugin_notices(mut lp: Loop) {
+    for n in lp.plugins.take_notices() {
+        emit_notice(mut lp, n.clone())
+    }
 }
 
 priv struct SummaryAttempt {
@@ -945,6 +953,16 @@ priv fn run_compaction(
         plan.kept_tokens
     }
     emit(mut lp, LoopEvent.Compacted { before_tokens: before_tokens, after_tokens: after_tokens })
+    if lp.plugins.present() {
+        let cr = lp.plugins.run_hook("compact".clone(), compact_payload(before_tokens, after_tokens))
+        emit_plugin_notices(mut lp)
+        if !cr.text.trim().is_empty() {
+            match save_note(mut lp, cr.text.clone()) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+    }
     CompactOutcome {
         ok: true,
         message: "compacted: ${before_tokens} -> ${after_tokens} tokens",
@@ -1284,7 +1302,13 @@ priv fn readonly_headless_gate(decision: core.Decision, base: core.Decision) -> 
 priv fn free_modes(tb: tools.Toolbox, name: str, args: str) -> Vec<config.Mode> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<config.Mode> = []
     let probe = tb.clone()
+    let current_mode = tb.context.mode
     for m in [config.Mode.Ask, config.Mode.AutoEdit, config.Mode.PlanOnly, config.Mode.FullAuto] {
+        // Never list the mode we are already in: a permission hook can tighten
+        // an Allow into Ask, and that Ask must wait for an answer, not loop.
+        if m == current_mode {
+            continue
+        }
         probe.context.mode = m
         if probe.decide(name, args) is core.Decision.Allow {
             out.push(m)
@@ -1324,6 +1348,54 @@ priv fn edit_problem(lp: Loop, name: str, args: str, why: str) -> Option<str> ne
     .None
 }
 
+priv fn run_plugin_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, Approver } {
+    let base_dec = perm.decide_other(lp.toolbox.settings.clone(), lp.toolbox.context.clone(), name.clone(), name.clone())
+    let decision = lp.plugins.decide_permission(name.clone(), args.clone(), base_dec)
+    emit_plugin_notices(mut lp)
+    match decision {
+        core.Decision.Deny { why } => {
+            let t = "denied: ${why}"
+            emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: t.clone(), error: true })
+            return (tool_result_block(id, t, true), true)
+        },
+        core.Decision.Ask { why } => {
+            let req = ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why.clone(), free_modes: [] }
+            let verdict = Approver.ask(req)
+            if verdict == .ModeChanged {
+                return run_plugin_tool(mut lp, id, name, args)
+            }
+            if verdict != .Allow && verdict != .AllowAlways {
+                let t = "denied: permission required (${why}); no one approved this ${name} call"
+                emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: t.clone(), error: true })
+                return (tool_result_block(id, t, true), true)
+            }
+        },
+        core.Decision.Allow => {},
+    }
+    let tr = lp.plugins.call_tool(name.clone(), args.clone())
+    emit_plugin_notices(mut lp)
+    if tr.error {
+        let t = if tr.output.is_empty() { "plugin tool failed".clone() } else { tr.output.clone() }
+        emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: t.clone(), error: true })
+        return (tool_result_block(id, t, true), true)
+    }
+    let text = tr.output.clone()
+    let ok = true
+    if !tr.program.is_empty() {
+        let penv = tools.shell_env(lp.toolbox.clone())
+        let (pout, pok) = run_program_tool(tr.program.clone(), tr.args.clone(), lp.toolbox.context.project.clone(), 30_000u64, penv)
+        if !text.is_empty() && !pout.is_empty() {
+            text.push("\n")
+        }
+        text.push(pout)
+        if !pok {
+            ok = false
+        }
+    }
+    emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: text.clone(), error: !ok })
+    (tool_result_block(id, text, !ok), !ok)
+}
+
 priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, tools.VirtualFiles, Approver } {
     // A mode the user just chose counts from this call on, not from the next turn.
     if Approver.mode() is .Some(m) {
@@ -1332,10 +1404,23 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
     // What is asked about, shown and run is the same, repaired form.
     let args: str = tools.repair_args(name, args)
     if name == tools.MCP_TOOL_NAME {
+        // Plugins can refuse or ask about these calls like any other.
+        let hook_ask = ""
+        match lp.plugins.decide_permission(name.clone(), args.clone(), core.Decision.Allow) {
+            core.Decision.Deny { why } => {
+                emit_plugin_notices(mut lp)
+                let t = "denied: ${why}"
+                emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: t.clone(), error: true })
+                return (tool_result_block(id, t, true), true)
+            },
+            core.Decision.Ask { why } => hook_ask = why,
+            core.Decision.Allow => {},
+        }
+        emit_plugin_notices(mut lp)
         let host_opt: Option<McpHost> = std.mem.replace(mut lp.mcp, .None)
         match host_opt {
             .Some(host) => {
-                let r: tools.ToolResult = run_mcp_tool(mut host, id.clone(), args.clone(), lp.toolbox.settings.clone(), lp.toolbox.context.clone(), { move text => emit_notice(mut lp, text) })
+                let r: tools.ToolResult = run_mcp_tool(mut host, id.clone(), args.clone(), hook_ask, lp.toolbox.settings.clone(), lp.toolbox.context.clone(), { move text => emit_notice(mut lp, text) })
                 let old_host: Option<McpHost> = std.mem.replace(mut lp.mcp, .Some(move host))
                 match old_host {
                     .Some(h2) => McpHost.close(move h2),
@@ -1348,6 +1433,27 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
         }
     }
     if name == "todo" {
+        let todo_dec = lp.plugins.decide_permission("todo".clone(), args.clone(), core.Decision.Allow)
+        emit_plugin_notices(mut lp)
+        match todo_dec {
+            core.Decision.Deny { why } => {
+                let t = "denied: ${why}"
+                emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: t.clone(), error: true })
+                return (tool_result_block(id, t, true), true)
+            },
+            core.Decision.Ask { why } => {
+                let verdict = Approver.ask(ApprovalRequest { id: id.clone(), name: "todo".clone(), args: args.clone(), why: why.clone(), free_modes: [] })
+                if verdict == .ModeChanged {
+                    return run_one_tool(mut lp, id, name, args)
+                }
+                if verdict != .Allow && verdict != .AllowAlways {
+                    let t = "denied: permission required (${why}); no one approved this todo call"
+                    emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: t.clone(), error: true })
+                    return (tool_result_block(id, t, true), true)
+                }
+            },
+            core.Decision.Allow => {},
+        }
         let parsed = tools.parse_todo_args(args.clone())
         match move parsed {
             .Err(msg) => {
@@ -1372,11 +1478,12 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
             },
         }
     }
+    let is_plugin_tool = lp.plugins.has_tool(name.clone())
     let unknown_tool = false
     match tools.definition(name.clone()) {
         .Some(_) => {},
         .None => {
-            if name != orch_tool_name() {
+            if name != orch_tool_name() && !is_plugin_tool {
                 unknown_tool = true
             }
         },
@@ -1388,7 +1495,9 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
     }
     if name == orch_tool_name() {
         let subject = "agents" // rule candidate is `other(agents)`
-        let decision = perm.decide_other(lp.toolbox.settings.clone(), lp.toolbox.context.clone(), "agents", subject)
+        let base_decision = perm.decide_other(lp.toolbox.settings.clone(), lp.toolbox.context.clone(), "agents", subject)
+        let decision = lp.plugins.decide_permission(name.clone(), args.clone(), base_decision)
+        emit_plugin_notices(mut lp)
         let approved = match decision {
             core.Decision.Allow => true,
             core.Decision.Deny { why } => {
@@ -1397,8 +1506,10 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
                 return (tool_result_block(id, t, true), true)
             },
             core.Decision.Ask { why } => {
-                // Only full auto needs no question for this tool.
-                let verdict = Approver.ask(ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why, free_modes: [config.Mode.FullAuto] })
+                // Only full auto needs no question for this tool; with plugins
+                // loaded, a hook may tighten the decision, so wait for an answer.
+                let fms: Vec<config.Mode> = if lp.plugins.present() { Vec.new() } else { [config.Mode.FullAuto] }
+                let verdict = Approver.ask(ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why, free_modes: fms })
                 verdict == .Allow || verdict == .ModeChanged
             },
         }
@@ -1415,18 +1526,23 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
         emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: r.text.clone(), error: !r.ok })
         return tool_outcome(id, r)
     }
-    let decision: core.Decision = lp.toolbox.decide(name, args)
+    if is_plugin_tool {
+        return run_plugin_tool(mut lp, id, name, args)
+    }
+    let base_decision: core.Decision = lp.toolbox.decide(name, args)
     if name == "shell" && Approver.headless() {
-        if decision is core.Decision.Allow {
+        if base_decision is core.Decision.Allow {
             match tools.shell_command_from_args(args.clone()) {
                 .Some(command) => {
                     let base = perm.decide_tool(lp.toolbox.settings.clone(), lp.toolbox.context.clone(), "shell", "", command.clone())
-                    decision = readonly_headless_gate(decision, base)
+                    base_decision = readonly_headless_gate(base_decision, base)
                 }
                 .None => {},
             }
         }
     }
+    let decision: core.Decision = lp.plugins.decide_permission(name.clone(), args.clone(), base_decision)
+    emit_plugin_notices(mut lp)
     match decision {
         core.Decision.Deny { why } => {
             emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: "denied: ${why}", error: true })
@@ -1438,10 +1554,12 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
                 return (tool_result_block(id, problem, true), true)
             }
             let modes = free_modes(lp.toolbox, name, args)
-            let rule = session_rule(lp.toolbox, name, args)
+            // A plugin that asks about an allowed call would ask again next time.
+            let from_plugin = base_decision is core.Decision.Allow
+            let rule = if from_plugin { "" } else { session_rule(lp.toolbox, name, args) }
             let frees_edits = false
             for m in modes {
-                if m == config.Mode.AutoEdit && (name == "edit" || name == "write") {
+                if m == config.Mode.AutoEdit && !from_plugin && (name == "edit" || name == "write") {
                     frees_edits = true
                 }
             }
@@ -1488,7 +1606,9 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
 /// the yes; a rule that forbids it still wins.
 priv fn run_changed_command(mut lp: Loop, id: str, command: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, tools.VirtualFiles, Approver } {
     let args = "{\"command\":${std.json.encode(command)}}"
-    let r = match lp.toolbox.decide("shell", args) {
+    let decision = lp.plugins.decide_permission("shell", args.clone(), lp.toolbox.decide("shell", args))
+    emit_plugin_notices(mut lp)
+    let r = match decision {
         core.Decision.Deny { why } => tools.result_error("denied: ${why}"),
         core.Decision.Allow => lp.toolbox.execute("shell", args),
         core.Decision.Ask { why } => lp.toolbox.execute_with_approval("shell", args, tools.Approval.new("shell", args.clone(), why.clone())),
@@ -1545,7 +1665,18 @@ priv fn run_tools_phase(mut lp: Loop, reply_blocks: [core.Block], calls: Vec<(st
         }
         let (blk, err) = run_one_tool(mut lp, cid.clone(), name.clone(), args.clone())
         let result_text = block_plain_text(blk.clone())
-        match save_one_result(mut lp, blk, err) {
+        let saved_blk = blk.clone()
+        if lp.plugins.present() {
+            let payload = tool_result_payload(name.clone(), args.clone(), result_text.clone(), err)
+            let hr = lp.plugins.run_hook("tool_result".clone(), payload)
+            emit_plugin_notices(mut lp)
+            if !hr.text.trim().is_empty() {
+                saved_blk = append_tool_result_text(saved_blk, hr.text.clone())
+                result_text.push("\n")
+                result_text.push(hr.text.clone())
+            }
+        }
+        match save_one_result(mut lp, saved_blk, err) {
             .Ok(_) => {},
             .Err(se) => {
                 return .Some(TurnOutcome.Failed { message: "could not save the result of ${name}: ${session.Error.message(se)}" })
@@ -2304,6 +2435,22 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
     }
 
     report_session_drift(mut lp)
+    if lp.plugins.present() {
+        let outcome_word = match outcome {
+            TurnOutcome.Done => "done".clone(),
+            TurnOutcome.Cancelled => "cancelled".clone(),
+            TurnOutcome.StepLimit => "step_limit".clone(),
+            TurnOutcome.Failed { .. } => "failed".clone(),
+        }
+        let hr = lp.plugins.run_hook("turn_end".clone(), turn_end_payload(outcome_word, lp.answer_text.clone()))
+        emit_plugin_notices(mut lp)
+        if !hr.text.trim().is_empty() {
+            match save_note(mut lp, hr.text.clone()) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+    }
 
     TurnResult {
         outcome,

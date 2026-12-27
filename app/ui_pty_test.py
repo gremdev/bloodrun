@@ -564,7 +564,7 @@ def test_main_flows(srv):
             m = p.mark()
             p.send(f"{label}\r")
             assert p.read_until(want, 10.0, start_pos=m)
-            p.drain(0.15)
+            p.drain(0.25)
         # type "/context\r" in ONE single write
         m = p.mark()
         p.send("/context\r")
@@ -586,7 +586,7 @@ def test_main_flows(srv):
         p.drain(0.1)
         p.send("\r")
         assert p.wait_screen("Context and cache", 3.0), f"Palette context did not open:\n{p.screen_text()}"
-        p.drain(0.15)
+        p.drain(0.25)
         pal_ctx = p.screen_text()
         assert "1k of 100k tokens" in pal_ctx and "0 of" not in pal_ctx and re.search(r"System +~", pal_ctx), f"Palette context wrong:\n{pal_ctx}"
         print("PASS 15-context-from-palette")
@@ -1905,7 +1905,7 @@ def test_markdown_composer_scrollbar_motion(srv):
                 # On 80x24 with a 3-row composer, scroll up once to verify the heading row.
                 p.send("\x1b[5~")  # PageUp
                 time.sleep(0.15)
-                p.drain(0.15)
+                p.drain(0.25)
                 assert "Heading One" in p.screen_text(), f"Heading missing after scroll on {tag}:\n{p.screen_text()}"
             assert "# Heading One" not in scr, f"Heading # leaked on {tag}:\n{scr}"
             assert "**bold**" not in scr and "bold" in scr, f"Bold marks leaked on {tag}:\n{scr}"
@@ -2116,7 +2116,7 @@ def test_first_run_wrong_key_and_no_list(srv):
             p.drain(0.05)
         assert len(srv.get_seen) >= get_base + 2, f"wrong-key typed path did not stay on retry/error flow: {p.screen_text()}"
         assert p.wait_screen("Could not load models at 127.0.0.1", 5.0), p.screen_text()
-        p.drain(0.15)
+        p.drain(0.25)
         scr = p.screen_text()
         assert "wrong key" in scr.lower(), scr
         assert "Try again" in scr and "Change key" in scr, scr
@@ -2823,7 +2823,7 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
         # SGR mouse press + release at col 5, grp_row
         p.send(f"\x1b[<0;5;{grp_row}M\x1b[<0;5;{grp_row}m")
         assert p.wait_screen("▾ ran 5 commands", 4.0), f"Group did not open:\n{p.screen_text()}"
-        p.drain(0.15)
+        p.drain(0.25)
         opened = p.screen_text()
         assert "cat notes.txt" in opened and "+1 more" in opened, f"Short command or +1 more missing:\n{opened}"
         assert "=== NOTES ===" not in opened, f"Heading echo leaked into opened row:\n{opened}"
@@ -4577,6 +4577,511 @@ def test_mcp_idle_stop(srv):
         print("PASS mcp idle stop")
 
 
+def _plugin_dir(home, folder="demo"):
+    return os.path.join(home, ".config", "bloodrun", "plugins", folder)
+
+
+def _write_plugin(home, name, lua, version="1.0", description="Demo plugin", caps='"process"'):
+    d = _plugin_dir(home, name)
+    os.makedirs(d, exist_ok=True)
+    caps_line = "" if caps == "" else f"caps = [{caps}]\n"
+    _write(os.path.join(d, "plugin.toml"), f'name = "{name}"\nversion = "{version}"\ndescription = "{description}"\n' + caps_line)
+    _write(os.path.join(d, "init.lua"), lua)
+    return d
+
+
+def test_plugin_approval_and_end_to_end(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        home = env["HOME"]
+        keep = os.path.join(proj, "keep-me.txt")
+        _write(keep, "KEEP\n")
+        lua = """
+bloodrun.command("ship", { about = "Test, then commit" }, function(args)
+  return "SHIP_PROMPT:" .. args
+end)
+bloodrun.tool("lookup", { description = "Look up a word", schema = { type = "object", properties = { q = { type = "string" } }, required = { "q" } } }, function(a)
+  return "LOOKUP_RESULT:" .. tostring(a.q)
+end)
+bloodrun.tool("echoer", { description = "Print a line", program = "/bin/echo", args = { "ECHO_FROM_PLUGIN" } })
+bloodrun.on("prompt", function(c) return { prompt = "PROMPT_HOOK_MARKER_123" } end)
+bloodrun.on("tool_call", function(c)
+  if c.tool == "shell" and c.args.command:find("rm -rf", 1, true) then return { deny = "Blocked by demo rule" } end
+end)
+"""
+        _write_plugin(home, "demo", lua, version="1.0", description="Demo plugin", caps='"process"')
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        assert p.wait_screen("waiting for approval", 5.0), f"No pending plugin line:\n{p.screen_text()}"
+        p.send("/plugins\r")
+        assert p.wait_screen("Plugins", 5.0), f"No plugins screen:\n{p.screen_text()}"
+        assert p.wait_screen("demo", 4.0), p.screen_text()
+        scr = p.screen_text()
+        assert "1.0" in scr and "runs programs" in scr and "needs approval" in scr, f"Plugin row incomplete:\n{scr}"
+        p.send("\r")
+        assert p.wait_screen("Demo plugin", 4.0), f"No plugin details:\n{p.screen_text()}"
+        assert p.wait_screen("Folder:", 3.0), p.screen_text()
+        scr_path = p.screen_text()
+        assert "Folder:" in scr_path and "plugins/demo" in scr_path, scr_path
+        scr = p.screen_text()
+        p.send("a")
+        assert p.wait_screen("Approve demo 1.0?", 4.0), f"No approve question:\n{p.screen_text()}"
+        assert p.wait_screen("runs programs", 3.0), p.screen_text()
+        scr = p.screen_text()
+        p.send("y")
+        assert p.wait_screen("Approved demo", 5.0), f"Approve failed:\n{p.screen_text()}"
+        assert p.wait_screen("new chats", 3.0), p.screen_text()
+        approvals = os.path.join(home, ".config", "bloodrun", "plugin-approvals.toml")
+        assert os.path.exists(approvals), "approvals file missing"
+        assert (os.stat(approvals).st_mode & 0o777) == 0o600, oct(os.stat(approvals).st_mode & 0o777)
+        p.send("\x1b")
+        assert p.wait_screen("open  enter", 3.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("open  enter", 3.0), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+
+        # Restart: the approved plugin loads, its prompt hook is frozen and its tools and command work.
+        srv.set_script([
+            ("fast", reply("SHIP_DONE", usage=(1000, 50))),
+            ("fast", reply(calls=[("c1", "shell", {"command": "rm -rf keep-me.txt"}), ("c2", "lookup", {"q": "needle"}), ("c3", "echoer", {})], usage=(1000, 50))),
+            ("fast", reply("TOOLS_DONE", usage=(1000, 50))),
+            ("fast", reply("SECOND_DONE", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        # Palette lists the plugin command and its description under Plugins.
+        p2.send("\x0b")
+        assert p2.wait_screen("Type a command", 4.0), p2.screen_text()
+        p2.send("ship")
+        assert p2.wait_screen("Test, then commit", 4.0), f"Plugin command missing from palette:\n{p2.screen_text()}"
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("Type a command", 3.0), p2.screen_text()
+        # Typed command with arguments: shown as /ship fix it, model gets the command result.
+        m = p2.mark()
+        p2.send("/ship fix it\r")
+        assert p2.read_until("SHIP_DONE", 8.0, start_pos=m), f"Plugin command failed:\n{p2.screen_text()}"
+        assert wait_seen(srv, base + 1, 5.0, p2)
+        first_raw = srv.seen[base][1]
+        assert "SHIP_PROMPT:fix it" in first_raw, first_raw[-800:]
+        assert "/ship fix it" in p2.screen_text(), p2.screen_text()
+        assert "PROMPT_HOOK_MARKER_123" in first_raw, "prompt hook missing from system prompt"
+        prefix1 = _prefix_bytes(first_raw)
+        sys1 = prefix1[0].decode("utf-8")
+        assert "PROMPT_HOOK_MARKER_123" in sys1
+        tools_names = [t.get("name") for t in json.loads(first_raw).get("tools", [])]
+        assert "lookup" in tools_names and "echoer" in tools_names, tools_names
+        assert tools_names[-2:] == ["echoer", "lookup"], f"Plugin tools not last/fixed order: {tools_names}"
+        print("PASS plugin-command-prompt-hook-and-tool-list")
+
+        # Tools: shell is denied by the plugin hook, lookup and echoer ask and run.
+        m = p2.mark()
+        p2.send("run tools\r")
+        assert p2.wait_screen("Allow this action?", 8.0), f"No approval for plugin tool:\n{p2.screen_text()}"
+        assert p2.wait_screen("tool: lookup", 4.0), p2.screen_text()
+        assert not os.path.exists(os.path.join(proj, "keep-me.txt")) or os.path.exists(keep), "shell hook did not prevent delete"
+        assert os.path.exists(keep), "deny hook let shell delete the file"
+        time.sleep(0.35)
+        p2.send("y\r")
+        assert p2.wait_screen("tool: echoer", 8.0), f"No approval for echoer:\n{p2.screen_text()}"
+        time.sleep(0.35)
+        p2.send("y\r")
+        assert p2.read_until("TOOLS_DONE", 10.0, start_pos=m), f"Plugin tools failed:\n{p2.screen_text()}"
+        assert wait_seen(srv, base + 3, 5.0, p2)
+        tools_req = srv.seen[base + 2][1]
+        assert "Blocked by demo rule" in tools_req, tools_req[-1200:]
+        assert "LOOKUP_RESULT:needle" in tools_req, tools_req[-1200:]
+        assert "ECHO_FROM_PLUGIN" in tools_req, tools_req[-1200:]
+        assert os.path.exists(keep)
+        print("PASS plugin-deny-hook-lua-tool-and-program-tool")
+
+        # Second message: frozen system prompt and tool list are byte identical.
+        m = p2.mark()
+        p2.send("second\r")
+        assert p2.read_until("SECOND_DONE", 8.0, start_pos=m), p2.screen_text()
+        assert wait_seen(srv, base + 4, 5.0, p2)
+        assert _prefix_bytes(srv.seen[base + 3][1]) == prefix1, "Plugin prompt hook or tools changed the prefix"
+        # Details name what the active plugin adds and its folder.
+        p2.send("/plugins\r")
+        assert p2.wait_screen("Plugins", 4.0), p2.screen_text()
+        assert p2.wait_screen("demo", 4.0), p2.screen_text()
+        p2.send("\r")
+        assert p2.wait_screen("Adds:", 4.0), p2.screen_text()
+        assert p2.wait_screen("command /ship", 3.0), p2.screen_text()
+        assert p2.wait_screen("tool lookup", 3.0), p2.screen_text()
+        assert p2.wait_screen("tool echoer", 3.0), p2.screen_text()
+        p2.send("\x1b")
+        assert p2.wait_screen("open  enter", 3.0), p2.screen_text()
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("open  enter", 3.0), p2.screen_text()
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
+        print("PASS plugin-prefix-frozen")
+
+
+def test_plugin_changed_toggle_remove(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        home = env["HOME"]
+        lua_v1 = 'bloodrun.on("prompt", function(c) return { prompt = "LATER_PROMPT_V1" } end)\nbloodrun.command("later", { about = "Later v1" }, function(a) return "LATER_CMD_V1:" .. a end)\n'
+        d = _write_plugin(home, "later", lua_v1, description="Later plugin", caps="")
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        assert p.wait_screen("waiting for approval", 4.0), p.screen_text()
+        p.send("/plugins\r")
+        assert p.wait_screen("needs approval", 4.0), p.screen_text()
+        p.send("a")
+        assert p.wait_screen("Approve later", 4.0), p.screen_text()
+        assert p.wait_screen("no extra access", 3.0), p.screen_text()
+        p.send("y")
+        assert p.wait_screen("Approved later", 5.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("open  enter", 3.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+
+        # Change the plugin folder: it is off again until approved.
+        _write(os.path.join(d, "init.lua"), lua_v1.replace("V1", "V2").replace("Later v1", "Later v2"))
+        srv.set_script([("fast", reply("PLAIN_DONE", usage=(1000, 50)))])
+        base = len(srv.seen)
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        assert p2.wait_screen("waiting for approval", 4.0), p2.screen_text()
+        p2.send("plain\r")
+        assert p2.read_until("PLAIN_DONE", 8.0), p2.screen_text()
+        assert wait_seen(srv, base + 1, 5.0, p2)
+        assert "LATER_PROMPT" not in srv.seen[base][1], "changed plugin loaded without approval"
+        p2.send("/plugins\r")
+        assert p2.wait_screen("changed since approval", 4.0), p2.screen_text()
+        assert p2.wait_screen("later", 3.0), p2.screen_text()
+        p2.send("\r")
+        assert p2.wait_screen("Folder:", 3.0), p2.screen_text()
+        p2.send("t")
+        assert p2.wait_screen("Approve it first", 3.0), p2.screen_text()
+        p2.send("a")
+        assert p2.wait_screen("Approve later", 4.0), p2.screen_text()
+        p2.send("y")
+        assert p2.wait_screen("Approved later", 5.0), p2.screen_text()
+        p2.send("\x1b")
+        assert p2.wait_screen("open  enter", 3.0), p2.screen_text()
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("open  enter", 3.0), p2.screen_text()
+        p2.send("/quit\r")
+        assert p2.wait_exit(4.0) == 0
+        p2.close()
+
+        # New session: version 2 loads. Toggle off applies to the next new session.
+        srv.set_script([("fast", reply("V2_DONE", usage=(1000, 50)))])
+        base = len(srv.seen)
+        p3 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p3.read_until("m1", 5.0), p3.screen_text()
+        p3.send("/later hi\r")
+        assert p3.read_until("V2_DONE", 8.0), p3.screen_text()
+        assert wait_seen(srv, base + 1, 5.0, p3)
+        req = srv.seen[base][1]
+        assert "LATER_CMD_V2:hi" in req and "LATER_PROMPT_V2" in req, req[-500:]
+        p3.send("/plugins\r")
+        assert p3.wait_screen("later", 4.0), p3.screen_text()
+        assert p3.wait_screen("on", 3.0), p3.screen_text()
+        p3.send("t")
+        assert p3.wait_screen("Turned later off", 4.0), p3.screen_text()
+        assert p3.wait_screen("new chats", 3.0), p3.screen_text()
+        p3.send("\x1b")
+        assert p3.wait_gone_screen("open  enter", 3.0), p3.screen_text()
+        p3.send("/quit\r")
+        assert p3.wait_exit(4.0) == 0
+        p3.close()
+
+        srv.set_script([("fast", reply("OFF_DONE", usage=(1000, 50)))])
+        base = len(srv.seen)
+        p4 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p4.read_until("m1", 5.0), p4.screen_text()
+        p4.send("hello\r")
+        assert p4.read_until("OFF_DONE", 8.0), p4.screen_text()
+        assert wait_seen(srv, base + 1, 5.0, p4)
+        assert "LATER_PROMPT" not in srv.seen[base][1], "turned-off plugin loaded"
+        p4.send("/plugins\r")
+        assert p4.wait_screen("later", 4.0), p4.screen_text()
+        assert p4.wait_screen("off", 3.0), p4.screen_text()
+        p4.send("t")
+        assert p4.wait_screen("Turned later on", 4.0), p4.screen_text()
+        p4.send("\x1b")
+        assert p4.wait_gone_screen("open  enter", 3.0), p4.screen_text()
+        p4.send("/quit\r")
+        assert p4.wait_exit(4.0) == 0
+        p4.close()
+
+        # Back on; then remove asks first, cancels, then removes.
+        srv.set_script([("fast", reply("ON_DONE", usage=(1000, 50)))])
+        base = len(srv.seen)
+        p5 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p5.read_until("m1", 5.0), p5.screen_text()
+        p5.send("back\r")
+        assert p5.read_until("ON_DONE", 8.0), p5.screen_text()
+        assert wait_seen(srv, base + 1, 5.0, p5)
+        assert "LATER_PROMPT_V2" in srv.seen[base][1]
+        p5.send("/plugins\r")
+        assert p5.wait_screen("later", 4.0), p5.screen_text()
+        p5.send("x")
+        assert p5.wait_screen("Remove later?", 4.0), p5.screen_text()
+        assert p5.wait_screen("Deletes this plugin folder", 3.0), p5.screen_text()
+        p5.send("n")
+        assert os.path.exists(d), "cancel remove deleted the plugin"
+        p5.send("x")
+        assert p5.wait_screen("Remove later?", 4.0), p5.screen_text()
+        p5.send("y")
+        assert p5.wait_screen("Removed later", 5.0), p5.screen_text()
+        assert p5.wait_screen("or just ask Bloodrun to make one.", 3.0), p5.screen_text()
+        assert not os.path.exists(d), "remove left the plugin folder"
+        p5.send("\x1b")
+        assert p5.wait_gone_screen("or just ask Bloodrun to make one.", 3.0), p5.screen_text()
+        p5.send("/quit\r")
+        assert p5.wait_exit(4.0) == 0
+        p5.close()
+        print("PASS plugin-changed-toggle-remove")
+
+
+def test_plugin_hostile_hook_does_not_freeze(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        home = env["HOME"]
+        _write(os.path.join(proj, "keep.txt"), "HOSTILE_KEEP\n")
+        lua = """
+bloodrun.on("tool_result", function(c) while true do end end)
+bloodrun.on("tool_call", function(c) if c.tool == "shell" then while true do end end end)
+"""
+        _write_plugin(home, "hostile", lua, description="Hostile hooks", caps="")
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("/plugins\r")
+        assert p.wait_screen("hostile", 4.0), p.screen_text()
+        p.send("a")
+        assert p.wait_screen("Approve hostile", 4.0), p.screen_text()
+        p.send("y")
+        assert p.wait_screen("Approved hostile", 5.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("open  enter", 3.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+
+        srv.set_script([
+            ("fast", reply(calls=[("c1", "read", {"path": "keep.txt"})], usage=(1000, 50))),
+            ("fast", reply("HOOK_TURN_DONE", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        t0 = time.monotonic()
+        p2.send("read it\r")
+        assert p2.read_until("HOOK_TURN_DONE", 10.0), p2.screen_text()
+        dt = time.monotonic() - t0
+        assert dt < 6.0, f"hostile tool_result hook froze the turn for {dt:.1f}s"
+        assert wait_seen(srv, base + 2, 5.0, p2)
+        assert p2.wait_screen("hook failed", 4.0), f"No hook failure notice:\n{p2.screen_text()}"
+        assert "HOSTILE_KEEP" in srv.seen[base + 1][1], "tool result was lost"
+        print("PASS hostile-tool-result-hook-stopped-and-reported")
+
+        # A looping permission hook fails to Ask, never to Allow.
+        srv.set_script([
+            ("fast", reply(calls=[("c2", "shell", {"command": "echo SHOULD_NOT_RUN"})], usage=(1000, 50))),
+            ("fast", reply("AFTER_ASK", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        t0 = time.monotonic()
+        p2.send("shell it\r")
+        assert p2.wait_screen("Run this command?", 8.0), f"Failing permission hook did not ask:\n{p2.screen_text()}"
+        assert p2.wait_screen("permission hook", 3.0), p2.screen_text()
+        time.sleep(0.35)
+        p2.send("n\r")
+        assert p2.read_until("AFTER_ASK", 8.0), p2.screen_text()
+        dt = time.monotonic() - t0
+        assert dt < 6.0, f"hostile tool_call hook froze for {dt:.1f}s"
+        assert wait_seen(srv, base + 2, 5.0, p2)
+        tail = srv.seen[base + 1][1]
+        assert "denied" in tail or "permission required" in tail, tail[-800:]
+        # Screen still takes input after the hostile hook.
+        srv.set_script([("fast", reply("STILL_ALIVE", usage=(1000, 50)))])
+        m = p2.mark()
+        p2.send("alive\r")
+        assert p2.read_until("STILL_ALIVE", 8.0, start_pos=m), p2.screen_text()
+        p2.send("/quit\r")
+        assert p2.wait_exit(4.0) == 0
+        p2.close()
+        print("PASS hostile-tool-call-hook-fails-to-ask")
+
+
+def test_own_commands_arguments_and_palette(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        home = env["HOME"]
+        # Move the config to a custom XDG_CONFIG_HOME to prove commands follow it.
+        old_cfg = os.path.join(home, ".config", "bloodrun")
+        xdg = os.path.join(td, "custom-xdg")
+        new_cfg = os.path.join(xdg, "bloodrun")
+        os.makedirs(xdg, exist_ok=True)
+        os.rename(old_cfg, new_cfg)
+        env["XDG_CONFIG_HOME"] = xdg
+        cmds = os.path.join(new_cfg, "commands")
+        _write(os.path.join(cmds, "greet.md"), "---\ndescription: Greet someone\n---\nHello $1 from $2. All: $ARGUMENTS. Literal: $3 and $ARGUMENTS.\n")
+        _write(os.path.join(cmds, "echoargs.md"), "Got $ARGUMENTS|$1\n")
+        _write(os.path.join(cmds, "quit.md"), "This must never replace /quit.\n")
+        srv.set_script([
+            ("fast", reply("GREET_DONE", usage=(1000, 50))),
+            ("fast", reply("ONEPASS_DONE", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        assert p.wait_screen('command "quit" is a built-in name', 5.0), f"No built-in notice:\n{p.screen_text()}"
+        p.send("\x0b")
+        assert p.wait_screen("Type a command", 4.0), p.screen_text()
+        p.send("greet")
+        assert p.wait_screen("Your commands", 4.0), f"No Your commands group:\n{p.screen_text()}"
+        assert p.wait_screen("Greet someone", 3.0), f"No command description:\n{p.screen_text()}"
+        p.send("\x1b")
+        assert p.wait_gone_screen("Type a command", 3.0), p.screen_text()
+        m = p.mark()
+        p.send("/greet Ada Lovelace\r")
+        assert p.read_until("GREET_DONE", 8.0, start_pos=m), f"Own command failed:\n{p.screen_text()}"
+        assert wait_seen(srv, base + 1, 5.0, p)
+        req = srv.seen[base][1]
+        assert "Hello Ada from Lovelace. All: Ada Lovelace. Literal:  and Ada Lovelace." in req, req[-1200:]
+        assert "/greet Ada Lovelace" in p.screen_text(), p.screen_text()
+        assert "Hello Ada from Lovelace" not in p.screen_text(), "expanded prompt leaked into chat"
+        print("PASS own-command-args-and-shown-as-slash")
+
+        m = p.mark()
+        p.send("/echoargs $2\r")
+        assert p.read_until("ONEPASS_DONE", 8.0, start_pos=m), p.screen_text()
+        assert wait_seen(srv, base + 2, 5.0, p)
+        req2 = srv.seen[base + 1][1]
+        assert "Got $2|$2" in req2, f"Placeholders re-expanded or wrong: {req2[-800:]}"
+        print("PASS own-command-one-pass-no-reexpansion")
+
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+        print("PASS own-commands")
+
+
+def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
+    # Empty screen at 80x24: two quiet lines saying how to add one.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("/plugins\r")
+        assert p.wait_screen("or just ask Bloodrun to make one.", 5.0), p.screen_text()
+        assert p.wait_screen("Add plugin.toml and init.lua to ~/.config/bloodrun/plugins/.", 3.0), p.screen_text()
+        scr = p.screen_text()
+        assert "Add a plugin folder" not in scr and "Project plugins go" not in scr, scr
+        p.send("\x1b")
+        assert p.wait_gone_screen("or just ask Bloodrun to make one.", 3.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+
+    # A broken plugin folder is listed as broken with its reason in details.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        home = env["HOME"]
+        bad = os.path.join(home, ".config", "bloodrun", "plugins", "brokenone")
+        os.makedirs(bad, exist_ok=True)
+        _write(os.path.join(bad, "plugin.toml"), 'name = "../evil"\nversion = "1"\n')
+        _write(os.path.join(bad, "init.lua"), "return 1\n")
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("/plugins\r")
+        assert p.wait_screen("Plugins", 5.0), p.screen_text()
+        assert p.wait_screen("brokenone", 5.0), p.screen_text()
+        assert p.wait_screen("broken", 4.0), p.screen_text()
+        p.send("\r")
+        assert p.wait_screen("Broken:", 4.0), p.screen_text()
+        assert p.wait_screen("plugin.toml", 4.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_screen("open  enter", 3.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("open  enter", 3.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+
+    # A looping init.lua becomes broken after approval, and mouse approves.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        home = env["HOME"]
+        _write_plugin(home, "badinit", "while true do end\n", description="Loops at load", caps="")
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("/plugins\r")
+        assert p.wait_screen("needs approval", 4.0), p.screen_text()
+        p.send("a")
+        assert p.wait_screen("Approve badinit", 4.0), p.screen_text()
+        pos = p.screen.find("Approve  y")
+        assert pos is not None, p.screen_text()
+        p.mouse_click(pos[1] + 2, pos[0])
+        assert p.wait_screen("Approved badinit", 5.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_screen("open  enter", 3.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("open  enter", 3.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        assert p2.wait_screen("init.lua failed to load", 5.0), p2.screen_text()
+        p2.send("/plugins\r")
+        assert p2.wait_screen("badinit", 4.0), p2.screen_text()
+        assert p2.wait_screen("broken", 4.0), p2.screen_text()
+        p2.send("\r")
+        assert p2.wait_screen("Broken:", 4.0), p2.screen_text()
+        assert p2.wait_screen("init.lua failed to load", 3.0), p2.screen_text()
+        p2.send("\x1b")
+        assert p2.wait_screen("open  enter", 3.0), p2.screen_text()
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("open  enter", 3.0), p2.screen_text()
+        p2.send("/quit\r")
+        assert p2.wait_exit(4.0) == 0
+        p2.close()
+
+    # An untrusted project plugin is listed but cannot be approved or toggled.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        plug = os.path.join(proj, ".bloodrun", "plugins", "projplug")
+        os.makedirs(plug, exist_ok=True)
+        _write(os.path.join(plug, "plugin.toml"), 'name = "projplug"\nversion = "1"\n')
+        _write(os.path.join(plug, "init.lua"), 'bloodrun.on("prompt", function(c) return { prompt = "PROJ_PLUGIN" } end)\n')
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        assert p.wait_screen("untrusted folder", 5.0), p.screen_text()
+        p.send("/plugins\r")
+        assert p.wait_screen("projplug", 4.0), p.screen_text()
+        assert p.wait_screen("folder not trusted", 4.0), p.screen_text()
+        p.send("a")
+        assert p.wait_screen("not trusted", 4.0), p.screen_text()
+        p.send("t")
+        assert p.wait_screen("Trust it first", 4.0), p.screen_text()
+        p.send("x")
+        assert p.wait_screen("Remove projplug?", 4.0), p.screen_text()
+        p.send("n")
+        assert os.path.exists(os.path.join(plug, "init.lua")), "cancel remove deleted project plugin"
+        p.send("\x1b")
+        assert p.wait_gone_screen("open  enter", 3.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+    print("PASS plugins-empty-broken-mouse-untrusted")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -4630,6 +5135,11 @@ def main():
         ("test_mcp_screen_tool_and_always_allow", test_mcp_screen_tool_and_always_allow),
         ("test_mcp_empty_and_failed_screen", test_mcp_empty_and_failed_screen),
         ("test_mcp_idle_stop", test_mcp_idle_stop),
+        ("test_plugin_approval_and_end_to_end", test_plugin_approval_and_end_to_end),
+        ("test_plugin_changed_toggle_remove", test_plugin_changed_toggle_remove),
+        ("test_plugin_hostile_hook_does_not_freeze", test_plugin_hostile_hook_does_not_freeze),
+        ("test_own_commands_arguments_and_palette", test_own_commands_arguments_and_palette),
+        ("test_plugins_screen_empty_broken_mouse_and_untrusted", test_plugins_screen_empty_broken_mouse_and_untrusted),
     ]
     try:
         for name, fn in tests:
