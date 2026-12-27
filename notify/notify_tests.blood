@@ -1,0 +1,343 @@
+namespace notify
+
+fn sample_event(kind: EventKind, duration_ms: u64) -> Event {
+    Event {
+        kind,
+        agent: "Claude Code",
+        task: "fix parser",
+        reason: "exit 1",
+        duration_ms,
+    }
+}
+
+test "decide stays silent when focused for every event kind" {
+    let s = Settings.defaults()
+    let kinds = [EventKind.NeedsYou, EventKind.Finished, EventKind.Failed, EventKind.AgentFinished]
+    for k in kinds {
+        let ev = sample_event(k, 60000u64)
+        let d = decide(ev, s, FocusState.Focused, .None)
+        assert(!d.desktop)
+        assert(!d.sound)
+        assert(d.reason == "focused")
+    }
+}
+
+test "decide respects duration threshold and coalescing" {
+    let s = Settings.defaults()
+
+    // Completion/failure shorter than 10 s stays silent.
+    let short_fin = decide(sample_event(EventKind.Finished, 9999u64), s, FocusState.Unfocused, .None)
+    assert(!short_fin.desktop)
+    assert(short_fin.reason == "too_short")
+
+    let short_fail = decide(sample_event(EventKind.Failed, 500u64), s, FocusState.Unfocused, .None)
+    assert(!short_fail.desktop)
+    assert(short_fail.reason == "too_short")
+
+    let short_agent = decide(sample_event(EventKind.AgentFinished, 0u64), s, FocusState.Unfocused, .None)
+    assert(!short_agent.desktop)
+    assert(short_agent.reason == "too_short")
+
+    // NeedsYou notifies immediately when unfocused (agent is blocked waiting for user).
+    let needs = decide(sample_event(EventKind.NeedsYou, 0u64), s, FocusState.Unfocused, .None)
+    assert(needs.desktop)
+    assert(!needs.sound)
+    assert(needs.reason == "ok")
+
+    // Exactly at 10 s notifies.
+    let exact_fin = decide(sample_event(EventKind.Finished, 10000u64), s, FocusState.Unfocused, .None)
+    assert(exact_fin.desktop)
+    assert(exact_fin.reason == "ok")
+
+    // Events closer together than coalesce_ms collapse into one.
+    let coalesced = decide(sample_event(EventKind.Finished, 20000u64), s, FocusState.Unfocused, .Some((EventKind.NeedsYou, 500u64)))
+    assert(!coalesced.desktop)
+    assert(coalesced.reason == "coalesced")
+
+    let after_window = decide(sample_event(EventKind.Finished, 20000u64), s, FocusState.Unfocused, .Some((EventKind.Finished, 2000u64)))
+    assert(after_window.desktop)
+    assert(after_window.reason == "ok")
+
+    // A waiting question is never swallowed by something that just finished.
+    let asks = sample_event(EventKind.NeedsYou, 0u64)
+    assert(decide(asks, s, FocusState.Unfocused, .Some((EventKind.Finished, 100u64))).desktop)
+    assert(!decide(asks, s, FocusState.Unfocused, .Some((EventKind.NeedsYou, 100u64))).desktop)
+}
+
+test "decide handles unknown focus according to policy and sound defaults off" {
+    let s = Settings.defaults()
+    assert(!s.needs_you.sound)
+    assert(!s.finished.sound)
+    assert(!s.failed.sound)
+    assert(!s.agent_finished.sound)
+    assert(s.sound_file.is_empty())
+
+    // Default policy: unknown focus notifies (still honoring duration/coalesce).
+    let unk_ok = decide(sample_event(EventKind.Finished, 15000u64), s, FocusState.Unknown, .None)
+    assert(unk_ok.desktop)
+    assert(unk_ok.reason == "ok")
+
+    let unk_short = decide(sample_event(EventKind.Finished, 3000u64), s, FocusState.Unknown, .None)
+    assert(!unk_short.desktop)
+    assert(unk_short.reason == "too_short")
+
+    // Opt-out policy: unknown focus stays silent.
+    let s2 = Settings.defaults()
+    s2.focus_unknown_notify = false
+    let unk_off = decide(sample_event(EventKind.NeedsYou, 20000u64), s2, FocusState.Unknown, .None)
+    assert(!unk_off.desktop)
+    assert(unk_off.reason == "focus_unknown")
+
+    // Disabled event kind stays silent even when unfocused and long.
+    let s3 = Settings.defaults()
+    s3.finished = EventRule { desktop: false, sound: false }
+    let dis = decide(sample_event(EventKind.Finished, 60000u64), s3, FocusState.Unfocused, .None)
+    assert(!dis.desktop)
+    assert(!dis.sound)
+    assert(dis.reason == "event_disabled")
+}
+
+test "detect_target and encode_desktop produce expected output for each terminal" {
+    let msg = Message { title: "bloodrun", body: "Claude Code: finished" }
+
+    // iTerm2 -> OSC 9
+    let e_iterm = Env.empty()
+    e_iterm.term_program = "iTerm.app"
+    let t_iterm = detect_target(e_iterm)
+    assert(t_iterm.term == TermKind.ITerm2)
+    assert(t_iterm.mux == MuxKind.None)
+    assert(!t_iterm.remote)
+    assert(encode_desktop(msg, t_iterm) == "\u{001b}]9;bloodrun: Claude Code: finished\u{0007}")
+
+    // Ghostty -> OSC 777
+    let e_ghost = Env.empty()
+    e_ghost.term_program = "ghostty"
+    let t_ghost = detect_target(e_ghost)
+    assert(t_ghost.term == TermKind.Ghostty)
+    assert(encode_desktop(msg, t_ghost) == "\u{001b}]777;notify;bloodrun;Claude Code: finished\u{001b}\\")
+
+    // kitty -> OSC 99 (base64 encoded payload)
+    let e_kitty = Env.empty()
+    e_kitty.kitty_window_id = "1"
+    let t_kitty = detect_target(e_kitty)
+    assert(t_kitty.term == TermKind.Kitty)
+    let seq_kitty = encode_desktop(msg, t_kitty)
+    let t_b64 = std.enc.base64_str(std.bytes.of_str("bloodrun").view_of(), std.enc.Base64.Standard)
+    let b_b64 = std.enc.base64_str(std.bytes.of_str("Claude Code: finished").view_of(), std.enc.Base64.Standard)
+    assert(seq_kitty.contains("\u{001b}]99;i=1:d=0:e=1:p=title;${t_b64}\u{001b}\\"))
+    assert(seq_kitty.contains("\u{001b}]99;i=1:d=1:e=1:p=body;${b_b64}\u{001b}\\"))
+
+    // WezTerm -> OSC 777
+    let e_wez = Env.empty()
+    e_wez.term_program = "WezTerm"
+    let t_wez = detect_target(e_wez)
+    assert(t_wez.term == TermKind.WezTerm)
+    assert(encode_desktop(msg, t_wez) == "\u{001b}]777;notify;bloodrun;Claude Code: finished\u{001b}\\")
+
+    // Apple Terminal -> plain BEL
+    let e_apple = Env.empty()
+    e_apple.term_program = "Apple_Terminal"
+    let t_apple = detect_target(e_apple)
+    assert(t_apple.term == TermKind.AppleTerminal)
+    assert(!supports_osc_desktop(t_apple.term))
+    assert(encode_desktop(msg, t_apple) == "\u{0007}")
+
+    // Unknown -> plain BEL
+    let t_unk = detect_target(Env.empty())
+    assert(t_unk.term == TermKind.Unknown)
+    assert(encode_desktop(msg, t_unk) == "\u{0007}")
+}
+
+test "tmux passthrough wraps OSC sequences and doubles ESC bytes" {
+    let msg = Message { title: "bloodrun", body: "done" }
+
+    // tmux over Ghostty
+    let e_tg = Env.empty()
+    e_tg.tmux = "/tmp/tmux-1000/default,123,0"
+    e_tg.term = "tmux-256color"
+    e_tg.term_program = "ghostty"
+    let t_tg = detect_target(e_tg)
+    assert(t_tg.mux == MuxKind.Tmux)
+    assert(t_tg.term == TermKind.Ghostty)
+    let wrapped = encode_desktop(msg, t_tg)
+    assert(wrapped == "\u{001b}Ptmux;\u{001b}\u{001b}]777;notify;bloodrun;done\u{001b}\u{001b}\\\u{001b}\\")
+
+    // tmux over iTerm2
+    let e_ti = Env.empty()
+    e_ti.tmux = "1"
+    e_ti.iterm_session_id = "w0t0p0"
+    let t_ti = detect_target(e_ti)
+    assert(t_ti.mux == MuxKind.Tmux)
+    assert(t_ti.term == TermKind.ITerm2)
+    assert(encode_desktop(msg, t_ti) == "\u{001b}Ptmux;\u{001b}\u{001b}]9;bloodrun: done\u{0007}\u{001b}\\")
+
+    // tmux over Unknown stays plain BEL (tmux handles bell directly)
+    let e_tu = Env.empty()
+    e_tu.tmux = "1"
+    e_tu.term = "tmux-256color"
+    let t_tu = detect_target(e_tu)
+    assert(t_tu.mux == MuxKind.Tmux)
+    assert(t_tu.term == TermKind.Unknown)
+    assert(encode_desktop(msg, t_tu) == "\u{0007}")
+
+    // GNU screen over WezTerm
+    let e_sw = Env.empty()
+    e_sw.sty = "1234.pts-0.host"
+    e_sw.wezterm_pane = "0"
+    let t_sw = detect_target(e_sw)
+    assert(t_sw.mux == MuxKind.Screen)
+    assert(t_sw.term == TermKind.WezTerm)
+    let sw_seq = encode_desktop(msg, t_sw)
+    assert(sw_seq.starts_with("\u{001b}P\u{001b}]777;notify;"))
+    assert(sw_seq.ends_with("\u{001b}\\"))
+}
+
+test "SSH always uses terminal escape codes and never local programs" {
+    provide { std.sys.SystemProcess } {
+        let e_ssh = Env.empty()
+        e_ssh.ssh_connection = "10.0.0.1 54321 10.0.0.2 22"
+        e_ssh.lc_terminal = "iTerm2"
+        let t_ssh = detect_target(e_ssh)
+        assert(t_ssh.remote)
+        assert(t_ssh.term == TermKind.ITerm2)
+
+        let s = Settings.defaults()
+        s.finished = EventRule { desktop: true, sound: true }
+        s.sound_file = "/System/Library/Sounds/Ping.aiff"
+        let res = deliver(sample_event(EventKind.Finished, 20000u64), s, FocusState.Unfocused, .None, t_ssh)
+        assert(res.desktop_ok)
+        assert(!res.desktop_used_local)
+        assert(!res.sound_ok)
+        assert(res.used_bell)
+        assert(res.seq.starts_with("\u{001b}]9;"))
+        assert(res.seq.ends_with("\u{0007}\u{0007}"))
+
+        // Over SSH with unknown terminal: plain BEL only, no local program.
+        let e_ssh_unk = Env.empty()
+        e_ssh_unk.ssh_tty = "/dev/pts/3"
+        let t_ssh_unk = detect_target(e_ssh_unk)
+        assert(t_ssh_unk.remote)
+        assert(t_ssh_unk.term == TermKind.Unknown)
+        let res2 = deliver(sample_event(EventKind.Finished, 20000u64), s, FocusState.Unfocused, .None, t_ssh_unk)
+        assert(!res2.desktop_used_local)
+        assert(!res2.sound_ok)
+        assert(res2.used_bell)
+        assert(res2.seq == "\u{0007}")
+    }
+}
+
+test "sanitize_field strips control sequences, line breaks, semicolons, bidi and bounds length" {
+    let attacks = [
+        "ok\u{001b}]52;c;ZXZpbA==\u{0007}after",
+        "a\u{001b}[31;1mred\u{001b}[0mb",
+        "title;fake_body\u{001b}\\tail",
+        "line1\r\nline2\n\tline3",
+        "bell\u{0007}del\u{007f}c1\u{0085}\u{009b}31m",
+        "bidi\u{202e}spoof\u{2066}end\u{061c}",
+        "\u{001b}Ptmux;\u{001b}\u{001b}]9;injected\u{0007}\u{001b}\\",
+        "$(id) `uname -a` ; rm -rf /",
+    ]
+    for a in attacks {
+        let out = sanitize_field(a, MAX_BODY_BYTES)
+        assert(!has_unsafe_bytes(out))
+        assert(out.len() <= MAX_BODY_BYTES)
+        assert(!out.contains("\u{001b}"))
+        assert(!out.contains("\u{0007}"))
+        assert(!out.contains("\n"))
+        assert(!out.contains("\r"))
+        assert(!out.contains(";"))
+    }
+    // Truncates cleanly on UTF-8 boundary without panicking.
+    let emoji = "ok 🎉🎉🎉🎉🎉🎉🎉🎉🎉🎉"
+    let cut = sanitize_field(emoji, 10u64)
+    assert(cut.len() <= 10u64)
+    assert(!has_unsafe_bytes(cut))
+}
+
+priv fn next_rand(mut seed: u64) -> u64 {
+    // Simple xorshift64* PRNG for deterministic fuzzing of sanitizer.
+    let x = seed
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    seed = x
+    x
+}
+
+test "sanitize_field holds invariants across 1000 random inputs" {
+    let seed = 0xDEADBEEFCAFEBABEu64
+    let palette = [
+        "a", "Z", "0", " ", "\n", "\r", "\t", ";", "\\", "\u{0007}", "\u{001b}",
+        "\u{001b}[31m", "\u{001b}]9;x\u{0007}", "\u{001b}]777;notify;a;b\u{001b}\\",
+        "\u{001b}P", "\u{007f}", "\u{0085}", "\u{009b}", "\u{202e}", "\u{2066}",
+        "$(x)", "`y`", "é", "日", "🚀",
+    ]
+    for _ in 0u64..1000u64 {
+        let len_r = next_rand(mut seed) % 24u64
+        let raw = ""
+        for _ in 0u64..len_r {
+            let ix = next_rand(mut seed) % palette.len()
+            raw.push(palette[ix])
+        }
+        let max_b = (next_rand(mut seed) % 80u64) + 1u64
+        let clean = sanitize_field(raw, max_b)
+        assert(!has_unsafe_bytes(clean))
+        assert(clean.len() <= max_b)
+    }
+}
+
+test "macos_osascript_args and linux_notify_send_args pass message strictly as argv" {
+    let evil = Message {
+        title: "--urgent \" & (do shell script \"id\") & \"",
+        body: "line1\n$(touch /tmp/pwned);echo hi",
+    }
+    let mac = macos_osascript_args(evil)
+    assert(mac.len() == 9u64)
+    assert(mac[0] == "-e")
+    assert(mac[1] == "on run argv")
+    assert(mac[2] == "-e")
+    assert(mac[3] == "display notification (item 2 of argv) with title (item 1 of argv)")
+    assert(mac[4] == "-e")
+    assert(mac[5] == "end run")
+    assert(mac[6] == "--")
+    assert(!has_unsafe_bytes(mac[7]))
+    assert(!has_unsafe_bytes(mac[8]))
+
+    let lin = linux_notify_send_args(evil)
+    assert(lin.len() == 3u64)
+    assert(lin[0] == "--")
+    assert(!has_unsafe_bytes(lin[1]))
+    assert(!has_unsafe_bytes(lin[2]))
+}
+
+test "missing sound file, missing binary, and slow command never fail or block" {
+    provide { std.sys.SystemProcess } {
+        // Missing sound file returns false without throwing.
+        assert(!run_local_sound("/nonexistent/bloodrun-missing-sound-file.aiff", 500000000u64))
+
+        // Missing executable returns false without throwing.
+        assert(!run_command_bounded("/nonexistent/bloodrun-missing-program", [], 500000000u64))
+
+        // Slow command is killed by timeout promptly (150 ms budget on sleep 5).
+        let t0 = std.perf.now_ns()
+        let ok = run_command_bounded("/bin/sleep", ["5"], 150000000u64)
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
+        assert(!ok)
+        assert(elapsed_ms < 2500u64)
+
+        // A sound cut off at the time limit counts as played.
+        assert(run_bounded("/bin/sleep", ["5"], 150000000u64, true))
+
+        // deliver degrades to bell fallback when sound file is missing.
+        let s = Settings.defaults()
+        s.finished = EventRule { desktop: true, sound: true }
+        s.sound_file = "/nonexistent/bloodrun-missing-sound-file.aiff"
+        let e = Env.empty()
+        e.term_program = "ghostty"
+        let d = deliver(sample_event(EventKind.Finished, 20000u64), s, FocusState.Unfocused, .None, detect_target(e))
+        assert(d.desktop_ok)
+        assert(!d.sound_ok)
+        assert(d.used_bell)
+        assert(d.seq.contains("\u{0007}"))
+    }
+}

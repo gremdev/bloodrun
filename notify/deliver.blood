@@ -1,0 +1,163 @@
+namespace notify
+
+priv fn effective_timeout(timeout_ns: u64) -> u64 {
+    if timeout_ns == 0u64 {
+        DEFAULT_TIMEOUT_NS
+    } else {
+        timeout_ns
+    }
+}
+
+/// Run a local program with explicit argv (never a shell), null stdio, and a strict
+/// timeout. Returns `true` only if the program exits with code 0 within the timeout.
+/// Missing programs, non-zero exits, and timeouts all return `false` without throwing.
+pub fn run_command_bounded(program: str, args: Vec<str>, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    run_bounded(program, args, timeout_ns, false)
+}
+
+priv fn run_bounded(program: str, args: Vec<str>, timeout_ns: u64, timeout_ok: bool) -> bool needs { std.sys.Process } {
+    if program.is_empty() {
+        return false
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = effective_timeout(timeout_ns)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => return timeout_ok && e.kind == std.sys.IoKind.TimedOut,
+    }
+    if out.timed_out {
+        return timeout_ok
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// Build the argv passed to `/usr/bin/osascript` on macOS.
+/// The AppleScript source is fixed constant text; the sanitized title and body are
+/// passed strictly as separate argv items, never interpolated into script text.
+pub fn macos_osascript_args(msg: Message) -> Vec<str> {
+    let title = sanitize_field(msg.title, MAX_TITLE_BYTES)
+    let body = sanitize_field(msg.body, MAX_BODY_BYTES)
+    [
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 2 of argv) with title (item 1 of argv)",
+        "-e",
+        "end run",
+        "--",
+        title,
+        body,
+    ]
+}
+
+/// Build the argv passed to `notify-send` on Linux.
+/// `--` ensures a title starting with `-` is never parsed as an option flag.
+pub fn linux_notify_send_args(msg: Message) -> Vec<str> {
+    let title = sanitize_field(msg.title, MAX_TITLE_BYTES)
+    let body = sanitize_field(msg.body, MAX_BODY_BYTES)
+    ["--", title, body]
+}
+
+/// Show a desktop notification via the OS program (never called over SSH).
+/// Uses arguments only, never a shell or dynamically built script text.
+pub fn run_local_desktop(msg: Message, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    match std.os.target() {
+        .MacOs => run_command_bounded("/usr/bin/osascript", macos_osascript_args(msg), timeout_ns),
+        .Linux => run_command_bounded("notify-send", linux_notify_send_args(msg), timeout_ns),
+        _ => false,
+    }
+}
+
+/// Play a sound file using the system player (`afplay` on macOS, `paplay` on Linux).
+/// A long sound is cut off at the time limit, which still counts as played.
+/// Never called over SSH. Missing files and missing players return `false`
+/// and never fail a turn.
+pub fn run_local_sound(sound_file: str, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    if sound_file.is_empty() {
+        return false
+    }
+    match std.os.target() {
+        .MacOs => run_bounded("/usr/bin/afplay", [sound_file.clone()], timeout_ns, true),
+        .Linux => run_bounded("paplay", [sound_file.clone()], timeout_ns, true),
+        _ => false,
+    }
+}
+
+/// Decide and deliver a notification for `target`.
+///
+/// Over SSH (`target.remote == true`), local programs (`osascript`, `notify-send`,
+/// `afplay`, `paplay`) are never called; only terminal escape codes or BEL are emitted.
+/// When a local sound file is missing or a program fails/times out, delivery degrades
+/// cleanly (optional BEL fallback) and never fails a turn.
+pub fn deliver(
+    event: Event,
+    settings: Settings,
+    focus: FocusState,
+    last: Option<(EventKind, u64)>,
+    target: Target,
+) -> Delivery needs { std.sys.Process } {
+    let d = decide(event, settings, focus, last)
+    if !d.desktop && !d.sound {
+        return Delivery {
+            seq: "",
+            desktop_ok: false,
+            desktop_used_local: false,
+            sound_ok: false,
+            used_bell: false,
+            reason: d.reason,
+        }
+    }
+
+    let msg = format_message(event)
+    let seq = ""
+    let desktop_ok = false
+    let desktop_used_local = false
+    let sound_ok = false
+    let used_bell = false
+
+    if d.desktop {
+        if supports_osc_desktop(target.term) {
+            seq = encode_desktop(msg, target)
+            desktop_ok = !seq.is_empty()
+        } else if !target.remote {
+            let local_ok = run_local_desktop(msg, settings.timeout_ns)
+            if local_ok {
+                desktop_ok = true
+                desktop_used_local = true
+            } else if settings.bell_fallback {
+                seq = encode_bell()
+                used_bell = true
+            }
+        } else {
+            // Over SSH with no OSC notification protocol: never run a local program.
+            if settings.bell_fallback {
+                seq = encode_bell()
+                used_bell = true
+            }
+        }
+    }
+
+    if d.sound {
+        if !target.remote && !settings.sound_file.is_empty() {
+            sound_ok = run_local_sound(settings.sound_file, settings.timeout_ns)
+        }
+        if !sound_ok && settings.bell_fallback && !used_bell {
+            seq.push(encode_bell())
+            used_bell = true
+        }
+    }
+
+    Delivery {
+        seq,
+        desktop_ok,
+        desktop_used_local,
+        sound_ok,
+        used_bell,
+        reason: d.reason,
+    }
+}

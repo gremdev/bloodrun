@@ -1,0 +1,224 @@
+namespace notify
+
+/// ASCII lowercase comparison for short environment variable names.
+priv fn eq_lower(a: str, lower_b: str) -> bool {
+    if a.len() != lower_b.len() {
+        return false
+    }
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(lower_b)
+    for i in 0u64..ab.len() {
+        let c = ab[i]
+        let lc = if c >= 0x41u8 && c <= 0x5Au8 { c + 32u8 } else { c }
+        if lc != bb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn match_term_name(name: str) -> TermKind {
+    if name.is_empty() {
+        return TermKind.Unknown
+    }
+    if eq_lower(name, "ghostty") || eq_lower(name, "libghostty") {
+        TermKind.Ghostty
+    } else if eq_lower(name, "kitty") {
+        TermKind.Kitty
+    } else if eq_lower(name, "wezterm") {
+        TermKind.WezTerm
+    } else if eq_lower(name, "iterm.app") || eq_lower(name, "iterm2") || eq_lower(name, "iterm") {
+        TermKind.ITerm2
+    } else if eq_lower(name, "apple_terminal") {
+        TermKind.AppleTerminal
+    } else {
+        TermKind.Unknown
+    }
+}
+
+/// Detect the outer terminal, multiplexer, and SSH session from `env`.
+///
+/// Over SSH/mosh, `remote` is set to `true` so callers never invoke local programs;
+/// `TERM_PROGRAM`, `LC_TERMINAL`, and `TERM` are still inspected so the matching
+/// escape sequence can reach the user's local terminal.
+pub fn detect_target(env: Env) -> Target {
+    let remote = !env.ssh_connection.is_empty()
+        || !env.ssh_client.is_empty()
+        || !env.ssh_tty.is_empty()
+        || !env.mosh_connection.is_empty()
+
+    let mux = if !env.tmux.is_empty() || env.term.starts_with("tmux") {
+        MuxKind.Tmux
+    } else if !env.sty.is_empty() || (env.tmux.is_empty() && env.term.starts_with("screen")) {
+        MuxKind.Screen
+    } else {
+        MuxKind.None
+    }
+
+    let term = match_term_name(env.term_program)
+    if term == TermKind.Unknown {
+        term = match_term_name(env.lc_terminal)
+    }
+    if term == TermKind.Unknown {
+        if !env.ghostty_resources_dir.is_empty()
+            || env.term.starts_with("xterm-ghostty")
+            || env.term.starts_with("ghostty") {
+            term = TermKind.Ghostty
+        } else if !env.kitty_window_id.is_empty()
+            || env.term.starts_with("xterm-kitty")
+            || env.term.starts_with("kitty") {
+            term = TermKind.Kitty
+        } else if !env.wezterm_executable.is_empty()
+            || !env.wezterm_pane.is_empty()
+            || env.term.starts_with("wezterm") {
+            term = TermKind.WezTerm
+        } else if !env.iterm_session_id.is_empty()
+            || env.term.starts_with("iterm") {
+            term = TermKind.ITerm2
+        }
+    }
+
+    Target { term, mux, remote }
+}
+
+/// Snapshot the relevant environment variables from the host process.
+pub fn env_from_host() -> Env needs { std.sys.Env } {
+    Env {
+        term: std.sys.Env.var("TERM") ?? "",
+        term_program: std.sys.Env.var("TERM_PROGRAM") ?? "",
+        lc_terminal: std.sys.Env.var("LC_TERMINAL") ?? "",
+        iterm_session_id: std.sys.Env.var("ITERM_SESSION_ID") ?? "",
+        kitty_window_id: std.sys.Env.var("KITTY_WINDOW_ID") ?? "",
+        ghostty_resources_dir: std.sys.Env.var("GHOSTTY_RESOURCES_DIR") ?? "",
+        wezterm_executable: std.sys.Env.var("WEZTERM_EXECUTABLE") ?? "",
+        wezterm_pane: std.sys.Env.var("WEZTERM_PANE") ?? "",
+        tmux: std.sys.Env.var("TMUX") ?? "",
+        sty: std.sys.Env.var("STY") ?? "",
+        ssh_connection: std.sys.Env.var("SSH_CONNECTION") ?? "",
+        ssh_client: std.sys.Env.var("SSH_CLIENT") ?? "",
+        ssh_tty: std.sys.Env.var("SSH_TTY") ?? "",
+        mosh_connection: std.sys.Env.var("MOSH_CONNECTION") ?? "",
+    }
+}
+
+/// Returns true if `term` supports a native OSC desktop notification escape sequence.
+pub fn supports_osc_desktop(term: TermKind) -> bool {
+    match term {
+        TermKind.ITerm2 => true,
+        TermKind.Ghostty => true,
+        TermKind.Kitty => true,
+        TermKind.WezTerm => true,
+        TermKind.AppleTerminal => false,
+        TermKind.Unknown => false,
+    }
+}
+
+/// Plain terminal bell (BEL, 0x07).
+pub fn encode_bell() -> str {
+    "\u{0007}"
+}
+
+/// Wrap an inner escape sequence for `tmux` (`ESC P tmux; ... ESC \`, doubling ESC)
+/// or GNU `screen` (256-byte `ESC P ... ESC \` chunks without splitting trailing ESC).
+priv fn wrap_mux(raw: str, mux: MuxKind) -> str {
+    if raw == "\u{0007}" || raw.is_empty() {
+        return raw.clone()
+    }
+    match mux {
+        MuxKind.None => raw.clone(),
+        MuxKind.Tmux => {
+            let bytes = std.bytes.of_str(raw)
+            let out = std.bytes.Bytes.with_capacity(bytes.len() + 16u64)
+            out.push_str("\u{001b}Ptmux;")
+            for i in 0u64..bytes.len() {
+                let b = bytes[i]
+                if b == 0x1Bu8 {
+                    out.push_byte(0x1Bu8)
+                    out.push_byte(0x1Bu8)
+                } else {
+                    out.push_byte(b)
+                }
+            }
+            out.push_str("\u{001b}\\")
+            out.to_str() catch { std.Malformed { .. } => "\u{0007}" }
+        },
+        MuxKind.Screen => {
+            let bytes = std.bytes.of_str(raw)
+            let n = bytes.len()
+            let out = std.bytes.Bytes.with_capacity(n + 16u64)
+            let at = 0u64
+            let chunk_limit = 256u64
+            while at < n {
+                let rem = n - at
+                let take = if rem > chunk_limit { chunk_limit } else { rem }
+                if take > 1u64 && at + take < n && bytes[at + take - 1u64] == 0x1Bu8 {
+                    take = take - 1u64
+                }
+                out.push_str("\u{001b}P")
+                for j in 0u64..take {
+                    out.push_byte(bytes[at + j])
+                }
+                out.push_str("\u{001b}\\")
+                at += take
+            }
+            out.to_str() catch { std.Malformed { .. } => "\u{0007}" }
+        },
+    }
+}
+
+/// Encode a desktop notification escape sequence for `target`.
+/// Both `msg.title` and `msg.body` are sanitized and length-limited here.
+///
+/// Protocols:
+/// - iTerm2: `OSC 9 ; <text> BEL`
+/// - Ghostty / WezTerm: `OSC 777 ; notify ; <title> ; <body> ST`
+/// - kitty: `OSC 99 ; i=1:d=0:e=1:p=title ; <base64(title)> ST` +
+///          `OSC 99 ; i=1:d=1:e=1:p=body ; <base64(body)> ST`
+/// - Apple Terminal / Unknown: `BEL` (`\x07`)
+/// - tmux: DCS passthrough (`ESC P tmux; ... ESC \` with doubled ESC)
+/// - GNU screen: 256-byte DCS passthrough chunks
+pub fn encode_desktop(msg: Message, target: Target) -> str {
+    let title = sanitize_field(msg.title, MAX_TITLE_BYTES)
+    let body = sanitize_field(msg.body, MAX_BODY_BYTES)
+    if title.is_empty() && body.is_empty() {
+        return ""
+    }
+    let inner = match target.term {
+        TermKind.ITerm2 => {
+            let text = ""
+            if !title.is_empty() && !body.is_empty() {
+                text.push(title)
+                text.push(": ")
+                text.push(body)
+            } else if !body.is_empty() {
+                text.push(body)
+            } else {
+                text.push(title)
+            }
+            let seq = "\u{001b}]9;"
+            seq.push(text)
+            seq.push("\u{0007}")
+            seq
+        },
+        TermKind.Ghostty | TermKind.WezTerm => {
+            let seq = "\u{001b}]777;notify;"
+            seq.push(title)
+            seq.push(";")
+            seq.push(body)
+            seq.push("\u{001b}\\")
+            seq
+        },
+        TermKind.Kitty => {
+            let t_b64 = std.enc.base64_str(std.bytes.of_str(title).view_of(), std.enc.Base64.Standard)
+            let b_b64 = std.enc.base64_str(std.bytes.of_str(body).view_of(), std.enc.Base64.Standard)
+            let seq = "\u{001b}]99;i=1:d=0:e=1:p=title;"
+            seq.push(t_b64)
+            seq.push("\u{001b}\\\u{001b}]99;i=1:d=1:e=1:p=body;")
+            seq.push(b_b64)
+            seq.push("\u{001b}\\")
+            seq
+        },
+        TermKind.AppleTerminal | TermKind.Unknown => encode_bell(),
+    }
+    wrap_mux(inner, target.mux)
+}

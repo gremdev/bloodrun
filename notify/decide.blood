@@ -1,0 +1,286 @@
+namespace notify
+
+/// Return the per-event rule configured in `settings`.
+pub fn rule_for(kind: EventKind, settings: Settings) -> EventRule {
+    match kind {
+        EventKind.NeedsYou => settings.needs_you,
+        EventKind.Finished => settings.finished,
+        EventKind.Failed => settings.failed,
+        EventKind.AgentFinished => settings.agent_finished,
+    }
+}
+
+/// Pure decision function: from `(event, settings, focus, last)`, decide
+/// whether to show a desktop notification, play sound, or stay silent.
+///
+/// Rules:
+/// - If both desktop and sound are disabled for this event kind, stay silent.
+/// - If the terminal is focused, stay silent.
+/// - If focus is unknown (terminal does not report DEC 1004 focus events), follow
+///   `settings.focus_unknown_notify` (default `true`, because otherwise users on
+///   terminals without focus reporting would never receive notifications; `min_duration_ms`
+///   and `coalesce_ms` still guard against spam).
+/// - For `Finished`, `Failed`, and `AgentFinished`, stay silent when
+///   `event.duration_ms < settings.min_duration_ms`. `NeedsYou` always notifies when
+///   unfocused because the agent is blocked waiting for an answer.
+/// - `last` is the newest notification shown and how long ago (ms). Within
+///   `settings.coalesce_ms` of it, stay silent so a burst becomes one. A question
+///   is only held back by another question: an agent waiting for an answer must
+///   not go unnoticed because something else finished just before.
+pub fn decide(
+    event: Event,
+    settings: Settings,
+    focus: FocusState,
+    last: Option<(EventKind, u64)>,
+) -> Decision {
+    let rule = rule_for(event.kind, settings)
+    if !rule.desktop && !rule.sound {
+        return Decision { desktop: false, sound: false, bell: false, reason: "event_disabled" }
+    }
+    if focus == FocusState.Focused {
+        return Decision { desktop: false, sound: false, bell: false, reason: "focused" }
+    }
+    if focus == FocusState.Unknown && !settings.focus_unknown_notify {
+        return Decision { desktop: false, sound: false, bell: false, reason: "focus_unknown" }
+    }
+    let needs_duration_check = !(event.kind is EventKind.NeedsYou)
+    if needs_duration_check && event.duration_ms < settings.min_duration_ms {
+        return Decision { desktop: false, sound: false, bell: false, reason: "too_short" }
+    }
+    if last is .Some(prev) {
+        let asks = event.kind == EventKind.NeedsYou && prev.0 != EventKind.NeedsYou
+        if prev.1 < settings.coalesce_ms && !asks {
+            return Decision { desktop: false, sound: false, bell: false, reason: "coalesced" }
+        }
+    }
+    Decision {
+        desktop: rule.desktop,
+        sound: rule.sound,
+        bell: false,
+        reason: "ok",
+    }
+}
+
+/// Returns true if the 3-byte UTF-8 sequence starting at `i` is a Unicode bidi
+/// override/isolate/mark control (U+061C is 2-byte, handled separately).
+priv fn is_bidi_3byte(b0: u8, b1: u8, b2: u8) -> bool {
+    if b0 == 0xE2u8 && b1 == 0x80u8 {
+        // U+200E (LRM), U+200F (RLM), U+202A..U+202E (bidi embeddings/overrides)
+        return b2 == 0x8Eu8 || b2 == 0x8Fu8 || (b2 >= 0xAAu8 && b2 <= 0xAEu8)
+    }
+    if b0 == 0xE2u8 && b1 == 0x81u8 {
+        // U+2066..U+2069 (bidi isolates)
+        return b2 >= 0xA6u8 && b2 <= 0xA9u8
+    }
+    false
+}
+
+/// Strip all terminal escape sequences, control characters (C0, C1, DEL), line breaks,
+/// tabs, semicolons, and bidi controls from untrusted text. Collapse runs of spaces,
+/// trim leading/trailing spaces, and truncate on a UTF-8 character boundary to `max_bytes`.
+pub fn sanitize_field(raw: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 || raw.is_empty() {
+        return ""
+    }
+    let bytes = std.bytes.of_str(raw)
+    let n = bytes.len()
+    let cap = if n < max_bytes { n } else { max_bytes }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let i = 0u64
+    let pending_space = false
+    while i < n {
+        let b = bytes[i]
+        // ESC: drop complete ANSI/OSC/DCS/SOS/PM/APC sequence defensively.
+        if b == 0x1Bu8 {
+            i += 1u64
+            if i < n {
+                let next = bytes[i]
+                if next == 0x5Bu8 {
+                    // CSI: ESC [ ... final (0x40..0x7E)
+                    i += 1u64
+                    while i < n {
+                        let c = bytes[i]
+                        i += 1u64
+                        if c >= 0x40u8 && c <= 0x7Eu8 { break }
+                    }
+                } else if next == 0x5Du8 || next == 0x50u8 || next == 0x58u8 || next == 0x5Eu8 || next == 0x5Fu8 {
+                    // OSC / DCS / SOS / PM / APC: until BEL (0x07) or ST (ESC \)
+                    i += 1u64
+                    while i < n {
+                        let c = bytes[i]
+                        if c == 0x07u8 {
+                            i += 1u64
+                            break
+                        }
+                        if c == 0x1Bu8 && i + 1u64 < n && bytes[i + 1u64] == 0x5Cu8 {
+                            i += 2u64
+                            break
+                        }
+                        i += 1u64
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        // Whitespace line breaks and tabs collapse to a single word separator space.
+        if b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x20u8 {
+            if out.len() > 0u64 {
+                pending_space = true
+            }
+            i += 1u64
+            continue
+        }
+        // Other C0 controls, DEL, and semicolon (OSC field separator) are dropped.
+        if b < 0x20u8 || b == 0x7Fu8 || b == 0x3Bu8 {
+            i += 1u64
+            continue
+        }
+        // ASCII printable byte.
+        if b < 0x80u8 {
+            let need = if pending_space { 2u64 } else { 1u64 }
+            if out.len() + need > max_bytes {
+                break
+            }
+            if pending_space {
+                out.push_byte(0x20u8)
+                pending_space = false
+            }
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        // Multi-byte UTF-8 sequence.
+        let seq_len = if (b & 0xE0u8) == 0xC0u8 {
+            2u64
+        } else if (b & 0xF0u8) == 0xE0u8 {
+            3u64
+        } else if (b & 0xF8u8) == 0xF0u8 {
+            4u64
+        } else {
+            // Stray continuation or invalid leading byte: skip safely.
+            i += 1u64
+            continue
+        }
+        if i + seq_len > n {
+            // Truncated trailing sequence: stop.
+            break
+        }
+        // Verify continuation bytes are 10xxxxxx.
+        let valid = for k in 1u64..seq_len {
+            if (bytes[i + k] & 0xC0u8) != 0x80u8 {
+                break false
+            }
+        } else {
+            true
+        }
+        if !valid {
+            i += 1u64
+            continue
+        }
+        // Reject UTF-8 encoded C1 controls (U+0080..U+009F => C2 80..9F).
+        if seq_len == 2u64 && b == 0xC2u8 && bytes[i + 1u64] >= 0x80u8 && bytes[i + 1u64] <= 0x9Fu8 {
+            i += 2u64
+            continue
+        }
+        // Reject Arabic Letter Mark U+061C (D8 9C).
+        if seq_len == 2u64 && b == 0xD8u8 && bytes[i + 1u64] == 0x9Cu8 {
+            i += 2u64
+            continue
+        }
+        // Reject Unicode bidi overrides/isolates/marks.
+        if seq_len == 3u64 && is_bidi_3byte(b, bytes[i + 1u64], bytes[i + 2u64]) {
+            i += 3u64
+            continue
+        }
+        let need = if pending_space { seq_len + 1u64 } else { seq_len }
+        if out.len() + need > max_bytes {
+            break
+        }
+        if pending_space {
+            out.push_byte(0x20u8)
+            pending_space = false
+        }
+        for k in 0u64..seq_len {
+            out.push_byte(bytes[i + k])
+        }
+        i += seq_len
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns true if `s` contains any control character, ESC, BEL, CR, LF, TAB, DEL,
+/// semicolon, or UTF-8 C1/bidi control.
+pub fn has_unsafe_bytes(s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let i = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b < 0x20u8 || b == 0x7Fu8 || b == 0x3Bu8 {
+            return true
+        }
+        if b == 0xC2u8 && i + 1u64 < n {
+            let b2 = bytes[i + 1u64]
+            if b2 >= 0x80u8 && b2 <= 0x9Fu8 {
+                return true
+            }
+        }
+        if b == 0xD8u8 && i + 1u64 < n && bytes[i + 1u64] == 0x9Cu8 {
+            return true
+        }
+        if b == 0xE2u8 && i + 2u64 < n && is_bidi_3byte(b, bytes[i + 1u64], bytes[i + 2u64]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn kind_label(kind: EventKind) -> str {
+    match kind {
+        EventKind.NeedsYou => "needs your answer",
+        EventKind.Finished => "finished",
+        EventKind.Failed => "failed",
+        EventKind.AgentFinished => "agent finished",
+    }
+}
+
+/// Format a short, lock-screen-safe `Message` from `event`.
+/// Uses only sanitized `agent`, `task`, and a static status phrase (plus a short
+/// sanitized `reason` on `Failed` when provided).
+pub fn format_message(event: Event) -> Message {
+    let agent = sanitize_field(event.agent, 32u64)
+    let task = sanitize_field(event.task, 40u64)
+    let label = kind_label(event.kind)
+    let raw_body = ""
+    if !agent.is_empty() && !task.is_empty() {
+        raw_body.push(agent)
+        raw_body.push(" (")
+        raw_body.push(task)
+        raw_body.push("): ")
+        raw_body.push(label)
+    } else if !agent.is_empty() {
+        raw_body.push(agent)
+        raw_body.push(": ")
+        raw_body.push(label)
+    } else if !task.is_empty() {
+        raw_body.push(task)
+        raw_body.push(": ")
+        raw_body.push(label)
+    } else {
+        raw_body.push(label)
+    }
+    if event.kind == EventKind.Failed {
+        let why = sanitize_field(event.reason, 40u64)
+        if !why.is_empty() {
+            raw_body.push(" - ")
+            raw_body.push(why)
+        }
+    }
+    Message {
+        title: "bloodrun",
+        body: sanitize_field(raw_body, MAX_BODY_BYTES),
+    }
+}
