@@ -1155,6 +1155,70 @@ def test_cli_compat(srv):
         print("PASS 6b-empty-or-missing-p-usage")
 
 
+def _write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def _skill_md(name, desc, body):
+    return f"---\nname: {name}\ndescription: {desc}\n---\n{body}\n"
+
+
+def _prefix_bytes(raw):
+    obj = json.loads(raw)
+    return (
+        json.dumps(obj.get("system"), ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+        json.dumps(obj.get("tools"), ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+    )
+
+
+def click_until_gone(proc, label, timeout=3.0):
+    """Click a button until its label leaves the screen (waits for the click guard)."""
+    end = time.monotonic() + timeout
+    clicked = False
+    while time.monotonic() < end:
+        pos = proc.screen.find(label)
+        if pos is not None:
+            proc.mouse_click(pos[1] + 2, pos[0])
+            clicked = True
+        proc.drain(0.04)
+        if clicked and proc.screen.find(label) is None:
+            return True
+    return proc.screen.find(label) is None
+
+
+def test_approval_click_guard(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([
+            ("fast", reply(calls=[("call_0", "shell", {"command": "echo CLICK_ALLOWED"})])),
+            ("fast", reply("CLICK_DONE", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("go\r")
+        assert p.wait_screen("Run this command?", 8.0), p.screen_text()
+        assert wait_seen(srv, base + 1, 5.0, p), "tool request did not arrive"
+        pos = p.screen.find("Allow  y")
+        assert pos is not None, f"No Allow button:\n{p.screen_text()}"
+        # A click right as the question appears is inside the 300ms guard.
+        p.mouse_click(pos[1] + 2, pos[0])
+        assert not wait_seen(srv, base + 2, 0.15, p), "click before 300ms approved the command"
+        assert p.screen.find("Run this command?") is not None or p.wait_screen("Run this command?", 0.5), p.screen_text()
+        # Wait for the guard by clicking until the question is answered.
+        assert click_until_gone(p, "Allow  y", 3.0), f"click after guard did not answer:\n{p.screen_text()}"
+        assert p.read_until("CLICK_DONE", 8.0, start_pos=m), f"Approved command reply missing:\n{p.screen_text()}"
+        assert wait_seen(srv, base + 2, 5.0, p), "approved tool result was not sent"
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 21-approval-click-300ms-guard")
+
+
 def main():
     srv = LoopbackServer()
     try:
@@ -1169,6 +1233,7 @@ def main():
         test_queued_saved_and_restored(srv)
         test_denied_shown_once_in_order(srv)
         test_cli_compat(srv)
+        test_approval_click_guard(srv)
     finally:
         srv.close()
     print("ALL APP UI PTY TESTS PASSED")
