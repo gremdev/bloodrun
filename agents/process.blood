@@ -45,6 +45,10 @@ pub struct ProcessSpec {
     /// Must be set by trusted caller code when an account uses an API key.
     pub allow_secret_extra: bool = false
     pub session_id: Option<str> = .None
+    /// Model chosen by the caller (or user). `.None` passes no model arguments
+    /// so the agent's default (or resumed session's model) is kept. Stored in
+    /// `Managed.spec` and `Parked.spec` so resume keeps the session's model.
+    pub model: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -158,7 +162,12 @@ fn abort_managed_child(mut m: Managed) needs { std.sys.Process } {
 // the remaining tail only when at least one complete line was consumed; when
 // there is no newline yet, returns `pending` with zero allocation and zero
 // copying (avoiding O(n^2) copying across many partial chunks).
-priv fn drain_pending(move pending: std.bytes.Bytes, mut out: Vec<str>) -> std.bytes.Bytes fails { Error } {
+//
+// Returns `(rest, error, discard_until_newline)`. On an oversized complete
+// line, `rest` keeps any bytes that followed it so the next line is not lost.
+// On an oversized partial line (no newline yet), the caller sets discarding so
+// the rest of that line is skipped up to the next newline.
+priv fn drain_pending(move pending: std.bytes.Bytes, mut out: Vec<str>) -> (std.bytes.Bytes, Option<Error>, bool) {
     let view = pending.view_of()
     let n = view.len
     let cap = max_line_bytes()
@@ -168,7 +177,12 @@ priv fn drain_pending(move pending: std.bytes.Bytes, mut out: Vec<str>) -> std.b
         if view[i] == 10u8 {
             let end = if i > last_start && view[i - 1u64] == 13u8 { i - 1u64 } else { i }
             if end - last_start > cap {
-                fail err(.LineTooLong, "stdout line of ${end - last_start} bytes exceeds ${cap}-byte limit")
+                let rest = std.bytes.Bytes.with_capacity(n - i - 1u64)
+                if i + 1u64 < n {
+                    rest.push_bytes(view[i + 1u64..n])
+                }
+                let e = err(.LineTooLong, "stdout line of ${end - last_start} bytes exceeds ${cap}-byte limit")
+                return (rest, .Some(e), false)
             }
             out.push(std.text.from_utf8_lossy(view[last_start..end]))
             last_start = i + 1u64
@@ -176,16 +190,38 @@ priv fn drain_pending(move pending: std.bytes.Bytes, mut out: Vec<str>) -> std.b
         i += 1u64
     }
     if n - last_start > cap {
-        fail err(.LineTooLong, "partial stdout line exceeded ${cap}-byte limit without a newline")
+        let e = err(.LineTooLong, "partial stdout line exceeded ${cap}-byte limit without a newline")
+        return (std.bytes.Bytes.new(), .Some(e), true)
     }
     if last_start == 0u64 {
-        return pending
+        return (pending, .None, false)
     }
     let rest = std.bytes.Bytes.with_capacity(n - last_start)
     if last_start < n {
         rest.push_bytes(view[last_start..n])
     }
-    rest
+    (rest, .None, false)
+}
+
+// Append newly read stdout bytes, skipping them up to the next newline while
+// discarding the remainder of an oversized line.
+priv fn push_stdout_bytes(mut m: Managed, data: [u8]) {
+    let n = data.len()
+    if m.discarding {
+        let i: u64 = 0u64
+        while i < n {
+            if data[i] == 10u8 {
+                m.discarding = false
+                if i + 1u64 < n {
+                    m.pending.push_bytes(data[i + 1u64..n])
+                }
+                return
+            }
+            i += 1u64
+        }
+        return
+    }
+    m.pending.push_bytes(data)
 }
 
 priv fn keep_stderr_tail(s: str) -> str {
@@ -230,6 +266,7 @@ pub linear struct Managed {
     priv pending: std.bytes.Bytes
     priv err_text: str
     priv stderr_total: u64
+    priv discarding: bool
 }
 
 /// Spawn a process for `spec` with a cleaned environment and its own process
@@ -254,7 +291,7 @@ pub fn Managed.spawn(spec: ProcessSpec, launch: SpawnArgs) -> Managed needs { st
         }
     }
     let sid: Option<str> = if resume { spec.session_id.clone() } else { .None }
-    let argv = args_for(spec.connector, sid, spec.skill_dir)
+    let argv = args_for_model(spec.connector, sid, spec.skill_dir, spec.model)?
     let cmd = std.sys.command(spec.connector.program)
     cmd.args = argv
     if !spec.cwd.is_empty() {
@@ -293,6 +330,7 @@ pub fn Managed.spawn(spec: ProcessSpec, launch: SpawnArgs) -> Managed needs { st
                 pending: std.bytes.Bytes.new(),
                 err_text: "",
                 stderr_total: 0u64,
+                discarding: false,
                 spec: mut_spec,
             }
         },
@@ -300,7 +338,7 @@ pub fn Managed.spawn(spec: ProcessSpec, launch: SpawnArgs) -> Managed needs { st
     }
 }
 
-pub fn Managed.is_running(mut m: Managed) -> bool needs { std.sys.Process } {
+pub fn Managed.is_running(mut m: Managed) -> bool needs { std.sys.Process, std.sys.Clock } {
     if !m.meta.alive {
         return false
     }
@@ -315,7 +353,21 @@ pub fn Managed.is_running(mut m: Managed) -> bool needs { std.sys.Process } {
             // The leader was just reaped. Deal with its process group now and
             // drop the handle, so a retained pgid can never be signalled later
             // after PID reuse.
+            // What it wrote before exiting is kept for the next `read_lines`.
             m.meta.alive = false
+            for _ in 0..256u64 {
+                let tail = std.bytes.Bytes.with_capacity(65_536u64)
+                let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut tail, 0u64)
+                match move r {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            break
+                        }
+                        push_stdout_bytes(mut m, tail.view_of()[0..n])
+                    },
+                    .Err(_) => break,
+                }
+            }
             child.abort()
             return false
         }
@@ -422,7 +474,7 @@ pub fn Managed.read_lines(mut m: Managed, wait_ms: u64) -> Vec<str> needs { std.
                         if n == 0u64 {
                             saw_eof = true
                         } else {
-                            m.pending.push_bytes(chunk.view_of()[0..n])
+                            push_stdout_bytes(mut m, chunk.view_of()[0..n])
                             m.meta.last_active_ms = clock_ms()
                         }
                     },
@@ -437,21 +489,22 @@ pub fn Managed.read_lines(mut m: Managed, wait_ms: u64) -> Vec<str> needs { std.
             }
 
             let old_p = std.mem.replace(mut m.pending, std.bytes.Bytes.new())
-            let dr: Result<std.bytes.Bytes, Error> = try drain_pending(move old_p, mut out)
-            match move dr {
-                .Ok(rest) => m.pending = rest,
-                .Err(e) => {
-                    m.pending = std.bytes.Bytes.new()
-                    failed = .Some(e)
-                    break
-                },
+            let (rest, derr, discard_rest) = drain_pending(move old_p, mut out)
+            m.pending = move rest
+            if move derr is .Some(e) {
+                failed = .Some(e)
+                if discard_rest {
+                    m.discarding = true
+                }
+                break
             }
 
             if saw_eof {
-                if m.pending.len() > 0u64 {
+                if !m.discarding && m.pending.len() > 0u64 {
                     out.push(std.text.from_utf8_lossy(m.pending.view_of()))
-                    m.pending = std.bytes.Bytes.new()
                 }
+                m.pending = std.bytes.Bytes.new()
+                m.discarding = false
                 m.meta.alive = false
                 break
             }
@@ -477,17 +530,17 @@ pub fn Managed.read_lines(mut m: Managed, wait_ms: u64) -> Vec<str> needs { std.
                                     tail_eof = true
                                     break
                                 }
-                                m.pending.push_bytes(tail_chunk.view_of()[0..tn])
+                                push_stdout_bytes(mut m, tail_chunk.view_of()[0..tn])
                                 m.meta.last_active_ms = clock_ms()
                                 let old_t = std.mem.replace(mut m.pending, std.bytes.Bytes.new())
-                                let dtr: Result<std.bytes.Bytes, Error> = try drain_pending(move old_t, mut out)
-                                match move dtr {
-                                    .Ok(rest) => m.pending = rest,
-                                    .Err(e) => {
-                                        m.pending = std.bytes.Bytes.new()
-                                        failed = .Some(e)
-                                        break
-                                    },
+                                let (trest, tderr, tdiscard) = drain_pending(move old_t, mut out)
+                                m.pending = move trest
+                                if move tderr is .Some(e) {
+                                    failed = .Some(e)
+                                    if tdiscard {
+                                        m.discarding = true
+                                    }
+                                    break
                                 }
                                 if failed.is_some() {
                                     break
@@ -496,7 +549,7 @@ pub fn Managed.read_lines(mut m: Managed, wait_ms: u64) -> Vec<str> needs { std.
                             .Err(_) => break,
                         }
                     }
-                    if failed.is_none() && tail_eof && m.pending.len() > 0u64 {
+                    if failed.is_none() && tail_eof && !m.discarding && m.pending.len() > 0u64 {
                         out.push(std.text.from_utf8_lossy(m.pending.view_of()))
                         m.pending = std.bytes.Bytes.new()
                     }
@@ -518,6 +571,15 @@ pub fn Managed.read_lines(mut m: Managed, wait_ms: u64) -> Vec<str> needs { std.
         } else {
             let old_proc = std.mem.replace(mut m.proc, .Some(child))
             consume_proc(move old_proc)
+        }
+    } else if m.pending.len() > 0u64 {
+        // The process ended earlier; hand over what it had already written.
+        let old_p = std.mem.replace(mut m.pending, std.bytes.Bytes.new())
+        let (rest, derr, _discard) = drain_pending(move old_p, mut out)
+        if move derr is .Some(e) {
+            failed = .Some(e)
+        } else if rest.len() > 0u64 {
+            out.push(std.text.from_utf8_lossy(rest.view_of()))
         }
     }
     if move failed is .Some(e) {
@@ -570,7 +632,7 @@ pub fn Managed.stderr_tail(mut m: Managed) -> str needs { std.sys.Process, std.s
 pub fn Managed.close(move m: Managed, grace_ms: u64) -> CloseInfo needs { std.sys.Process } {
     let local = m
     let info = close_managed_child(mut local, grace_ms)
-    let Managed { key: _, spec: _, meta: _, proc, pending: _, err_text: _, stderr_total: _ } = move local
+    let Managed { key: _, spec: _, meta: _, proc, pending: _, err_text: _, stderr_total: _, discarding: _ } = move local
     consume_proc(move proc)
     info
 }
@@ -579,7 +641,7 @@ pub fn Managed.close(move m: Managed, grace_ms: u64) -> CloseInfo needs { std.sy
 pub fn Managed.kill(move m: Managed) needs { std.sys.Process } {
     let local = m
     abort_managed_child(mut local)
-    let Managed { key: _, spec: _, meta: _, proc, pending: _, err_text: _, stderr_total: _ } = move local
+    let Managed { key: _, spec: _, meta: _, proc, pending: _, err_text: _, stderr_total: _, discarding: _ } = move local
     consume_proc(move proc)
 }
 
@@ -683,8 +745,22 @@ pub fn Manager.restore(mut m: Manager, key: str, spec: ProcessSpec, allow_risky:
     m.pid(key)
 }
 
-pub fn Manager.is_live(m: Manager, key: str) -> bool {
-    find_live_index(m, key).is_some()
+/// Whether `key` currently has a running child process. A live entry whose
+/// process already exited (for example right after spawn) reports false.
+pub fn Manager.is_live(mut m: Manager, key: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if find_live_index(m, key) is .Some(i) {
+        return m.live[i].is_running()
+    }
+    false
+}
+
+/// True when `key` has no process left to read from. Unlike `is_live` it never reaps the
+/// process, so output that has not been read yet is not lost by asking.
+pub fn Manager.has_ended(m: Manager, key: str) -> bool {
+    match find_live_index(m, key) {
+        .Some(i) => !m.live[i].meta.alive,
+        .None => true,
+    }
 }
 
 pub fn Manager.is_parked(m: Manager, key: str) -> bool {
@@ -727,6 +803,33 @@ pub fn Manager.parked_reason(m: Manager, key: str) -> str {
 pub fn Manager.set_busy(mut m: Manager, key: str, busy: bool) needs { std.sys.Clock } {
     if find_live_index(m, key) is .Some(i) {
         m.live[i].set_busy(busy)
+    }
+}
+
+/// Model recorded on the session's spec (live or parked), used on resume
+/// unless another model is named first with `Manager.set_model`.
+pub fn Manager.model_of(m: Manager, key: str) -> Option<str> {
+    if find_live_index(m, key) is .Some(i) {
+        return m.live[i].spec.model.clone()
+    }
+    if find_parked_index(m, key) is .Some(j) {
+        return m.parked[j].spec.model.clone()
+    }
+    .None
+}
+
+/// Set or clear the model used when `key` is next spawned or resumed. An
+/// invalid model name is refused before anything is changed. Does not restart
+/// an already-running process.
+pub fn Manager.set_model(mut m: Manager, key: str, model: Option<str>) -> () fails { Error } {
+    if model is .Some(v) {
+        check_model_name(v)?
+    }
+    if find_live_index(m, key) is .Some(i) {
+        m.live[i].spec.model = model.clone()
+    }
+    if find_parked_index(m, key) is .Some(j) {
+        m.parked[j].spec.model = model.clone()
     }
 }
 
@@ -836,14 +939,52 @@ pub fn Manager.kill(mut m: Manager, key: str, reason: str) needs { std.sys.Proce
 /// with `start`. Spawn runs BEFORE any dead live entry or parked entry is
 /// removed, so a failed resume (missing binary, permissions, connector
 /// disabled, or missing `allow_risky` consent) keeps `session_id`,
-/// `account_dir`, and the spec intact for retry.
+/// `account_dir`, and the spec (including `model`) intact for retry.
 pub fn Manager.resume(mut m: Manager, key: str, allow_risky: bool) -> ResumeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    Manager.resume_impl(mut m, key, .None, false, allow_risky)?
+}
+
+/// Resume `key` with a newly named model (`Some(name)`) or with the agent /
+/// session default (`None`). The replacement process is spawned BEFORE the
+/// previous live process or parked entry is touched and before any spec or
+/// `model` field is updated, so if the new spawn fails, both the old process
+/// and the recorded model stay exactly as they were.
+pub fn Manager.resume_with_model(mut m: Manager, key: str, model: Option<str>, allow_risky: bool) -> ResumeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    Manager.resume_impl(mut m, key, model, true, allow_risky)?
+}
+
+/// How long a freshly resumed process must stay alive before a model-override
+/// resume is accepted. Short enough not to slow normal resumes, long enough to
+/// catch a child that rejects its flags and exits at once.
+pub fn resume_probe_ms() -> u64 {
+    1_000u64
+}
+
+priv fn Manager.wait_resumed_running(mut m: Manager, idx: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.perf.now_ns() + resume_probe_ms() * 1_000_000u64
+    loop {
+        if idx >= m.live.len() || !m.live[idx].is_running() {
+            return false
+        }
+        if std.perf.now_ns() >= deadline {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+    }
+}
+
+priv fn Manager.resume_impl(mut m: Manager, key: str, new_model: Option<str>, override_model: bool, allow_risky: bool) -> ResumeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    if override_model {
+        if new_model is .Some(v) {
+            check_model_name(v)?
+        }
+    }
     let src_spec: Option<ProcessSpec> = .None
     let src_sid: Option<str> = .None
     let src_live: Option<u64> = .None
     let src_parked: Option<u64> = .None
     if find_live_index(m, key) is .Some(i) {
-        if m.live[i].is_running() {
+        if m.live[i].is_running() && !override_model {
             return ResumeResult { pid: m.live[i].meta.pid, resumed: false, already_running: true }
         }
         src_spec = .Some(m.live[i].spec.clone())
@@ -860,7 +1001,9 @@ pub fn Manager.resume(mut m: Manager, key: str, allow_risky: bool) -> ResumeResu
         .None => fail err(.NotFound, "no session to resume for ${key}"),
     }
     let p_sid = src_sid
+    let old_model = p_spec.model.clone()
     let used_resume = p_sid is .Some(s0) && !s0.is_empty() && !p_spec.connector.resume.is_empty()
+    let eff_model: Option<str> = if override_model { new_model } else { p_spec.model }
     let spawn_spec = ProcessSpec {
         connector: p_spec.connector,
         cwd: p_spec.cwd,
@@ -869,6 +1012,7 @@ pub fn Manager.resume(mut m: Manager, key: str, allow_risky: bool) -> ResumeResu
         extra_env: p_spec.extra_env,
         allow_secret_extra: p_spec.allow_secret_extra,
         session_id: p_sid,
+        model: eff_model,
     }
     let sp: Result<Managed, Error> = try Managed.spawn(spawn_spec, SpawnArgs { resume: true, allow_risky: allow_risky })
     match move sp {
@@ -886,7 +1030,16 @@ pub fn Manager.resume(mut m: Manager, key: str, allow_risky: bool) -> ResumeResu
             }
             let new_pid = item.meta.pid
             item.key = key.clone()
+            // Keep the previously recorded model until the driver has seen the
+            // new process answer something (or commits the staged choice).
+            item.spec.model = old_model
             m.live.push(move item)
+            if override_model {
+                let idx = m.live.len() - 1u64
+                if !Manager.wait_resumed_running(mut m, idx) {
+                    fail err(.SpawnFailed, "resumed process exited immediately (model option was not accepted)")
+                }
+            }
             ResumeResult { pid: new_pid, resumed: used_resume, already_running: false }
         },
     }

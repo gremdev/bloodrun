@@ -1,0 +1,1377 @@
+namespace agents
+
+/// A permission request emitted by an external agent that must be answered
+/// explicitly by the user. `id` is the opaque request id to pass back to
+/// `JsonlDriver.answer_approval`.
+@derive(Eq, Show)
+pub struct ApprovalRequest {
+    pub id: str
+    pub tool: str
+    pub args: str
+    pub detail: str
+    pub tool_use_id: str = ""
+}
+
+/// One output produced by mapping an agent's JSONL line.
+/// `Event` carries a section 4 `core.Event`; `Session` records the agent's
+/// session id for resume; `Approval` asks the user for a permission decision;
+/// `Cancelled` marks that the turn being ended was cancelled by us;
+/// `ApprovalCancelled` reports an approval the agent itself cancelled (the id
+/// is removed from pending and can no longer be answered); `ApprovalDenied`
+/// reports an approval that could not be shown to the user (no running turn,
+/// already answered/closed, pending or answered-id limit reached) and was
+/// denied automatically; a `LineError` follows it when the agent could not be told; `LineError` reports one line
+/// `map.lua` or JSON decoding failed on without dropping the other mapped
+/// events from the same batch.
+@derive(Eq, Show)
+pub enum DriverEvent {
+    Event(core.Event)
+    Session { id: str }
+    Approval(ApprovalRequest)
+    ApprovalCancelled { id: str }
+    ApprovalDenied { id: str, why: str }
+    Cancelled
+    LineError { line: str, message: str }
+}
+
+/// Result of running `test.jsonl` samples through a connector's `map.lua`.
+@derive(Eq, Show)
+pub struct SampleFailure {
+    pub line: u64
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct SampleReport {
+    pub total: u64
+    pub passed: u64
+    pub failures: Vec<SampleFailure>
+}
+
+pub fn SampleReport.ok(r: SampleReport) -> bool {
+    r.total > 0u64 && r.failures.is_empty()
+}
+
+priv fn jerr(kind: Error.Kind, detail: str) -> Error {
+    Error { kind: kind, detail: detail.clone() }
+}
+
+priv fn lua_error(e: plugin.Error) -> Error {
+    Error { kind: .Map, detail: plugin.Error.message(e) }
+}
+
+/// Decode one complete JSON document into a `plugin.Value` (`Table` for both
+/// objects and arrays). Fails with `Error.Kind.BadValue` on malformed JSON.
+/// Maximum JSON container nesting accepted before crossing into Lua. Kept
+/// below `plugin`'s 64-level Lua table boundary limit so values never fail
+/// inside `Host.call` with a boundary-depth `Map` error.
+pub fn max_json_depth() -> u64 {
+    60u64
+}
+
+priv fn exceeds_json_depth(view: [u8], max_depth: u64) -> bool {
+    let depth: u64 = 0u64
+    let in_str = false
+    let escaped = false
+    for i in 0u64..view.len {
+        let b = view[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if b == 34u8 {
+                in_str = true
+            } else if b == 123u8 || b == 91u8 {
+                depth += 1u64
+                if depth >= max_depth {
+                    return true
+                }
+            } else if b == 125u8 || b == 93u8 {
+                if depth > 0u64 {
+                    depth -= 1u64
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn json_value_of_str(text: str) -> plugin.Value fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    if exceeds_json_depth(bytes.view_of(), max_json_depth()) {
+        fail jerr(.BadValue, "JSON nesting reaches the ${max_json_depth()}-level limit (Lua table boundary limit is 64)")
+    }
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let v = cursor_to_value(mut cur, 0u64) catch {
+        std.json.Bad { .. } => fail jerr(.BadValue, "malformed JSON")
+    }
+    if !cur.at_end() {
+        fail jerr(.BadValue, "trailing data after JSON value")
+    }
+    v
+}
+
+priv fn cursor_to_value(mut cur: std.json.Cursor, depth: u64) -> plugin.Value fails { std.json.Bad } {
+    if depth >= max_json_depth() {
+        return .Nil
+    }
+    match cur.kind()? {
+        .Null => {
+            cur.as_null()?
+            .Nil
+        },
+        .Bool => .Bool(cur.as_bool()?),
+        .Number => .Num(cur.as_f64()?),
+        .Str => .Str(cur.as_str()?),
+        .Array => {
+            let items: Vec<plugin.Value> = Vec.new<plugin.Value>()
+            while true {
+                match cur.next_elem()? {
+                    .Some(child) => {
+                        let mut_child = child
+                        items.push(cursor_to_value(mut mut_child, depth + 1u64)?)
+                    },
+                    .None => break,
+                }
+            }
+            plugin.Value.list(items)
+        },
+        .Object => {
+            let entries: Vec<plugin.Entry> = Vec.new<plugin.Entry>()
+            while true {
+                match cur.next_field()? {
+                    .Some(f) => {
+                        let key = std.json.Field.key_str(f)?
+                        let mut_child = f.value
+                        entries.push(plugin.Entry {
+                            key: plugin.Value.Str(key),
+                            value: cursor_to_value(mut mut_child, depth + 1u64)?,
+                        })
+                    },
+                    .None => break,
+                }
+            }
+            plugin.Value.Table(entries)
+        },
+    }
+}
+
+/// Encode a `plugin.Value` as compact JSON text.
+pub fn json_of_value(v: plugin.Value) -> str {
+    json_of_value_at(v, 0u64)
+}
+
+priv fn json_of_value_at(v: plugin.Value, depth: u64) -> str {
+    if depth >= 64u64 {
+        return "null"
+    }
+    match v {
+        .Nil => "null",
+        .Bool(b) => {
+            if b { "true" } else { "false" }
+        },
+        .Num(x) => {
+            if !std.f64.is_finite(x) {
+                return "0"
+            }
+            if x == std.f64.trunc(x) {
+                if x >= 0.0 && x < 18446744073709551616.0 {
+                    return std.text.show(x.to_u64())
+                }
+                if x >= -9223372036854775808.0 && x < 9223372036854775808.0 {
+                    return std.text.show(x.to_i64())
+                }
+            }
+            std.json.encode(x)
+        },
+        .Str(s) => std.json.encode(s),
+        .Bytes(_) => "null",
+        .Table(entries) => {
+            if entries.is_empty() {
+                return "{}"
+            }
+            if is_numeric_keys(entries) {
+                let out = std.bytes.Bytes.new()
+                out.push_byte(91u8)
+                let count = entries.len()
+                let i: u64 = 1u64
+                while i <= count {
+                    if i > 1u64 {
+                        out.push_byte(44u8)
+                    }
+                    let want = i.to_f64()
+                    for e in entries {
+                        if e.key is .Num(kn) {
+                            if kn == want {
+                                out.push_str(json_of_value_at(e.value, depth + 1u64))
+                            }
+                        }
+                    }
+                    i += 1u64
+                }
+                out.push_byte(93u8)
+                return out.to_str() ?? "[]"
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_byte(123u8)
+            let first = true
+            for e in entries {
+                if e.key is .Str(k) {
+                    if !first {
+                        out.push_byte(44u8)
+                    }
+                    first = false
+                    out.push_str(std.json.encode(k))
+                    out.push_byte(58u8)
+                    out.push_str(json_of_value_at(e.value, depth + 1u64))
+                }
+            }
+            out.push_byte(125u8)
+            out.to_str() ?? "{}"
+        },
+    }
+}
+
+priv fn is_numeric_keys(entries: Vec<plugin.Entry>) -> bool {
+    if entries.is_empty() {
+        return false
+    }
+    let count = entries.len().to_f64()
+    for e in entries {
+        match e.key {
+            .Num(n) => {
+                if n < 1.0 || n > count || n != std.f64.trunc(n) {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Structural equality on `plugin.Value` ignoring table key order.
+pub fn value_equals(a: plugin.Value, b: plugin.Value) -> bool {
+    if a is .Table && b is .Table {
+        let ea = table_entries(a)
+        let eb = table_entries(b)
+        if ea.len() != eb.len() {
+            return false
+        }
+        for x in ea {
+            let found = false
+            for y in eb {
+                if x.key == y.key {
+                    found = true
+                    if !value_equals(x.value, y.value) {
+                        return false
+                    }
+                }
+            }
+            if !found {
+                return false
+            }
+        }
+        return true
+    }
+    a == b
+}
+
+priv fn table_entries(v: plugin.Value) -> Vec<plugin.Entry> {
+    match v {
+        .Table(entries) => entries.clone(),
+        _ => [],
+    }
+}
+
+priv fn field(v: plugin.Value, key: str) -> plugin.Value {
+    match plugin.Value.get(v, key) {
+        .Some(inner) => inner.to_owned(),
+        .None => return .Nil,
+    }
+}
+
+priv fn has_field(v: plugin.Value, key: str) -> bool {
+    plugin.Value.get(v, key).is_some()
+}
+
+priv fn val_str(v: plugin.Value, key: str) -> str {
+    plugin.Value.to_str(field(v, key)) ?? ""
+}
+
+priv fn val_bool(v: plugin.Value, key: str) -> bool {
+    plugin.Value.as_bool(field(v, key)) ?? false
+}
+
+priv fn field_u64(v: plugin.Value, key: str) -> u64 {
+    let n = plugin.Value.as_num(field(v, key)) ?? 0.0
+    if n <= 0.0 || !std.f64.is_finite(n) {
+        return 0u64
+    }
+    n.to_u64()
+}
+
+fn stop_reason_from_str(raw: str) -> core.StopReason {
+    match raw {
+        "end_turn" | "EndTurn" => .EndTurn,
+        "tool_use" | "ToolUse" => .ToolUse,
+        "max_tokens" | "MaxTokens" => .MaxTokens,
+        "refusal" | "Refusal" => .Refusal,
+        _ => .Other,
+    }
+}
+
+/// Maximum approvals that may be waiting for the user at once. An approval
+/// over this limit is answered `deny` and reported with `ApprovalDenied`.
+pub fn max_pending_approvals() -> u64 {
+    1024u64
+}
+
+/// Maximum answered/closed approval ids remembered for one agent process.
+/// An approval that cannot be recorded in this exact set is answered `deny`
+/// and reported with `ApprovalDenied`.
+pub fn max_answered_ids() -> u64 {
+    4096u64
+}
+
+/// Default deadline for a protocol-cancelled turn to produce its own result.
+pub fn default_cancel_timeout_ms() -> u64 {
+    5_000u64
+}
+
+/// Runs a connector's `map.lua` inside the sandboxed `plugin.Host` (Lua code
+/// gets no files, network or processes) and converts its return values into
+/// `DriverEvent`s. The Lua VM persists across lines so `map.lua` can track
+/// open tool blocks and avoid re-emitting streamed blocks.
+pub struct Mapper {
+    priv host: plugin.Host
+    pub has_prompt: bool
+    pub has_cancel: bool
+    pub has_approval: bool
+}
+
+fn lua_global_is_fn(mut host: plugin.Host, name: str) -> bool {
+    let expr = std.text.concat("return type(", std.text.concat(name, ") == 'function'"))
+    match try host.eval(expr) {
+        .Ok(v) => plugin.Value.as_bool(v) ?? false,
+        .Err(_) => false,
+    }
+}
+
+pub fn Mapper.new(map_source: str) -> Mapper fails { Error } {
+    if map_source.trim().is_empty() {
+        fail jerr(.MissingField, "map.lua is empty")
+    }
+    let code = std.bytes.Bytes.new()
+    code.push_str("local function __bundle__()\n")
+    code.push_str(map_source)
+    code.push_str("\nend\nlocal __ret = __bundle__()\nif type(__ret) == 'function' then map = __ret end\n")
+    let code_text = code.to_str() catch { std.Malformed { .. } => fail jerr(.Map, "map.lua is not UTF-8") }
+
+    let host0 = match try plugin.Host.new() {
+        .Ok(h) => h,
+        .Err(e) => fail lua_error(e),
+    }
+    let host = host0
+    let script = match try host.compile(code_text) {
+        .Ok(s) => s,
+        .Err(e) => fail lua_error(e),
+    }
+    let _ignored = match try host.run(script) {
+        .Ok(v) => v,
+        .Err(e) => fail lua_error(e),
+    }
+    let has_map = lua_global_is_fn(mut host, "map")
+    if !has_map {
+        fail jerr(.Map, "map.lua does not define map(line)")
+    }
+    let hp = lua_global_is_fn(mut host, "prompt")
+    let hc = lua_global_is_fn(mut host, "cancel")
+    let ha = lua_global_is_fn(mut host, "approval")
+    Mapper { host: move host, has_prompt: hp, has_cancel: hc, has_approval: ha }
+}
+
+priv fn mapper_items(v: plugin.Value) -> Vec<plugin.Value> {
+    match v {
+        .Nil => [],
+        .Table(_) => {
+            if has_field(v, "type") || has_field(v, "kind") {
+                return [v.clone()]
+            }
+            let out: Vec<plugin.Value> = Vec.new<plugin.Value>()
+            let n = plugin.Value.len(v)
+            for i in 1u64..=n {
+                match plugin.Value.at(v, i) {
+                    .Some(inner) => out.push(inner.to_owned()),
+                    .None => {},
+                }
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+fn usage_from_lua(t: plugin.Value) -> core.Usage {
+    let u = field(t, "usage")
+    let src = if u is .Table { u } else { t.clone() }
+    core.Usage {
+        fresh: field_u64(src, "fresh"),
+        cache_read: field_u64(src, "cache_read"),
+        cache_write: field_u64(src, "cache_write"),
+        output: field_u64(src, "output"),
+        reasoning: field_u64(src, "reasoning"),
+    }
+}
+
+fn output_from_lua(t: plugin.Value) -> Vec<DriverEvent> fails { Error } {
+    let out: Vec<DriverEvent> = Vec.new<DriverEvent>()
+    let ty0 = val_str(t, "type")
+    let ty = if ty0.is_empty() { val_str(t, "kind") } else { ty0 }
+    match ty {
+        "TextDelta" => out.push(DriverEvent.Event(core.Event.TextDelta { text: val_str(t, "text") })),
+        "ThinkDelta" => out.push(DriverEvent.Event(core.Event.ThinkDelta { text: val_str(t, "text") })),
+        "ToolStart" => out.push(DriverEvent.Event(core.Event.ToolStart { id: val_str(t, "id"), name: val_str(t, "name") })),
+        "ToolArgs" => {
+            let a = val_str(t, "args")
+            let args = if a.is_empty() && has_field(t, "input") { json_of_value(field(t, "input")) } else { a }
+            out.push(DriverEvent.Event(core.Event.ToolArgs { id: val_str(t, "id"), args: args }))
+        },
+        "ToolEnd" => out.push(DriverEvent.Event(core.Event.ToolEnd { id: val_str(t, "id") })),
+        "Usage" => out.push(DriverEvent.Event(core.Event.Usage { usage: usage_from_lua(t) })),
+        "Done" => {
+            if val_bool(t, "cancelled") {
+                out.push(DriverEvent.Cancelled)
+            }
+            out.push(DriverEvent.Event(core.Event.Done { reason: stop_reason_from_str(val_str(t, "reason")) }))
+        },
+        "Failed" => {
+            if val_bool(t, "cancelled") {
+                out.push(DriverEvent.Cancelled)
+                out.push(DriverEvent.Event(core.Event.Done { reason: core.StopReason.Other }))
+            } else {
+                out.push(DriverEvent.Event(core.Event.Failed { message: val_str(t, "message") }))
+            }
+        },
+        "Session" => {
+            let id = val_str(t, "id")
+            if !id.is_empty() {
+                out.push(DriverEvent.Session { id: id })
+            }
+        },
+        "ApprovalCancelled" => out.push(DriverEvent.ApprovalCancelled { id: val_str(t, "id") }),
+        "Approval" => {
+            let id = val_str(t, "id")
+            if id.is_empty() {
+                fail jerr(.BadValue, "map.lua produced an Approval without a request id")
+            }
+            let raw_in = field(t, "input")
+            let args = if raw_in is .Nil { "{}" } else { json_of_value(raw_in) }
+            out.push(DriverEvent.Approval(ApprovalRequest {
+                id: id,
+                tool: val_str(t, "tool"),
+                args: args,
+                detail: val_str(t, "description"),
+                tool_use_id: val_str(t, "tool_use_id"),
+            }))
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Map one JSON line (already decoded) through `map(line, ctx)` with
+/// `ctx.cancel_requested = false`. A `map.lua` written as `map(line)` ignores
+/// the second argument naturally (Lua semantics).
+pub fn Mapper.map_value(mut m: Mapper, line: plugin.Value) -> Vec<DriverEvent> fails { Error } {
+    m.map_value_ctx(line, false)?
+}
+
+/// Map with the driver's cancel context passed as `ctx.cancel_requested`.
+pub fn Mapper.map_value_ctx(mut m: Mapper, line: plugin.Value, cancel_requested: bool) -> Vec<DriverEvent> fails { Error } {
+    let ctx = plugin.Value.map([("cancel_requested", plugin.Value.Bool(cancel_requested))])
+    let ret = match try m.host.call("map", [line.clone(), ctx]) {
+        .Ok(v) => v,
+        .Err(e) => fail lua_error(e),
+    }
+    let out: Vec<DriverEvent> = Vec.new<DriverEvent>()
+    for item in mapper_items(ret) {
+        let evs = output_from_lua(item)?
+        for ev in move evs {
+            out.push(move ev)
+        }
+    }
+    out
+}
+
+/// Map one raw JSON text line. Non-object/non-JSON values still go to `map`
+/// unless they fail to parse (which fails `BadValue`).
+pub fn Mapper.map_line(mut m: Mapper, text: str) -> Vec<DriverEvent> fails { Error } {
+    m.map_line_ctx(text, false)?
+}
+
+/// Map one raw JSON text line with `ctx.cancel_requested` set for Lua `map`.
+pub fn Mapper.map_line_ctx(mut m: Mapper, text: str, cancel_requested: bool) -> Vec<DriverEvent> fails { Error } {
+    let v = json_value_of_str(text)?
+    m.map_value_ctx(v, cancel_requested)?
+}
+
+priv fn lines_from_lua(v: plugin.Value) -> Vec<str> {
+    match v {
+        .Nil => [],
+        .Str(s) => {
+            if s.is_empty() { [] } else { [s.clone()] }
+        },
+        .Table(_) => {
+            if has_field(v, "type") {
+                return [json_of_value(v)]
+            }
+            let out: Vec<str> = Vec.new<str>()
+            let n = plugin.Value.len(v)
+            for i in 1u64..=n {
+                match plugin.Value.at(v, i) {
+                    .Some(inner) => out.push(json_of_value(inner.clone())),
+                    .None => {},
+                }
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+/// Build the stdin line(s) for a user prompt via Lua `prompt(text)`.
+pub fn Mapper.encode_prompt(mut m: Mapper, text: str) -> Vec<str> fails { Error } {
+    if !m.has_prompt {
+        fail jerr(.MissingField, "map.lua does not define prompt(text)")
+    }
+    let ret = match try m.host.call("prompt", [plugin.Value.Str(text.clone())]) {
+        .Ok(v) => v,
+        .Err(e) => fail lua_error(e),
+    }
+    let lines = lines_from_lua(ret)
+    if lines.is_empty() {
+        fail jerr(.Map, "prompt(text) produced no stdin lines")
+    }
+    lines
+}
+
+/// Build protocol cancel line(s) via Lua `cancel()`. When `has_cancel` is
+/// false callers should stop or kill the process group instead.
+pub fn Mapper.encode_cancel(mut m: Mapper) -> Vec<str> fails { Error } {
+    if !m.has_cancel {
+        fail jerr(.MissingField, "map.lua does not define cancel()")
+    }
+    let ret = match try m.host.call("cancel", []) {
+        .Ok(v) => v,
+        .Err(e) => fail lua_error(e),
+    }
+    lines_from_lua(ret)
+}
+
+/// Build approval answer line(s) via Lua `approval(request_id, allow, message)`.
+pub fn Mapper.encode_approval(mut m: Mapper, request_id: str, allow: bool, message: str) -> Vec<str> fails { Error } {
+    if !m.has_approval {
+        fail jerr(.MissingField, "map.lua does not define approval(request_id, allow, message)")
+    }
+    let ret = match try m.host.call("approval", [
+        plugin.Value.Str(request_id.clone()),
+        plugin.Value.Bool(allow),
+        plugin.Value.Str(message.clone()),
+    ]) {
+        .Ok(v) => v,
+        .Err(e) => fail lua_error(e),
+    }
+    let lines = lines_from_lua(ret)
+    if lines.is_empty() {
+        fail jerr(.Map, "approval(...) produced no stdin lines")
+    }
+    lines
+}
+
+fn expected_core_events(row: plugin.Value) -> Vec<core.Event> fails { Error } {
+    let out: Vec<core.Event> = Vec.new<core.Event>()
+    let arr = field(row, "events")
+    if !(arr is .Table) {
+        fail jerr(.BadValue, "\"events\" must be an array")
+    }
+    let n = plugin.Value.len(arr)
+    for i in 1u64..=n {
+        let item = match plugin.Value.at(arr, i) {
+            .Some(v) => v.clone(),
+            .None => fail jerr(.BadValue, "missing expected event"),
+        }
+        let text = json_of_value(item)
+        match try std.json.decode<core.Event>(text) {
+            .Ok(ev) => out.push(ev),
+            .Err(_) => fail jerr(.BadValue, "expected event is not a section 4 core.Event: ${text}"),
+        }
+    }
+    out
+}
+
+fn compare_strings_list(actual: Vec<str>, expected_json: plugin.Value, label: str) -> Option<str> fails { Error } {
+    if !(expected_json is .Table) {
+        fail jerr(.BadValue, "${label} must be an array of strings")
+    }
+    let n = plugin.Value.len(expected_json)
+    if actual.len() != n {
+        return .Some("${label}: expected ${n} lines, got ${actual.len()}")
+    }
+    for i in 1u64..=n {
+        let want_v = match plugin.Value.at(expected_json, i) {
+            .Some(v) => v.clone(),
+            .None => return .Some("${label}: missing expected item ${i}"),
+        }
+        let want_text = if want_v is .Str { plugin.Value.to_str(want_v) ?? "" } else { json_of_value(want_v) }
+        let got_line = actual[i - 1u64]
+        let same = if want_v is .Str {
+            got_line == want_text
+        } else {
+            let a = json_value_of_str(got_line)?
+            value_equals(a, want_v)
+        }
+        if !same {
+            return .Some("${label} item ${i} mismatch: got ${got_line}, want ${want_text}")
+        }
+    }
+    .None
+}
+
+fn run_sample_row(mut m: Mapper, row: plugin.Value) -> Option<str> fails { Error } {
+    // Action samples for outbound protocol lines.
+    if has_field(row, "prompt") {
+        let text = val_str(row, "prompt")
+        let lines = m.encode_prompt(text)?
+        return compare_strings_list(lines, field(row, "expect_send"), "prompt lines")?
+    }
+    if val_bool(row, "cancel") {
+        let lines = m.encode_cancel()?
+        return compare_strings_list(lines, field(row, "expect_send"), "cancel lines")?
+    }
+    if has_field(row, "approval") {
+        let a = field(row, "approval")
+        let lines = m.encode_approval(val_str(a, "id"), val_bool(a, "allow"), val_str(a, "message"))?
+        return compare_strings_list(lines, field(row, "expect_send"), "approval lines")?
+    }
+
+    let input = field(row, "line")
+    if input is .Nil {
+        return .Some("sample row has no \"line\" input and no action key")
+    }
+    let out = match try m.map_value(input) {
+        .Ok(o) => o,
+        .Err(e) => return .Some("map failed: ${e.detail}"),
+    }
+    let actual_events: Vec<core.Event> = Vec.new<core.Event>()
+    let actual_sessions: Vec<str> = Vec.new<str>()
+    let actual_approvals: Vec<ApprovalRequest> = Vec.new<ApprovalRequest>()
+    let saw_cancelled = false
+    let approval_cancelled_ids: Vec<str> = Vec.new<str>()
+    for ev in move out {
+        match ev {
+            DriverEvent.Event(e) => actual_events.push(e),
+            DriverEvent.Session { id } => actual_sessions.push(id),
+            DriverEvent.Approval(a) => actual_approvals.push(a),
+            DriverEvent.ApprovalCancelled { id } => approval_cancelled_ids.push(id),
+            DriverEvent.ApprovalDenied { .. } => {},
+            DriverEvent.Cancelled => saw_cancelled = true,
+            DriverEvent.LineError { .. } => {},
+        }
+    }
+    if has_field(row, "approval_cancelled") {
+        let want_id = val_str(row, "approval_cancelled")
+        let found_ac = approval_cancelled_ids.contains(want_id)
+        if !found_ac {
+            return .Some("expected approval_cancelled '${want_id}' was not emitted")
+        }
+    }
+
+    if has_field(row, "events") {
+        let want = expected_core_events(row)?
+        if want.len() != actual_events.len() {
+            return .Some("expected ${want.len()} core events, got ${actual_events.len()}")
+        }
+        for i in 0u64..want.len() {
+            if !(want[i] == actual_events[i]) {
+                return .Some("event ${i} mismatch: got ${std.json.encode(actual_events[i])}, want ${std.json.encode(want[i])}")
+            }
+        }
+    }
+
+    if has_field(row, "session") {
+        let want_sid = val_str(row, "session")
+        let mut_found = false
+        for s in actual_sessions {
+            if s == want_sid {
+                mut_found = true
+            }
+        }
+        if !mut_found {
+            return .Some("expected session id '${want_sid}' was not emitted")
+        }
+    }
+
+    if has_field(row, "approvals") {
+        let arr = field(row, "approvals")
+        let n = plugin.Value.len(arr)
+        if actual_approvals.len() != n {
+            return .Some("expected ${n} approvals, got ${actual_approvals.len()}")
+        }
+        for i in 0u64..n {
+            let want_a = match plugin.Value.at(arr, i + 1u64) {
+                .Some(v) => v.clone(),
+                .None => return .Some("missing expected approval"),
+            }
+            let got_a = actual_approvals[i]
+            if got_a.id != val_str(want_a, "id") || got_a.tool != val_str(want_a, "tool") {
+                return .Some("approval ${i} mismatch (id/tool)")
+            }
+        }
+    }
+
+    if val_bool(row, "cancelled") && !saw_cancelled {
+        return .Some("expected cancelled marker was not emitted")
+    }
+
+    .None
+}
+
+/// Replay `test.jsonl` sample rows against `map_source` in a fresh sandboxed
+/// Lua VM. Each non-blank line is a JSON object with either:
+/// - `"line"`: agent stdout JSON, plus optional `"events"` (expected
+///   `core.Event` JSON values), `"session"`, `"approvals"`, `"cancelled"`
+/// - `"prompt"` / `"cancel"` / `"approval"` plus `"expect_send"` line array.
+pub fn run_samples(map_source: str, sample_text: str) -> SampleReport {
+    let failures: Vec<SampleFailure> = Vec.new<SampleFailure>()
+    let mp = match try Mapper.new(map_source) {
+        .Ok(mm) => mm,
+        .Err(e) => {
+            failures.push(SampleFailure { line: 0u64, detail: e.detail })
+            return SampleReport { total: 0u64, passed: 0u64, failures: failures }
+        },
+    }
+    let total: u64 = 0u64
+    let line_no: u64 = 0u64
+    for raw_line in sample_text.lines() {
+        line_no += 1u64
+        let t = raw_line.trim()
+        if t.is_empty() {
+            continue
+        }
+        total += 1u64
+        let row = match try json_value_of_str(t) {
+            .Ok(r) => r,
+            .Err(_) => {
+                failures.push(SampleFailure { line: line_no, detail: "sample row is not valid JSON" })
+                continue
+            },
+        }
+        let res = try run_sample_row(mut mp, row)
+        match move res {
+            .Ok(.None) => {},
+            .Ok(.Some(detail)) => failures.push(SampleFailure { line: line_no, detail: detail }),
+            .Err(e) => failures.push(SampleFailure { line: line_no, detail: e.detail }),
+        }
+    }
+    SampleReport {
+        total: total,
+        passed: total - failures.len(),
+        failures: failures,
+    }
+}
+
+/// Run `test.jsonl` samples bundled with `loaded` through its `map.lua`.
+pub fn check_samples(loaded: LoadedConnector) -> SampleReport {
+    let map_src = loaded.map_source ?? ""
+    let sample_text = loaded.sample_text ?? ""
+    run_samples(map_src, sample_text)
+}
+
+/// Options for starting a live `jsonl` agent process through `Manager`.
+pub struct JsonlStartOptions {
+    pub key: str = ""
+    pub cwd: str = ""
+    pub account_dir: Option<str> = .None
+    pub skill_dir: Option<str> = .None
+    pub extra_env: Vec<(str, str)> = []
+    pub allow_secret_extra: bool = false
+    pub allow_risky: bool = false
+    pub session_id: Option<str> = .None
+    pub idle_limit_ms: u64 = 0
+    pub close_grace_ms: u64 = 500
+    /// How long a protocol-cancelled turn may wait for its result before the
+    /// process is stopped and the turn reported cancelled (0 uses the default).
+    pub cancel_timeout_ms: u64 = 0
+    /// Model named by the caller. `.None` (default) passes no model option and
+    /// lets the agent use its own default. Never set by the connector itself.
+    pub model: Option<str> = .None
+}
+
+/// Generic JSON Lines driver for `speaks = "jsonl"` connectors. All protocol
+/// specifics live in the connector's `map.lua`, run inside the sandboxed
+/// `plugin.Host`. Process lifecycle, environment cleaning, account folder,
+/// consent checks and idle parking are delegated to `Manager`.
+///
+/// Cancel / error contract with `map.lua`:
+/// - `map.lua` is the authority on whether a turn ended by user cancel or by a
+///   real error. It MUST emit `{ type = "Done", reason = "other", cancelled =
+///   true }` (or `type = "Failed"` with `cancelled = true`) for a cancelled
+///   turn's terminal result, and MUST emit `Failed` (without `cancelled`) for
+///   genuine errors — even when a cancel was requested just before the error.
+/// - The driver passes `ctx` as a second argument to `map(line, ctx)` carrying
+///   `ctx.cancel_requested` (boolean), so a `map.lua` that keeps no cancel
+///   state in Lua globals can still classify the turn from `ctx`. Lua functions
+///   declared as `map(line)` simply ignore the second argument.
+/// - `map.lua` should also emit `{ type = "ApprovalCancelled", id = id }` when
+///   the agent itself cancels a permission prompt (e.g. `control_cancel_request`).
+/// - Driver safety when a `map.lua` does not track cancels: the driver NEVER
+///   converts a `Failed` into a cancel (so it never hides an unrelated real
+///   error) and NEVER marks a plain `Done` after `cancel()` as cancelled just
+///   because a cancel was sent (so a turn that already finished cleanly is not
+///   misreported). `last_turn_cancelled` becomes true only on an explicit
+///   `Cancelled` marker from `map.lua` or when `cancel()` itself kills the
+///   child process group because `map.lua` has no protocol `cancel()`.
+///
+/// Approval contract:
+/// - An approval is answerable once, and only while its own turn is running.
+/// - Pending approvals are cleared on turn end (`Done`/`Failed`/`Cancelled`),
+///   `cancel()`, `stop()` and `resume()`. A plain duplicate of an approval that
+///   is still pending is ignored.
+/// - An approval that cannot be shown to the user (no turn is running, the
+///   id was already answered/closed, or the pending/answered-id bound is
+///   reached) is answered `deny` to the agent and reported to the caller as
+///   `DriverEvent.ApprovalDenied { id, why }`.
+/// - Answered/closed ids are an exact bounded set belonging to one process.
+///   It is emptied whenever a new process starts (`open`, `resume`,
+///   `resume_with_model`), so reused ids in a new process work again while an
+///   old id can never be answered twice in the same process.
+/// - One turn runs at a time: `prompt()` while a turn is running or still
+///   being cancelled fails with `Error.Kind.Busy` and sends nothing. A
+///   cancelled turn ends when its own result arrives, or after
+///   `cancel_timeout_ms` when `poll` stops the process, reports the turn
+///   cancelled, and leaves it resumable.
+///
+/// Linear: consume with `close` (or `Manager.close` semantics).
+pub linear struct JsonlDriver {
+    pub key: str
+    pub session_id: Option<str>
+    pub model: Option<str>
+    pub busy: bool
+    pub last_turn_cancelled: bool
+    priv cancel_sent: bool
+    priv cancel_deadline_ms: u64
+    priv cancel_timeout_ms: u64
+    priv turn_active: bool
+    priv answered_ids: Vec<str>
+    priv staged_model: Option<Option<str>>
+    priv mgr: Manager
+    priv mapper: Mapper
+    priv allow_risky: bool
+    priv pending: Vec<ApprovalRequest>
+}
+
+/// Open `loaded` (pinned to `approved_hash`) and spawn its process.
+/// Refuses hash mismatch, non-JSONL connectors and missing `map.lua` before
+/// starting any process; `Manager` then enforces consent, risky-flag and
+/// environment rules. Never passes permission-skipping flags itself.
+pub fn JsonlDriver.open(loaded: LoadedConnector, approved_hash: str, opts: JsonlStartOptions) -> JsonlDriver needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    if loaded.connector.speaks != .Jsonl {
+        fail jerr(.BadValue, "JsonlDriver requires a jsonl connector")
+    }
+    if !loaded.hash_matches(approved_hash) {
+        fail jerr(.HashMismatch, "connector bundle hash does not match the approved hash")
+    }
+    let map_src = loaded.map_source ?? ""
+    let mapper = Mapper.new(map_src)?
+    let spec = ProcessSpec {
+        connector: loaded.connector.clone(),
+        cwd: opts.cwd.clone(),
+        account_dir: opts.account_dir.clone(),
+        skill_dir: opts.skill_dir.clone(),
+        extra_env: opts.extra_env.clone(),
+        allow_secret_extra: opts.allow_secret_extra,
+        session_id: opts.session_id.clone(),
+        model: opts.model.clone(),
+    }
+    let key = if opts.key.is_empty() { loaded.connector.id } else { opts.key.clone() }
+    let mgr = Manager.new(opts.idle_limit_ms, opts.close_grace_ms)
+    let want_resume = opts.session_id is .Some(s0) && !s0.is_empty()
+    let started: Result<u32, Error> = if want_resume {
+        try mgr.restore(key, spec, opts.allow_risky)
+    } else {
+        try mgr.start(key, spec, opts.allow_risky)
+    }
+    match move started {
+        .Ok(_) => {},
+        .Err(e) => {
+            Manager.close(move mgr)
+            fail e
+        },
+    }
+    let sid = mgr.session_id(key)
+    let cancel_timeout = if opts.cancel_timeout_ms == 0u64 { default_cancel_timeout_ms() } else { opts.cancel_timeout_ms }
+    JsonlDriver {
+        key: key,
+        session_id: sid,
+        model: opts.model.clone(),
+        busy: false,
+        last_turn_cancelled: false,
+        cancel_sent: false,
+        cancel_deadline_ms: 0u64,
+        cancel_timeout_ms: cancel_timeout,
+        turn_active: false,
+        answered_ids: Vec.new<str>(),
+        staged_model: .None,
+        mgr: mgr,
+        mapper: mapper,
+        allow_risky: opts.allow_risky,
+        pending: Vec.new<ApprovalRequest>(),
+    }
+}
+
+pub fn JsonlDriver.is_live(mut d: JsonlDriver) -> bool needs { std.sys.Process, std.sys.Clock } {
+    d.mgr.is_live(d.key)
+}
+
+/// Process id of the live child (0 when not running under this key).
+pub fn JsonlDriver.pid(d: JsonlDriver) -> u32 {
+    d.mgr.pid(d.key)
+}
+
+pub fn JsonlDriver.session_id(d: JsonlDriver) -> Option<str> {
+    d.mgr.session_id(d.key)
+}
+
+/// Pending permission requests that have not yet been explicitly answered.
+pub fn JsonlDriver.pending_approvals(d: JsonlDriver) -> Vec<ApprovalRequest> {
+    d.pending.clone()
+}
+
+priv fn JsonlDriver.has_pending_id(d: JsonlDriver, id: str) -> bool {
+    for p in d.pending {
+        if p.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn JsonlDriver.has_answered_id(d: JsonlDriver, id: str) -> bool {
+    for x in d.answered_ids {
+        if x == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn JsonlDriver.mark_answered(mut d: JsonlDriver, id: str) {
+    if d.has_answered_id(id) {
+        return
+    }
+    if d.answered_ids.len() >= max_answered_ids() {
+        return
+    }
+    d.answered_ids.push(id.clone())
+}
+
+priv fn JsonlDriver.close_pending(mut d: JsonlDriver) {
+    while d.pending.len() > 0u64 {
+        let taken = d.pending.try_remove(0u64)
+        match move taken {
+            .Some(p) => {
+                d.mark_answered(p.id)
+            },
+            .None => {},
+        }
+    }
+}
+
+// Answer `deny` to the agent for an approval that cannot be shown to the user.
+// Returns an error detail when encoding or writing the deny line failed.
+priv fn JsonlDriver.send_auto_deny(mut d: JsonlDriver, id: str, why: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    if !d.mapper.has_approval {
+        return .Some("map.lua does not define approval(request_id, allow, message)")
+    }
+    let enc: Result<Vec<str>, Error> = try d.mapper.encode_approval(id, false, why)
+    let lines = match move enc {
+        .Ok(ls) => ls,
+        .Err(e) => return .Some(e.detail),
+    }
+    let k = d.key.clone()
+    for line in lines {
+        let sent: Result<(), Error> = try d.mgr.send(k, line)
+        match move sent {
+            .Ok(_) => {},
+            .Err(e) => return .Some(e.detail),
+        }
+    }
+    .None
+}
+
+priv fn JsonlDriver.commit_staged_model(mut d: JsonlDriver) {
+    if d.staged_model is .Some(staged0) {
+        let staged = staged0.clone()
+        let key = d.key.clone()
+        match try d.mgr.set_model(key, staged.clone()) {
+            .Ok(_) => {
+                d.model = staged
+                d.staged_model = .None
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+// The one place a turn ends: later approvals and late results no longer belong to it, and the
+// manager may park the process once it has been idle long enough.
+priv fn JsonlDriver.end_turn(mut d: JsonlDriver) needs { std.sys.Clock } {
+    d.busy = false
+    d.turn_active = false
+    d.cancel_sent = false
+    d.cancel_deadline_ms = 0u64
+    d.close_pending()
+    d.mgr.set_busy(d.key.clone(), false)
+}
+
+priv fn JsonlDriver.reset_process_state(mut d: JsonlDriver) {
+    d.busy = false
+    d.turn_active = false
+    d.cancel_sent = false
+    d.cancel_deadline_ms = 0u64
+    d.last_turn_cancelled = false
+    d.pending = []
+    d.answered_ids = []
+    d.staged_model = .None
+}
+
+/// Send a user prompt as JSONL line(s) built by `map.lua`'s `prompt(text)`.
+/// Starts a new running turn: approvals from any earlier turn are closed.
+/// While a turn is running or still being cancelled, fails with
+/// `Error.Kind.Busy` and sends nothing; the caller queues the next prompt.
+pub fn JsonlDriver.prompt(mut d: JsonlDriver, text: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if d.busy || d.turn_active || d.cancel_sent {
+        fail jerr(.Busy, "agent is busy: a turn is already running or being cancelled")
+    }
+    let lines = d.mapper.encode_prompt(text)?
+    let k = d.key.clone()
+    for line in lines {
+        d.mgr.send(k, line)?
+    }
+    d.close_pending()
+    d.busy = true
+    d.turn_active = true
+    d.cancel_sent = false
+    d.cancel_deadline_ms = 0u64
+    d.last_turn_cancelled = false
+    d.mgr.set_busy(k, true)
+}
+
+// Ask the agent to interrupt itself. False when the request could not be built or written.
+priv fn JsonlDriver.send_cancel(mut d: JsonlDriver) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let enc: Result<Vec<str>, Error> = try d.mapper.encode_cancel()
+    let lines = match move enc {
+        .Ok(ls) => ls,
+        .Err(_) => return false,
+    }
+    let k = d.key.clone()
+    for line in lines {
+        let sent: Result<(), Error> = try d.mgr.send(k, line)
+        if sent is .Err(_) {
+            return false
+        }
+    }
+    true
+}
+
+/// Cancel the running turn.
+///
+/// When `map.lua` defines `cancel()` this sends protocol-level interrupt
+/// line(s) and keeps the process warm; otherwise, or when the agent cannot be
+/// reached, it kills the child process group and records the cancel locally (`last_turn_cancelled = true`).
+///
+/// Pending approvals are closed locally without sending answers: cancelling
+/// is not a permission decision. ([CC] itself emits `control_cancel_request`
+/// for an outstanding `can_use_tool` request on `interrupt`, aborts the tool
+/// with `aborted_tools`, and answers follow-up prompts normally — verified
+/// live — so no deny response needs to be sent first.) Closed pending ids
+/// cannot be answered afterwards.
+///
+/// A protocol-cancelled turn stays busy until its own result arrives, or
+/// until `poll` sees the deadline (`cancel_timeout_ms` from now) pass. Then
+/// the process is stopped and parked, the turn is reported cancelled, and
+/// `resume` works as usual.
+pub fn JsonlDriver.cancel(mut d: JsonlDriver) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let now = clock_ms()
+    d.cancel_at(now)?
+}
+
+/// Like `cancel`, with the current clock time in milliseconds passed in so
+/// tests can drive the cancel deadline without sleeping.
+pub fn JsonlDriver.cancel_at(mut d: JsonlDriver, now_ms: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if !d.turn_active {
+        return
+    }
+    let k = d.key.clone()
+    d.close_pending()
+    if d.mapper.has_cancel && d.send_cancel() {
+        d.cancel_sent = true
+        d.cancel_deadline_ms = now_ms + d.cancel_timeout_ms
+        return
+    }
+    d.mgr.kill(k, "cancelled")
+    d.end_turn()
+    d.last_turn_cancelled = true
+}
+
+/// Read newly arrived lines, pass every complete JSON line through `map.lua`,
+/// update session id / busy / cancel tracking, and return all outputs.
+/// Every line read is processed (never skipped by cursor position) and parsed
+/// once; depth is checked before any recursive JSON decoding. A line that
+/// fails JSON decoding or `map.lua` yields a `DriverEvent.LineError` and never
+/// discards events already mapped in the batch or stops the rest of the batch
+/// from being mapped; `poll` itself does not fail for a bad line.
+pub fn JsonlDriver.poll(mut d: JsonlDriver, wait_ms: u64) -> Vec<DriverEvent> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let now = clock_ms()
+    d.poll_at(wait_ms, now)?
+}
+
+/// Like `poll`, with the current clock time in milliseconds passed in so a
+/// cancel deadline can expire in tests without sleeping.
+pub fn JsonlDriver.poll_at(mut d: JsonlDriver, wait_ms: u64, now_ms: u64) -> Vec<DriverEvent> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let k = d.key.clone()
+    let lines = d.mgr.read_lines(k, wait_ms)?
+    let out: Vec<DriverEvent> = Vec.new<DriverEvent>()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let val = match try json_value_of_str(trimmed) {
+            .Ok(v) => v,
+            .Err(e) => {
+                out.push(DriverEvent.LineError { line: line.clone(), message: e.detail })
+                continue
+            },
+        }
+        let mapped = match try d.mapper.map_value_ctx(val, d.cancel_sent) {
+            .Ok(m) => m,
+            .Err(e) => {
+                out.push(DriverEvent.LineError { line: line.clone(), message: e.detail })
+                continue
+            },
+        }
+        if !mapped.is_empty() {
+            d.commit_staged_model()
+        }
+        let allow_paired_done = false
+        for item in move mapped {
+            match move item {
+                DriverEvent.Session { id } => {
+                    if !id.is_empty() {
+                        d.session_id = .Some(id.clone())
+                        d.mgr.set_session_id(k, id)
+                        out.push(DriverEvent.Session { id: id.clone() })
+                    }
+                },
+                DriverEvent.Approval(a) => {
+                    if d.has_pending_id(a.id) {
+                        // Plain duplicate of one still pending: ignore.
+                        continue
+                    }
+                    let reason: Option<str> = .None
+                    if !d.turn_active {
+                        reason = .Some("no turn is running")
+                    } else if d.cancel_sent {
+                        reason = .Some("the turn is being cancelled")
+                    } else if d.has_answered_id(a.id) {
+                        reason = .Some("approval id was already answered or closed")
+                    } else if d.pending.len() >= max_pending_approvals() {
+                        reason = .Some("too many pending approvals")
+                    } else if d.answered_ids.len() + d.pending.len() >= max_answered_ids() {
+                        reason = .Some("answered-approval limit reached")
+                    }
+                    match move reason {
+                        .Some(why) => {
+                            let failed_detail = d.send_auto_deny(a.id, why)
+                            d.mark_answered(a.id)
+                            out.push(DriverEvent.ApprovalDenied { id: a.id.clone(), why: why })
+                            match move failed_detail {
+                                .Some(detail) => {
+                                    out.push(DriverEvent.LineError { line: "", message: "cannot send deny for approval '${a.id}': ${detail}" })
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {
+                            d.pending.push(a.clone())
+                            out.push(DriverEvent.Approval(a))
+                        },
+                    }
+                },
+                DriverEvent.ApprovalCancelled { id } => {
+                    if !id.is_empty() {
+                        d.mark_answered(id.clone())
+                        let kept: Vec<ApprovalRequest> = Vec.new<ApprovalRequest>()
+                        for p in d.pending {
+                            if p.id != id {
+                                kept.push(p.clone())
+                            }
+                        }
+                        d.pending = kept
+                        out.push(DriverEvent.ApprovalCancelled { id: id })
+                    }
+                },
+                DriverEvent.ApprovalDenied { id, why } => {
+                    out.push(DriverEvent.ApprovalDenied { id: id, why: why })
+                },
+                DriverEvent.Cancelled => {
+                    if !d.turn_active {
+                        // A late abort from a turn that has already ended.
+                        continue
+                    }
+                    d.end_turn()
+                    d.last_turn_cancelled = true
+                    allow_paired_done = true
+                    out.push(DriverEvent.Cancelled)
+                },
+                DriverEvent.LineError { line, message } => {
+                    out.push(DriverEvent.LineError { line: line, message: message })
+                },
+                DriverEvent.Event(ev) => {
+                    if ev is core.Event.Done || ev is core.Event.Failed {
+                        if d.turn_active {
+                            d.end_turn()
+                            out.push(DriverEvent.Event(ev))
+                        } else if allow_paired_done {
+                            allow_paired_done = false
+                            out.push(DriverEvent.Event(ev))
+                        }
+                    } else {
+                        out.push(DriverEvent.Event(ev))
+                    }
+                },
+            }
+        }
+    }
+    if d.cancel_sent && now_ms >= d.cancel_deadline_ms {
+        d.mgr.stop(k, "cancel deadline")
+        d.end_turn()
+        d.last_turn_cancelled = true
+        out.push(DriverEvent.Cancelled)
+        out.push(DriverEvent.Event(core.Event.Done { reason: core.StopReason.Other }))
+    }
+    // The process is gone and everything it wrote has been read, so no result can still come.
+    if d.turn_active && d.mgr.has_ended(k) {
+        let was_cancelled = d.cancel_sent
+        d.end_turn()
+        if was_cancelled {
+            d.last_turn_cancelled = true
+            out.push(DriverEvent.Cancelled)
+            out.push(DriverEvent.Event(core.Event.Done { reason: core.StopReason.Other }))
+        } else {
+            out.push(DriverEvent.Event(core.Event.Failed { message: "the agent stopped before it finished" }))
+        }
+    }
+    out
+}
+
+/// Answer a pending approval explicitly, once, only while its own turn is
+/// still running. Refuses unknown ids, duplicates of pending/answered ids and
+/// approvals from finished, cancelled, stopped or resumed turns. Marks the id
+/// answered and removes it from `pending` BEFORE writing the first line so a
+/// failed or partial write can never be retried or answered twice.
+pub fn JsonlDriver.answer_approval(mut d: JsonlDriver, request_id: str, allow: bool, why: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if !d.turn_active || d.cancel_sent {
+        fail jerr(.NotFound, "no running turn for approval '${request_id}'")
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..d.pending.len() {
+        if d.pending[i].id == request_id {
+            found = .Some(i)
+        }
+    }
+    let idx = match found {
+        .Some(i) => i,
+        .None => fail jerr(.NotFound, "no pending approval '${request_id}' (only requested approvals of the running turn can be answered)"),
+    }
+    let lines = d.mapper.encode_approval(request_id, allow, why)?
+    d.mark_answered(request_id)
+    let _removed = d.pending.try_remove(idx)
+    let k = d.key.clone()
+    for line in lines {
+        d.mgr.send(k, line)?
+    }
+    d.busy = true
+    d.mgr.set_busy(k, true)
+}
+
+/// Stop the live process gracefully and park it for `resume`. Any unanswered
+/// approvals of the stopped turn are closed and can never be answered.
+pub fn JsonlDriver.stop(mut d: JsonlDriver) needs { std.sys.Process, std.sys.Clock } {
+    d.end_turn()
+    d.staged_model = .None
+    d.mgr.stop(d.key, "driver stop")
+}
+
+/// Stop and park processes idle longer than `idle_limit_ms`.
+pub fn JsonlDriver.sweep_idle(mut d: JsonlDriver) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+    let stopped = d.mgr.sweep_idle()
+    if !d.mgr.is_live(d.key) {
+        d.end_turn()
+    }
+    stopped
+}
+
+/// Resume a parked or exited process with `resume` arguments and its session
+/// id, keeping the session's model unless another was chosen earlier. Starts
+/// with no running turn, fresh pending/answered approval state for the new
+/// process, and the model recorded on the process.
+pub fn JsonlDriver.resume(mut d: JsonlDriver) -> ResumeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    let rr = d.mgr.resume(d.key, d.allow_risky)?
+    d.session_id = d.mgr.session_id(d.key)
+    d.model = d.mgr.model_of(d.key)
+    if !rr.already_running {
+        d.reset_process_state()
+    }
+    rr
+}
+
+/// Resume like `JsonlDriver.resume`, but with a newly named model (or `.None`
+/// to clear an explicit model choice back to the agent/session default).
+/// Atomic with respect to spawn: if spawning fails, `d.model`, the parked or
+/// live process spec and any still-running process are all unchanged. The new
+/// model is only recorded after the new process has answered something; until
+/// then the previously recorded model stays. If the new process exits at once
+/// the call fails with an error and `is_live()` reports false. The old process
+/// may already be gone (it is replaced once the new process has spawned).
+pub fn JsonlDriver.resume_with_model(mut d: JsonlDriver, model: Option<str>) -> ResumeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    let tried: Result<ResumeResult, Error> = try d.mgr.resume_with_model(d.key, model, d.allow_risky)
+    let rr = match move tried {
+        .Ok(v) => v,
+        .Err(e) => {
+            if !d.mgr.is_live(d.key) {
+                d.reset_process_state()
+            }
+            fail e
+        },
+    }
+    d.session_id = d.mgr.session_id(d.key)
+    d.model = d.mgr.model_of(d.key)
+    d.reset_process_state()
+    d.staged_model = .Some(model.clone())
+    rr
+}
+
+/// Consume the driver, stopping and killing every child process group it owns.
+pub fn JsonlDriver.close(move d: JsonlDriver) needs { std.sys.Process } {
+    let local = d
+    let JsonlDriver { mgr, .. } = move local
+    Manager.close(move mgr)
+}

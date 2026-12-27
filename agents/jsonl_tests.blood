@@ -1,0 +1,367 @@
+namespace agents
+
+priv fn jl_claude_dir() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("connectors/claude-code/connector.toml") ?? false {
+        return std.path.resolve("connectors/claude-code") ?? "connectors/claude-code"
+    }
+    if std.sys.Fs.exists("../connectors/claude-code/connector.toml") ?? false {
+        return std.path.resolve("../connectors/claude-code") ?? "../connectors/claude-code"
+    }
+    std.path.resolve("connectors/claude-code") ?? "connectors/claude-code"
+}
+
+priv fn jl_write_exec(path: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("#!/bin/sh\n")
+    bytes.push_str(body)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0x1ED)?
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match move w {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn jl_pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    let cmd = std.sys.command("ps")
+    cmd.args.push("-p")
+    cmd.args.push(std.text.show(pid))
+    cmd.args.push("-o")
+    cmd.args.push("pid=")
+    let r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match move r {
+        .Ok(o) => o.status == std.sys.Exit.Code { code: 0u8 },
+        .Err(_) => false,
+    }
+}
+
+fn jl_find_core_events(move events: Vec<DriverEvent>) -> Vec<core.Event> {
+    let out: Vec<core.Event> = Vec.new<core.Event>()
+    for ev in move events {
+        match move ev {
+            DriverEvent.Event(e) => out.push(e),
+            _ => {},
+        }
+    }
+    out
+}
+
+fn jl_has_failed(move events: Vec<DriverEvent>) -> bool {
+    for e in jl_find_core_events(move events) {
+        if e is core.Event.Failed {
+            return true
+        }
+    }
+    false
+}
+
+fn jl_pump_until_approval(mut d: JsonlDriver, timeout_ms: u64) -> () needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    while std.perf.now_ns() < deadline {
+        let got = d.poll(100u64)?
+        for ev in move got {}
+        if d.pending_approvals().len() > 0u64 {
+            return
+        }
+        if !d.is_live() {
+            break
+        }
+    }
+}
+
+fn jl_pump_turn_end(mut d: JsonlDriver, timeout_ms: u64) -> Vec<DriverEvent> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let out: Vec<DriverEvent> = Vec.new<DriverEvent>()
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    while std.perf.now_ns() < deadline {
+        let got = d.poll(100u64)?
+        for item in move got {
+            match move item {
+                DriverEvent.Event(e) => {
+                    let done = e is core.Event.Done || e is core.Event.Failed
+                    out.push(DriverEvent.Event(e))
+                    if done {
+                        return out
+                    }
+                },
+                other => out.push(other),
+            }
+        }
+        if !d.is_live() {
+            break
+        }
+    }
+    out
+}
+
+test "claude connector bundle validates and replays scrubbed S5 transcript" {
+    provide { std.sys.Host } {
+        let dir = jl_claude_dir()
+        let loaded = load(dir, false)?
+        assert loaded.connector.id == "claude-code"
+        assert loaded.connector.program == "claude"
+        assert loaded.connector.speaks == .Jsonl
+        assert loaded.connector.enabled
+        assert loaded.connector.risky.is_empty()
+        assert loaded.hash_matches(loaded.hash)
+        assert loaded.connector.account.folder == "CLAUDE_CONFIG_DIR"
+        assert loaded.connector.skills.option.len() == 2u64
+
+        validate(loaded.connector, false)?
+        assert risky_args(loaded.connector.start).is_empty()
+        for a in loaded.connector.start {
+            assert a != "--bare"
+            assert a != "--dangerously-skip-permissions"
+        }
+        assert loaded.connector.start.contains("--permission-prompt-tool")
+
+        let sr = check_samples(loaded)
+        if !sr.ok() {
+            for f in sr.failures {
+                std.sys.Stdio.eprintln("sample line ${f.line}: ${f.detail}")
+            }
+        }
+        assert sr.ok()
+        assert sr.total >= 40u64
+        assert sr.passed == sr.total
+
+        let text = loaded.sample_text ?? ""
+        assert !text.contains("/Users/")
+        assert !text.contains("toolu_")
+        let low = text_lower_for_test(text)
+        assert !low.contains(std.text.concat("or", "ca"))
+        assert !low.contains(std.text.concat("t", "3 code"))
+        assert !has_login_ref(text)
+
+        let rep = connector_test(loaded, TestOptions { live: false })
+        assert rep.ok
+    }
+}
+
+test "jsonl mapper supports returned map function and input table args" {
+    let src = "return function(line) local t = line['type']; if t == 'go' then return {{type='ToolStart', id='t1', name='Bash'}, {type='ToolArgs', id='t1', input={cmd='ls'}}, {type='ToolEnd', id='t1'}} elseif t == 'done' then return {type='Done', reason='max_tokens'} end return nil end"
+    let m = Mapper.new(src)?
+    let out = m.map_line("{\"type\":\"go\"}")?
+    assert out.len() == 3u64
+    match out[0].clone() {
+        DriverEvent.Event(core.Event.ToolStart { id, name }) => {
+            assert id == "t1"
+            assert name == "Bash"
+        },
+        _ => assert false,
+    }
+    match out[1].clone() {
+        DriverEvent.Event(core.Event.ToolArgs { id, args }) => {
+            assert id == "t1"
+            let v = json_value_of_str(args)?
+            assert value_equals(v, json_value_of_str("{\"cmd\":\"ls\"}")?)
+        },
+        _ => assert false,
+    }
+    let d_out = m.map_line("{\"type\":\"done\"}")?
+    assert d_out.len() == 1u64
+    assert d_out[0] == DriverEvent.Event(core.Event.Done { reason: core.StopReason.MaxTokens })
+}
+
+test "jsonl driver refuses hash mismatch before spawning" {
+    provide { std.sys.Host } {
+        let loaded = load(jl_claude_dir(), false)?
+        match try JsonlDriver.open(loaded, "", JsonlStartOptions {}) {
+            .Ok(d) => {
+                JsonlDriver.close(move d)
+                assert false
+            },
+            .Err(e) => assert e.kind == Error.Kind.HashMismatch,
+        }
+
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brjlhash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cdir = std.path.join(tmp.path(), "conn")
+        std.sys.Fs.make_dir_all(cdir)?
+        std.sys.write_text(std.path.join(cdir, "connector.toml"), std.sys.Fs.read_text(std.path.join(loaded.dir, "connector.toml"))?)?
+        std.sys.write_text(std.path.join(cdir, "map.lua"), loaded.map_source ?? "")?
+        std.sys.write_text(std.path.join(cdir, "test.jsonl"), loaded.sample_text ?? "")?
+        let l2 = load(cdir, false)?
+        assert l2.hash == loaded.hash
+        let changed = std.text.concat(loaded.map_source ?? "", "-- changed")
+        std.sys.write_text(std.path.join(cdir, "map.lua"), changed)?
+        let l3 = load(cdir, false)?
+        assert l3.hash != loaded.hash
+        match try JsonlDriver.open(l3, loaded.hash, JsonlStartOptions {}) {
+            .Ok(d) => {
+                JsonlDriver.close(move d)
+                assert false
+            },
+            .Err(e) => assert e.kind == Error.Kind.HashMismatch,
+        }
+    }
+}
+
+fn jl_fake_scenario(move md: JsonlDriver, cwd: str) -> u32 needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    defer JsonlDriver.close(move md)
+    JsonlDriver.prompt(mut md, "hello")?
+    let first = jl_pump_turn_end(mut md, 5_000)?
+    let fe = jl_find_core_events(move first)
+    assert fe.contains(core.Event.TextDelta { text: "HELLO" })
+    assert fe.contains(core.Event.Done { reason: core.StopReason.EndTurn })
+    assert !md.last_turn_cancelled
+    assert md.session_id == .Some("fake-sess-1")
+
+    // Write tool -> explicit allow, never auto-answered.
+    JsonlDriver.prompt(mut md, "ALLOW_PROMPT")?
+    jl_pump_until_approval(mut md, 5_000)?
+    let pend = md.pending_approvals()
+    assert pend.len() == 1u64
+    assert pend[0].id == "req-allow-1"
+    assert pend[0].tool == "Write"
+    assert pend[0].args.contains("approved.txt")
+    assert !(std.sys.Fs.exists(std.path.join(cwd, "approved.txt")) ?? false)
+    match try JsonlDriver.answer_approval(mut md, "bogus-id", true, "") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == Error.Kind.NotFound,
+    }
+    assert !(std.sys.Fs.exists(std.path.join(cwd, "approved.txt")) ?? false)
+
+    JsonlDriver.answer_approval(mut md, "req-allow-1", true, "")?
+    let allow_turn = jl_pump_turn_end(mut md, 5_000)?
+    let ae = jl_find_core_events(move allow_turn)
+    assert ae.contains(core.Event.TextDelta { text: "WROTE" })
+    assert ae.contains(core.Event.Done { reason: core.StopReason.EndTurn })
+    assert std.sys.Fs.read_text(std.path.join(cwd, "approved.txt"))? == "allow-ok"
+    assert md.pending_approvals().is_empty()
+
+    // Write tool -> explicit deny -> no file, clean turn end.
+    JsonlDriver.prompt(mut md, "DENY_PROMPT")?
+    jl_pump_until_approval(mut md, 5_000)?
+    JsonlDriver.answer_approval(mut md, "req-deny-1", false, "Denied by user")?
+    let deny_turn = jl_pump_turn_end(mut md, 5_000)?
+    assert !jl_has_failed(move deny_turn)
+    assert !(std.sys.Fs.exists(std.path.join(cwd, "denied.txt")) ?? false)
+    match try JsonlDriver.answer_approval(mut md, "req-deny-1", true, "") {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == Error.Kind.NotFound,
+    }
+
+    // Streaming turn -> protocol interrupt cancel -> process stays warm.
+    JsonlDriver.prompt(mut md, "COUNT_PROMPT")?
+    std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    JsonlDriver.cancel(mut md)?
+    let cancel_turn = jl_pump_turn_end(mut md, 5_000)?
+    let ce = jl_find_core_events(move cancel_turn)
+    assert ce.contains(core.Event.Done { reason: core.StopReason.Other })
+    for e in ce {
+        assert !(e is core.Event.Failed)
+    }
+    assert md.last_turn_cancelled
+    assert md.is_live()
+
+    // Follow-up on the same process after interrupt.
+    JsonlDriver.prompt(mut md, "again")?
+    let after = jl_pump_turn_end(mut md, 5_000)?
+    let after_e = jl_find_core_events(move after)
+    assert after_e.contains(core.Event.TextDelta { text: "HELLO" })
+    assert after_e.contains(core.Event.Done { reason: core.StopReason.EndTurn })
+    assert !md.last_turn_cancelled
+    md.pid()
+}
+
+test "jsonl driver with fake child does explicit allow deny and warm cancel" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brjlfake")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cwd = std.path.join(tmp.path(), "work")
+        let acct = std.path.join(tmp.path(), "acct")
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.make_dir_all(acct)?
+        let script = std.path.join(tmp.path(), "fake-claude")
+        let dollar = "\u{24}"
+        let body = """
+env > env_dump.txt
+printf 'plain non-json banner\\n'
+while IFS= read -r line; do
+  case "${dollar}line" in
+    *control_response*)
+      case "${dollar}line" in
+        *'"behavior":"allow"'*)
+          printf 'allow-ok' > approved.txt
+          printf '%s\\n' '{"type":"assistant","session_id":"fake-sess-1","message":{"id":"m-allow","role":"assistant","content":[{"type":"text","text":"WROTE"}]}}'
+          printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fake-sess-1","stop_reason":"end_turn","result":"WROTE","usage":{"input_tokens":2,"output_tokens":3}}'
+          ;;
+        *)
+          printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fake-sess-1","stop_reason":"end_turn","result":"not written"}'
+          ;;
+      esac
+      ;;
+    *interrupt*)
+      printf '%s\\n' '{"type":"control_response","response":{"subtype":"success","request_id":"bloodrun-int-1","response":{"still_queued":[]}}}'
+      printf '%s\\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"fake-sess-1","stop_reason":null,"terminal_reason":"aborted_streaming"}'
+      ;;
+    *ALLOW_PROMPT*)
+      printf '%s\\n' '{"type":"system","subtype":"init","session_id":"fake-sess-1"}'
+      printf '%s\\n' '{"type":"control_request","request_id":"req-allow-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"approved.txt","content":"allow-ok"},"tool_use_id":"tool-a","description":"Write approved.txt"}}'
+      ;;
+    *DENY_PROMPT*)
+      printf '%s\\n' '{"type":"control_request","request_id":"req-deny-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"denied.txt","content":"no"},"tool_use_id":"tool-d","description":"Write denied.txt"}}'
+      ;;
+    *COUNT_PROMPT*)
+      printf '%s\\n' '{"type":"stream_event","api_message_id":"m-count","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"1 2 3 "}}}'
+      sleep 0.2
+      printf '%s\\n' '{"type":"stream_event","api_message_id":"m-count","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"4 5 6"}}}'
+      ;;
+    *)
+      printf '%s\\n' '{"type":"system","subtype":"init","session_id":"fake-sess-1"}'
+      printf '%s\\n' '{"type":"stream_event","api_message_id":"m-hi","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"HELLO"}}}'
+      printf '%s\\n' '{"type":"assistant","session_id":"fake-sess-1","message":{"id":"m-hi","role":"assistant","content":[{"type":"text","text":"HELLO"}]}}'
+      printf '%s\\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fake-sess-1","stop_reason":"end_turn","result":"HELLO","usage":{"input_tokens":4,"output_tokens":2}}'
+      ;;
+  esac
+done
+exit 0
+"""
+        jl_write_exec(script, body)?
+
+        let toml_text = """
+[connector]
+id = "fake-cc"
+program = "${script}"
+speaks = "jsonl"
+start = []
+resume = ["--resume", "{session}"]
+
+[account]
+folder = "CLAUDE_CONFIG_DIR"
+"""
+        let map_src = std.sys.Fs.read_text(std.path.join(jl_claude_dir(), "map.lua"))?
+        let cdir = std.path.join(tmp.path(), "conn")
+        std.sys.Fs.make_dir_all(cdir)?
+        std.sys.write_text(std.path.join(cdir, "connector.toml"), toml_text)?
+        std.sys.write_text(std.path.join(cdir, "map.lua"), map_src)?
+        let loaded = load(cdir, false)?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("USER", "jluser")
+            std.sys.Env.Test.set("TMPDIR", "/tmp/")
+            std.sys.Env.Test.set("LANG", "C")
+            std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-planted-should-not-leak")
+            std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", "/planted/config/dir")
+
+            let d = JsonlDriver.open(loaded, loaded.hash, JsonlStartOptions {
+                cwd: cwd.clone(),
+                account_dir: .Some(acct.clone()),
+            })?
+            let pid = jl_fake_scenario(move d, cwd)?
+            assert !jl_pid_alive(pid)
+
+            let env_txt = std.sys.Fs.read_text(std.path.join(cwd, "env_dump.txt"))?
+            assert !env_txt.contains("ANTHROPIC_API_KEY")
+            assert !env_txt.contains("sk-planted")
+            assert env_txt.contains("CLAUDE_CONFIG_DIR=${acct}")
+            assert env_txt.contains("USER=jluser\n")
+        }
+    }
+}

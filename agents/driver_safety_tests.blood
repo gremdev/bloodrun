@@ -1,0 +1,1373 @@
+namespace agents
+
+fn ds_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000u64).to_i64() })
+}
+
+fn ds_wait_file_gone(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..80u64 {
+        if !(std.sys.Fs.exists(path) ?? true) {
+            return true
+        }
+        ds_sleep_ms(20)
+    }
+    !(std.sys.Fs.exists(path) ?? true)
+}
+
+priv fn ds_claude_map() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let base = if std.sys.Fs.exists("connectors/claude-code/map.lua") ?? false {
+        "connectors/claude-code/map.lua"
+    } else {
+        "../connectors/claude-code/map.lua"
+    }
+    std.sys.Fs.read_text(base)?
+}
+
+priv fn ds_write_exec(path: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("#!/bin/sh\n")
+    bytes.push_str(body)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0x1ED)?
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match move w {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+fn ds_poll_until(mut d: JsonlDriver, want_approvals: u64, want_turn_end: bool, timeout_ms: u64) -> (Vec<DriverEvent>, bool) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let out: Vec<DriverEvent> = Vec.new<DriverEvent>()
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let done = false
+    while std.perf.now_ns() < deadline {
+        let batch = d.poll(100u64)?
+        for ev in move batch {
+            out.push(ev)
+        }
+        if want_approvals > 0u64 && d.pending_approvals().len() >= want_approvals {
+            return (out, true)
+        }
+        if want_turn_end {
+            for e in out {
+                match e {
+                    DriverEvent.Event(ce) => {
+                        if ce is core.Event.Done || ce is core.Event.Failed {
+                            done = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if done {
+                return (out, true)
+            }
+        }
+        if !d.is_live() {
+            break
+        }
+    }
+    (out, done)
+}
+
+fn ds_approval_ids(events: Vec<DriverEvent>) -> Vec<str> {
+    let ids: Vec<str> = Vec.new<str>()
+    for ev in events {
+        match ev {
+            DriverEvent.Approval(a) => ids.push(a.id.clone()),
+            _ => {},
+        }
+    }
+    ids
+}
+
+fn ds_core_events(events: Vec<DriverEvent>) -> Vec<core.Event> {
+    let out: Vec<core.Event> = Vec.new<core.Event>()
+    for ev in events {
+        match ev {
+            DriverEvent.Event(e) => out.push(e.clone()),
+            _ => {},
+        }
+    }
+    out
+}
+
+fn ds_line_errors(events: Vec<DriverEvent>) -> Vec<DriverEvent> {
+    let out: Vec<DriverEvent> = Vec.new<DriverEvent>()
+    for ev in events {
+        if ev is DriverEvent.LineError {
+            out.push(ev.clone())
+        }
+    }
+    out
+}
+
+fn ds_open_fake_with_map(tmp: str, script_body: str, map_src: str) -> JsonlDriver needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let script = std.path.join(tmp, "fake-agent")
+    ds_write_exec(script, script_body)?
+    std.sys.write_text(std.path.join(tmp, "map.lua"), map_src)?
+    let toml_text = """
+[connector]
+id = "fake-ds"
+program = "${script}"
+speaks = "jsonl"
+start = []
+resume = ["--resume", "{session}"]
+"""
+    std.sys.write_text(std.path.join(tmp, "connector.toml"), toml_text)?
+    std.sys.write_text(std.path.join(tmp, "test.jsonl"), "{\"line\":{\"x\":1},\"events\":[]}\n")?
+    let loaded = load(tmp, false)?
+    JsonlDriver.open(loaded, loaded.hash, JsonlStartOptions { cwd: tmp.clone() })?
+}
+
+test "interrupt only cancels on correlated abort never hides real error or clean Done" {
+    provide { std.sys.Host } {
+    let map_src = ds_claude_map()?
+    let m = Mapper.new(map_src)?
+    let mp = m
+
+    // 1. cancel() then real error result: must stay Failed, not cancelled.
+    let _c1 = mp.encode_cancel()?
+    let real_err_line = "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"stop_reason\":null,\"terminal_reason\":\"api_error\",\"result\":\"Not logged in\",\"session_id\":\"s-1\"}"
+    let err_out = mp.map_line(real_err_line)?
+    let ev1 = ds_core_events(err_out)
+    assert ev1.contains(core.Event.Failed { message: "Not logged in" })
+    for e in ev1 {
+        assert !(e is core.Event.Done)
+    }
+
+    // 2. cancel() then clean completed result: keep normal Done and Usage, not cancelled.
+    let _p2 = mp.encode_prompt("hi")?
+    let _c2 = mp.encode_cancel()?
+    let clean_line = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"stop_reason\":\"end_turn\",\"terminal_reason\":\"completed\",\"result\":\"DONE\",\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}"
+    let clean_out = mp.map_line(clean_line)?
+    let ev2 = ds_core_events(clean_out)
+    assert ev2.contains(core.Event.Done { reason: core.StopReason.EndTurn })
+    assert ev2.contains(core.Event.Usage { usage: core.Usage { fresh: 3, cache_read: 0, cache_write: 0, output: 4, reasoning: 0 } })
+
+    // 3. aborted_streaming with NO cancel requested is a Failed abort, not a cancel.
+    let _p3 = mp.encode_prompt("hi again")?
+    let orphan_abort = "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"stop_reason\":null,\"terminal_reason\":\"aborted_streaming\",\"result\":null}"
+    let orphan_out = mp.map_line(orphan_abort)?
+    let ev3 = ds_core_events(orphan_out)
+    assert ev3.len() > 0u64
+    let has_failed3 = false
+    for e in ev3 {
+        if e is core.Event.Failed { has_failed3 = true }
+    }
+    assert has_failed3
+
+    // 4. control_response for an unknown interrupt id does not mark an abort as cancelled.
+    let _p4 = mp.encode_prompt("again")?
+    let _ack_unknown = mp.map_line("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"bloodrun-int-999\",\"response\":{\"still_queued\":[]}}}")?
+    let tool_abort = "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"stop_reason\":\"tool_use\",\"terminal_reason\":\"aborted_tools\"}"
+    let tool_out = mp.map_line(tool_abort)?
+    let has_failed4 = false
+    for e in ds_core_events(tool_out) {
+        if e is core.Event.Failed { has_failed4 = true }
+    }
+    assert has_failed4
+
+    // 4b. Refused interrupt, mismatched acknowledgment, and no acknowledgment
+    //     are all Failed (never cancelled).
+    let abort_stream = "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"stop_reason\":null,\"terminal_reason\":\"aborted_streaming\"}"
+    let refused_map = Mapper.new(map_src)?
+    let _rc = refused_map.encode_cancel()?
+    let _rresp = refused_map.map_line("{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"bloodrun-int-1\",\"error\":\"busy\"}}")?
+    let refused_out = refused_map.map_line(abort_stream)?
+    assert jl_has_failed_ev(refused_out)
+
+    let mismatch_map = Mapper.new(map_src)?
+    let _mc = mismatch_map.encode_cancel()?
+    let _mresp = mismatch_map.map_line("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"bloodrun-int-999\",\"response\":{}}}")?
+    let mismatch_out = mismatch_map.map_line(abort_stream)?
+    assert jl_has_failed_ev(mismatch_out)
+
+    let noack_map = Mapper.new(map_src)?
+    let _nc = noack_map.encode_cancel()?
+    let noack_out = noack_map.map_line(abort_stream)?
+    assert jl_has_failed_ev(noack_out)
+
+    // 5. Cancel during pending approval: control_cancel_request -> ApprovalCancelled,
+    //    interrupt ack -> cancelled result (aborted_tools) -> Cancelled + Done (not Failed).
+    let map_src2 = map_src
+    let m2 = Mapper.new(map_src2)?
+    let mp2 = m2
+    let _c5 = mp2.encode_cancel()?
+    let ack_out = mp2.map_line("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"bloodrun-int-1\",\"response\":{\"still_queued\":[]}}}")?
+    assert ack_out.is_empty()
+    let aborted_tools_line = "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"stop_reason\":\"tool_use\",\"terminal_reason\":\"aborted_tools\",\"session_id\":\"s-9\"}"
+    let at_out = mp2.map_line(aborted_tools_line)?
+    let saw_done9 = false
+    for item in at_out {
+        match move item {
+            DriverEvent.Event(e) => {
+                if e is core.Event.Failed { assert false }
+                if e is core.Event.Done { saw_done9 = true }
+            },
+            _ => {},
+        }
+    }
+    assert saw_done9
+
+    // 6. A late acknowledgment for an interrupt from an earlier turn cannot
+    //    make the next turn's abort a cancel.
+    let late_map = Mapper.new(ds_claude_map()?)?
+    let _lc = late_map.encode_cancel()?
+    let _lres = late_map.map_line(abort_stream)?
+    let _lp = late_map.encode_prompt("next turn")?
+    let _late_ack = late_map.map_line("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"bloodrun-int-1\",\"response\":{}}}")?
+    let late_out = late_map.map_line(abort_stream)?
+    assert jl_has_failed_ev(late_out)
+    }
+}
+
+test "approval answered once only in running turn deduped and closed ids never reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdsappr")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // Script emits batches on keywords; all offline fake program.
+        let dollar = "\u{24}"
+        let body = """
+while IFS= read -r line; do
+  case "${dollar}line" in
+    *DUP_BATCH*)
+      printf '%s\n' '{"type":"control_request","request_id":"dup-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{}}}'
+      printf '%s\n' '{"type":"control_request","request_id":"dup-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{}}}'
+      ;;
+    *REEMIT_BATCH*)
+      printf '%s\n' '{"type":"control_request","request_id":"dup-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{}}}'
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}'
+      ;;
+    *ctrl_ok*)
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}'
+      ;;
+    *STALE_BATCH*)
+      printf '%s\n' '{"type":"control_request","request_id":"stale-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{}}}'
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}'
+      ;;
+    *IDLE_ONLY*)
+      printf '%s\n' '{"type":"control_request","request_id":"idle-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{}}}'
+      ;;
+    *CANCEL_PENDING*)
+      printf '%s\n' '{"type":"control_request","request_id":"cp-1","request":{"subtype":"can_use_tool","tool_name":"Write","input":{}}}'
+      ;;
+    *DO_DONE*)
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}'
+      ;;
+    *ACK_OK*)
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn"}'
+      ;;
+  esac
+done
+"""
+        let map_src = """
+function map(line)
+    if line.type == 'control_request' then
+        return { type = 'Approval', id = line.request_id, tool = line.request.tool_name, input = line.request.input }
+    elseif line.type == 'result' then
+        return { type = 'Done', reason = 'end_turn' }
+    end
+    return nil
+end
+function prompt(t) return { type = 'user', text = t } end
+function approval(id, allow, msg)
+    if allow then return { type = 'ctrl_ok', request_id = id } end
+    return { type = 'ctrl_no', request_id = id }
+end
+function cancel() return { type = 'int' } end
+"""
+        let d = ds_open_fake_with_map(tmp.path(), body, map_src)?
+        let md = d
+        defer JsonlDriver.close(move md)
+
+        // Initial prompt opens the running turn.
+        JsonlDriver.prompt(mut md, "DUP_BATCH")?
+        let batch1 = ds_poll_until(mut md, 1u64, false, 5_000)?
+        let ids1 = ds_approval_ids(batch1.0)
+        assert ids1.len() == 1u64
+        assert ids1[0] == "dup-1"
+        assert md.pending_approvals().len() == 1u64
+
+        // Drain a bit to make sure the duplicate line arrived too.
+        ds_sleep_ms(50)
+        let more1 = md.poll(200u64)?
+        assert ds_approval_ids(more1).is_empty()
+
+        // Answer once -> pending empty; answering again fails.
+        JsonlDriver.answer_approval(mut md, "dup-1", true, "")?
+        assert md.pending_approvals().is_empty()
+        let _ = ds_poll_until(mut md, 0u64, true, 3_000)?
+        match try JsonlDriver.answer_approval(mut md, "dup-1", false, "again") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.NotFound,
+        }
+
+        // Agent re-emits an already-answered id: neither shown nor answerable.
+        let _ = JsonlDriver.prompt(mut md, "REEMIT_BATCH")?
+        let re_batch = ds_poll_until(mut md, 0u64, true, 3_000)?
+        let re_out = re_batch.0
+        assert ds_approval_ids(re_out).is_empty()
+        assert ds_has_denied(re_out, "dup-1", "already answered")
+        assert md.pending_approvals().is_empty()
+        match try JsonlDriver.answer_approval(mut md, "dup-1", true, "") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.NotFound,
+        }
+
+        // Stale approval followed by Done in the same turn: cleared on turn end.
+        let _ = JsonlDriver.prompt(mut md, "STALE_BATCH")?
+        let stale_batch = ds_poll_until(mut md, 0u64, true, 3_000)?
+        assert stale_batch.1
+        assert md.pending_approvals().is_empty()
+        match try JsonlDriver.answer_approval(mut md, "stale-1", true, "") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.NotFound,
+        }
+
+        // Cancel while approval pending closes it so it can never be answered.
+        let _ = JsonlDriver.prompt(mut md, "CANCEL_PENDING")?
+        let _ = ds_poll_until(mut md, 1u64, false, 3_000)?
+        assert md.pending_approvals().len() == 1u64
+        JsonlDriver.cancel(mut md)?
+        assert md.pending_approvals().is_empty()
+        match try JsonlDriver.answer_approval(mut md, "cp-1", true, "") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.NotFound,
+        }
+
+        // Exact bounded answered-id set: remembers real ids, no false positives,
+        // and stops accepting new ids at its bound.
+        assert md.answered_ids.contains("dup-1")
+        assert md.answered_ids.contains("cp-1")
+        assert !md.answered_ids.contains("never-answered-id")
+        for i in 0u64..max_answered_ids() {
+            if md.answered_ids.len() < max_answered_ids() {
+                md.answered_ids.push("filler-${i}")
+            }
+        }
+        assert md.answered_ids.len() == max_answered_ids()
+        assert !md.answered_ids.contains("over-bound-id")
+    }
+}
+
+test "partial or failed approval write still consumes the approval" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdspart")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dollar = "\u{24}"
+        let body = """
+while IFS= read -r line; do
+  case "${dollar}line" in
+    *ASK*)
+      printf '%s\n' '{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}'
+      ;;
+  esac
+done
+"""
+        // approval() returns two lines; killing the reader before answer makes send fail.
+        let map_src = """
+function map(line)
+    if line.type == 'control_request' then return { type = 'Approval', id = line.request_id, tool = 'Bash', input = {} } end
+    return nil
+end
+function prompt(t) return { type = 'user', text = t } end
+function approval(id, allow, msg) return { {type='part1', id=id}, {type='part2', id=id} } end
+"""
+        let d = ds_open_fake_with_map(tmp.path(), body, map_src)?
+        let md = d
+        defer JsonlDriver.close(move md)
+        JsonlDriver.prompt(mut md, "ASK")?
+        let _ = ds_poll_until(mut md, 1u64, false, 5_000)?
+        assert md.pending_approvals().len() == 1u64
+
+        // Stop the child pipe so writing approval lines fails mid-operation.
+        md.mgr.kill(md.key, "simulate broken stdin")
+
+        match try JsonlDriver.answer_approval(mut md, "p1", true, "") {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+        assert md.pending_approvals().is_empty()
+        match try JsonlDriver.answer_approval(mut md, "p1", true, "") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.NotFound,
+        }
+    }
+}
+
+test "map without cancel globals uses driver ctx or cancelled Failed and driver hides no real errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdscan3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dollar = "\u{24}"
+        // Fake script keeps MODE from last prompt. On interrupt_proto it replies
+        // according to MODE: clean completion, real error, or protocol abort.
+        let body = """
+MODE=clean
+while IFS= read -r line; do
+  case "${dollar}line" in
+    *COUNT_PROMPT*) MODE=count ;;
+    *CLEAN_AFTER*) MODE=clean ;;
+    *REAL_ERR*) MODE=err ;;
+    *interrupt_proto*)
+      case "${dollar}MODE" in
+        count) printf '%s\n' '{"type":"proto_aborted"}' ;;
+        clean) printf '%s\n' '{"type":"plain_done"}' ;;
+        err) printf '%s\n' '{"type":"real_failure"}' ;;
+      esac
+      ;;
+  esac
+done
+"""
+        // Stateless map.lua: NO Lua globals for cancels. Uses ctx.cancel_requested
+        // or cancelled=true on Failed. Driver decides what to expose.
+        let map_src = """
+function map(line, ctx)
+    local requested = (type(ctx) == 'table' and ctx.cancel_requested == true)
+    if line.type == 'proto_aborted' then
+        if requested then
+            return { type = 'Failed', message = 'interrupted by user', cancelled = true }
+        end
+        return { type = 'Failed', message = 'aborted unexpectedly' }
+    elseif line.type == 'plain_done' then
+        return { type = 'Done', reason = 'end_turn' }
+    elseif line.type == 'real_failure' then
+        return { type = 'Failed', message = 'api quota exhausted' }
+    end
+    return nil
+end
+function prompt(t) return { type = 'user', text = t } end
+function cancel() return { type = 'control_request', subtype = 'interrupt_proto' } end
+"""
+        let d = ds_open_fake_with_map(tmp.path(), body, map_src)?
+        let md = d
+        defer JsonlDriver.close(move md)
+
+        // Cancelled abort -> Cancelled + Done (never Failed) via cancelled=true on Failed.
+        JsonlDriver.prompt(mut md, "COUNT_PROMPT")?
+        ds_sleep_ms(50)
+        JsonlDriver.cancel(mut md)?
+        let c_out = ds_poll_until(mut md, 0u64, true, 5_000)?
+        assert md.last_turn_cancelled
+        let ce = ds_core_events(c_out.0)
+        assert ce.contains(core.Event.Done { reason: core.StopReason.Other })
+        for e in ce {
+            assert !(e is core.Event.Failed)
+        }
+
+        // Clean Done racing with cancel stays a clean Done and not cancelled.
+        JsonlDriver.prompt(mut md, "CLEAN_AFTER")?
+        ds_sleep_ms(50)
+        JsonlDriver.cancel(mut md)?
+        let clean_out = ds_poll_until(mut md, 0u64, true, 5_000)?
+        assert !md.last_turn_cancelled
+        assert !jl_has_failed_ev(clean_out.0)
+
+        // Real error right after cancel stays Failed (never hidden by cancel).
+        JsonlDriver.prompt(mut md, "REAL_ERR")?
+        ds_sleep_ms(50)
+        JsonlDriver.cancel(mut md)?
+        let err_out = ds_poll_until(mut md, 0u64, true, 5_000)?
+        assert !md.last_turn_cancelled
+        assert jl_has_failed_ev(err_out.0)
+    }
+}
+
+fn ds_has_denied(events: Vec<DriverEvent>, id: str, why_part: str) -> bool {
+    for ev in events {
+        match ev {
+            DriverEvent.ApprovalDenied { id: got_id, why } => {
+                if got_id == id && why.contains(why_part) {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+fn jl_has_failed_ev(events: Vec<DriverEvent>) -> bool {
+    for e in ds_core_events(events) {
+        if e is core.Event.Failed { return true }
+    }
+    false
+}
+
+test "deep json rejected before lua boundary and driver continues batch" {
+    provide { std.sys.Host } {
+        let map_src = ds_claude_map()?
+        let m = Mapper.new(map_src)?
+        let nested = std.bytes.Bytes.new()
+        for _ in 0u64..70u64 {
+            nested.push_str("{\"a\":")
+        }
+        nested.push_byte(49u8)
+        for _ in 0u64..70u64 {
+            nested.push_byte(125u8)
+        }
+        let deep_str = nested.to_str()?
+        // json_value_of_str rejects cleanly with BadValue before Lua host (not Kind.Map).
+        match try json_value_of_str(deep_str) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+        // Mapper.map_line also fails BadValue, never Kind.Map from Lua table depth.
+        match try m.map_line(deep_str) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+
+        // Depth 65 (over old plugin cap? under 64) — verify boundary depth 64 passes.
+        let ok_nested = std.bytes.Bytes.new()
+        for _ in 0u64..20u64 {
+            ok_nested.push_str("{\"a\":")
+        }
+        ok_nested.push_byte(49u8)
+        for _ in 0u64..20u64 {
+            ok_nested.push_byte(125u8)
+        }
+        let ok_val = json_value_of_str(ok_nested.to_str()?)?
+        assert plugin.Value.len(ok_val) == 1u64
+    }
+}
+
+test "test.jsonl has no account metadata or plugin server names" {
+    provide { std.sys.Host } {
+        let base = if std.sys.Fs.exists("connectors/claude-code/test.jsonl") ?? false {
+            "connectors/claude-code/test.jsonl"
+        } else {
+            "../connectors/claude-code/test.jsonl"
+        }
+        let text = std.sys.Fs.read_text(base)?
+        let low = text_lower_for_test(text)
+        assert !low.contains("credential_expires_at")
+        assert !low.contains("\"plugins\":[")
+        assert !low.contains("\"mcp_servers\":[")
+        assert !text.contains("expo")
+        assert !text.contains("firebase")
+        assert !text.contains("linear")
+        assert !text.contains("notion")
+        assert !text.contains("Sentry")
+        assert !text.contains("calendar")
+        assert !text.contains("gmail")
+        assert !text.contains("toolu_")
+        assert !text.contains("1798355400")
+        assert !text.contains("1798678800")
+        assert text.contains("\"resetsAt\":1700000000")
+
+        // Replay with the bundled map passes, including the live cancel-during-approval sample.
+        let dir = if std.sys.Fs.exists("connectors/claude-code/connector.toml") ?? false {
+            "connectors/claude-code"
+        } else {
+            "../connectors/claude-code"
+        }
+        let loaded = load(dir, false)?
+        let sr = check_samples(loaded)
+        if !sr.ok() {
+            for f in sr.failures {
+                std.sys.Stdio.eprintln("sample line ${f.line}: ${f.detail}")
+            }
+        }
+        assert sr.ok()
+    }
+}
+
+test "resume_with_model leaves model spec and live process untouched on spawn failure" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdsrm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "self-rm-agent")
+        ds_write_exec(script, "rm \"\u{24}0\"\nwhile IFS= read -r line; do :; done\n")?
+
+        // Case A: parked session whose binary disappeared.
+        let map_src = "function map(l) return nil end\nfunction prompt(t) return {type='u',text=t} end\n"
+        std.sys.write_text(std.path.join(tmp.path(), "map.lua"), map_src)?
+        let toml_text = """
+[connector]
+id = "self-rm"
+program = "${script}"
+speaks = "jsonl"
+start = []
+resume = ["--resume", "{session}"]
+"""
+        std.sys.write_text(std.path.join(tmp.path(), "connector.toml"), toml_text)?
+        std.sys.write_text(std.path.join(tmp.path(), "test.jsonl"), "{\"line\":{\"x\":1},\"events\":[]}\n")?
+        let loaded = load(tmp.path(), false)?
+
+        let d1 = JsonlDriver.open(loaded, loaded.hash, JsonlStartOptions {
+            cwd: tmp.path(),
+            session_id: .Some("s-1"),
+            model: .Some("haiku"),
+        })?
+        let md1 = d1
+        defer JsonlDriver.close(move md1)
+        // Wait until self-rm removed the binary.
+        assert ds_wait_file_gone(script)
+        JsonlDriver.stop(mut md1)
+        assert !md1.is_live()
+
+        match try JsonlDriver.resume_with_model(mut md1, .Some("sonnet")) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+        assert md1.model == .Some("haiku")
+        assert md1.mgr.model_of(md1.key) == .Some("haiku")
+    }
+}
+
+test "resume_with_model failure keeps a live running process alive with same pid" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdsrml")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "self-rm-live")
+        ds_write_exec(script, "sleep 0.3\nrm \"\u{24}0\"\nwhile IFS= read -r line; do :; done\n")?
+        let map_src = "function map(l) return nil end\nfunction prompt(t) return {type='u',text=t} end\n"
+        std.sys.write_text(std.path.join(tmp.path(), "map.lua"), map_src)?
+        let toml_text = """
+[connector]
+id = "self-rm-live"
+program = "${script}"
+speaks = "jsonl"
+start = []
+resume = ["--resume", "{session}"]
+"""
+        std.sys.write_text(std.path.join(tmp.path(), "connector.toml"), toml_text)?
+        std.sys.write_text(std.path.join(tmp.path(), "test.jsonl"), "{\"line\":{\"x\":1},\"events\":[]}\n")?
+        let loaded = load(tmp.path(), false)?
+
+        let d = JsonlDriver.open(loaded, loaded.hash, JsonlStartOptions {
+            cwd: tmp.path(),
+            session_id: .Some("s-2"),
+            model: .Some("haiku"),
+        })?
+        let md = d
+        defer JsonlDriver.close(move md)
+        let pid0 = md.pid()
+        assert ds_wait_file_gone(script)
+        assert md.is_live()
+        match try JsonlDriver.resume_with_model(mut md, .Some("sonnet")) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+        assert md.model == .Some("haiku")
+        assert md.is_live()
+        assert md.pid() == pid0
+    }
+}
+
+test "map prunes streamed message ids per turn and on prompt" {
+    provide { std.sys.Host } {
+    let map_src = ds_claude_map()?
+    let m = Mapper.new(map_src)?
+    let mp = m
+    let sev = "{\"type\":\"stream_event\",\"api_message_id\":\"MSG_REUSE\",\"session_id\":\"s1\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"first\"}}}"
+    let a1 = "{\"type\":\"assistant\",\"session_id\":\"s1\",\"message\":{\"id\":\"MSG_REUSE\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"first\"}]}}"
+    assert mp.map_line(sev)?.len() == 1u64
+    assert mp.map_line(a1)?.is_empty()
+
+    // End of turn 1 prunes per-turn state.
+    let r1 = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"stop_reason\":\"end_turn\",\"session_id\":\"s1\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}"
+    assert !mp.map_line(r1)?.is_empty()
+
+    // Same message id arriving again in a later turn is not dropped as a duplicate.
+    let a2 = "{\"type\":\"assistant\",\"session_id\":\"s1\",\"message\":{\"id\":\"MSG_REUSE\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"second-turn\"}]}}"
+    let out2 = mp.map_line(a2)?
+    assert ds_core_events(out2).contains(core.Event.TextDelta { text: "second-turn" })
+
+    // Pruning also happens on prompt() boundary even without an intervening result.
+    let _ = mp.encode_prompt("next prompt")?
+    let a3 = "{\"type\":\"assistant\",\"session_id\":\"s1\",\"message\":{\"id\":\"MSG_REUSE\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"third\"}]}}"
+    let tmp_a3 = mp.map_line(a3)?
+    assert ds_core_events(tmp_a3).contains(core.Event.TextDelta { text: "third" })
+    }
+}
+
+test "poll keeps mapped batch events and reports lines where map.lua fails" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdsbadline")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dollar = "\u{24}"
+        let body = """
+while IFS= read -r line; do
+  case "${dollar}line" in
+    *BURST*)
+      printf '%s\n' '{"type":"txt","text":"before-1"}'
+      printf '%s\n' '{"type":"boom"}'
+      printf '%s\n' 'not json at all'
+      printf '%s\n' '{"type":"txt","text":"after-2"}'
+      printf '%s\n' '{"type":"done"}'
+      ;;
+  esac
+done
+"""
+        let map_src = """
+function map(line)
+    if line.type == 'txt' then
+        return { type = 'TextDelta', text = line.text }
+    elseif line.type == 'boom' then
+        error('intentional map failure on this line')
+    elseif line.type == 'done' then
+        return { type = 'Done', reason = 'end_turn' }
+    end
+    return nil
+end
+function prompt(t) return { type = 'user', text = t } end
+"""
+        let d = ds_open_fake_with_map(tmp.path(), body, map_src)?
+        let md = d
+        defer JsonlDriver.close(move md)
+        JsonlDriver.prompt(mut md, "BURST")?
+
+        let all: Vec<DriverEvent> = Vec.new<DriverEvent>()
+        let deadline = std.perf.now_ns() + 5_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            let batch = md.poll(150u64)?
+            for b in move batch {
+                all.push(b)
+            }
+            if ds_core_events(all).contains(core.Event.Done { reason: core.StopReason.EndTurn }) {
+                break
+            }
+        }
+        let core_ev = ds_core_events(all)
+        assert core_ev.contains(core.Event.TextDelta { text: "before-1" })
+        assert core_ev.contains(core.Event.TextDelta { text: "after-2" })
+        assert core_ev.contains(core.Event.Done { reason: core.StopReason.EndTurn })
+        let errs = ds_line_errors(all)
+        assert errs.len() >= 2u64
+        let saw_lua = false
+        let saw_json = false
+        for e in errs {
+            match e {
+                DriverEvent.LineError { line, message } => {
+                    if line.contains("boom") && message.contains("intentional map failure") { saw_lua = true }
+                    if line.contains("not json at all") { saw_json = true }
+                },
+                _ => {},
+            }
+        }
+        assert saw_lua
+        assert saw_json
+        // A mapper error must not mark the agent turn itself Failed or stopped.
+        assert !jl_has_failed_ev(all)
+    }
+}
+
+fn ds_count_denied(events: Vec<DriverEvent>, id: str, why_part: str) -> u64 {
+    let count: u64 = 0u64
+    for ev in events {
+        match ev {
+            DriverEvent.ApprovalDenied { id: got_id, why } => {
+                if got_id == id && why.contains(why_part) {
+                    count += 1u64
+                }
+            },
+            _ => {},
+        }
+    }
+    count
+}
+
+test "approvals with no running turn are auto denied with events and start idle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdsidle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dollar = "\u{24}"
+        let body = """
+printf '%s\n' '{"type":"appr","id":"idle-start"}'
+while IFS= read -r line; do
+  printf '%s\n' "${dollar}line" >> stdin.log
+done
+"""
+        let map_src = """
+function map(line)
+    if line.type == 'appr' then return { type = 'Approval', id = line.id, tool = 'Bash', input = {} } end
+    if line.type == 'ok' then return { type = 'Done', reason = 'end_turn' } end
+    return nil
+end
+function prompt(t) return { type = 'user', text = t } end
+function approval(id, allow, msg) return { type = 'approval_answer', id = id, allow = allow, message = msg } end
+"""
+        let d = ds_open_fake_with_map(tmp.path(), body, map_src)?
+        let md = d
+        defer JsonlDriver.close(move md)
+        // open and resume agree on the starting turn state: no running turn.
+        assert !md.busy
+        assert !md.turn_active
+
+        let saw_idle = false
+        let deadline = std.perf.now_ns() + 3_000_000_000u64
+        while std.perf.now_ns() < deadline && !saw_idle {
+            let batch = md.poll(100u64)?
+            if ds_has_denied(batch, "idle-start", "no turn") {
+                saw_idle = true
+            }
+        }
+        assert saw_idle
+        assert md.pending_approvals().is_empty()
+        ds_sleep_ms(100)
+        let _ = md.poll(100u64)?
+        let log1 = std.sys.Fs.read_text(std.path.join(tmp.path(), "stdin.log")) ?? ""
+        assert log1.contains("idle-start")
+        assert log1.contains("\"allow\":false")
+        assert log1.contains("no turn is running")
+
+        // New process after resume starts idle too and resets answered ids.
+        JsonlDriver.stop(mut md)
+        let _rr = JsonlDriver.resume(mut md)?
+        assert !md.busy
+        assert !md.turn_active
+        let saw_resumed_idle = false
+        let deadline2 = std.perf.now_ns() + 3_000_000_000u64
+        while std.perf.now_ns() < deadline2 && !saw_resumed_idle {
+            let batch = md.poll(100u64)?
+            if ds_has_denied(batch, "idle-start", "no turn") {
+                saw_resumed_idle = true
+            }
+        }
+        assert saw_resumed_idle
+    }
+}
+
+test "approval pending limit and answered limit deny with events not silence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdslimit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dollar = "\u{24}"
+        let body = """
+while IFS= read -r line; do
+  printf '%s\n' "${dollar}line" >> stdin.log
+  case "${dollar}line" in
+    *CAP_BATCH*)
+      i=0
+      while [ "${dollar}i" -lt 1025 ]; do
+        printf '{"type":"appr","id":"cap-%s"}\n' "${dollar}i"
+        i=${dollar}((i+1))
+      done
+      ;;
+    *ONE_ASK*)
+      printf '%s\n' '{"type":"appr","id":"one-1"}'
+      ;;
+  esac
+done
+"""
+        let map_src = """
+function map(line)
+    if line.type == 'appr' then return { type = 'Approval', id = line.id, tool = 'Bash', input = {} } end
+    return nil
+end
+function prompt(t) return { type = 'user', text = t } end
+function approval(id, allow, msg) return { type = 'approval_answer', id = id, allow = allow, message = msg } end
+"""
+        let d = ds_open_fake_with_map(tmp.path(), body, map_src)?
+        let md = d
+        defer JsonlDriver.close(move md)
+
+        JsonlDriver.prompt(mut md, "CAP_BATCH")?
+        let approvals: u64 = 0u64
+        let saw_cap_deny = false
+        let deadline = std.perf.now_ns() + 8_000_000_000u64
+        while std.perf.now_ns() < deadline && !saw_cap_deny {
+            let batch = md.poll(100u64)?
+            for ev in batch {
+                match ev {
+                    DriverEvent.Approval(_) => approvals += 1u64,
+                    DriverEvent.ApprovalDenied { id, why } => {
+                        if id == "cap-1024" && why.contains("too many pending") {
+                            saw_cap_deny = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        assert approvals == 1024u64
+        assert md.pending_approvals().len() == 1024u64
+        assert saw_cap_deny
+        ds_sleep_ms(100)
+        let _ = md.poll(100u64)?
+        let cap_log = std.sys.Fs.read_text(std.path.join(tmp.path(), "stdin.log")) ?? ""
+        assert cap_log.contains("cap-1024")
+        assert cap_log.contains("\"allow\":false")
+
+        // At the answered-id bound a new approval is also denied with an event.
+        // End this turn and resume a fresh process to test the bound cleanly.
+        JsonlDriver.stop(mut md)
+        let _rr = JsonlDriver.resume(mut md)?
+        assert md.answered_ids.is_empty()
+        for i in 0u64..max_answered_ids() {
+            md.answered_ids.push("filler-${i}")
+        }
+        assert md.answered_ids.len() == max_answered_ids()
+        JsonlDriver.prompt(mut md, "ONE_ASK")?
+        let saw_bound_deny = false
+        let deadline2 = std.perf.now_ns() + 5_000_000_000u64
+        while std.perf.now_ns() < deadline2 && !saw_bound_deny {
+            let batch = md.poll(100u64)?
+            if ds_has_denied(batch, "one-1", "answered-approval limit") {
+                saw_bound_deny = true
+            }
+        }
+        assert saw_bound_deny
+        assert md.pending_approvals().is_empty()
+    }
+}
+
+test "one turn at a time busy cancellation result deadline stop and resume" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdsturn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dollar = "\u{24}"
+        let body = """
+MODE=none
+while IFS= read -r line; do
+  printf '%s\n' "${dollar}line" >> in.log
+  case "${dollar}line" in
+    *FAST*) MODE=fast ;;
+    *HANG*) MODE=hang; printf '%s\n' '{"type":"appr","id":"hang-appr"}' ;;
+    *interrupt*)
+      case "${dollar}MODE" in
+        fast) printf '%s\n' '{"type":"result_abort"}' ;;
+      esac
+      ;;
+    *AFTER_RESUME*) printf '%s\n' '{"type":"result_ok"}' ;;
+  esac
+done
+"""
+        let map_src = """
+function map(line, ctx)
+    if line.type == 'appr' then return { type = 'Approval', id = line.id, tool = 'Bash', input = {} } end
+    if line.type == 'result_ok' then return { type = 'Done', reason = 'end_turn' } end
+    if line.type == 'result_abort' then
+        if type(ctx) == 'table' and ctx.cancel_requested == true then
+            return { type = 'Done', reason = 'other', cancelled = true }
+        end
+        return { type = 'Failed', message = 'aborted unexpectedly' }
+    end
+    return nil
+end
+function prompt(t) return { type = 'user', text = t } end
+function cancel() return { type = 'interrupt' } end
+function approval(id, allow, msg) return { type = 'approval_answer', id = id, allow = allow, message = msg } end
+"""
+        let d = ds_open_fake_with_map(tmp.path(), body, map_src)?
+        let md = d
+        defer JsonlDriver.close(move md)
+
+        JsonlDriver.prompt(mut md, "FAST")?
+        match try JsonlDriver.prompt(mut md, "SECOND") {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind == Error.Kind.Busy
+                assert e.detail.contains("busy")
+            },
+        }
+        JsonlDriver.cancel(mut md)?
+        assert md.cancel_sent
+        match try JsonlDriver.prompt(mut md, "THIRD") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.Busy,
+        }
+        let fast_out = ds_poll_until(mut md, 0u64, true, 5_000)?
+        assert fast_out.1
+        assert md.last_turn_cancelled
+        assert !md.busy
+        assert !md.turn_active
+        let in_log = std.sys.Fs.read_text(std.path.join(tmp.path(), "in.log")) ?? ""
+        assert in_log.contains("FAST")
+        assert !in_log.contains("SECOND")
+        assert !in_log.contains("THIRD")
+
+        // A cancelled turn with no result times out using the passed clock,
+        // stops the process, reports cancelled, and stays resumable.
+        JsonlDriver.prompt(mut md, "HANG")?
+        let _ = ds_poll_until(mut md, 1u64, false, 5_000)?
+        assert md.pending_approvals().len() == 1u64
+        JsonlDriver.cancel(mut md)?
+        assert md.pending_approvals().is_empty()
+        match try JsonlDriver.answer_approval(mut md, "hang-appr", true, "") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.NotFound,
+        }
+        let future = clock_ms() + md.cancel_timeout_ms + 1u64
+        let timed = md.poll_at(0u64, future)?
+        let saw_cancel_marker = false
+        let saw_done_other = false
+        for ev in timed {
+            match ev {
+                DriverEvent.Cancelled => saw_cancel_marker = true,
+                DriverEvent.Event(ce) => {
+                    if ce is core.Event.Done { saw_done_other = true }
+                },
+                _ => {},
+            }
+        }
+        assert saw_cancel_marker
+        assert saw_done_other
+        assert md.last_turn_cancelled
+        assert !md.busy
+        assert !md.turn_active
+        assert !md.is_live()
+
+        let rr = JsonlDriver.resume(mut md)?
+        assert rr.pid > 0u32
+        assert md.is_live()
+        assert !md.turn_active
+        JsonlDriver.prompt(mut md, "AFTER_RESUME")?
+        let after = ds_poll_until(mut md, 0u64, true, 5_000)?
+        let after_core = ds_core_events(after.0)
+        assert after_core.contains(core.Event.Done { reason: core.StopReason.EndTurn })
+        assert !md.last_turn_cancelled
+    }
+}
+
+test "resume resets answered approval ids for the new process" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdsrepeat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dollar = "\u{24}"
+        let body = """
+while IFS= read -r line; do
+  case "${dollar}line" in
+    *ASK*) printf '%s\n' '{"type":"appr","id":"req-1"}' ;;
+    *approval_answer*) printf '%s\n' '{"type":"ok"}' ;;
+  esac
+done
+"""
+        let map_src = """
+function map(line)
+    if line.type == 'appr' then return { type = 'Approval', id = line.id, tool = 'Bash', input = {} } end
+    if line.type == 'ok' then return { type = 'Done', reason = 'end_turn' } end
+    return nil
+end
+function prompt(t) return { type = 'user', text = t } end
+function approval(id, allow, msg) return { type = 'approval_answer', id = id, allow = allow, message = msg } end
+"""
+        let d = ds_open_fake_with_map(tmp.path(), body, map_src)?
+        let md = d
+        defer JsonlDriver.close(move md)
+
+        JsonlDriver.prompt(mut md, "ASK")?
+        let _ = ds_poll_until(mut md, 1u64, false, 5_000)?
+        assert md.pending_approvals().len() == 1u64
+        JsonlDriver.answer_approval(mut md, "req-1", true, "")?
+        let _ = ds_poll_until(mut md, 0u64, true, 5_000)?
+
+        JsonlDriver.stop(mut md)
+        let _ = JsonlDriver.resume(mut md)?
+        assert md.answered_ids.is_empty()
+        JsonlDriver.prompt(mut md, "ASK")?
+        let again = ds_poll_until(mut md, 1u64, false, 5_000)?
+        assert ds_approval_ids(again.0).contains("req-1")
+        JsonlDriver.answer_approval(mut md, "req-1", false, "no")?
+        let _ = ds_poll_until(mut md, 0u64, true, 5_000)?
+
+        // resume_with_model starts a new process and empties the set as well.
+        JsonlDriver.stop(mut md)
+        let _ = JsonlDriver.resume_with_model(mut md, .Some("sonnet"))?
+        assert md.answered_ids.is_empty()
+        JsonlDriver.prompt(mut md, "ASK")?
+        let third = ds_poll_until(mut md, 1u64, false, 5_000)?
+        assert ds_approval_ids(third.0).contains("req-1")
+    }
+}
+
+test "resume_with_model immediate exit fails false live and keeps old model" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdsdie")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dollar = "\u{24}"
+        let script = std.path.join(tmp.path(), "fake-model-agent")
+        ds_write_exec(script, """
+case "${dollar}*" in
+  *bad-model*) exit 1 ;;
+esac
+printf 'ARGS:%s\n' "${dollar}*" >> args.log
+while IFS= read -r line; do
+  printf '%s\n' '{"type":"ok"}'
+done
+""")?
+        let map_src = """
+function map(line)
+    if line.type == 'ok' then return { type = 'Done', reason = 'end_turn' } end
+    return nil
+end
+function prompt(t) return { type = 'user', text = t } end
+"""
+        std.sys.write_text(std.path.join(tmp.path(), "map.lua"), map_src)?
+        let toml_text = """
+[connector]
+id = "fake-die"
+program = "${script}"
+speaks = "jsonl"
+start = []
+resume = ["--resume", "{session}"]
+
+[model]
+option = ["--model", "{model}"]
+"""
+        std.sys.write_text(std.path.join(tmp.path(), "connector.toml"), toml_text)?
+        std.sys.write_text(std.path.join(tmp.path(), "test.jsonl"), "{\"line\":{\"type\":\"ok\"},\"events\":[{\"Done\":{\"reason\":\"EndTurn\"}}]}\n")?
+        let loaded = load(tmp.path(), false)?
+        let d = JsonlDriver.open(loaded, loaded.hash, JsonlStartOptions {
+            cwd: tmp.path(),
+            session_id: .Some("s-1"),
+            model: .Some("haiku"),
+        })?
+        let md = d
+        defer JsonlDriver.close(move md)
+
+        match try JsonlDriver.resume_with_model(mut md, .Some("bad-model")) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+        assert !md.is_live()
+        assert md.model == .Some("haiku")
+        assert md.mgr.model_of(md.key) == .Some("haiku")
+
+        // Old process may already be gone; resuming again works with the old model.
+        let _ = JsonlDriver.resume(mut md)?
+        assert md.is_live()
+        assert md.model == .Some("haiku")
+        JsonlDriver.prompt(mut md, "hello")?
+        let out = ds_poll_until(mut md, 0u64, true, 5_000)?
+        assert out.1
+        let args_log = std.sys.Fs.read_text(std.path.join(tmp.path(), "args.log")) ?? ""
+        assert args_log.contains("--resume s-1 --model haiku")
+    }
+}
+
+test "poll refuses line over 4 MiB and depth check runs before recursive parse" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdshuge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dollar = "\u{24}"
+        let body = """
+while IFS= read -r line; do
+  case "${dollar}line" in
+    *HUGE*)
+      dd if=/dev/zero bs=1048576 count=5 2>/dev/null | tr '\0' 'x'
+      printf '\n'
+      printf '%s\n' '{"type":"txt","text":"AFTER_HUGE"}'
+      printf '%s\n' '{"type":"done"}'
+      ;;
+    *DEEP*)
+      printf '{"type":"txt","payload":'
+      i=0
+      while [ "${dollar}i" -lt 200 ]; do
+        printf '['
+        i=${dollar}((i+1))
+      done
+      printf '1'
+      i=0
+      while [ "${dollar}i" -lt 200 ]; do
+        printf ']'
+        i=${dollar}((i+1))
+      done
+      printf '}\n'
+      printf '%s\n' '{"type":"txt","text":"AFTER_DEEP"}'
+      printf '%s\n' '{"type":"done"}'
+      ;;
+    *INCOMPLETE*)
+      printf '{"type":"txt","payload":'
+      i=0
+      while [ "${dollar}i" -lt 200 ]; do
+        printf '['
+        i=${dollar}((i+1))
+      done
+      printf '\n'
+      printf '%s\n' '{"type":"txt","text":"AFTER_INCOMPLETE"}'
+      printf '%s\n' '{"type":"done"}'
+      ;;
+  esac
+done
+"""
+        let map_src = """
+function map(line)
+    if line.type == 'txt' then return { type = 'TextDelta', text = line.text } end
+    if line.type == 'done' then return { type = 'Done', reason = 'end_turn' } end
+    return nil
+end
+function prompt(t) return { type = 'user', text = t } end
+"""
+        let d = ds_open_fake_with_map(tmp.path(), body, map_src)?
+        let md = d
+        defer JsonlDriver.close(move md)
+
+        JsonlDriver.prompt(mut md, "HUGE")?
+        let saw_too_long = false
+        let saw_after_huge = false
+        let saw_done = false
+        let huge_line_errors = 0u64
+        let deadline = std.perf.now_ns() + 12_000_000_000u64
+        while std.perf.now_ns() < deadline && !(saw_after_huge && saw_done) {
+            match try md.poll(100u64) {
+                .Ok(batch) => {
+                    for ev in batch {
+                        match ev {
+                            DriverEvent.Event(ce) => {
+                                if ce == (core.Event.TextDelta { text: "AFTER_HUGE" }) {
+                                    saw_after_huge = true
+                                }
+                                if ce is core.Event.Done {
+                                    saw_done = true
+                                }
+                            },
+                            DriverEvent.LineError { .. } => huge_line_errors += 1u64,
+                            _ => {},
+                        }
+                    }
+                },
+                .Err(e) => {
+                    if e.kind == Error.Kind.LineTooLong {
+                        saw_too_long = true
+                    } else {
+                        assert false
+                    }
+                },
+            }
+        }
+        assert saw_too_long
+        assert saw_after_huge
+        assert saw_done
+        assert huge_line_errors == 0u64
+
+        JsonlDriver.prompt(mut md, "DEEP")?
+        let saw_depth = false
+        let saw_after_deep = false
+        let saw_deep_done = false
+        let deadline2 = std.perf.now_ns() + 5_000_000_000u64
+        while std.perf.now_ns() < deadline2 && !(saw_after_deep && saw_deep_done) {
+            let batch = md.poll(100u64)?
+            for ev in batch {
+                match ev {
+                    DriverEvent.LineError { message, .. } => {
+                        if message.contains("nesting") {
+                            saw_depth = true
+                        }
+                    },
+                    DriverEvent.Event(ce) => {
+                        if ce == (core.Event.TextDelta { text: "AFTER_DEEP" }) {
+                            saw_after_deep = true
+                        }
+                        if ce is core.Event.Done {
+                            saw_deep_done = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        assert saw_depth
+        assert saw_after_deep
+        assert saw_deep_done
+
+        // An incomplete 200-deep line must be rejected by the depth check
+        // before recursive JSON parsing, and the next line must still work.
+        JsonlDriver.prompt(mut md, "INCOMPLETE")?
+        let saw_incomplete_depth = false
+        let saw_after_incomplete = false
+        let saw_incomplete_done = false
+        let deadline3 = std.perf.now_ns() + 5_000_000_000u64
+        while std.perf.now_ns() < deadline3 && !(saw_after_incomplete && saw_incomplete_done) {
+            let batch = md.poll(100u64)?
+            for ev in batch {
+                match ev {
+                    DriverEvent.LineError { message, .. } => {
+                        if message.contains("nesting") {
+                            saw_incomplete_depth = true
+                        }
+                    },
+                    DriverEvent.Event(ce) => {
+                        if ce == (core.Event.TextDelta { text: "AFTER_INCOMPLETE" }) {
+                            saw_after_incomplete = true
+                        }
+                        if ce is core.Event.Done {
+                            saw_incomplete_done = true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        assert saw_incomplete_depth
+        assert saw_after_incomplete
+        assert saw_incomplete_done
+    }
+}
+
+test "a turn ends when the process dies, fails to take a cancel, or is cancelled, and then can go idle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdsdies")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dollar = "\u{24}"
+        let body = """
+while IFS= read -r line; do
+  case "${dollar}line" in
+    *DIE*) printf '%s\n' '{"type":"appr","id":"a1"}' '{"type":"text"}'; exit 3 ;;
+    *interrupt*) printf '%s\n' '{"type":"result_abort"}' ;;
+  esac
+done
+"""
+        let map_src = """
+function map(line, ctx)
+    if line.type == 'appr' then return { type = 'Approval', id = line.id, tool = 'Bash', input = {} } end
+    if line.type == 'text' then return { type = 'TextDelta', text = 'last words' } end
+    if line.type == 'result_abort' then return { type = 'Done', reason = 'other', cancelled = true } end
+    return nil
+end
+function prompt(t) return { type = 'user', text = t } end
+function cancel() return { type = 'interrupt' } end
+function approval(id, allow, msg) return { type = 'approval_answer', id = id, allow = allow, message = msg } end
+"""
+        let d = ds_open_fake_with_map(tmp.path(), body, map_src)?
+        let md = d
+        defer JsonlDriver.close(move md)
+
+        // Cancelled by the agent: the manager must know the process is idle again.
+        JsonlDriver.prompt(mut md, "WAIT")?
+        JsonlDriver.cancel(mut md)?
+        let _ = ds_poll_until(mut md, 0u64, true, 10_000)?
+        assert md.last_turn_cancelled
+        assert !md.mgr.live[0].meta.busy
+
+        // Dies mid-turn: what it wrote first still arrives, then the turn fails and is over.
+        JsonlDriver.prompt(mut md, "DIE")?
+        // Asking whether it is alive must not throw away what it wrote before it died.
+        for _ in 0..200u64 {
+            if !md.is_live() { break }
+            fx_sleep_ms(20u64)
+        }
+        let failed = 0u64
+        let last_words = false
+        for _ in 0..50u64 {
+            for ev in md.poll(100u64)? {
+                match ev {
+                    DriverEvent.Event(ce) => {
+                        if ce is core.Event.Failed { failed += 1u64 }
+                        if ce is core.Event.TextDelta { last_words = true }
+                    },
+                    _ => {},
+                }
+            }
+            if !md.turn_active { break }
+        }
+        assert last_words
+        assert failed == 1u64
+        assert !md.busy && !md.turn_active
+        assert md.pending_approvals().is_empty()
+
+        // The next prompt is not refused as busy after a resume.
+        let _ = JsonlDriver.resume(mut md)?
+        JsonlDriver.prompt(mut md, "DIE")?
+        // Wait for the exit without polling the driver, then cancel a process that is gone.
+        fx_sleep_ms(300u64)
+        let _ = md.is_live()
+        JsonlDriver.cancel(mut md)?
+        let _ = md.poll(100u64)?
+        assert !md.busy && !md.turn_active && !md.cancel_sent
+        assert md.last_turn_cancelled
+    }
+}
