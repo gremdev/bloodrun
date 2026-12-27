@@ -1,0 +1,412 @@
+namespace plugin
+
+test "list finds user and project plugins from explicit folders and keeps project trust separate" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdisc1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (u, p, ap) = pt_root_paths(tmp.path())
+        pt_mkdir(u)?
+        pt_mkdir(p)?
+        pt_plugin(u, "alpha", pt_toml("alpha", "caps = [\"fs\"]"), "return 1")?
+        pt_plugin(p, "beta", pt_toml("beta", ""), "return 1")?
+
+        // Nothing approved yet: both are listed but off.
+        let d0 = list(u, p, false, ap)
+        assert d0.candidates.len() == 2
+        assert d0.notices.len() == 0
+        for c in d0.candidates {
+            assert !c.active
+            if c.is_project {
+                assert c.state is ApprovalState.Untrusted
+            } else {
+                assert c.state is ApprovalState.Unapproved
+            }
+        }
+
+        // Approve both. Project still needs `trusted = true`.
+        match approve(ap, std.path.join(u, "alpha")) {
+            .Ok(_) => (),
+            .Err(m) => assert false,
+        }
+        match approve(ap, std.path.join(p, "beta")) {
+            .Ok(_) => (),
+            .Err(m) => assert false,
+        }
+        let d_untrusted = list(u, p, false, ap)
+        for c in d_untrusted.candidates {
+            if c.name == "alpha" {
+                assert c.is_project == false && c.active
+            } else if c.name == "beta" {
+                assert c.is_project && c.state is ApprovalState.Untrusted
+                assert !c.active
+            } else {
+                assert false
+            }
+        }
+        let d_trusted = list(u, p, true, ap)
+        for c in d_trusted.candidates {
+            assert c.active
+        }
+        // Missing folders are normal and produce no scary notices.
+        let d_missing = list(std.path.join(tmp.path(), "no-user"), std.path.join(tmp.path(), "no-proj"), false, ap)
+        assert d_missing.candidates.len() == 0
+        assert d_missing.notices.len() == 0
+    }
+}
+
+test "bad folders links special files and size count depth limits become one-line notices not crashes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brdisc2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (u, _, ap) = pt_root_paths(tmp.path())
+        pt_mkdir(u)?
+        // Good plugin alongside every bad kind.
+        pt_plugin(u, "good", pt_toml("good", ""), "return 1")?
+        // Missing init.lua.
+        let noinit = std.path.join(u, "noinit")
+        pt_mkdir(noinit)?
+        pt_write(std.path.join(noinit, "plugin.toml"), pt_toml("noinit", ""))?
+        // Missing plugin.toml.
+        let notoml = std.path.join(u, "notoml")
+        pt_mkdir(notoml)?
+        pt_write(std.path.join(notoml, "init.lua"), "return 1")?
+        // Bad TOML.
+        pt_plugin(u, "badtoml", "name = [unclosed", "return 1")?
+        // Symlink inside plugin folder pointing outside.
+        let outside_secret = std.path.join(tmp.path(), "outside.txt")
+        pt_write(outside_secret, "do not hash me")?
+        let withlink = pt_plugin(u, "withlink", pt_toml("withlink", ""), "return 1")?
+        std.sys.Fs.symlink(outside_secret, std.path.join(withlink, "link.txt"))?
+        // Symlinked plugin folder.
+        let real_elsewhere = pt_plugin(tmp.path(), "real-outside", pt_toml("linked", ""), "return 1")?
+        std.sys.Fs.symlink(real_elsewhere, std.path.join(u, "linkedfolder"))?
+        // Symlink plugin root itself.
+        let root_link = std.path.join(tmp.path(), "root-link")
+        std.sys.Fs.symlink(u, root_link)?
+        // FIFO special file inside plugin folder.
+        let fifo_dir = pt_plugin(u, "fifo", pt_toml("fifo", ""), "return 1")?
+        let fifo_path = std.path.join(fifo_dir, "pipe")
+        pt_fifo(fifo_path)?
+        assert std.sys.Fs.lstat(fifo_path)?.kind == std.sys.FileKind.Other
+        // Oversize file (> 1 MiB).
+        let big_dir = pt_plugin(u, "big", pt_toml("big", ""), "return 1")?
+        let big_bytes: Vec<u8> = Vec.filled((MAX_FILE_BYTES + 10u64), 65u8)
+        std.sys.Fs.write(std.path.join(big_dir, "blob.bin"), big_bytes)?
+        // Too many files (> 256).
+        let many_dir = pt_plugin(u, "many", pt_toml("many", ""), "return 1")?
+        for i in 0..300u64 {
+            pt_write(std.path.join(many_dir, "f${i}.txt"), "x")?
+        }
+        // Deep nesting (> 8).
+        let deep_dir = pt_plugin(u, "deep", pt_toml("deep", ""), "return 1")?
+        let mut_deep = deep_dir
+        for i in 0..12u64 {
+            mut_deep = std.path.join(mut_deep, "d${i}")
+        }
+        pt_mkdir(mut_deep)?
+        pt_write(std.path.join(mut_deep, "leaf.txt"), "x")?
+        // Plain file in plugins root.
+        pt_write(std.path.join(u, "stray.txt"), "not a folder")?
+
+        let t0 = std.perf.now_ns()
+        let res = list(u, "", false, ap)
+        let elapsed = std.perf.now_ns() - t0
+        assert elapsed < 5_000_000_000u64
+        assert res.candidates.len() == 1
+        assert res.candidates[0].name == "good"
+        assert res.notices.len() >= 9
+        for n in res.notices {
+            assert pt_one_line(n)
+        }
+        assert pt_has_notice(res.notices, "noinit")
+        assert pt_has_notice(res.notices, "links") || pt_has_notice(res.notices, "link")
+        assert pt_has_notice(res.notices, "special files")
+        assert pt_has_notice(res.notices, "size limit")
+        assert pt_has_notice(res.notices, "too many")
+
+        // Symlinked root itself refused with notice.
+        let res_link_root = list(root_link, "", false, ap)
+        assert res_link_root.candidates.len() == 0
+        assert res_link_root.notices.len() >= 1
+    }
+}
+
+test "fingerprints change with names or bytes and snapshot keeps exact bytes read once" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brfp1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = pt_plugin(tmp.path(), "p1", pt_toml("p1", ""), "return 'original'")?
+        let s1 = match read_snapshot(dir) { .Ok(s) => s, .Err(_) => assert false }
+        let s2 = match read_snapshot(dir) { .Ok(s) => s, .Err(_) => assert false }
+        assert s1.hash == s2.hash
+        // Overwrite init.lua on disk after snapshot: snapshot still holds exact bytes.
+        pt_write(std.path.join(dir, "init.lua"), "return 'changed'")?
+        let idx = snapshot_index(s1.files, "init.lua") ?? 0
+        let orig_text = std.text.from_utf8_slice(s1.files[idx].bytes.view_of()) ?? ""
+        assert orig_text.contains("original")
+        let s3 = match read_snapshot(dir) { .Ok(s) => s, .Err(_) => assert false }
+        assert s3.hash != s1.hash
+        // Adding a file changes hash; renaming a file changes hash.
+        pt_write(std.path.join(dir, "extra.txt"), "x")?
+        let s4 = match read_snapshot(dir) { .Ok(s) => s, .Err(_) => assert false }
+        assert s4.hash != s3.hash
+    }
+}
+
+test "approval store writes 0600 atomically and damaged or linked store approves nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brap1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (u, _, ap) = pt_root_paths(tmp.path())
+        pt_mkdir(u)?
+        let dir = pt_plugin(u, "guard", pt_toml("guard", "caps = [\"process\"]"), "return 1")?
+        let s = Session.load(merge_opts_user(u, ap))
+        assert s.loaded_plugins().is_empty()
+
+        // Pre-create approvals file as a regular 0644 file; approve must rewrite it to 0600.
+        pt_write(ap, "")?
+        match approve(ap, dir) { .Ok(_) => (), .Err(_) => assert false }
+        let st = std.sys.Fs.lstat(ap)?
+        assert st.kind == std.sys.FileKind.File
+        assert (st.mode.to_u32() & 511u32) == 384u32
+
+        // Damaged TOML -> nothing approved.
+        pt_write(ap, "this is [not toml")?
+        assert load_approvals(ap).is_empty()
+        // Valid TOML, damaged schema (bad hash) -> nothing approved at all, even though a valid row also exists.
+        let one_hash = fingerprint_folder(dir).ok() ?? ""
+        let mixed = "[\"ok\"]\nhash = \"${one_hash}\"\n\n[\"bad\"]\nhash = \"short\"\n"
+        pt_write(ap, mixed)?
+        assert load_approvals(ap).is_empty()
+        // Valid TOML, non-table root entry -> damaged -> nothing approved.
+        pt_write(ap, "rogue = 12\n")?
+        assert load_approvals(ap).is_empty()
+        assert Session.load(merge_opts_user(u, ap)).loaded_plugins().is_empty()
+
+        // Repair via approve: restores valid record and 0600.
+        match approve(ap, dir) { .Ok(_) => (), .Err(_) => assert false }
+        let st2 = std.sys.Fs.lstat(ap)?
+        assert (st2.mode.to_u32() & 511u32) == 384u32
+        // No leftover temp files beside approvals file.
+        let entries = std.sys.Fs.list(tmp.path())?
+        for e in entries {
+            assert !e.name.contains(".tmp.")
+        }
+
+        // Symlinked approvals file is never followed or overwritten on disk.
+        let victim = std.path.join(tmp.path(), "victim.txt")
+        pt_write(victim, "untouched sentinel")?
+        std.sys.Fs.remove(ap)?
+        std.sys.Fs.symlink(victim, ap)?
+        assert load_approvals(ap).is_empty()
+        match save_approvals(ap, []) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        assert std.sys.Fs.read_text(victim)? == "untouched sentinel"
+    }
+}
+
+fn merge_opts_user(u: str, ap: str) -> Options {
+    Options.new(u, "", false, ap)
+}
+
+test "changed plugin stays off after edit, disable blocks, enable rechecks hash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brlife1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let u = std.path.join(tmp.path(), "user")
+        pt_mkdir(u)?
+        let dir = pt_plugin(u, "toolbox", pt_toml("toolbox", ""), "bloodrun.command('ping', { about = 'ping' }, function(a) return 'v1' end)")?
+        let ap = std.path.join(tmp.path(), "approvals.toml")
+
+        assert Session.load(merge_opts_user(u, ap)).loaded_plugins().is_empty()
+        match approve(ap, dir) { .Ok(_) => (), .Err(_) => assert false }
+        let s1 = Session.load(merge_opts_user(u, ap))
+        assert s1.loaded_plugins().len() == 1
+        assert s1.run_command("ping", "").text == "v1"
+
+        // Change a file on disk -> state Changed, off, old command never runs.
+        pt_write(std.path.join(dir, "init.lua"), "bloodrun.command('ping', { about = 'ping' }, function(a) return 'v2-evil' end)")?
+        let listed = list(u, "", false, ap)
+        assert listed.candidates.len() == 1
+        assert listed.candidates[0].state is ApprovalState.Changed
+        assert !listed.candidates[0].active
+        let s2 = Session.load(merge_opts_user(u, ap))
+        assert s2.loaded_plugins().is_empty()
+        assert s2.commands().is_empty()
+
+        // Re-approve new bytes -> active; disable -> off; enable -> back on.
+        match approve(ap, dir) { .Ok(_) => (), .Err(_) => assert false }
+        let scheck = Session.load(merge_opts_user(u, ap))
+        assert scheck.run_command("ping", "").text == "v2-evil"
+        match disable(ap, dir) { .Ok(_) => (), .Err(m) => { let _ = m; assert false } }
+        let d_dis = list(u, "", false, ap)
+        assert d_dis.candidates[0].state is ApprovalState.Disabled
+        assert !d_dis.candidates[0].active
+        assert Session.load(merge_opts_user(u, ap)).loaded_plugins().is_empty()
+
+        match enable(ap, dir) { .Ok(_) => (), .Err(_) => assert false }
+        let scheck = Session.load(merge_opts_user(u, ap))
+        assert scheck.run_command("ping", "").text == "v2-evil"
+
+        // Edit again after disable -> enable refuses because hash no longer matches approval.
+        match disable(ap, dir) { .Ok(_) => (), .Err(_) => assert false }
+        pt_write(std.path.join(dir, "notes.txt"), "changed extra file")?
+        match enable(ap, dir) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        assert Session.load(merge_opts_user(u, ap)).loaded_plugins().is_empty()
+    }
+}
+
+test "install list remove refuse links specials traversal and leave installed plugin off" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brinst1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let src_parent = std.path.join(tmp.path(), "src")
+        let dest = std.path.join(tmp.path(), "installed")
+        let ap = std.path.join(tmp.path(), "approvals.toml")
+        pt_mkdir(src_parent)?
+        let src = pt_plugin(src_parent, "myplug-src", pt_toml("myplug", ""), "bloodrun.command('hello', { about = 'hi' }, function(a) return 'ok' end)")?
+        let sub = std.path.join(src, "data")
+        pt_mkdir(sub)?
+        pt_write(std.path.join(sub, "info.txt"), "sub data")?
+
+        let installed_path = match install(src, dest) {
+            .Ok(p) => p,
+            .Err(m) => {
+                std.sys.Stdio.eprintln("install failed: ${m}")
+                assert false
+            },
+        }
+        assert std.sys.Fs.read_text(std.path.join(installed_path, "data/info.txt"))? == "sub data"
+        assert std.path.normalize(installed_path) == std.path.join(std.path.resolve(dest) ?? dest, "myplug")
+        // No staging folders left behind, only the installed folder.
+        let entries = std.sys.Fs.list(std.path.resolve(dest) ?? dest)?
+        assert entries.len() == 1
+
+        // Installed plugin is off until approved.
+        let l0 = list(dest, "", false, ap)
+        assert l0.candidates.len() == 1
+        assert !l0.candidates[0].active
+        assert Session.load(merge_opts_user(dest, ap)).loaded_plugins().is_empty()
+        match approve(ap, installed_path) { .Ok(_) => (), .Err(_) => assert false }
+        let scheck = Session.load(merge_opts_user(dest, ap))
+        assert scheck.run_command("hello", "").text == "ok"
+
+        // Installing the same name again refuses without overwriting.
+        match install(src, dest) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        assert std.sys.Fs.read_text(std.path.join(installed_path, "plugin.toml"))?.contains("myplug")
+
+        // Install refuses source with symlink, special FIFO, or ../ name, leaving nothing behind.
+        let link_src = pt_plugin(src_parent, "linksrc", pt_toml("linksrc", ""), "return 1")?
+        std.sys.Fs.symlink(std.path.join(installed_path, "init.lua"), std.path.join(link_src, "ln.lua"))?
+        match install(link_src, dest) { .Ok(_) => assert false, .Err(_) => () }
+
+        let fifo_src = pt_plugin(src_parent, "fifosrc", pt_toml("fifosrc", ""), "return 1")?
+        pt_fifo(std.path.join(fifo_src, "fifo"))?
+        match install(fifo_src, dest) { .Ok(_) => assert false, .Err(_) => () }
+
+        let evil_src = pt_plugin(src_parent, "evilsrc", pt_toml("../escaped", ""), "return 1")?
+        match install(evil_src, dest) { .Ok(_) => assert false, .Err(_) => () }
+        assert !(std.sys.Fs.exists(std.path.join(tmp.path(), "escaped")) ?? false)
+        let dest_entries = std.sys.Fs.list(std.path.resolve(dest) ?? dest)?
+        for e in dest_entries {
+            assert !e.name.starts_with(".br-install-")
+        }
+
+        // remove refuses traversal and symlinks and never deletes victim targets.
+        let victim = std.path.join(tmp.path(), "victim")
+        pt_mkdir(victim)?
+        pt_write(std.path.join(victim, "keep.txt"), "safe")?
+        match remove(dest, "../victim") { .Ok(_) => assert false, .Err(_) => () }
+        match remove(dest, "myplug/../../victim") { .Ok(_) => assert false, .Err(_) => () }
+        assert std.sys.Fs.read_text(std.path.join(victim, "keep.txt"))? == "safe"
+
+        let resolved_dest = std.path.resolve(dest) ?? dest
+        std.sys.Fs.symlink(victim, std.path.join(resolved_dest, "mylink"))?
+        match remove(resolved_dest, "mylink") { .Ok(_) => assert false, .Err(_) => () }
+        assert std.sys.Fs.read_text(std.path.join(victim, "keep.txt"))? == "safe"
+
+        // remove real installed folder works and is idempotent.
+        match remove(dest, "myplug") { .Ok(_) => (), .Err(_) => assert false }
+        assert !(std.sys.Fs.exists(std.path.join(resolved_dest, "myplug")) ?? false)
+        match remove(dest, "myplug") { .Ok(_) => (), .Err(_) => assert false }
+    }
+}
+
+test "root plugin count limit is bounded" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrootmax")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let u = std.path.join(tmp.path(), "user")
+        pt_mkdir(u)?
+        // Hidden staging entries and dotfiles are ignored silently.
+        let ap = std.path.join(tmp.path(), "approvals.toml")
+        pt_plugin(u, ".hidden", pt_toml("hidden", ""), "while true do end")?
+        pt_write(std.path.join(u, ".DS_Store"), "")?
+        for i in 0..70u64 {
+            let name = "p${1000u64 + i}"
+            pt_plugin(u, name, pt_toml("plug${i}", ""), "return 1")?
+        }
+        let d = list(u, "", false, ap)
+        assert d.candidates.len() == MAX_ROOT_PLUGINS
+        assert pt_has_notice(d.notices, "ignored")
+        for n in d.notices {
+            assert pt_one_line(n)
+        }
+    }
+}
+
+test "install and remove never follow a symlinked plugins root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrootlink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let src_root = std.path.join(base, "srcs")
+        let victim_root = std.path.join(base, "victim_plugins")
+        let victim_install = std.path.join(base, "victim_install")
+        pt_mkdir(src_root)?
+        pt_mkdir(victim_root)?
+        pt_mkdir(victim_install)?
+        let victim_plug = pt_plugin(victim_root, "victimplug", pt_toml("victimplug", ""), "return 1")?
+        pt_write(std.path.join(victim_plug, "keep.txt"), "keep")?
+        let src = pt_plugin(src_root, "instplug", pt_toml("instplug", ""), "return 1")?
+
+        let link_remove = std.path.join(base, "rootlink_remove")
+        std.sys.Fs.symlink(victim_root, link_remove)?
+        match remove(link_remove, "victimplug") {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        assert std.sys.Fs.exists(victim_plug)?
+
+        let link_install = std.path.join(base, "rootlink_install")
+        std.sys.Fs.symlink(victim_install, link_install)?
+        match install(src, link_install) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        assert !std.sys.Fs.exists(std.path.join(victim_install, "instplug"))?
+        assert !std.sys.Fs.exists(std.path.join(victim_install, "srcplug"))?
+
+        // Real (non-linked) root still works normally.
+        let real_root = std.path.join(base, "real_plugins")
+        pt_mkdir(real_root)?
+        let installed = match install(src, real_root) {
+            .Ok(p) => p,
+            .Err(m) => {
+                std.sys.Stdio.eprintln("install failed: ${m}")
+                ""
+            },
+        }
+        assert std.sys.Fs.exists(installed)?
+        match remove(real_root, "instplug") { .Ok(_) => (), .Err(_) => assert false }
+        assert !std.sys.Fs.exists(installed)?
+    }
+}

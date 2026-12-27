@@ -1,0 +1,479 @@
+namespace plugin
+
+/// Maximum JSON bytes accepted from a tool/hook argument payload (256 KiB).
+pub const MAX_JSON_INPUT_BYTES: u64 = 262144
+
+/// Deepest JSON nesting converted to Lua values (Lua boundary allows 64).
+pub const MAX_JSON_DEPTH: u64 = 24
+
+/// Maximum keys/items in one JSON object or array passed into Lua.
+pub const MAX_JSON_TABLE_ITEMS: u64 = 1024
+
+/// Maximum total JSON nodes converted in one value.
+pub const MAX_JSON_NODES: u64 = 16384
+
+/// Lua bridge installed into each plugin's own sandboxed `Host` before
+/// `init.lua` runs. Plugins talk only to the `bloodrun` table; Lua functions
+/// stay inside this VM and are called later by numeric slot index, so no
+/// function ever crosses `plugin.Host`'s data boundary.
+///
+/// Supported Lua API (section 10):
+///   bloodrun.command(name, { about = "..." }, fn(args) -> text|table)
+///   bloodrun.on(event, fn(payload) -> table|nil)  -- 6 section-10 events
+///   bloodrun.tool(name, { description=..., program=..., args={...}, schema={...} }, fn?(args))
+///   bloodrun.rule("deny"|"ask", pattern, why?)    -- "allow" rules refused
+///   bloodrun.status(name, text_or_fn)
+///   bloodrun.theme(name, { key = color, ... })
+///   bloodrun.key(key, command_name)              -- also key_binding
+const BRIDGE_LUA: str = """
+local hooks = {}
+local commands = {}
+local tools = {}
+local rules = {}
+local statuses = {}
+local themes = {}
+local keys = {}
+local errs = {}
+local MAX_REG = 512
+
+local function ok_name(v)
+  return type(v) == 'string' and #v > 0 and #v <= 128
+end
+
+local function cap_str(s, n)
+  if type(s) ~= 'string' then return '' end
+  if #s > n then return s:sub(1, n) end
+  return s
+end
+
+local function copy_plain(v, depth)
+  if depth > 12 then return nil end
+  local t = type(v)
+  if t == 'string' or t == 'number' or t == 'boolean' then return v end
+  if t ~= 'table' then return nil end
+  local out = {}
+  local n = 0
+  for k, val in pairs(v) do
+    if type(k) == 'string' or type(k) == 'number' then
+      local pv = copy_plain(val, depth + 1)
+      if pv ~= nil then
+        out[k] = pv
+        n = n + 1
+        if n >= 256 then break end
+      end
+    end
+  end
+  return out
+end
+
+local function str_list(v)
+  local out = {}
+  if type(v) ~= 'table' then return out end
+  local n = 0
+  for i = 1, 64 do
+    local s = v[i]
+    if type(s) == 'string' then
+      n = n + 1
+      out[n] = cap_str(s, 512)
+    end
+  end
+  return out
+end
+
+bloodrun = {}
+bloodrun.command = function(name, opts, fn)
+  if not ok_name(name) or type(fn) ~= 'function' or #commands >= MAX_REG then
+    errs[#errs + 1] = 'invalid command registration (name and function callback required, max 512 commands)'
+    return
+  end
+  local about = ''
+  if type(opts) == 'table' then about = cap_str(opts.about, 2048)
+  elseif type(opts) == 'string' then about = cap_str(opts, 2048) end
+  commands[#commands + 1] = { name = name, about = about, fn = fn }
+end
+
+bloodrun.on = function(event, fn)
+  if not ok_name(event) or type(fn) ~= 'function' or #hooks >= MAX_REG then
+    errs[#errs + 1] = 'invalid hook registration (event name and function callback required, max 512 hooks)'
+    return
+  end
+  hooks[#hooks + 1] = { event = event, fn = fn }
+end
+
+bloodrun.tool = function(name, opts, fn)
+  if not ok_name(name) or #tools >= MAX_REG then
+    errs[#errs + 1] = 'invalid tool registration (valid name required, max 512 tools)'
+    return
+  end
+  if fn ~= nil and type(fn) ~= 'function' then
+    errs[#errs + 1] = 'tool callback must be a function or nil: ' .. name
+    return
+  end
+  local desc = ''
+  local program = ''
+  local args = {}
+  local schema = {}
+  if type(opts) == 'table' then
+    if type(opts.description) == 'string' then desc = cap_str(opts.description, 2048)
+    else desc = cap_str(opts.about, 2048) end
+    program = cap_str(opts.program, 256)
+    args = str_list(opts.args)
+    local raw_schema = opts.schema or opts.input_schema
+    if type(raw_schema) == 'table' then schema = copy_plain(raw_schema, 0) or {} end
+  elseif type(opts) == 'string' then
+    desc = cap_str(opts, 2048)
+  end
+  tools[#tools + 1] = { name = name, description = desc, program = program, args = args, schema = schema, fn = fn, has_fn = fn ~= nil }
+end
+
+bloodrun.rule = function(effect, pattern, why)
+  if type(effect) == 'table' then
+    local t = effect
+    if type(t.deny) == 'string' then
+      effect = 'deny'; pattern = t.deny; why = t.why
+    elseif type(t.ask) == 'string' then
+      effect = 'ask'; pattern = t.ask; why = t.why
+    else
+      errs[#errs + 1] = 'permission rules must be deny or ask, never allow'
+      return
+    end
+  end
+  if effect ~= 'deny' and effect ~= 'ask' then
+    errs[#errs + 1] = 'plugin permission rules may only deny or ask, never allow'
+    return
+  end
+  if type(pattern) ~= 'string' or pattern == '' or #pattern > 512 or #rules >= MAX_REG then
+    errs[#errs + 1] = 'invalid permission rule pattern'
+    return
+  end
+  rules[#rules + 1] = { effect = effect, pattern = pattern, why = cap_str(why, 512) }
+end
+
+bloodrun.status = function(name, value)
+  if not ok_name(name) or (type(value) ~= 'string' and type(value) ~= 'function') or #statuses >= MAX_REG then
+    errs[#errs + 1] = 'invalid status item registration'
+    return
+  end
+  statuses[#statuses + 1] = { name = name, value = value, is_fn = type(value) == 'function' }
+end
+
+bloodrun.theme = function(name, colors)
+  if not ok_name(name) or type(colors) ~= 'table' or #themes >= MAX_REG then
+    errs[#errs + 1] = 'invalid theme registration'
+    return
+  end
+  themes[#themes + 1] = { name = name, colors = copy_plain(colors, 0) or {} }
+end
+
+bloodrun.key = function(key, command)
+  if not ok_name(key) or not ok_name(command) or #keys >= MAX_REG then
+    errs[#errs + 1] = 'invalid key binding registration'
+    return
+  end
+  keys[#keys + 1] = { key = key, command = command }
+end
+bloodrun.key_binding = bloodrun.key
+
+function __bloodrun_plugin_call(kind, index, arg)
+  local fn = nil
+  if kind == 'hook' then
+    local h = hooks[index]
+    if h == nil then return nil end
+    fn = h.fn
+  elseif kind == 'command' then
+    local c = commands[index]
+    if c == nil then return nil end
+    fn = c.fn
+  elseif kind == 'tool' then
+    local t = tools[index]
+    if t == nil then return nil end
+    if type(t.fn) == 'function' then fn = t.fn else return nil end
+  elseif kind == 'status' then
+    local s = statuses[index]
+    if s == nil then return nil end
+    if type(s.value) == 'function' then fn = s.value else return s.value end
+  end
+  if type(fn) ~= 'function' then return nil end
+  return fn(arg)
+end
+"""
+
+/// Manifest reader kept as a Lua local declared AFTER `init.lua` has run
+/// inside its own shadowed `do` block: `init.lua` can neither overwrite it
+/// through the global table nor reach it (or the bridge's registration
+/// tables) as an upvalue.
+const MANIFEST_LUA: str = """
+local function __br_manifest_local()
+  local hc = {}
+  for i = 1, #hooks do hc[i] = { event = hooks[i].event } end
+  local cc = {}
+  for i = 1, #commands do cc[i] = { name = commands[i].name, about = commands[i].about } end
+  local tc = {}
+  for i = 1, #tools do
+    tc[i] = { name = tools[i].name, description = tools[i].description, program = tools[i].program, args = tools[i].args, schema = copy_plain(tools[i].schema, 0) or {}, has_fn = tools[i].has_fn }
+  end
+  local rc = {}
+  for i = 1, #rules do rc[i] = { effect = rules[i].effect, pattern = rules[i].pattern, why = rules[i].why } end
+  local sc = {}
+  for i = 1, #statuses do
+    local st = statuses[i]
+    sc[i] = { name = st.name, static_text = type(st.value) == 'string' and st.value or '', is_fn = st.is_fn }
+  end
+  local thc = {}
+  for i = 1, #themes do thc[i] = { name = themes[i].name, colors = themes[i].colors } end
+  local kc = {}
+  for i = 1, #keys do kc[i] = { key = keys[i].key, command = keys[i].command } end
+  local ec = {}
+  for i = 1, #errs do ec[i] = errs[i] end
+  return { hooks = hc, commands = cc, tools = tc, rules = rc, statuses = sc, themes = thc, keys = kc, errors = ec }
+end
+return __br_manifest_local()
+"""
+
+/// Fixed precompiled wrapper chunk; reads `__br_args` set right before each
+/// call and returns exactly one value.
+const DISPATCH_LUA: str = "local r = __bloodrun_plugin_call(__br_args[1], __br_args[2], __br_args[3]); return r"
+
+/// Install the bridge into `host` and run `init_src` (the exact bytes already
+/// hashed into the approved folder fingerprint). Returns a compiled dispatch
+/// script on success, or an `Error` from the sandbox.
+pub fn setup_plugin_vm(mut host: Host, init_src: str) -> SetupVm fails { Error } {
+    // One combined chunk: bridge locals live at outer scope; `init_src` runs
+    // inside a `do` block that shadows every bridge local name with nil so
+    // user code cannot reach registration tables. The manifest reader local
+    // is declared only AFTER that block, so `init_src` has no lexical access
+    // to it and cannot redefine it via `_G`. The final `return` yields the
+    // manifest table from the private local call.
+    let shadow_locals = "do local hooks, commands, tools, rules, statuses, themes, keys, errs = nil, nil, nil, nil, nil, nil, nil, nil\n"
+    let src = "${BRIDGE_LUA}\n${shadow_locals}${init_src}\nend\n${MANIFEST_LUA}"
+    let chunk = host.compile(src)?
+    let values = host.run_all(chunk)?
+    let _ = host.take_output()
+    let manifest_value = if values.is_empty() { Value.Nil } else { values[0].clone() }
+    let dispatch = host.compile(DISPATCH_LUA)?
+    SetupVm { manifest: manifest_value, dispatch: dispatch }
+}
+
+/// Result of `setup_plugin_vm`: plain manifest table plus compiled caller.
+pub struct SetupVm {
+    pub manifest: Value
+    pub dispatch: Script
+}
+
+/// Call one registered Lua entry (`hook`, `command`, `tool`, `status`) by its
+/// 1-based Lua slot `lua_index` with `arg`, under the sandbox's per-call step
+/// and memory ceilings. Plugin `print` output is discarded.
+pub fn call_plugin_fn(mut host: Host, dispatch: Script, kind: str, lua_index: u64, arg: Value) -> Value fails { Error } {
+    let packed = Value.list([Value.from_str(kind), Value.from_i64(lua_index.to_i64()), arg.clone()])
+    host.set_global("__br_args", packed)?
+    let out = host.run(dispatch)?
+    let _ = host.take_output()
+    out
+}
+
+/// Shape check for Lua values crossing the boundary: bounded nesting (24
+/// levels), table fan-out (1024 keys per table) and total entries, so a
+/// plugin cannot hand `app` or our parsers a giant or cyclic-expanded tree.
+pub fn value_shape_ok(v: Value) -> bool {
+    let budget: u64 = MAX_JSON_NODES
+    shape_walk(v, 0, mut budget)
+}
+
+priv fn shape_walk(v: Value, depth: u64, mut budget: u64) -> bool {
+    if depth > MAX_JSON_DEPTH || budget == 0 {
+        return false
+    }
+    budget -= 1u64
+    match v {
+        .Table(entries) => {
+            if entries.len() > MAX_JSON_TABLE_ITEMS {
+                return false
+            }
+            for i in 0..entries.len() {
+                if !shape_walk(entries[i].key, depth + 1, mut budget) {
+                    return false
+                }
+                if !shape_walk(entries[i].value, depth + 1, mut budget) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum JsonConvError {
+    Bad
+}
+
+priv fn cursor_to_value(mut cur: std.json.Cursor, depth: u64, mut budget: u64) -> Value fails { JsonConvError, std.json.Bad } {
+    if depth >= MAX_JSON_DEPTH || budget == 0u64 {
+        fail JsonConvError.Bad
+    }
+    budget -= 1u64
+    match cur.kind()? {
+        .Null => {
+            cur.as_null()?
+            .Nil
+        },
+        .Bool => .Bool(cur.as_bool()?),
+        .Number => .Num(cur.as_f64()?),
+        .Str => .Str(cur.as_str()?),
+        .Array => {
+            let items: Vec<Value> = []
+            while true {
+                match cur.next_elem()? {
+                    .Some(child) => {
+                        let c = child
+                        items.push(cursor_to_value(mut c, depth + 1u64, mut budget)?)
+                        if items.len() > MAX_JSON_TABLE_ITEMS {
+                            fail JsonConvError.Bad
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            Value.list(items)
+        },
+        .Object => {
+            let entries: Vec<Entry> = []
+            while true {
+                match cur.next_field()? {
+                    .Some(f) => {
+                        let key = std.json.Field.key_str(f)?
+                        let vf = f.value
+                        entries.push(Entry {
+                            key: Value.Str(key),
+                            value: cursor_to_value(mut vf, depth + 1u64, mut budget)?,
+                        })
+                        if entries.len() > MAX_JSON_TABLE_ITEMS {
+                            fail JsonConvError.Bad
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            .Table(entries)
+        },
+    }
+}
+
+/// Decode JSON text (such as `core.Block.ToolUse.args`) into a `plugin.Value`
+/// where objects and arrays are `Value.Table`. Returns `.None` on malformed
+/// JSON, trailing data, or over-limit depth/size. Never throws.
+pub fn value_of_json(text: str) -> Option<Value> {
+    if text.len() > MAX_JSON_INPUT_BYTES {
+        return .None
+    }
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let budget: u64 = MAX_JSON_NODES
+    try {
+        let v = cursor_to_value(mut cur, 0, mut budget)?
+        if cur.at_end() {
+            .Some(v)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } | JsonConvError.Bad => .None,
+    }
+}
+
+/// Largest JSON schema string produced from a plugin's `schema` table.
+const MAX_SCHEMA_JSON_BYTES: u64 = 65536
+
+priv fn is_array_table(entries: Vec<Entry>) -> bool {
+    let n = entries.len()
+    if n == 0 {
+        return false
+    }
+    for want in 1..=n {
+        let wf = want.to_f64()
+        let mut_found = false
+        for e in entries {
+            if e.key is .Num(k) {
+                if k == wf {
+                    mut_found = true
+                }
+            }
+        }
+        if !mut_found {
+            return false
+        }
+    }
+    true
+}
+
+/// Encode a `plugin.Value` as compact JSON text (used for tool `schema`
+/// tables so `app/` receives plain JSON text for model tool definitions).
+/// Cyclic values cannot exist in `Value` (already materialized from Lua), and
+/// nesting is bounded at 24 levels.
+pub fn json_of_value(v: Value) -> str {
+    let out = encode_json_at(v, 0)
+    if out.len() > MAX_SCHEMA_JSON_BYTES {
+        return "{}"
+    }
+    out
+}
+
+priv fn encode_json_at(v: Value, depth: u64) -> str {
+    if depth > MAX_JSON_DEPTH {
+        return "null"
+    }
+    match v {
+        .Nil => "null",
+        .Bool(b) => {
+            if b { "true" } else { "false" }
+        },
+        .Num(x) => {
+            if !std.f64.is_finite(x) {
+                return "0"
+            }
+            if x == std.f64.trunc(x) {
+                if x >= 0.0 && x < 18446744073709551616.0 {
+                    return std.text.show(x.to_u64())
+                }
+                if x >= -9223372036854775808.0 && x < 9223372036854775808.0 {
+                    return std.text.show(x.to_i64())
+                }
+            }
+            std.json.encode(x)
+        },
+        .Str(s) => std.json.encode(s),
+        .Bytes(_) => "null",
+        .Table(entries) => {
+            if entries.is_empty() {
+                return "{}"
+            }
+            if is_array_table(entries) {
+                let parts: Vec<str> = []
+                for i in 1..=entries.len() {
+                    let wf = i.to_f64()
+                    for e in entries {
+                        if e.key is .Num(k) {
+                            if k == wf {
+                                parts.push(encode_json_at(e.value, depth + 1))
+                            }
+                        }
+                    }
+                }
+                "[${std.text.join(parts, ",")}]"
+            } else {
+                let parts: Vec<str> = []
+                for e in entries {
+                    if e.key is .Str(k) {
+                        parts.push("${std.json.encode(k)}:${encode_json_at(e.value, depth + 1)}")
+                    }
+                }
+                // Canonical sorted object keys: even if Lua hash iteration
+                // order varies between VMs, tool schemas are byte-identical
+                // across runs so the model's prompt prefix stays stable.
+                parts.sort()
+                "{${std.text.join(parts, ",")}}"
+            }
+        },
+    }
+}

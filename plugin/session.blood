@@ -1,0 +1,1353 @@
+namespace plugin
+
+/// Number of failures after which a hook (or misbehaving tool/status item)
+/// is switched off for the rest of the session.
+pub const MAX_HOOK_FAILURES: u64 = 3
+
+/// Wall-clock budget, in milliseconds, for ALL hooks run for one event (or
+/// for `session_start` plus `prompt` together). Individual Lua calls also
+/// have the sandbox's own ~20 ms step-equivalent budget (under the 50 ms
+/// `TIME_LIMIT_MS` ceiling), so an endless loop is stopped quickly and never
+/// freezes the UI.
+pub const TOTAL_HOOK_BUDGET_MS: u64 = 200
+
+/// Wall-clock budget, in milliseconds, for all status callbacks in one
+/// `Session.status_items` call.
+pub const TOTAL_STATUS_BUDGET_MS: u64 = 500
+
+/// Wall-clock budget, in milliseconds, for loading approved plugin VMs and
+/// running their `init.lua` during one `Session.load`.
+pub const TOTAL_LOAD_BUDGET_MS: u64 = 1000
+
+/// Maximum active plugins loaded into one `Session`.
+pub const MAX_LOADED_PLUGINS: u64 = 32
+
+/// Maximum hooks of one event subscribed across all loaded plugins.
+pub const MAX_HOOKS_PER_EVENT: u64 = 64
+
+/// Output and prompt caps (characters).
+pub const MAX_HOOK_TEXT_CHARS: u64 = 16384
+pub const MAX_HOOK_TOTAL_CHARS: u64 = 65536
+pub const MAX_TOOL_OUTPUT_CHARS: u64 = 65536
+pub const MAX_COMMAND_OUTPUT_CHARS: u64 = 65536
+pub const MAX_STATUS_TEXT_CHARS: u64 = 160
+
+/// Per-session options passed from `app/` (plain data, no Lua knowledge).
+/// `user_dir` is `~/.config/bloodrun/plugins` and `project_dir` is
+/// `<project>/.bloodrun/plugins` — resolved and passed by the caller; this
+/// package never reads environment variables. `taken_tools` and
+/// `taken_commands` list built-in names plugins must never replace.
+/// `approvals_path` is the approval store path (0600 file).
+@derive(Eq, Show)
+pub struct Options {
+    pub user_dir: str
+    pub project_dir: str
+    pub trusted: bool
+    pub approvals_path: str
+    pub taken_tools: Vec<str>
+    pub taken_commands: Vec<str>
+}
+
+/// Build `Options` with empty `taken` lists.
+pub fn Options.new(user_dir: str, project_dir: str, trusted: bool, approvals_path: str) -> Options {
+    Options {
+        user_dir: user_dir.clone(),
+        project_dir: project_dir.clone(),
+        trusted: trusted,
+        approvals_path: approvals_path.clone(),
+        taken_tools: [],
+        taken_commands: [],
+    }
+}
+
+/// A slash/palette command contributed by an approved plugin.
+@derive(Eq, Show)
+pub struct Command {
+    pub name: str
+    pub about: str
+    pub plugin: str
+}
+
+/// A tool contributed by an approved plugin. `input_schema` is JSON text.
+/// When `program` is non-empty, the tool declares a program that `app/` runs
+/// (only plugins approved with the `process` cap can register such tools).
+@derive(Eq, Show)
+pub struct Tool {
+    pub name: str
+    pub description: str
+    pub program: str
+    pub args: Vec<str>
+    pub input_schema: str
+    pub plugin: str
+}
+
+@derive(Eq, Show)
+pub struct StatusItem {
+    pub name: str
+    pub text: str
+    pub plugin: str
+}
+
+@derive(Eq, Show)
+pub struct Theme {
+    pub name: str
+    pub colors: Vec<(str, str)>
+    pub plugin: str
+}
+
+@derive(Eq, Show)
+pub struct KeyBinding {
+    pub key: str
+    pub command: str
+    pub plugin: str
+}
+
+/// A permission rule contributed by a plugin. `effect` is ONLY `"deny"` or
+/// `"ask"`: plugins can never register `"allow"` rules, so they cannot loosen
+/// permissions. `app/` merges these into its `perm` rules.
+@derive(Eq, Show)
+pub struct PermissionRule {
+    pub effect: str
+    pub pattern: str
+    pub why: str
+    pub plugin: str
+}
+
+@derive(Eq, Show)
+pub struct CommandResult {
+    pub text: str
+    pub error: bool
+    /// Notices raised during THIS call (a failing command is described once
+    /// in plain words in the session notices; `text` always carries a clean
+    /// error message when `error` is true).
+    pub notices: Vec<str>
+}
+
+/// Result of a plugin tool call. If `program` is non-empty (and `error` is
+/// false), Lua asked to delegate to a declared program: `app/` runs `program`
+/// with argv `args` (never a shell string, through its normal permission
+/// checks) and uses its output. Otherwise `output` is the sanitized text
+/// result. `plugin` itself never spawns processes.
+@derive(Eq, Show)
+pub struct ToolResult {
+    pub output: str
+    pub error: bool
+    pub program: str
+    pub args: Vec<str>
+    pub notices: Vec<str>
+}
+
+/// Aggregate result of running hooks for one event, in fixed deterministic
+/// order. `prompt` is only ever populated by `Session.start_session`;
+/// hooks that run later never modify the system prompt (section 6 and 10).
+/// `failed` counts hooks that failed, timed out, misbehaved or were skipped
+/// because the event's total time budget ran out on this call.
+@derive(Eq, Show)
+pub struct HookResult {
+    pub text: str
+    pub prompt: str
+    pub deny: Option<str>
+    pub ask: Option<str>
+    pub failed: u64
+    pub notices: Vec<str>
+}
+
+priv struct LoadedPlugin {
+    pub name: str
+    pub granted_caps: Vec<str>
+    pub host: Host
+    pub dispatch: Script
+}
+
+fn LoadedPlugin.run_lua(mut p: LoadedPlugin, kind: str, lua_index: u64, arg: Value) -> Value fails { Error } {
+    call_plugin_fn(mut p.host, p.dispatch, kind, lua_index, arg)?
+}
+
+priv struct HookSlot {
+    pub plugin_idx: u64
+    pub lua_index: u64
+    pub event: str
+    pub failures: u64
+    pub disabled: bool
+    pub reported: bool
+}
+
+priv struct CommandSlot {
+    pub info: Command
+    pub plugin_idx: u64
+    pub lua_index: u64
+    pub failures: u64
+    pub disabled: bool
+    pub reported: bool
+}
+
+priv struct ToolSlot {
+    pub info: Tool
+    pub plugin_idx: u64
+    pub lua_index: u64
+    pub declared_args: Vec<str>
+    pub declared_program: str
+    pub has_fn: bool
+    pub granted_process: bool
+    pub failures: u64
+    pub disabled: bool
+    pub reported: bool
+}
+
+priv struct StatusSlot {
+    pub name: str
+    pub plugin_name: str
+    pub plugin_idx: u64
+    pub lua_index: u64
+    pub static_text: str
+    pub is_fn: bool
+    pub failures: u64
+    pub disabled: bool
+    pub reported: bool
+}
+
+/// A running session's loaded, approved plugins and their hooks, commands,
+/// tools, status items, themes, key bindings and permission rules.
+///
+/// Built by `Session.load`, which loads ONLY plugins that are approved for
+/// their exact current folder fingerprint, enabled, and (for project
+/// plugins) from a trusted project. Everything `app/` exchanges with a
+/// `Session` is plain Blood data (strings, `Value`, `core.Decision`).
+///
+/// Lua API available to a plugin's `init.lua` (Lua itself has no files,
+/// network, processes or `require`):
+///   bloodrun.command(name, { about = "..." }, function(args) return text end)
+///   bloodrun.on(event, function(c) return { deny = "..." } or { ask = "..." } or { text = "..." } or { prompt = "..." } or nil end)
+///     event is one of: session_start, prompt, tool_call, tool_result, compact, turn_end
+///   bloodrun.tool(name, { description = "...", program = "prog", args = {...}, schema = {...} }, function?(args) end)
+///   bloodrun.rule("deny" or "ask", pattern, why)   -- "allow" rules are refused
+///   bloodrun.status(name, text_or_fn)
+///   bloodrun.theme(name, { key = color, ... })
+///   bloodrun.key(key, command_name)              -- alias: bloodrun.key_binding
+pub struct Session {
+    priv plugins: Vec<LoadedPlugin>
+    priv hooks: Vec<HookSlot>
+    priv commands: Vec<CommandSlot>
+    priv tools: Vec<ToolSlot>
+    priv statuses: Vec<StatusSlot>
+    priv themes: Vec<Theme>
+    priv keys: Vec<KeyBinding>
+    priv rules: Vec<PermissionRule>
+    priv notices: Vec<str>
+    priv session_started: bool
+    priv cached_start: HookResult
+}
+
+priv fn empty_hook_result() -> HookResult {
+    HookResult { text: "", prompt: "", deny: .None, ask: .None, failed: 0, notices: [] }
+}
+
+fn field_str(v: Value, key: str) -> str {
+    match Value.get(v, key) {
+        .Some(sub) => match Value.to_str(sub) {
+            .Some(s) => s,
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+fn field_bool(v: Value, key: str) -> bool {
+    match Value.get(v, key) {
+        .Some(sub) => match Value.as_bool(sub) {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+fn value_is_nil(v: Value) -> bool {
+    v is .Nil
+}
+
+fn count_event_hooks(hooks: Vec<HookSlot>, event: str) -> u64 {
+    let n: u64 = 0
+    for h in hooks {
+        if h.event == event {
+            n += 1
+        }
+    }
+    n
+}
+
+fn name_eq_ci(a: str, b: str) -> bool {
+    lower_ascii(a) == lower_ascii(b)
+}
+
+fn list_contains_ci(items: Vec<str>, name: str) -> bool {
+    for item in items {
+        if name_eq_ci(item, name) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_command_name(slots: Vec<CommandSlot>, name: str) -> bool {
+    for c in slots {
+        if name_eq_ci(c.info.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_tool_name(slots: Vec<ToolSlot>, name: str) -> bool {
+    for t in slots {
+        if name_eq_ci(t.info.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_theme_name(slots: Vec<Theme>, name: str) -> bool {
+    for t in slots {
+        if name_eq_ci(t.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_status_name(slots: Vec<StatusSlot>, name: str) -> bool {
+    for s in slots {
+        if name_eq_ci(s.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+fn error_brief(e: Error) -> str {
+    match e {
+        Error.Timeout { .. } => "took too long (over the ${TIME_LIMIT_MS} ms limit)".clone(),
+        Error.Memory { .. } => "used too much memory",
+        Error.Depth { .. } => "recursed too deeply",
+        Error.Runtime { message } => clean_line("runtime error: ${message}", 140),
+        Error.Syntax { message } => clean_line("script syntax error: ${message}", 140),
+        Error.Value { message } => clean_line("returned an invalid value: ${message}", 140),
+        Error.Limit { message } => clean_line("hit a resource limit: ${message}", 140),
+        Error.Io { message, .. } => clean_line("file error: ${message}", 140),
+    }
+}
+
+fn push_notice(mut list: Vec<str>, text: str) {
+    list.push(clean_line(text, 280))
+}
+
+fn parse_names_list(v: Value, max_chars: u64, max_items: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = Value.len(v)
+    let limit = std.num.min(n, max_items)
+    for i in 1..=limit {
+        match Value.at(v, i) {
+            .Some(item) => match text_of_value(item, max_chars) {
+                .Some(s) => {
+                    if !s.is_empty() {
+                        out.push(s)
+                    }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+fn append_bounded(mut dst: str, piece: str, max_chars: u64) {
+    if dst.len() >= max_chars * 4u64 || piece.is_empty() {
+        return
+    }
+    // `piece` came from `clean_text` (already capped in chars); append on a
+    // UTF-8 boundary, conservatively capping bytes to 4x max_chars.
+    let max_bytes = max_chars * 4u64
+    if dst.len() + piece.len() <= max_bytes {
+        dst.push(piece)
+    } else {
+        let room = if max_bytes > dst.len() { max_bytes - dst.len() } else { 0u64 }
+        let cut = piece.floor_char_boundary(room)
+        dst.push(piece[0..cut])
+    }
+}
+
+fn emit_session_only(mut s: Session, text: str) {
+    s.notices.push(clean_line(text, 280))
+}
+
+fn emit_hook_notice(mut s: Session, mut out: HookResult, text: str) {
+    let clean = clean_line(text, 280)
+    out.notices.push(clean.clone())
+    s.notices.push(clean)
+}
+
+const MAX_SECTION_ITEMS: u64 = 64
+
+fn own_view(o: Option<view Value>) -> Value {
+    match o {
+        .Some(x) => x.to_owned(),
+        .None => Value.Nil,
+    }
+}
+
+fn field_val(v: Value, key: str) -> Value {
+    own_view(Value.get(v, key))
+}
+
+fn section_count(manifest: Value, key: str) -> u64 {
+    Value.len(field_val(manifest, key))
+}
+
+fn section_item(manifest: Value, key: str, index: u64) -> Value {
+    own_view(Value.at(field_val(manifest, key), index))
+}
+
+fn register_hooks_section(mut s: Session, manifest: Value, plugin_idx: u64, pname: str) {
+    let n = std.num.min(section_count(manifest, "hooks"), 128)
+    if section_count(manifest, "hooks") >= 128u64 {
+        emit_session_only(mut s, "plugin '${pname}': too many hook registrations; capped")
+    }
+    for k in 0..n {
+        let item = section_item(manifest, "hooks", k + 1u64)
+        let event = field_str(item, "event")
+        if !is_hook_event(event) {
+            emit_session_only(mut s, "plugin '${pname}': refused hook for unknown event '${event}'")
+            continue
+        }
+        if count_event_hooks(s.hooks, event) >= MAX_HOOKS_PER_EVENT {
+            emit_session_only(mut s, "too many '${event}' hooks subscribed; ignoring extra hook from '${pname}'")
+            continue
+        }
+        s.hooks.push(HookSlot {
+            plugin_idx: plugin_idx,
+            lua_index: k + 1u64,
+            event: event,
+            failures: 0,
+            disabled: false,
+            reported: false,
+        })
+    }
+}
+
+fn register_commands_section(mut s: Session, manifest: Value, plugin_idx: u64, pname: str, opts: Options) {
+    let n = std.num.min(section_count(manifest, "commands"), MAX_SECTION_ITEMS)
+    for k in 0..n {
+        let item = section_item(manifest, "commands", k + 1u64)
+        let raw_name = field_str(item, "name")
+        if !valid_item_name(raw_name, MAX_ITEM_NAME_BYTES) {
+            emit_session_only(mut s, "plugin '${pname}': refused command with invalid name '${raw_name}'")
+            continue
+        }
+        if list_contains_ci(opts.taken_commands, raw_name) {
+            emit_session_only(mut s, "command '${raw_name}' from plugin '${pname}' would replace a built-in command; refused")
+            continue
+        }
+        if has_command_name(s.commands, raw_name) {
+            emit_session_only(mut s, "command '${raw_name}' from plugin '${pname}' is already registered; kept the first one")
+            continue
+        }
+        let about = clean_line(field_str(item, "about"), 200)
+        let info = Command { name: clean_line(raw_name, MAX_ITEM_NAME_BYTES), about: about, plugin: clean_line(pname, 64) }
+        s.commands.push(CommandSlot {
+            info: info,
+            plugin_idx: plugin_idx,
+            lua_index: k + 1u64,
+            failures: 0,
+            disabled: false,
+            reported: false,
+        })
+    }
+}
+
+fn register_tools_section(mut s: Session, manifest: Value, plugin_idx: u64, pname: str, granted: Vec<str>, opts: Options) {
+    let n = std.num.min(section_count(manifest, "tools"), MAX_SECTION_ITEMS)
+    let process_granted = granted.contains("process")
+    for k in 0..n {
+        let item = section_item(manifest, "tools", k + 1u64)
+        let raw_name = field_str(item, "name")
+        if !valid_item_name(raw_name, MAX_ITEM_NAME_BYTES) {
+            emit_session_only(mut s, "plugin '${pname}': refused tool with invalid name '${raw_name}'")
+            continue
+        }
+        if list_contains_ci(opts.taken_tools, raw_name) {
+            emit_session_only(mut s, "tool '${raw_name}' from plugin '${pname}' would replace a built-in tool; refused")
+            continue
+        }
+        if has_tool_name(s.tools, raw_name) {
+            emit_session_only(mut s, "tool '${raw_name}' from plugin '${pname}' is already registered; kept the first one")
+            continue
+        }
+        let program = clean_line(field_str(item, "program"), 200)
+        let declared_args = parse_names_list(field_val(item, "args"), 512, 64)
+        let has_fn = field_bool(item, "has_fn")
+        if !program.is_empty() && !process_granted {
+            emit_session_only(mut s, "tool '${raw_name}' from plugin '${pname}' runs a program but 'process' cap was not approved; tool off")
+            continue
+        }
+        if !has_fn && program.is_empty() {
+            emit_session_only(mut s, "tool '${raw_name}' from plugin '${pname}' has neither callback nor declared program; refused")
+            continue
+        }
+        let desc_raw = field_str(item, "description")
+        let schema = json_of_value(field_val(item, "schema"))
+        let info = Tool {
+            name: clean_line(raw_name, MAX_ITEM_NAME_BYTES),
+            description: clean_text(desc_raw, MAX_DESCRIPTION_CHARS),
+            program: program.clone(),
+            args: declared_args.clone(),
+            input_schema: if schema == "null" { "{}" } else { schema },
+            plugin: clean_line(pname, 64),
+        }
+        s.tools.push(ToolSlot {
+            info: info,
+            plugin_idx: plugin_idx,
+            lua_index: k + 1u64,
+            declared_args: declared_args,
+            declared_program: program,
+            has_fn: has_fn,
+            granted_process: process_granted,
+            failures: 0,
+            disabled: false,
+            reported: false,
+        })
+    }
+}
+
+fn parse_color_pairs(tbl: Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match tbl {
+        .Table(entries) => {
+            for e in entries {
+                if out.len() >= 64u64 {
+                    break
+                }
+                if e.key is .Str(k) {
+                    match text_of_value(e.value, 64) {
+                        .Some(vs) => {
+                            let ks = clean_line(k, 64)
+                            if !ks.is_empty() {
+                                out.push((ks, clean_line(vs, 64)))
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn register_misc_sections(mut s: Session, manifest: Value, plugin_idx: u64, pname: str) {
+    let ne = std.num.min(section_count(manifest, "errors"), 16)
+    for k in 0..ne {
+        let item = section_item(manifest, "errors", k + 1u64)
+        let msg = text_of_value(item, 160) ?? ""
+        emit_session_only(mut s, "plugin '${pname}': ${msg}")
+    }
+
+    let nr = std.num.min(section_count(manifest, "rules"), MAX_SECTION_ITEMS)
+    for k in 0..nr {
+        let item = section_item(manifest, "rules", k + 1u64)
+        let effect = field_str(item, "effect")
+        if effect != "deny" && effect != "ask" {
+            emit_session_only(mut s, "plugin '${pname}': refused non-deny/ask permission rule")
+            continue
+        }
+        let pattern = clean_line(field_str(item, "pattern"), 256)
+        if pattern.is_empty() {
+            continue
+        }
+        let why = clean_line(field_str(item, "why"), 200)
+        s.rules.push(PermissionRule { effect: effect, pattern: pattern, why: why, plugin: clean_line(pname, 64) })
+    }
+
+    let ns = std.num.min(section_count(manifest, "statuses"), MAX_SECTION_ITEMS)
+    for k in 0..ns {
+        let item = section_item(manifest, "statuses", k + 1u64)
+        let raw_name = field_str(item, "name")
+        if !valid_item_name(raw_name, MAX_ITEM_NAME_BYTES) || has_status_name(s.statuses, raw_name) {
+            emit_session_only(mut s, "plugin '${pname}': skipped invalid or duplicate status item name")
+            continue
+        }
+        s.statuses.push(StatusSlot {
+            name: raw_name.clone(),
+            plugin_name: clean_line(pname, 64),
+            plugin_idx: plugin_idx,
+            lua_index: k + 1u64,
+            static_text: clean_line(field_str(item, "static_text"), MAX_STATUS_TEXT_CHARS),
+            is_fn: field_bool(item, "is_fn"),
+            failures: 0,
+            disabled: false,
+            reported: false,
+        })
+    }
+
+    let nth = std.num.min(section_count(manifest, "themes"), MAX_SECTION_ITEMS)
+    for k in 0..nth {
+        let item = section_item(manifest, "themes", k + 1u64)
+        let raw_name = field_str(item, "name")
+        if !valid_item_name(raw_name, MAX_ITEM_NAME_BYTES) || has_theme_name(s.themes, raw_name) {
+            emit_session_only(mut s, "plugin '${pname}': skipped invalid or duplicate theme name")
+            continue
+        }
+        let colors = parse_color_pairs(field_val(item, "colors"))
+        s.themes.push(Theme { name: raw_name, colors: colors, plugin: clean_line(pname, 64) })
+    }
+
+    let nk = std.num.min(section_count(manifest, "keys"), MAX_SECTION_ITEMS)
+    for k in 0..nk {
+        let item = section_item(manifest, "keys", k + 1u64)
+        let key = clean_line(field_str(item, "key"), 32)
+        let cmd = clean_line(field_str(item, "command"), 64)
+        if key.is_empty() || !valid_item_name(cmd, MAX_ITEM_NAME_BYTES) {
+            emit_session_only(mut s, "plugin '${pname}': refused malformed key binding")
+            continue
+        }
+        s.keys.push(KeyBinding { key: key, command: cmd, plugin: clean_line(pname, 64) })
+    }
+}
+
+/// Load a fresh session from `opts`: finds plugins in the two plugin folders,
+/// checks approval hash, enabled flag and project trust, and only then loads
+/// approved `init.lua` into its own sandboxed Lua VM. Runs `init.lua` once
+/// (bounded by the sandbox's step and 16 MB memory limits); a looping, huge
+/// or crashing `init.lua` fails that plugin with a one-line notice and never
+/// affects other plugins or the app.
+///
+/// Never throws and never crashes. All strings returned later are sanitized
+/// and length-limited. Tool and command order is fixed (sorted by name) and
+/// built-in names in `taken_tools`/`taken_commands` are never shadowed.
+pub fn Session.load(opts: Options) -> Session needs { std.sys.Fs } {
+    let s = Session {
+        plugins: [],
+        hooks: [],
+        commands: [],
+        tools: [],
+        statuses: [],
+        themes: [],
+        keys: [],
+        rules: [],
+        notices: [],
+        session_started: false,
+        cached_start: empty_hook_result(),
+    }
+    let fl = find_plugins(opts.user_dir, opts.project_dir, opts.trusted, opts.approvals_path)
+    for n in fl.notices {
+        s.notices.push(n.clone())
+    }
+    let found_list = fl.found
+    let approvals = load_approvals(opts.approvals_path)
+    let mut_cap_noted = false
+    let load_deadline = std.perf.now_ns() + TOTAL_LOAD_BUDGET_MS * 1_000_000u64
+    for f in move found_list {
+        if !f.candidate.active {
+            continue
+        }
+        if std.perf.now_ns() > load_deadline {
+            s.notices.push(clean_line("plugin loading used up its ${TOTAL_LOAD_BUDGET_MS} ms total time budget; remaining plugins skipped", 260))
+            break
+        }
+        if s.plugins.len() >= MAX_LOADED_PLUGINS {
+            if !mut_cap_noted {
+                s.notices.push("active plugin limit of ${MAX_LOADED_PLUGINS} reached; remaining approved plugins skipped".clone())
+                mut_cap_noted = true
+            }
+            break
+        }
+        let pname = clean_line(f.manifest.name, MAX_ITEM_NAME_BYTES)
+        let init_idx = match snapshot_index(f.files, "init.lua") {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let init_src = match try std.text.from_utf8_slice(f.files[init_idx].bytes.view_of()) {
+            .Ok(t) => t,
+            .Err(_) => continue,
+        }
+        let host = match try Host.new() {
+            .Ok(h) => h,
+            .Err(e) => {
+                s.notices.push(clean_line("plugin '${pname}' could not start Lua sandbox: ${error_brief(e)}", 260))
+                continue
+            },
+        }
+        let setup = match try setup_plugin_vm(mut host, init_src) {
+            .Ok(vm_setup) => vm_setup,
+            .Err(e) => {
+                s.notices.push(clean_line("plugin '${pname}' init.lua failed to load: ${error_brief(e)}", 260))
+                continue
+            },
+        }
+        let mval = setup.manifest
+        let disp = setup.dispatch
+        let granted = granted_caps(approvals, f.candidate.dir, f.manifest.caps)
+        let pi = s.plugins.len()
+        s.plugins.push(LoadedPlugin { name: pname.clone(), granted_caps: granted.clone(), host: host, dispatch: disp })
+        register_hooks_section(mut s, mval, pi, pname)
+        register_commands_section(mut s, mval, pi, pname, opts)
+        register_tools_section(mut s, mval, pi, pname, granted, opts)
+        register_misc_sections(mut s, mval, pi, pname)
+    }
+    s.commands.sort_by { a, b => a.info.name.cmp(b.info.name) }
+    s.tools.sort_by { a, b => a.info.name.cmp(b.info.name) }
+    s.themes.sort_by { a, b => a.name.cmp(b.name) }
+    s.statuses.sort_by { a, b => a.name.cmp(b.name) }
+    s.keys.sort_by { a, b => if a.key == b.key { a.command.cmp(b.command) } else { a.key.cmp(b.key) } }
+    s
+}
+
+/// Plugin-contributed slash/palette commands, sorted by name, with clean
+/// text and never colliding with built-in commands.
+pub fn Session.commands(s: Session) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for c in s.commands {
+        out.push(c.info.clone())
+    }
+    out
+}
+
+/// Plugin-contributed tools in fixed (sorted-by-name) order so the model's
+/// tool list and prompt prefix stay identical between runs. Tools that would
+/// replace a built-in tool or lacked approved caps are not included.
+pub fn Session.tools(s: Session) -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    for t in s.tools {
+        out.push(t.info.clone())
+    }
+    out
+}
+
+/// Themes registered by approved plugins, sorted by name.
+pub fn Session.themes(s: Session) -> Vec<Theme> {
+    s.themes.clone()
+}
+
+/// Key bindings suggested by plugins. `app/` layers built-in bindings above
+/// these so a plugin key binding never overrides a built-in shortcut.
+pub fn Session.key_bindings(s: Session) -> Vec<KeyBinding> {
+    s.keys.clone()
+}
+
+/// Permission rules contributed by plugins. Every `effect` is `"deny"` or
+/// `"ask"` — never `"allow"` — so merging them can only tighten permissions.
+pub fn Session.permission_rules(s: Session) -> Vec<PermissionRule> {
+    s.rules.clone()
+}
+
+/// Names of plugins currently loaded in this session, in load order.
+pub fn Session.loaded_plugins(s: Session) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.plugins {
+        out.push(p.name.clone())
+    }
+    out
+}
+
+/// Session-level notices accumulated so far (load problems plus reported
+/// hook/tool/status failures). Use `take_notices` to drain.
+pub fn Session.notice_count(s: Session) -> u64 {
+    s.notices.len()
+}
+
+/// Drain and return accumulated session notices.
+pub fn Session.take_notices(mut s: Session) -> Vec<str> {
+    std.mem.take(mut s.notices)
+}
+
+priv struct HookDelta {
+    pub text: str
+    pub prompt: str
+    pub deny: Option<str>
+    pub ask: Option<str>
+    pub err: str
+}
+
+fn parse_hook_delta(v: Value, allow_prompt: bool) -> HookDelta {
+    let d = HookDelta { text: "", prompt: "", deny: .None, ask: .None, err: "" }
+    match v {
+        .Nil => d,
+        .Str(_) | .Bytes(_) => {
+            let piece = text_of_value(v, MAX_HOOK_TEXT_CHARS) ?? ""
+            if allow_prompt {
+                append_bounded(mut d.prompt, piece, MAX_HOOK_TOTAL_CHARS)
+            } else {
+                append_bounded(mut d.text, piece, MAX_HOOK_TOTAL_CHARS)
+            }
+            d
+        },
+        .Table(_) => {
+            if !value_shape_ok(v) {
+                d.err = "returned an oversized or deeply nested table"
+                return d
+            }
+            match Value.get(v, "deny") {
+                .None => (),
+                .Some(dv) => {
+                    if value_is_nil(dv) {
+                        // explicit nil treated as no opinion
+                    } else if Value.as_bool(dv) is .Some(true) {
+                        d.deny = .Some("blocked by plugin hook")
+                    } else {
+                        match text_of_value(dv, 200) {
+                            .Some(reason) => {
+                                if !reason.is_empty() {
+                                    d.deny = .Some(reason)
+                                }
+                            },
+                            .None => d.err = "hook 'deny' field must be text or boolean",
+                        }
+                    }
+                },
+            }
+            if d.err.is_empty() {
+                match Value.get(v, "ask") {
+                    .None => (),
+                    .Some(av) => {
+                        if value_is_nil(av) || Value.as_bool(av) is .Some(false) {
+                            // no ask requested
+                        } else if Value.as_bool(av) is .Some(true) {
+                            d.ask = .Some("plugin hook asks you to confirm")
+                        } else {
+                            match text_of_value(av, 200) {
+                                .Some(reason) => {
+                                    if !reason.is_empty() {
+                                        d.ask = .Some(reason)
+                                    }
+                                },
+                                .None => d.err = "hook 'ask' field must be text or boolean",
+                            }
+                        }
+                    },
+                }
+            }
+            if d.err.is_empty() {
+                let pv = field_val(v, "prompt")
+                if value_is_nil(pv) {
+                    let apv = field_val(v, "add_prompt")
+                    if !value_is_nil(apv) {
+                        match text_of_value(apv, MAX_HOOK_TEXT_CHARS) {
+                            .Some(s) => {
+                                if allow_prompt {
+                                    append_bounded(mut d.prompt, s, MAX_HOOK_TOTAL_CHARS)
+                                }
+                            },
+                            .None => d.err = "hook prompt text must be a string",
+                        }
+                    }
+                } else {
+                    match text_of_value(pv, MAX_HOOK_TEXT_CHARS) {
+                        .Some(s) => {
+                            if allow_prompt {
+                                append_bounded(mut d.prompt, s, MAX_HOOK_TOTAL_CHARS)
+                            }
+                        },
+                        .None => d.err = "hook prompt text must be a string",
+                    }
+                }
+            }
+            if d.err.is_empty() {
+                let tv = field_val(v, "text")
+                if !value_is_nil(tv) {
+                    match text_of_value(tv, MAX_HOOK_TEXT_CHARS) {
+                        .Some(s) => append_bounded(mut d.text, s, MAX_HOOK_TOTAL_CHARS),
+                        .None => d.err = "hook 'text' field must be a string",
+                    }
+                }
+            }
+            d
+        },
+        _ => {
+            d.err = "hook returned an unsupported value type (expected table, text or nil)"
+            d
+        },
+    }
+}
+
+fn record_hook_failure(mut s: Session, hi: u64, brief: str, mut out: HookResult) {
+    let pi = s.hooks[hi].plugin_idx
+    let pname = s.plugins[pi].name.clone()
+    let first = !s.hooks[hi].reported
+    s.hooks[hi].failures += 1u64
+    if s.hooks[hi].failures >= MAX_HOOK_FAILURES {
+        s.hooks[hi].disabled = true
+    }
+    if first {
+        s.hooks[hi].reported = true
+        let event = s.hooks[hi].event.clone()
+        emit_hook_notice(mut s, mut out, "plugin '${pname}' ${event} hook failed (${brief}); it is switched off for this session after ${MAX_HOOK_FAILURES} failures")
+    }
+}
+
+fn run_one_event(mut s: Session, event: str, payload: Value, allow_prompt: bool, deadline_ns: u64) -> HookResult {
+    let out = empty_hook_result()
+    let mut_skipped_notice = false
+    for hi in 0..s.hooks.len() {
+        if s.hooks[hi].event != event || s.hooks[hi].disabled {
+            continue
+        }
+        if std.perf.now_ns() > deadline_ns {
+            if !mut_skipped_notice {
+                emit_hook_notice(mut s, mut out, "hooks for '${event}' used up their ${TOTAL_HOOK_BUDGET_MS} ms total time budget; remaining hooks skipped")
+                mut_skipped_notice = true
+            }
+            // Hooks never run because of the budget still count as failed:
+            // a permission guard that did not run must never pass as Allow.
+            for sj in hi..s.hooks.len() {
+                if s.hooks[sj].event == event && !s.hooks[sj].disabled {
+                    out.failed += 1u64
+                }
+            }
+            break
+        }
+        let pi = s.hooks[hi].plugin_idx
+        let lua_idx = s.hooks[hi].lua_index
+        match try s.plugins[pi].run_lua("hook", lua_idx, payload) {
+            .Ok(v) => {
+                let delta = parse_hook_delta(v, allow_prompt)
+                if !delta.err.is_empty() {
+                    record_hook_failure(mut s, hi, delta.err, mut out)
+                    out.failed += 1u64
+                } else {
+                    if out.deny.is_none() && delta.deny is .Some(_) {
+                        out.deny = delta.deny
+                    }
+                    if out.ask.is_none() && delta.ask is .Some(_) {
+                        out.ask = delta.ask
+                    }
+                    append_bounded(mut out.text, delta.text, MAX_HOOK_TOTAL_CHARS)
+                    if allow_prompt {
+                        append_bounded(mut out.prompt, delta.prompt, MAX_HOOK_TOTAL_CHARS)
+                    }
+                }
+            },
+            .Err(e) => {
+                record_hook_failure(mut s, hi, error_brief(e), mut out)
+                out.failed += 1u64
+            },
+        }
+    }
+    out
+}
+
+fn merge_hook_results(mut dst: HookResult, add: HookResult) {
+    append_bounded(mut dst.text, add.text, MAX_HOOK_TOTAL_CHARS)
+    append_bounded(mut dst.prompt, add.prompt, MAX_HOOK_TOTAL_CHARS)
+    if dst.deny.is_none() {
+        if add.deny is .Some(d) {
+            dst.deny = .Some(d.clone())
+        }
+    }
+    if dst.ask.is_none() {
+        if add.ask is .Some(a) {
+            dst.ask = .Some(a.clone())
+        }
+    }
+    dst.failed += add.failed
+    for n in add.notices {
+        dst.notices.push(n.clone())
+    }
+}
+
+/// Run `session_start` and prompt-changing `prompt` hooks ONCE at session
+/// start, sharing one total wall-clock budget (`TOTAL_HOOK_BUDGET_MS`). The
+/// result (including the combined `prompt` text) is cached; later calls to
+/// `start_session` or `run_hook` for `"session_start"`/`"prompt"` return the
+/// cached prompt unchanged, so prompt hooks can never alter the prefix
+/// mid-session (section 6 and section 10).
+pub fn Session.start_session(mut s: Session, payload: Value) -> HookResult {
+    if s.session_started {
+        let cached = s.cached_start
+        let out = cached.clone()
+        out.notices = []
+        return out
+    }
+    if !value_shape_ok(payload) {
+        return empty_hook_result()
+    }
+    let deadline = std.perf.now_ns() + TOTAL_HOOK_BUDGET_MS * 1_000_000u64
+    let r1 = run_one_event(mut s, "session_start", payload, true, deadline)
+    let r2 = run_one_event(mut s, "prompt", payload, true, deadline)
+    let combined = empty_hook_result()
+    merge_hook_results(mut combined, r1)
+    merge_hook_results(mut combined, r2)
+    s.cached_start = combined.clone()
+    s.session_started = true
+    combined
+}
+
+/// Run hooks for `event` (`tool_call`, `tool_result`, `compact`, `turn_end`)
+/// with per-call sandbox limits, a total per-event time budget, once-only
+/// plain-language failure reporting, and disabling after `MAX_HOOK_FAILURES`.
+///
+/// A hook that fails or times out never blocks the turn past its time limit.
+/// Prompt-changing fields returned here are ignored (`prompt` in the result
+/// is always empty); `"prompt"` and `"session_start"` hooks only run via
+/// `Session.start_session`, and calling `run_hook` for them returns the
+/// cached session-start result without re-running Lua.
+pub fn Session.run_hook(mut s: Session, event: str, payload: Value) -> HookResult {
+    if event == "prompt" || event == "session_start" {
+        let out = s.cached_start.clone()
+        out.notices = []
+        return out
+    }
+    if !is_hook_event(event) || !value_shape_ok(payload) {
+        return empty_hook_result()
+    }
+    let deadline = std.perf.now_ns() + TOTAL_HOOK_BUDGET_MS * 1_000_000u64
+    run_one_event(mut s, event, payload, false, deadline)
+}
+
+/// Combine permission rules and plugin `tool_call` permission hooks.
+///
+/// `base` is the decision from `perm` (rules and guards; include
+/// `Session.permission_rules` which only ever deny or ask). Rules:
+/// - A rules `Deny` is NEVER weakened: stays `Deny`.
+/// - A rules `Ask` is NEVER loosened to `Allow`: stays `Ask` (or becomes
+///   `Deny` if a plugin hook explicitly denies).
+/// - A rules `Allow` can become `Deny` or `Ask` from plugin hooks.
+///
+/// PERMISSION-HOOK FAILURE POLICY: a plugin may only tighten a decision,
+/// never loosen it. If a permission (`tool_call`) hook fails, throws, times
+/// out, runs out of memory, returns malformed data, or is skipped because the
+/// total time budget ran out, the answer is `Ask` ("ask the user"), NEVER
+/// `Allow`. Once a `tool_call` hook has failed `MAX_HOOK_FAILURES` times it
+/// is switched off so it cannot slow the turn down, but while the plugin is
+/// loaded and its permission hook is broken it keeps the answer at `Ask`
+/// naming the plugin. Malformed `args_json` is also answered with `Ask`
+/// rather than handed to guards as empty arguments. A `Deny` or `Ask` `base`
+/// is never loosened by any of these paths.
+pub fn Session.decide_permission(mut s: Session, tool: str, args_json: str, base: core.Decision) -> core.Decision {
+    let parsed: Option<Value> = if args_json.trim().is_empty() { Option<Value>.Some(Value.Table([])) } else { value_of_json(args_json) }
+    let args_tbl = match parsed {
+        .Some(v) => {
+            if v is .Table {
+                v
+            } else {
+                Value.map([("value", v)])
+            }
+        },
+        .None => {
+            return match base {
+                core.Decision.Deny { why } => core.Decision.Deny { why: why.clone() },
+                core.Decision.Ask { why } => core.Decision.Ask { why: why.clone() },
+                core.Decision.Allow => core.Decision.Ask { why: "tool arguments are not valid JSON within limits; asking before running" },
+            }
+        },
+    }
+    let payload = Value.map([
+        ("tool", Value.from_str(clean_line(tool, 128))),
+        ("args", args_tbl),
+        ("args_text", Value.from_str(clean_text(args_json, 16384))),
+    ])
+    if !value_shape_ok(payload) {
+        return match base {
+            core.Decision.Deny { why } => core.Decision.Deny { why: why.clone() },
+            core.Decision.Ask { why } => core.Decision.Ask { why: why.clone() },
+            core.Decision.Allow => core.Decision.Ask { why: "permission arguments exceeded plugin hook size limits" },
+        }
+    }
+    let deadline = std.perf.now_ns() + TOTAL_HOOK_BUDGET_MS * 1_000_000u64
+    let res = run_one_event(mut s, "tool_call", payload, false, deadline)
+    let broken_plugins: Vec<str> = []
+    for hi in 0..s.hooks.len() {
+        if s.hooks[hi].event == "tool_call" && (s.hooks[hi].disabled || s.hooks[hi].failures > 0u64) {
+            let pn = s.plugins[s.hooks[hi].plugin_idx].name.clone()
+            if !broken_plugins.contains(pn) {
+                broken_plugins.push(pn)
+            }
+        }
+    }
+    match base {
+        core.Decision.Deny { why } => core.Decision.Deny { why: why.clone() },
+        core.Decision.Ask { why } => {
+            if res.deny is .Some(d) {
+                return core.Decision.Deny { why: d }
+            }
+            core.Decision.Ask { why: why.clone() }
+        },
+        core.Decision.Allow => {
+            if res.deny is .Some(d) {
+                return core.Decision.Deny { why: d }
+            }
+            if res.ask is .Some(w) {
+                return core.Decision.Ask { why: w }
+            }
+            if !broken_plugins.is_empty() {
+                return core.Decision.Ask { why: clean_line("permission hook from plugin '${std.text.join(broken_plugins, ", ")}' is broken or switched off after failures; asking before running", 200) }
+            }
+            if res.failed > 0u64 {
+                return core.Decision.Ask { why: "a plugin permission hook failed, timed out or was skipped over the time budget; asking before running" }
+            }
+            core.Decision.Allow
+        },
+    }
+}
+
+fn find_command_slot(s: Session, name: str) -> u64 {
+    for i in 0..s.commands.len() {
+        if s.commands[i].info.name == name {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+fn find_tool_slot(s: Session, name: str) -> u64 {
+    for i in 0..s.tools.len() {
+        if s.tools[i].info.name == name {
+            return i
+        }
+    }
+    std.u64.MAX
+}
+
+/// Run a plugin slash command by `name` with user `args` string. An endless
+/// loop or crash is stopped by the sandbox limits and returned as a clean
+/// error (`error = true`, plain `text`); no Lua stack trace or control
+/// characters reach `app/`. Repeatedly failing commands turn themselves off
+/// for the session after `MAX_HOOK_FAILURES` failures.
+pub fn Session.run_command(mut s: Session, name: str, args: str) -> CommandResult {
+    let idx = find_command_slot(s, name)
+    if idx == std.u64.MAX {
+        return CommandResult { text: clean_line("unknown plugin command: ${name}", 80), error: true, notices: [] }
+    }
+    if s.commands[idx].disabled {
+        return CommandResult { text: clean_line("command '${s.commands[idx].info.name}' is switched off after repeated failures", 120), error: true, notices: [] }
+    }
+    let pi = s.commands[idx].plugin_idx
+    let lua_idx = s.commands[idx].lua_index
+    let clean_args = clean_text(args, 32768)
+    match try s.plugins[pi].run_lua("command", lua_idx, Value.from_str(clean_args)) {
+        .Ok(v) => {
+            match v {
+                .Nil => CommandResult { text: "", error: false, notices: [] },
+                .Str(_) | .Bytes(_) => {
+                    let t = text_of_value(v, MAX_COMMAND_OUTPUT_CHARS) ?? ""
+                    CommandResult { text: t, error: false, notices: [] }
+                },
+                .Table(_) => {
+                    if !value_shape_ok(v) {
+                        return command_failed(mut s, idx, "returned oversized data")
+                    }
+                    let mut_err = field_bool(v, "error")
+                    let tv = field_val(v, "text")
+                    let piece = if value_is_nil(tv) { field_val(v, "output") } else { tv }
+                    match text_of_value(piece, MAX_COMMAND_OUTPUT_CHARS) {
+                        .Some(t) => CommandResult { text: t, error: mut_err, notices: [] },
+                        .None => {
+                            if value_is_nil(piece) {
+                                CommandResult { text: "", error: mut_err, notices: [] }
+                            } else {
+                                command_failed(mut s, idx, "returned non-text output")
+                            }
+                        },
+                    }
+                },
+                _ => command_failed(mut s, idx, "returned an unexpected result type"),
+            }
+        },
+        .Err(e) => command_failed(mut s, idx, error_brief(e)),
+    }
+}
+
+fn command_failed(mut s: Session, idx: u64, reason: str) -> CommandResult {
+    let first = !s.commands[idx].reported
+    s.commands[idx].failures += 1u64
+    if s.commands[idx].failures >= MAX_HOOK_FAILURES {
+        s.commands[idx].disabled = true
+    }
+    if first {
+        s.commands[idx].reported = true
+    }
+    let cname = s.commands[idx].info.name.clone()
+    let pname = s.commands[idx].info.plugin.clone()
+    let msg = clean_line("command '${cname}' from plugin '${pname}' ${reason}", 200)
+    let notices: Vec<str> = []
+    if first {
+        notices.push(msg.clone())
+        emit_session_only(mut s, msg)
+    }
+    CommandResult { text: clean_line("${msg} (not run or failed)", 240), error: true, notices: notices }
+}
+
+fn tool_failed(mut s: Session, idx: u64, reason: str) -> ToolResult {
+    let first = !s.tools[idx].reported
+    s.tools[idx].failures += 1u64
+    if s.tools[idx].failures >= MAX_HOOK_FAILURES {
+        s.tools[idx].disabled = true
+    }
+    if first {
+        s.tools[idx].reported = true
+    }
+    let tname = s.tools[idx].info.name.clone()
+    let pname = s.tools[idx].info.plugin.clone()
+    let msg = clean_line("plugin tool '${tname}' from '${pname}' failed: ${reason}", 200)
+    let notices: Vec<str> = []
+    if first {
+        notices.push(msg.clone())
+        emit_session_only(mut s, msg)
+    }
+    ToolResult { output: clean_line(msg, 220), error: true, program: "", args: [], notices: notices }
+}
+
+fn value_to_argv(v: Value) -> Vec<str> {
+    parse_names_list(v, 512, 64)
+}
+
+/// Call a plugin tool by `name` with raw JSON `args_json` (e.g.
+/// `core.Block.ToolUse.args`). Lua callbacks receive `args` as a Lua table
+/// decoded from that JSON. The result is plain data (`ToolResult`) with
+/// sanitized, length-capped `output`, plus optional `program` + `args` argv
+/// for `app/` to run when the tool delegates to a declared program (only
+/// allowed when the plugin was approved with the `process` cap). A looping,
+/// memory-bombing, deeply recursing or crashing tool is stopped by the
+/// sandbox and reported as a clean `error = true` result; after repeated
+/// failures the tool is switched off for the session. Never blocks longer
+/// than the per-call time budget.
+pub fn Session.call_tool(mut s: Session, name: str, args_json: str) -> ToolResult {
+    let idx = find_tool_slot(s, name)
+    if idx == std.u64.MAX {
+        return ToolResult { output: clean_line("unknown plugin tool: ${name}", 80), error: true, program: "", args: [], notices: [] }
+    }
+    if s.tools[idx].disabled {
+        return ToolResult { output: clean_line("plugin tool '${name}' is switched off after repeated failures", 120), error: true, program: "", args: [], notices: [] }
+    }
+    let arg_val = if args_json.trim().is_empty() {
+        Value.Table([])
+    } else {
+        match value_of_json(args_json) {
+            .Some(v) => v,
+            .None => {
+                return ToolResult { output: "tool arguments are malformed or too large", error: true, program: "", args: [], notices: [] }
+            },
+        }
+    }
+    if !value_shape_ok(arg_val) {
+        return ToolResult { output: "tool arguments are too deeply nested or large", error: true, program: "", args: [], notices: [] }
+    }
+    if !s.tools[idx].has_fn {
+        return ToolResult {
+            output: "",
+            error: false,
+            program: s.tools[idx].declared_program.clone(),
+            args: s.tools[idx].declared_args.clone(),
+            notices: [],
+        }
+    }
+    let pi = s.tools[idx].plugin_idx
+    let lua_idx = s.tools[idx].lua_index
+    match try s.plugins[pi].run_lua("tool", lua_idx, arg_val) {
+        .Ok(v) => {
+            if value_is_nil(v) {
+                if s.tools[idx].declared_program.is_empty() {
+                    return ToolResult { output: "", error: false, program: "", args: [], notices: [] }
+                }
+                return ToolResult {
+                    output: "",
+                    error: false,
+                    program: s.tools[idx].declared_program.clone(),
+                    args: s.tools[idx].declared_args.clone(),
+                    notices: [],
+                }
+            }
+            match v {
+                .Str(_) | .Bytes(_) => {
+                    let out_s = text_of_value(v, MAX_TOOL_OUTPUT_CHARS) ?? ""
+                    ToolResult { output: out_s, error: false, program: "", args: [], notices: [] }
+                },
+                .Table(_) => {
+                    if !value_shape_ok(v) {
+                        return tool_failed(mut s, idx, "returned oversized or deeply nested data")
+                    }
+                    let out_s = text_of_value(field_val(v, "output"), MAX_TOOL_OUTPUT_CHARS) ?? text_of_value(field_val(v, "text"), MAX_TOOL_OUTPUT_CHARS) ?? ""
+                    let prog_ret = clean_line(field_str(v, "program"), 200)
+                    if !prog_ret.is_empty() && prog_ret != s.tools[idx].declared_program {
+                        return tool_failed(mut s, idx, "tried to run program '${prog_ret}' which is not the program declared in its manifest")
+                    }
+                    let prog = if prog_ret.is_empty() { s.tools[idx].declared_program.clone() } else { prog_ret }
+                    let mut_argv = s.tools[idx].declared_args.clone()
+                    let av = field_val(v, "args")
+                    if av is .Table {
+                        mut_argv = value_to_argv(av)
+                    }
+                    if !prog.is_empty() && !s.tools[idx].granted_process {
+                        return tool_failed(mut s, idx, "tried to run a program without approved 'process' permission")
+                    }
+                    let is_err = field_bool(v, "error")
+                    // A non-empty returned text is a finished result; otherwise delegate program run to app.
+                    if !out_s.is_empty() && prog_ret.is_empty() {
+                        return ToolResult { output: out_s, error: is_err, program: "", args: [], notices: [] }
+                    }
+                    ToolResult { output: out_s, error: is_err, program: if out_s.is_empty() { prog } else { "" }, args: if out_s.is_empty() { mut_argv } else { [] }, notices: [] }
+                },
+                _ => tool_failed(mut s, idx, "returned an unsupported type"),
+            }
+        },
+        .Err(e) => tool_failed(mut s, idx, error_brief(e)),
+    }
+}
+
+/// Evaluate status items registered with `bloodrun.status`, returning
+/// sanitized short text in fixed name order. Failing or looping status
+/// callbacks follow the same once-only notice and switch-off-after-failures
+/// rules as hooks.
+pub fn Session.status_items(mut s: Session) -> Vec<StatusItem> {
+    let out: Vec<StatusItem> = []
+    let deadline = std.perf.now_ns() + TOTAL_STATUS_BUDGET_MS * 1_000_000u64
+    let budget_noted = false
+    for i in 0..s.statuses.len() {
+        if s.statuses[i].disabled {
+            continue
+        }
+        if s.statuses[i].is_fn && std.perf.now_ns() > deadline {
+            if !budget_noted {
+                emit_session_only(mut s, "status items used up their ${TOTAL_STATUS_BUDGET_MS} ms total time budget; remaining status callbacks skipped")
+                budget_noted = true
+            }
+            continue
+        }
+        if !s.statuses[i].is_fn {
+            out.push(StatusItem {
+                name: s.statuses[i].name.clone(),
+                text: s.statuses[i].static_text.clone(),
+                plugin: s.statuses[i].plugin_name.clone(),
+            })
+            continue
+        }
+        let pi = s.statuses[i].plugin_idx
+        let lua_idx = s.statuses[i].lua_index
+        match try s.plugins[pi].run_lua("status", lua_idx, Value.Nil) {
+            .Ok(v) => {
+                let t = text_of_value(v, MAX_STATUS_TEXT_CHARS)
+                match t {
+                    .Some(text) => out.push(StatusItem { name: s.statuses[i].name.clone(), text: clean_line(text, MAX_STATUS_TEXT_CHARS), plugin: s.statuses[i].plugin_name.clone() }),
+                    .None => report_status_failure(mut s, i),
+                }
+            },
+            .Err(_) => report_status_failure(mut s, i),
+        }
+    }
+    out
+}
+
+fn report_status_failure(mut s: Session, i: u64) {
+    let first = !s.statuses[i].reported
+    s.statuses[i].failures += 1u64
+    if s.statuses[i].failures >= MAX_HOOK_FAILURES {
+        s.statuses[i].disabled = true
+    }
+    if first {
+        s.statuses[i].reported = true
+        let name = s.statuses[i].name.clone()
+        let pname = s.statuses[i].plugin_name.clone()
+        emit_session_only(mut s, "status item '${name}' from plugin '${pname}' failed and is skipped until switched off after repeated failures")
+    }
+}

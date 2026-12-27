@@ -1,0 +1,332 @@
+namespace plugin
+
+/// Largest `plugin.toml` accepted (64 KiB). A plugin manifest only names the
+/// plugin and its capabilities, so it is much smaller than source files.
+pub const MAX_MANIFEST_BYTES: u64 = 65536
+
+/// Longest name accepted for a plugin, command, tool, status or theme.
+pub const MAX_ITEM_NAME_BYTES: u64 = 64
+
+/// Description length cap, in characters.
+pub const MAX_DESCRIPTION_CHARS: u64 = 512
+
+/// Version string length cap, in characters.
+pub const MAX_VERSION_CHARS: u64 = 64
+
+/// Capability names a plugin may list in `plugin.toml` `caps`. Section 4's
+/// package capability names, lowercased (`Fs` -> `fs`, `Process` -> `process`).
+/// Unknown caps are refused with the line where they appear.
+pub fn known_caps() -> Vec<str> {
+    ["fs", "process", "net", "env", "clock", "tty"]
+}
+
+/// Lowercase ASCII copy of `s` (non-ASCII bytes pass through unchanged).
+pub fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The six hook events from section 10 that a plugin may subscribe to.
+pub fn hook_events() -> Vec<str> {
+    ["session_start", "prompt", "tool_call", "tool_result", "compact", "turn_end"]
+}
+
+/// True when `event` is one of the six supported hook events.
+pub fn is_hook_event(event: str) -> bool {
+    for e in hook_events() {
+        if e == event {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `cap` (case-insensitive ASCII) is a known capability name.
+pub fn is_known_cap(cap: str) -> bool {
+    let lower = lower_ascii(cap)
+    for k in known_caps() {
+        if k == lower {
+            return true
+        }
+    }
+    false
+}
+
+/// True for a safe, plain identifier: 1..`max_bytes` ASCII letters, digits,
+/// `_`, `-` or `.`, starting with a letter or digit, never containing `..`.
+/// Names like `../x`, `a/b`, `.`, `..`, or names with whitespace/control
+/// characters are refused, so a name can never become a path traversal.
+pub fn valid_item_name(name: str, max_bytes: u64) -> bool {
+    if name.is_empty() || name.len() > max_bytes {
+        return false
+    }
+    if name.contains("..") || name.contains("/") || name.contains("\\") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let alnum = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+        if alnum {
+            continue
+        }
+        if i > 0 && (b == 95u8 || b == 45u8 || b == 46u8) {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn is_bidi_format_char(c: u32) -> bool {
+    c == 0x061c || c == 0xfeff || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+/// Strip control characters (C0, DEL and C1, converting tab/CR/LF to a space),
+/// bidirectional override/isolate marks and zero-width format characters,
+/// and cap at `max_chars` Unicode scalars. Any untrusted text from a plugin
+/// passes through here before reaching Blood structs for `app/`.
+pub fn clean_text(raw: str, max_chars: u64) -> str {
+    if max_chars == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let count: u64 = 0
+    for ch: u32 in raw.chars() {
+        if count >= max_chars {
+            break
+        }
+        let c: u32 = if ch == 9 || ch == 10 || ch == 13 || ch == 0x2028 || ch == 0x2029 {
+            32
+        } else {
+            ch
+        }
+        if c < 32 || c == 127 || (c >= 128 && c <= 159) || is_bidi_format_char(c) {
+            continue
+        }
+        out.push_str(std.text.from_scalar(c))
+        count += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Like `clean_text`, but collapses runs of spaces and trims both ends, so
+/// the result is always a single tidy line for notices and labels.
+pub fn clean_line(raw: str, max_chars: u64) -> str {
+    let flat = clean_text(raw, max_chars)
+    let out: str = ""
+    let pending_space = false
+    for ch: u32 in flat.chars() {
+        if ch == 32 {
+            if !out.is_empty() {
+                pending_space = true
+            }
+            continue
+        }
+        if pending_space {
+            out.push(" ")
+            pending_space = false
+        }
+        out.push(std.text.from_scalar(ch))
+    }
+    out
+}
+
+/// Value losslessly read from a plugin string (`Str`, or non-UTF-8 `Bytes`
+/// made lossy so binary output can never break `str` invariants).
+pub fn text_of_value(v: Value, max_chars: u64) -> Option<str> {
+    match v {
+        .Str(s) => .Some(clean_text(s, max_chars)),
+        .Bytes(bs) => .Some(clean_text(std.text.from_utf8_lossy(bs.view_of()), max_chars)),
+        _ => .None,
+    }
+}
+
+/// Parsed `plugin.toml` manifest. `caps` holds lowercase known cap names.
+@derive(Eq, Show)
+pub struct Manifest {
+    pub name: str
+    pub version: str
+    pub description: str
+    pub caps: Vec<str>
+}
+
+/// Why `plugin.toml` was refused. `line` is a 1-based line in `plugin.toml`
+/// (never 0), suitable for a one-line `${path}:${line}: ${message}` notice.
+@derive(Eq, Show)
+pub struct ManifestProblem {
+    pub line: u64
+    pub message: str
+}
+
+priv fn problem(line: u64, message: str) -> ManifestProblem {
+    ManifestProblem { line: if line == 0 { 1 } else { line }, message: clean_line(message, 240) }
+}
+
+priv fn is_manifest_key(key: str) -> bool {
+    key == "name" || key == "version" || key == "description" || key == "caps"
+}
+
+priv fn assign_line(t: str, key: str) -> bool {
+    if !t.starts_with(key) {
+        return false
+    }
+    let rest = t[key.len()..t.len()].trim()
+    rest.starts_with("=")
+}
+
+priv fn quoted_key_line(t: str, key: str) -> bool {
+    let dq = "\"${key}\""
+    let sq = "'${key}'"
+    for q in [dq, sq] {
+        if t.starts_with(q) {
+            let rest = t[q.len()..t.len()].trim()
+            if rest.starts_with("=") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Best-effort 1-based line lookup for a top-level `key` assignment or
+/// `[key]` table header. Falls back to 1, never returns 0.
+pub fn key_line(text: str, key: str) -> u64 {
+    let mut_line: u64 = 1
+    for raw in text.lines() {
+        let t = raw.trim()
+        if !t.is_empty() && !t.starts_with("#") {
+            if assign_line(t, key) || quoted_key_line(t, key) {
+                return mut_line
+            }
+            let br = "[${key}]"
+            let brq = "[\"${key}\"]"
+            if t == br || t == brq {
+                return mut_line
+            }
+        }
+        mut_line += 1
+    }
+    1
+}
+
+/// 1-based line of a string cap inside `caps = [...]` (supports multi-line
+/// arrays). Falls back to the `caps` assignment line.
+pub fn cap_line(text: str, cap: str) -> u64 {
+    let start = key_line(text, "caps")
+    let lines = text.lines()
+    let idx: u64 = if start >= 1 { start - 1 } else { 0 }
+    let dq = "\"${cap}\""
+    let sq = "'${cap}'"
+    let limit = std.num.min(lines.len(), idx + 100)
+    let i = idx
+    loop (i: u64 = i) {
+        if i >= limit {
+            break(i)
+        }
+        let line = lines[i]
+        if line.contains(dq) || line.contains(sq) {
+            return i + 1
+        }
+        if i > idx && line.contains("]") {
+            break(i + 1)
+        }
+        continue(i + 1)
+    }
+    start
+}
+
+priv fn get_str_field(doc: toml.Value, key: str, text: str) -> Result<Option<str>, ManifestProblem> {
+    match doc.get(key) {
+        .None => .Ok(.None),
+        .Some(toml.Value.Str { v }) => .Ok(.Some(v)),
+        .Some(_) => .Err(problem(key_line(text, key), "'${key}' must be a string")),
+    }
+}
+
+priv fn parse_caps(doc: toml.Value, text: str) -> Result<Vec<str>, ManifestProblem> {
+    let out: Vec<str> = []
+    match doc.get("caps") {
+        .None => .Ok(out),
+        .Some(toml.Value.Array { items }) => {
+            for item in items {
+                match item {
+                    toml.Value.Str { v } => {
+                        let lower = lower_ascii(v)
+                        if !is_known_cap(lower) {
+                            return .Err(problem(cap_line(text, v), "unknown capability '${clean_line(v, 64)}' in caps"))
+                        }
+                        if !out.contains(lower) {
+                            out.push(lower)
+                        }
+                    },
+                    _ => return .Err(problem(key_line(text, "caps"), "caps must be an array of capability name strings")),
+                }
+            }
+            .Ok(out)
+        },
+        .Some(_) => .Err(problem(key_line(text, "caps"), "caps must be an array of strings")),
+    }
+}
+
+/// Parse and validate `plugin.toml` text. Only `name` (required identifier),
+/// `version` (optional), `description` (optional) and `caps` (optional list of
+/// known capabilities) are allowed. Unknown keys and unknown caps are refused
+/// with the 1-based line number. Never throws and never panics; a bad file is
+/// returned as `Err` with a `ManifestProblem` the caller turns into a
+/// one-line notice.
+pub fn parse_manifest(text: str) -> Result<Manifest, ManifestProblem> {
+    if text.len() > MAX_MANIFEST_BYTES {
+        return .Err(problem(1, "plugin.toml is larger than ${MAX_MANIFEST_BYTES} bytes"))
+    }
+    let doc = match try toml.parse(text) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(problem(e.line, "invalid TOML: ${e.msg}")),
+    }
+    match doc {
+        toml.Value.Table { entries } => {
+            for e in entries {
+                if !is_manifest_key(e.key) {
+                    return .Err(problem(key_line(text, e.key), "unknown key '${clean_line(e.key, 64)}' in plugin.toml"))
+                }
+            }
+        },
+        _ => return .Err(problem(1, "plugin.toml must be a table of settings")),
+    }
+    let name_opt = match get_str_field(doc, "name", text) {
+        .Ok(v) => v,
+        .Err(p) => return .Err(p),
+    }
+    let name = match name_opt {
+        .Some(n) => n,
+        .None => return .Err(problem(key_line(text, "name"), "plugin.toml needs a 'name'")),
+    }
+    if !valid_item_name(name, MAX_ITEM_NAME_BYTES) {
+        return .Err(problem(key_line(text, "name"), "invalid name '${clean_line(name, 64)}': use letters, digits, '_', '-', '.' with no '..' or slashes"))
+    }
+    let version_raw = match get_str_field(doc, "version", text) {
+        .Ok(v) => v ?? "",
+        .Err(p) => return .Err(p),
+    }
+    let description_raw = match get_str_field(doc, "description", text) {
+        .Ok(v) => v ?? "",
+        .Err(p) => return .Err(p),
+    }
+    let caps = match parse_caps(doc, text) {
+        .Ok(c) => c,
+        .Err(p) => return .Err(p),
+    }
+    .Ok(Manifest {
+        name: name.clone(),
+        version: clean_text(version_raw, MAX_VERSION_CHARS),
+        description: clean_text(description_raw, MAX_DESCRIPTION_CHARS),
+        caps: caps,
+    })
+}

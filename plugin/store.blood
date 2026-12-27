@@ -1,0 +1,949 @@
+namespace plugin
+
+/// Maximum number of entries visited inside a plugin folder (and maximum
+/// regular files kept in its snapshot).
+pub const MAX_PLUGIN_FILES: u64 = 256
+
+/// Maximum subdirectory depth below the plugin folder (root is depth 0).
+pub const MAX_PLUGIN_DEPTH: u64 = 8
+
+/// Largest single file read from or installed into a plugin folder (1 MiB,
+/// matching the Lua script limit in `host.blood`).
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024
+
+/// Largest total byte size of all files in one plugin folder (16 MiB).
+pub const MAX_FOLDER_BYTES: u64 = 16 * 1024 * 1024
+
+/// Maximum plugin folders considered per plugin root.
+pub const MAX_ROOT_PLUGINS: u64 = 64
+
+/// Largest approvals file read from disk (1 MiB).
+pub const MAX_APPROVALS_BYTES: u64 = 1024 * 1024
+
+/// File mode for the approvals file: 0600 (owner read/write only).
+pub const APPROVALS_MODE: u32 = 384
+
+/// One regular file inside a plugin folder, read once and held in memory so
+/// its bytes are the exact bytes hashed and later run.
+@derive(Eq, Show)
+pub struct SnapFile {
+    pub rel: str
+    pub bytes: Vec<u8>
+}
+
+/// A whole plugin folder's contents read in one pass, with the BLAKE3 hash of
+/// all relative names and file contents.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub dir: str
+    pub hash: str
+    pub files: Vec<SnapFile>
+}
+
+/// Lifecycle state of a discovered plugin for the current user and trust
+/// decision. Plugins other than `Approved` are never loaded or run.
+@derive(Copy, Eq, Show)
+pub enum ApprovalState {
+    Approved
+    Unapproved
+    Changed
+    Disabled
+    Untrusted
+}
+
+/// One persisted approval entry. Identity is the resolved folder path `dir`;
+/// `hash` is the folder fingerprint at approval time. `caps` are the caps the
+/// user granted (always a subset of the manifest's declared `caps`).
+@derive(Eq, Show)
+pub struct ApprovalRecord {
+    pub dir: str
+    pub name: str
+    pub hash: str
+    pub enabled: bool
+    pub caps: Vec<str>
+}
+
+/// What `app/` sees about one valid `plugin.toml` + `init.lua` folder.
+@derive(Eq, Show)
+pub struct Candidate {
+    pub dir: str
+    pub name: str
+    pub version: str
+    pub description: str
+    pub caps: Vec<str>
+    pub is_project: bool
+    pub hash: str
+    pub state: ApprovalState
+    /// True only when this plugin may be loaded and run right now.
+    pub active: bool
+}
+
+/// Result of `plugin.list`: valid plugin candidates plus one-line notices
+/// for every bad, refused or skipped entry. Never throws.
+@derive(Eq, Show)
+pub struct Discovery {
+    pub candidates: Vec<Candidate>
+    pub notices: Vec<str>
+}
+
+/// Internal pairing used by `session.blood` to load approved plugins from the
+/// exact bytes that were fingerprinted, without re-reading from disk.
+pub struct Found {
+    pub candidate: Candidate
+    pub manifest: Manifest
+    pub files: Vec<SnapFile>
+}
+
+/// Return value of `find_plugins`.
+pub struct FoundList {
+    pub found: Vec<Found>
+    pub notices: Vec<str>
+}
+
+priv fn hex_lower(bs: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2)
+    for b in bs {
+        let n = b.to_u64()
+        out.push_byte(digits.byte(n / 16))
+        out.push_byte(digits.byte(n % 16))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_hash_hex(h: str) -> bool {
+    if h.len() != 64u64 {
+        return false
+    }
+    for i in 0..h.len() {
+        let b = h.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hash_files(files: Vec<SnapFile>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("bloodrun-plugin-folder-v1")
+    buf.push_u64_le(files.len())
+    for f in files {
+        buf.push_u64_le(f.rel.len())
+        buf.push_str(f.rel)
+        buf.push_u64_le(f.bytes.len())
+        buf.push_bytes(f.bytes.view_of())
+    }
+    let digest = std.hash.blake3(buf.view_of())
+    let bytes: Vec<u8> = []
+    for b in digest {
+        bytes.push(b)
+    }
+    hex_lower(bytes.view_of())
+}
+
+/// Resolve parent components (so linked `/tmp` or linked user config roots
+/// work on macOS), but refuse a final folder component that is itself a
+/// symlink, a non-directory, `.` or `..`.
+pub fn canonical_folder(dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let norm = std.path.normalize(dir)
+    if norm.is_empty() || norm == "/" {
+        return .Err("plugin folder path is empty or too broad: ${clean_line(dir, 120)}")
+    }
+    let cut: u64 = 0
+    let found_cut = false
+    for i in 0..norm.len() {
+        if norm.byte(i) == 47u8 {
+            cut = i
+            found_cut = true
+        }
+    }
+    let parent_raw = if !found_cut {
+        "."
+    } else if cut == 0u64 {
+        "/"
+    } else {
+        norm[0..cut].clone()
+    }
+    let leaf = if !found_cut {
+        norm.clone()
+    } else {
+        norm[cut + 1u64..norm.len()].clone()
+    }
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return .Err("plugin folder path does not name a plain folder: ${clean_line(dir, 120)}")
+    }
+    for i in 0..leaf.len() {
+        if leaf.byte(i) == 0u8 {
+            return .Err("plugin folder path contains a NUL byte")
+        }
+    }
+    let resolved_parent = std.path.resolve(parent_raw) ?? parent_raw
+    let full = std.path.join(resolved_parent, leaf)
+    let st = match try std.sys.Fs.lstat(full) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("cannot access plugin folder ${clean_line(full, 160)}"),
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        return .Err("plugin folder is a symlink: ${clean_line(full, 160)}")
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        return .Err("plugin path is not a folder: ${clean_line(full, 160)}")
+    }
+    .Ok(full)
+}
+
+priv fn bad_entry_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return true
+    }
+    for i in 0..name.len() {
+        if name.byte(i) == 47u8 || name.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn walk_files(current: str, rel_prefix: str, depth: u64, mut files: Vec<SnapFile>, mut visited: u64, mut total_bytes: u64) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(current) {
+        .Ok(es) => es,
+        .Err(_) => return .Err("cannot list folder"),
+    }
+    visited += entries.len()
+    if visited > MAX_PLUGIN_FILES {
+        return .Err("plugin folder has too many entries (limit ${MAX_PLUGIN_FILES})")
+    }
+    let names: Vec<str> = Vec.with_capacity(entries.len())
+    for e in entries {
+        if bad_entry_name(e.name) {
+            return .Err("plugin folder contains an invalid entry name")
+        }
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let child = std.path.join(current, name)
+        let rel = if rel_prefix.is_empty() { name.clone() } else { std.path.join(rel_prefix, name) }
+        let st = match try std.sys.Fs.lstat(child) {
+            .Ok(s) => s,
+            .Err(_) => return .Err("cannot stat ${clean_line(rel, 120)}"),
+        }
+        if st.kind == std.sys.FileKind.Symlink {
+            return .Err("links inside plugin folders are refused: ${clean_line(rel, 120)}")
+        }
+        if st.kind == std.sys.FileKind.Other {
+            return .Err("special files (pipes, sockets, devices) are refused: ${clean_line(rel, 120)}")
+        }
+        if st.kind == std.sys.FileKind.Dir {
+            if depth + 1u64 > MAX_PLUGIN_DEPTH {
+                return .Err("plugin folder nesting exceeds ${MAX_PLUGIN_DEPTH} levels")
+            }
+            match walk_files(child, rel, depth + 1u64, mut files, mut visited, mut total_bytes) {
+                .Ok(_) => (),
+                .Err(msg) => return .Err(msg),
+            }
+        } else if st.kind == std.sys.FileKind.File {
+            if st.len > MAX_FILE_BYTES {
+                return .Err("file exceeds the ${MAX_FILE_BYTES}-byte size limit: ${clean_line(rel, 120)}")
+            }
+            if files.len() >= MAX_PLUGIN_FILES {
+                return .Err("plugin folder has too many files (limit ${MAX_PLUGIN_FILES})")
+            }
+            let bs = match try std.sys.Fs.read_regular_bounded_nofollow(child, MAX_FILE_BYTES) {
+                .Ok(b) => b,
+                .Err(_) => return .Err("cannot read file safely: ${clean_line(rel, 120)}"),
+            }
+            let raw = bs.into_vec()
+            if raw.len() > MAX_FILE_BYTES {
+                return .Err("file grew beyond the ${MAX_FILE_BYTES}-byte limit while reading")
+            }
+            total_bytes += raw.len()
+            if total_bytes > MAX_FOLDER_BYTES {
+                return .Err("plugin folder exceeds the ${MAX_FOLDER_BYTES}-byte total size limit")
+            }
+            files.push(SnapFile { rel: rel, bytes: move raw })
+        }
+    }
+    .Ok(())
+}
+
+fn snapshot_index(files: Vec<SnapFile>, rel: str) -> Option<u64> {
+    for i in 0..files.len() {
+        if files[i].rel == rel {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Read a plugin folder once without following any link inside it: refuses
+/// symlinked folders or root, any symlink or special file (FIFO, socket,
+/// device) inside the folder, depth > 8, more than 256 entries, files > 1 MiB
+/// or > 16 MiB total. `Snapshot.hash` fingerprints every relative file name
+/// and its exact bytes; `Snapshot.files` holds those very bytes so callers
+/// hash and run the same bytes with no second read.
+pub fn read_snapshot(dir: str) -> Result<Snapshot, str> needs { std.sys.Fs } {
+    let canonical = match canonical_folder(dir) {
+        .Ok(c) => c,
+        .Err(m) => return .Err(m),
+    }
+    let files: Vec<SnapFile> = []
+    let visited: u64 = 0
+    let total_bytes: u64 = 0
+    match walk_files(canonical, "", 0, mut files, mut visited, mut total_bytes) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m),
+    }
+    files.sort_by { a, b => a.rel.cmp(b.rel) }
+    let h = hash_files(files)
+    .Ok(Snapshot { dir: canonical, hash: h, files: files })
+}
+
+/// Fingerprint a plugin folder's names and contents (same hashing as
+/// `read_snapshot`, discarding file bytes).
+pub fn fingerprint_folder(dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    match read_snapshot(dir) {
+        .Ok(s) => .Ok(s.hash),
+        .Err(m) => .Err(m),
+    }
+}
+
+fn sorted_caps(caps: Vec<str>) -> Vec<str> {
+    let out = caps.clone()
+    out.sort()
+    out
+}
+
+/// Format approvals as TOML. Deterministic (sorted by `dir`).
+pub fn format_approvals(records: Vec<ApprovalRecord>) -> str {
+    let sorted = records.clone()
+    sorted.sort_by { a, b => a.dir.cmp(b.dir) }
+    let out: str = ""
+    for r in sorted {
+        out.push("[${toml.format_toml_string(r.dir)}]\n")
+        out.push("name = ${toml.format_toml_string(r.name)}\n")
+        out.push("hash = ${toml.format_toml_string(r.hash)}\n")
+        out.push("enabled = ${r.enabled}\n")
+        let caps = sorted_caps(r.caps)
+        let parts: Vec<str> = []
+        for c in caps {
+            parts.push(toml.format_toml_string(c))
+        }
+        out.push("caps = [${std.text.join(parts, ", ")}]\n\n")
+    }
+    out
+}
+
+priv fn record_from_toml(v: toml.Value, fallback_dir: str) -> Option<ApprovalRecord> {
+    let dir: str = match v.get_str("dir") {
+        .Some(d) => d,
+        .None => fallback_dir,
+    }
+    if dir.is_empty() {
+        return .None
+    }
+    let hash: str = match v.get_str("hash") {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    if !is_hash_hex(hash) {
+        return .None
+    }
+    let name = v.get_str("name") ?? ""
+    let enabled: bool = match v.get("enabled") {
+        .None => true,
+        .Some(toml.Value.Bool { v: b }) => b,
+        .Some(_) => return .None,
+    }
+    let caps: Vec<str> = []
+    match v.get("caps") {
+        .None => (),
+        .Some(toml.Value.Array { items }) => {
+            for item in items {
+                match item {
+                    toml.Value.Str { v: c } => {
+                        let lower = lower_ascii(c)
+                        if is_known_cap(lower) && !caps.contains(lower) {
+                            caps.push(lower)
+                        }
+                    },
+                    _ => return .None,
+                }
+            }
+        },
+        .Some(_) => return .None,
+    }
+    .Some(ApprovalRecord { dir: dir, name: name, hash: hash, enabled: enabled, caps: sorted_caps(caps) })
+}
+
+/// Parse approvals TOML. A damaged file (bad TOML, unexpected top-level
+/// value, missing/invalid hash, bad field type) approves NOTHING and returns
+/// an empty list, never partial trust.
+pub fn parse_approvals(text: str) -> Vec<ApprovalRecord> {
+    if text.len() > MAX_APPROVALS_BYTES {
+        return []
+    }
+    let doc = match try toml.parse(text) {
+        .Ok(d) => d,
+        .Err(_) => return [],
+    }
+    match doc {
+        toml.Value.Table { entries } => {
+            let out: Vec<ApprovalRecord> = []
+            for e in entries {
+                match e.value {
+                    toml.Value.Table { .. } => {
+                        match record_from_toml(e.value, e.key) {
+                            .Some(r) => out.push(r),
+                            .None => return [],
+                        }
+                    },
+                    _ => return [],
+                }
+            }
+            out.sort_by { a, b => a.dir.cmp(b.dir) }
+            out
+        },
+        _ => [],
+    }
+}
+
+/// Load approvals from `path`. A missing, unreadable, linked or damaged file
+/// returns `[]` (nothing approved). Never throws.
+pub fn load_approvals(path: str) -> Vec<ApprovalRecord> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return []
+    }
+    let bs = match try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_APPROVALS_BYTES) {
+        .Ok(b) => b,
+        .Err(_) => return [],
+    }
+    let text = match try bs.to_str() {
+        .Ok(t) => t,
+        .Err(_) => return [],
+    }
+    parse_approvals(text)
+}
+
+priv fn write_private_atomic(target: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    if target.is_empty() || target.len() > 4096u64 {
+        return .Err("invalid approvals file path")
+    }
+    match try std.sys.Fs.lstat(target) {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Err("approvals path exists and is not a regular file: ${clean_line(target, 160)}")
+            }
+        },
+        .Err(e) => {
+            if e.kind != std.sys.IoKind.NotFound {
+                return .Err("cannot check approvals path: ${clean_line(target, 160)}")
+            }
+        },
+    }
+    let parent = std.path.parent(target) ?? "."
+    if !parent.is_empty() && parent != "." && parent != "/" {
+        match try std.sys.Fs.make_dir_all(parent) {
+            .Ok(_) => (),
+            .Err(_) => return .Err("cannot create approvals folder: ${clean_line(parent, 160)}"),
+        }
+    }
+    let (tpid, tnonce) = std.sys.Fs.temp_seed(target)
+    let temp = "${target}.tmp.${tpid}.${tnonce}"
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, APPROVALS_MODE) {
+        .Ok(f) => f,
+        .Err(_) => return .Err("cannot create temporary approvals file"),
+    }
+    let write_ok: bool = match try std.sys.set_file_mode(fd, APPROVALS_MODE) {
+        .Ok(_) => match try std.sys.Fs.write_all(fd, data) {
+            .Ok(_) => match try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            },
+            .Err(_) => false,
+        },
+        .Err(_) => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !write_ok {
+        std.sys.Fs.remove(temp) ?? ()
+        return .Err("could not write approvals file")
+    }
+    match try std.sys.Fs.rename(temp, target) {
+        .Ok(_) => {
+            if parent != "/" {
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) ?? ()
+            }
+            .Ok(())
+        },
+        .Err(_) => {
+            std.sys.Fs.remove(temp) ?? ()
+            .Err("could not replace approvals file atomically")
+        },
+    }
+}
+
+/// Persist approvals to `path` atomically (temp file + rename in the same
+/// folder) with mode 0600 regardless of umask, never following a symlink at
+/// `path`.
+pub fn save_approvals(path: str, records: Vec<ApprovalRecord>) -> Result<(), str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err("approvals path is empty")
+    }
+    let text = format_approvals(records)
+    write_private_atomic(path, text)
+}
+
+priv fn replace_record(records: Vec<ApprovalRecord>, move rec: ApprovalRecord) -> Vec<ApprovalRecord> {
+    let out: Vec<ApprovalRecord> = []
+    for r in records {
+        if r.dir != rec.dir {
+            out.push(r.clone())
+        }
+    }
+    out.push(rec)
+    out
+}
+
+priv fn manifest_in_snap(snap: Snapshot) -> Result<Manifest, str> {
+    let idx = match snapshot_index(snap.files, "plugin.toml") {
+        .Some(i) => i,
+        .None => return .Err("plugin folder is missing plugin.toml"),
+    }
+    let text = match try std.text.from_utf8_slice(snap.files[idx].bytes.view_of()) {
+        .Ok(t) => t,
+        .Err(_) => return .Err("plugin.toml is not valid UTF-8"),
+    }
+    match parse_manifest(text) {
+        .Ok(m) => .Ok(m),
+        .Err(p) => .Err("plugin.toml:${p.line}: ${p.message}"),
+    }
+}
+
+fn approve_inner(approvals_path: str, dir: str, subset: Option<Vec<str>>) -> Result<ApprovalRecord, str> needs { std.sys.Fs } {
+    let snap = match read_snapshot(dir) {
+        .Ok(s) => s,
+        .Err(m) => return .Err(m),
+    }
+    let manifest = match manifest_in_snap(snap) {
+        .Ok(m) => m,
+        .Err(m) => return .Err(m),
+    }
+    if snapshot_index(snap.files, "init.lua").is_none() {
+        return .Err("plugin folder is missing init.lua")
+    }
+    let caps: Vec<str> = []
+    match subset {
+        .None => {
+            for c in manifest.caps {
+                caps.push(c.clone())
+            }
+        },
+        .Some(wanted) => {
+            for c in wanted {
+                let lower = lower_ascii(c)
+                if manifest.caps.contains(lower) && !caps.contains(lower) {
+                    caps.push(lower)
+                }
+            }
+        },
+    }
+    let rec = ApprovalRecord {
+        dir: snap.dir.clone(),
+        name: manifest.name.clone(),
+        hash: snap.hash.clone(),
+        enabled: true,
+        caps: caps,
+    }
+    let records = load_approvals(approvals_path)
+    match save_approvals(approvals_path, replace_record(records, rec.clone())) {
+        .Ok(_) => .Ok(rec),
+        .Err(m) => .Err(m),
+    }
+}
+
+/// Approve the plugin folder at `dir` for its current exact bytes, granting
+/// all declared `caps` and enabling it. Writes approvals atomically at 0600.
+/// A plugin with invalid manifest, links, or special files is refused.
+pub fn approve(approvals_path: str, dir: str) -> Result<ApprovalRecord, str> needs { std.sys.Fs } {
+    approve_inner(approvals_path, dir, .None)
+}
+
+/// Like `approve`, but grants only `caps` — always intersected with the caps
+/// declared in `plugin.toml`, so approval can never grant an undeclared cap.
+pub fn approve_caps(approvals_path: str, dir: str, caps: Vec<str>) -> Result<ApprovalRecord, str> needs { std.sys.Fs } {
+    approve_inner(approvals_path, dir, .Some(caps.clone()))
+}
+
+/// Enable a previously approved plugin. Refuses if the plugin on disk no
+/// longer matches the approved hash (it must be approved again), or if it
+/// was never approved.
+pub fn enable(approvals_path: str, dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let snap = match read_snapshot(dir) {
+        .Ok(s) => s,
+        .Err(m) => return .Err(m),
+    }
+    match manifest_in_snap(snap) {
+        .Ok(_) => (),
+        .Err(m) => return .Err(m),
+    }
+    let records = load_approvals(approvals_path)
+    let out: Vec<ApprovalRecord> = []
+    let mut_changed = false
+    for r in records {
+        let next = r.clone()
+        if next.dir == snap.dir {
+            if next.hash != snap.hash {
+                return .Err("plugin changed since approval; approve it again before enabling")
+            }
+            next.enabled = true
+            mut_changed = true
+        }
+        out.push(next)
+    }
+    if !mut_changed {
+        return .Err("plugin is not approved yet; approve it first")
+    }
+    save_approvals(approvals_path, out)
+}
+
+/// Disable a plugin without forgetting its approved hash, so a later `enable`
+/// works as long as the plugin files did not change. Idempotent.
+pub fn disable(approvals_path: str, dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let cdir = canonical_folder(dir).ok() ?? std.path.normalize(dir)
+    let records = load_approvals(approvals_path)
+    let out: Vec<ApprovalRecord> = []
+    for r in records {
+        let next = r.clone()
+        if next.dir == cdir || next.dir == dir {
+            next.enabled = false
+        }
+        out.push(next)
+    }
+    save_approvals(approvals_path, out)
+}
+
+/// Remove approval records for `dir` (does not delete plugin files).
+pub fn forget(approvals_path: str, dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let cdir = canonical_folder(dir).ok() ?? std.path.normalize(dir)
+    let records = load_approvals(approvals_path)
+    let out: Vec<ApprovalRecord> = []
+    for r in records {
+        if r.dir != cdir && r.dir != dir {
+            out.push(r.clone())
+        }
+    }
+    save_approvals(approvals_path, out)
+}
+
+/// Install a local plugin folder into a new subfolder of `dest_root`, named
+/// after the validated `plugin.toml` name. Local copy only (no network).
+/// Refuses source or destination links, special files, invalid manifests,
+/// missing `init.lua`, path traversal names, and an already-existing
+/// destination. All files are written from the exact bytes read by
+/// `read_snapshot` into a staging folder in `dest_root` and then atomically
+/// renamed into place. The installed plugin is NOT approved and stays off
+/// until `approve` is called. Returns the installed folder path.
+///
+/// For section 10's "install from a git address pinned to a commit" without
+/// a registry: `plugin` is offline (`caps: [.Fs]`) and never touches network
+/// or git. `app/` fetches the pinned commit itself into a temporary checkout
+/// (pinned commit verified by `app/`), then passes that local folder here.
+pub fn install(source_dir: str, dest_root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let snap = match read_snapshot(source_dir) {
+        .Ok(s) => s,
+        .Err(m) => return .Err(m),
+    }
+    let manifest = match manifest_in_snap(snap) {
+        .Ok(m) => m,
+        .Err(m) => return .Err(m),
+    }
+    if snapshot_index(snap.files, "init.lua").is_none() {
+        return .Err("plugin folder is missing init.lua")
+    }
+    if dest_root.trim().is_empty() || dest_root.trim() == "/" {
+        return .Err("destination plugins root is empty or invalid")
+    }
+    // Check an existing root with lstat before make_dir_all so a symlinked
+    // root is refused rather than followed or resolved.
+    match try std.sys.Fs.lstat(std.path.normalize(dest_root)) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                return .Err("destination plugins root is a symlink")
+            }
+        },
+        .Err(_) => (),
+    }
+    match try std.sys.Fs.make_dir_all(dest_root) {
+        .Ok(_) => (),
+        .Err(_) => return .Err("cannot create destination plugins root"),
+    }
+    // Refuse a linked root (canonical_folder lstats the leaf without following
+    // it) instead of resolving the link and writing into its target.
+    let resolved_root = match canonical_folder(dest_root) {
+        .Ok(r) => r,
+        .Err(m) => return .Err(m),
+    }
+    let target = std.path.join(resolved_root, manifest.name)
+    if target == snap.dir {
+        return .Err("source and destination plugin folders are the same")
+    }
+    match try std.sys.Fs.lstat(target) {
+        .Ok(_) => return .Err("plugin '${manifest.name}' already exists at the destination; remove it first"),
+        .Err(e) => {
+            if e.kind != std.sys.IoKind.NotFound {
+                return .Err("cannot check destination plugin path")
+            }
+        },
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(target)
+    let staging = std.path.join(resolved_root, ".br-install-${pid}-${nonce}")
+    match try std.sys.Fs.create_dir_mode(staging, 493u32) {
+        .Ok(_) => (),
+        .Err(_) => return .Err("cannot create staging folder for install"),
+    }
+    errdefer { std.sys.Fs.remove_tree(staging) ?? () }
+    for f in snap.files {
+        let dst = std.path.join(staging, f.rel)
+        let parent = std.path.parent(dst) ?? staging
+        if parent != staging {
+            match try std.sys.Fs.make_dir_all(parent) {
+                .Ok(_) => (),
+                .Err(_) => return .Err("could not create plugin subfolder during install"),
+            }
+        }
+        match try std.sys.Fs.write(dst, f.bytes) {
+            .Ok(_) => (),
+            .Err(_) => return .Err("could not write plugin file during install"),
+        }
+    }
+    match try std.sys.Fs.lstat(target) {
+        .Ok(_) => return .Err("destination appeared while installing; nothing replaced"),
+        .Err(_) => (),
+    }
+    match try std.sys.Fs.rename(staging, target) {
+        .Ok(_) => .Ok(target),
+        .Err(_) => .Err("could not move installed plugin into place; nothing left behind"),
+    }
+}
+
+/// Remove an installed plugin folder `<root_dir>/<name>`. `name` must be a
+/// plain plugin identifier (never `..`, a path or a separator). A missing
+/// folder is fine; a symlink or non-folder at the target is refused and left
+/// untouched. Approval records are left alone (use `forget` to clear them).
+pub fn remove(root_dir: str, name: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !valid_item_name(name, MAX_ITEM_NAME_BYTES) || root_dir.trim().is_empty() || root_dir.trim() == "/" {
+        return .Err("refusing to remove plugin with an unsafe name or root")
+    }
+    // Resolve only the parent and lstat the root leaf itself so a symlinked
+    // root (e.g. rootlink -> elsewhere) is refused instead of followed.
+    let resolved_root = match canonical_folder(root_dir) {
+        .Ok(r) => r,
+        .Err(m) => {
+            let norm = std.path.normalize(root_dir)
+            match try std.sys.Fs.lstat(norm) {
+                .Err(e) => {
+                    if e.kind == std.sys.IoKind.NotFound {
+                        return .Ok(())
+                    }
+                },
+                .Ok(_) => (),
+            }
+            return .Err(m)
+        },
+    }
+    let target = std.path.join(resolved_root, name)
+    let st = match try std.sys.Fs.lstat(target) {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return .Ok(())
+            }
+            return .Err("cannot check plugin folder to remove")
+        },
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        return .Err("refusing to remove a symlink or non-folder at the plugin path")
+    }
+    match try std.sys.Fs.remove_tree(target) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("could not remove plugin folder"),
+    }
+}
+
+priv fn approval_state_for(records: Vec<ApprovalRecord>, snap_dir: str, hash: str, is_project: bool, trusted: bool) -> ApprovalState {
+    if is_project && !trusted {
+        return ApprovalState.Untrusted
+    }
+    for r in records {
+        if r.dir == snap_dir {
+            if r.hash != hash {
+                return ApprovalState.Changed
+            }
+            if !r.enabled {
+                return ApprovalState.Disabled
+            }
+            return ApprovalState.Approved
+        }
+    }
+    ApprovalState.Unapproved
+}
+
+fn granted_caps(records: Vec<ApprovalRecord>, dir: str, manifest_caps: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in records {
+        if r.dir == dir {
+            for c in manifest_caps {
+                if r.caps.contains(c) && !out.contains(c) {
+                    out.push(c.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn scan_candidate(path: str, is_project: bool, trusted: bool, records: Vec<ApprovalRecord>) -> Result<(Found, Vec<str>), str> needs { std.sys.Fs } {
+    let snap = match read_snapshot(path) {
+        .Ok(s) => s,
+        .Err(m) => return .Err("${clean_line(path, 140)}: ${clean_line(m, 170)}"),
+    }
+    let manifest = match manifest_in_snap(snap) {
+        .Ok(m) => m,
+        .Err(m) => {
+            let msg = if m.starts_with("plugin.toml:") {
+                "${clean_line(path, 120)}/${clean_line(m, 170)}"
+            } else {
+                "${clean_line(path, 140)}: ${clean_line(m, 170)}"
+            }
+            return .Err(clean_line(msg, 300))
+        },
+    }
+    let init_idx = match snapshot_index(snap.files, "init.lua") {
+        .Some(i) => i,
+        .None => return .Err("${clean_line(path, 160)}: plugin folder is missing init.lua"),
+    }
+    match try std.text.from_utf8_slice(snap.files[init_idx].bytes.view_of()) {
+        .Ok(_) => (),
+        .Err(_) => return .Err("${clean_line(path, 160)}: init.lua is not valid UTF-8"),
+    }
+    let state = approval_state_for(records, snap.dir, snap.hash, is_project, trusted)
+    let active = state == ApprovalState.Approved
+    let mut_extra: Vec<str> = []
+    // Granted caps recorded on candidate? Candidate shows declared caps; granted caps are
+    // computed again by the session loader from the matched approval record.
+    let granted = granted_caps(records, snap.dir, manifest.caps)
+    if active && !granted.contains("process") && manifest.caps.contains("process") {
+        mut_extra.push("plugin '${clean_line(manifest.name, 64)}' was approved without the 'process' cap; program tools stay off")
+    }
+    let dir_s = snap.dir.clone()
+    let hash_s = snap.hash.clone()
+    let files = std.mem.take(mut snap.files)
+    let candidate = Candidate {
+        dir: dir_s,
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        description: manifest.description.clone(),
+        caps: manifest.caps.clone(),
+        is_project: is_project,
+        hash: hash_s,
+        state: state,
+        active: active,
+    }
+    .Ok((Found { candidate: candidate, manifest: manifest, files: files }, mut_extra))
+}
+
+priv fn scan_root(root_dir: str, is_project: bool, trusted: bool, records: Vec<ApprovalRecord>, mut found: Vec<Found>, mut notices: Vec<str>) needs { std.sys.Fs } {
+    if root_dir.is_empty() {
+        return
+    }
+    let rst = match try std.sys.Fs.lstat(root_dir) {
+        .Ok(s) => s,
+        .Err(e) => {
+            if e.kind != std.sys.IoKind.NotFound {
+                notices.push(clean_line("cannot read plugins folder ${root_dir}", 260))
+            }
+            return
+        },
+    }
+    if rst.kind != std.sys.FileKind.Dir {
+        notices.push(clean_line("${root_dir}: plugins root is not a plain folder (or is a link); skipped", 260))
+        return
+    }
+    let entries = match try std.sys.Fs.list(root_dir) {
+        .Ok(es) => es,
+        .Err(_) => {
+            notices.push(clean_line("${root_dir}: plugins folder is unreadable; skipped", 260))
+            return
+        },
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with(".") {
+            continue
+        }
+        names.push(e.name.clone())
+    }
+    names.sort()
+    if names.len() > MAX_ROOT_PLUGINS {
+        notices.push(clean_line("${root_dir}: more than ${MAX_ROOT_PLUGINS} plugins; extra folders ignored", 260))
+    }
+    let limit = std.num.min(names.len(), MAX_ROOT_PLUGINS)
+    for i in 0..limit {
+        let full = std.path.join(root_dir, names[i])
+        let st = match try std.sys.Fs.lstat(full) {
+            .Ok(s) => s,
+            .Err(_) => {
+                notices.push(clean_line("${full}: cannot read entry; skipped", 260))
+                continue
+            },
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            notices.push(clean_line("${full}: not a plugin folder (or is a link); skipped", 260))
+            continue
+        }
+        match scan_candidate(full, is_project, trusted, records) {
+            .Ok(pair) => {
+                for note in pair.1 {
+                    notices.push(note.clone())
+                }
+                found.push(pair.0)
+            },
+            .Err(note) => notices.push(note),
+        }
+    }
+}
+
+/// Shared discovery behind `list` and `Session.load`: returns valid plugin
+/// folders (`Found` with the exact bytes read once), approval state, and
+/// one-line notices for every bad or skipped entry. Project plugins are
+/// marked active only when `trusted` is true and their hash is approved and
+/// enabled; user plugins are active once their hash is approved and enabled.
+pub fn find_plugins(user_dir: str, project_dir: str, trusted: bool, approvals_path: str) -> FoundList needs { std.sys.Fs } {
+    let records = load_approvals(approvals_path)
+    let found: Vec<Found> = []
+    let notices: Vec<str> = []
+    scan_root(user_dir, false, trusted, records, mut found, mut notices)
+    scan_root(project_dir, true, trusted, records, mut found, mut notices)
+    FoundList { found: found, notices: notices }
+}
+
+/// Find plugins in the user plugins folder and the project plugins folder
+/// (pass `~/.config/bloodrun/plugins` and `<project>/.bloodrun/plugins` from
+/// `app/`; this package never reads the environment).
+///
+/// Never crashes and never throws: missing roots are simply empty, and any
+/// bad, unreadable, linked, oversized or misconfigured plugin folder yields a
+/// clear single-line notice in `Discovery.notices`. New, changed, disabled,
+/// or untrusted-project plugins are listed with `active = false` and are
+/// never run by this package. `Candidate` order is deterministic (user root
+/// then project root, each sorted by folder name).
+pub fn list(user_dir: str, project_dir: str, trusted: bool, approvals_path: str) -> Discovery needs { std.sys.Fs } {
+    let fl = find_plugins(user_dir, project_dir, trusted, approvals_path)
+    let candidates: Vec<Candidate> = []
+    for f in fl.found {
+        candidates.push(f.candidate.clone())
+    }
+    Discovery { candidates: candidates, notices: fl.notices }
+}
