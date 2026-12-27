@@ -5,6 +5,7 @@ Usage: python3 app/ui_pty_test.py /path/to/bloodrun-bin
 
 Runs only against a local loopback HTTP server (never calls a paid model).
 """
+import base64
 import codecs
 import fcntl
 import glob
@@ -721,6 +722,63 @@ def test_cancel_during_tool_and_approval(srv):
         print("PASS 1-ctrlc-cancels-question-and-twice-quits")
 
 
+def test_copy_selected_text(srv):
+    """Text picked with the mouse reaches the clipboard, also while a question is open."""
+    def copied(p, start):
+        raw = p.buf[start:].decode("utf-8", "replace")
+        return [base64.b64decode(x).decode() for x in re.findall(r"\x1b\]52;c;([A-Za-z0-9+/=]+)", raw)]
+
+    def drag(p, needle, release=True):
+        rows = p.screen_text().split("\n")
+        r = next(i for i, l in enumerate(rows) if needle in l)
+        c = rows[r].index(needle)
+        p.send(f"\x1b[<0;{c + 1};{r + 1}M")
+        p.send(f"\x1b[<32;{c + len(needle) + 1};{r + 1}M")
+        if release:
+            p.send(f"\x1b[<0;{c + len(needle) + 1};{r + 1}m")
+
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([
+            ("fast", reply("COPYME_ONE")),
+            ("fast", reply(calls=[("c1", "shell", {"command": "touch copy_probe"})])),
+            ("fast", reply("AFTER")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0)
+        p.send("one\r")
+        assert p.wait_screen("COPYME_ONE", 5.0), p.screen_text()
+        m = p.mark()
+        drag(p, "COPYME_ONE")
+        assert p.wait_screen("Copied", 3.0), p.screen_text()
+        assert copied(p, m) == ["COPYME_ONE"], copied(p, m)
+        m = p.mark()
+        p.send("\x03")
+        end = time.monotonic() + 3.0
+        while not copied(p, m) and time.monotonic() < end:
+            p.drain(0.03)
+        assert copied(p, m) == ["COPYME_ONE"], copied(p, m)
+        assert "again to quit" not in p.screen_text().lower(), p.screen_text()
+
+        p.send("two\r")
+        assert p.wait_screen("Run this command?", 5.0), p.screen_text()
+        m = p.mark()
+        drag(p, "COPYME_ONE", release=False)
+        p.send("\x03")
+        end = time.monotonic() + 3.0
+        while not copied(p, m) and time.monotonic() < end:
+            p.drain(0.03)
+        assert copied(p, m) == ["COPYME_ONE"], copied(p, m)
+        assert "Run this command?" in p.screen_text(), "Copying must not answer the question"
+        p.send("\x03")
+        p.drain(0.2)
+        p.send("\x03")
+        rc = p.wait_exit(5.0)
+        p.close()
+        assert rc == 0
+        print("PASS 21-selected-text-is-copied")
+
+
 def test_summary_switch_failures(srv):
     # 1. Cancelled summary does not switch the model.
     with tempfile.TemporaryDirectory() as td:
@@ -1103,6 +1161,7 @@ def main():
         test_main_flows(srv)
         test_first_run_and_api_key(srv)
         test_cancel_during_tool_and_approval(srv)
+        test_copy_selected_text(srv)
         test_summary_switch_failures(srv)
         test_api_key_cleanup(srv)
         test_ask_again_keeps_flags(srv)
