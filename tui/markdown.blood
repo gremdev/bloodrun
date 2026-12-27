@@ -713,6 +713,955 @@ fn table_cell_width(w: u64, n_cols: u64) -> u64 {
     if each > 24u64 { 24u64 } else { each }
 }
 
+// --- Content-sized table layout -------------------------------------------
+// A table block is a run of MD_TABLE_ROW lines with one MD_TABLE_SEP after the
+// header. Layout is a pure function of the block's raw lines and the width, so
+// streamed pieces converge to the whole-text drawing. Column widths come from
+// the widest visible cell in each column; leftover width goes to long columns
+// (proportional to need) and cells wrap inside their column. Alignment comes
+// from the separator row. When even minimum widths cannot fit, the block
+// falls back to "Header: value" lines.
+
+pub const MD_TABLE_GRID: u8 = 0u8
+pub const MD_TABLE_LIST: u8 = 1u8
+
+/// Alignment of one table column.
+pub const MD_ALIGN_LEFT: u8 = 0u8
+pub const MD_ALIGN_CENTER: u8 = 1u8
+pub const MD_ALIGN_RIGHT: u8 = 2u8
+
+const MD_TABLE_MIN_COL: u64 = 3u64
+const MD_TABLE_MAX_COL_CAP: u64 = 48u64
+const MD_TABLE_MAX_ROWS: u64 = 2002u64
+// Marker for a styled span start inside a marked cell; paired with MD_TBL_M_END
+// (U+E000) and kind markers U+E001..U+E005 carrying the span kind digit.
+const MD_TBL_M_END: str = "\u{e000}"
+const MD_TBL_M_PLAIN: str = "\u{e001}"
+const MD_TBL_M_BOLD: str = "\u{e002}"
+const MD_TBL_M_BOLDITALIC: str = "\u{e003}"
+const MD_TBL_M_ITALIC: str = "\u{e004}"
+const MD_TBL_M_CODE: str = "\u{e005}"
+const MD_TBL_M_LINKTEXT: str = "\u{e006}"
+const MD_TBL_M_LINKURL: str = "\u{e007}"
+const MD_TBL_M_HEADING: str = "\u{e008}"
+
+@derive(std.Eq, std.Show)
+pub struct MdTableLayout {
+    pub mode: u8
+    pub widths: Vec<u64>
+    pub aligns: Vec<u8>
+    pub header: Vec<str>
+}
+
+/// Cached layout state for one table block in the transcript. `natural` and
+/// `need` are per-column maxima over `row_nat`/`row_need`; `marked_rows` are
+/// the styled cell texts per logical row (separator excluded); `heights` are
+/// visual line counts per logical line (separator slot included). Widths are
+/// floored at `floor_widths` while streaming so columns never shrink.
+@derive(std.Eq, std.Show)
+pub struct MdTableCache {
+    pub valid: bool
+    pub start: u64
+    pub tw: u16
+    pub n_rows: u64
+    pub n_cols: u64
+    pub sep_ix: u64
+    pub mode: u8
+    pub widths: Vec<u64>
+    pub aligns: Vec<u8>
+    pub header: Vec<str>
+    pub natural: Vec<u64>
+    pub need: Vec<u64>
+    pub floor_widths: Vec<u64>
+    pub row_nat: Vec<Vec<u64>>
+    pub row_need: Vec<Vec<u64>>
+    pub marked_rows: Vec<Vec<str>>
+    pub heights: Vec<u64>
+}
+
+pub fn MdTableCache.empty() -> MdTableCache {
+    MdTableCache {
+        valid: false,
+        start: 0u64,
+        tw: 0u16,
+        n_rows: 0u64,
+        n_cols: 0u64,
+        sep_ix: 0u64,
+        mode: MD_TABLE_GRID,
+        widths: [],
+        aligns: [],
+        header: [],
+        natural: [],
+        need: [],
+        floor_widths: [],
+        row_nat: [],
+        row_need: [],
+        marked_rows: [],
+        heights: [],
+    }
+}
+
+fn tbl_marker_for(kind: u8) -> str {
+    if kind == MD_SPAN_BOLD { return MD_TBL_M_BOLD }
+    if kind == MD_SPAN_BOLD_ITALIC { return MD_TBL_M_BOLDITALIC }
+    if kind == MD_SPAN_ITALIC { return MD_TBL_M_ITALIC }
+    if kind == MD_SPAN_CODE { return MD_TBL_M_CODE }
+    if kind == MD_SPAN_LINK_TEXT { return MD_TBL_M_LINKTEXT }
+    if kind == MD_SPAN_LINK_URL { return MD_TBL_M_LINKURL }
+    if kind == MD_SPAN_HEADING { return MD_TBL_M_HEADING }
+    MD_TBL_M_PLAIN
+}
+
+fn tbl_kind_of_marker(m: str) -> u8 {
+    if m == MD_TBL_M_BOLD { return MD_SPAN_BOLD }
+    if m == MD_TBL_M_BOLDITALIC { return MD_SPAN_BOLD_ITALIC }
+    if m == MD_TBL_M_ITALIC { return MD_SPAN_ITALIC }
+    if m == MD_TBL_M_CODE { return MD_SPAN_CODE }
+    if m == MD_TBL_M_LINKTEXT { return MD_SPAN_LINK_TEXT }
+    if m == MD_TBL_M_LINKURL { return MD_SPAN_LINK_URL }
+    if m == MD_TBL_M_HEADING { return MD_SPAN_HEADING }
+    MD_SPAN_PLAIN
+}
+
+// Split one raw table line into cell texts, honoring \| escapes and bars
+// inside backtick code spans. A trailing unescaped bar is dropped (GFM);
+// a leading bar is dropped. Escape \| becomes a literal | in cell text.
+pub fn md_split_table_row(line: str) -> Vec<str> {
+    let t0 = clean_text(line)
+    let t = t0.trim().clone()
+    let body = ""
+    let has_lead = t.starts_with("|")
+    let has_trail = t.ends_with("|")
+    let lo = if has_lead { 1u64 } else { 0u64 }
+    let hi = if has_trail && t.len() > lo { t.len() - 1u64 } else { t.len() }
+    if hi > lo { body = t[lo..hi].clone() }
+    let cur = std.bytes.Bytes.new()
+    let out: Vec<str> = []
+    let in_code = false
+    let i: u64 = 0u64
+    let n = body.len()
+    while i < n {
+        let b = body.byte(i)
+        if b == 96u8 {
+            in_code = !in_code
+            cur.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == 92u8 && i + 1u64 < n && body.byte(i + 1u64) == 124u8 && !in_code {
+            cur.push_byte(124u8)
+            i += 2u64
+            continue
+        }
+        if b == 124u8 && !in_code {
+            out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+            cur.clear()
+            i += 1u64
+            continue
+        }
+        cur.push_byte(b)
+        i += 1u64
+    }
+    out.push(cur.to_str() catch { std.Malformed { .. } => "" })
+    let trimmed_out: Vec<str> = []
+    for c in out { trimmed_out.push(c.trim().clone()) }
+    if trimmed_out.is_empty() { trimmed_out.push("") }
+    trimmed_out
+}
+
+fn tbl_plain_of_marked(marked: str) -> str {
+    let no_bold = marked.replace(MD_TBL_M_BOLD, "").replace(MD_TBL_M_BOLDITALIC, "")
+    let no_rest = no_bold.replace(MD_TBL_M_ITALIC, "").replace(MD_TBL_M_CODE, "")
+    let no_links = no_rest.replace(MD_TBL_M_LINKTEXT, "").replace(MD_TBL_M_LINKURL, "")
+    let no_head = no_links.replace(MD_TBL_M_HEADING, "").replace(MD_TBL_M_PLAIN, "")
+    no_head.replace(MD_TBL_M_END, "")
+}
+
+fn tbl_marked_cell(raw_cell: str) -> str {
+    let spans: Vec<MdSpan> = []
+    md_parse_inline(clean_text(raw_cell), MD_SPAN_PLAIN, mut spans)
+    let out = ""
+    for sp in spans {
+        out.push(tbl_marker_for(sp.kind))
+        out.push(sp.text)
+        out.push(MD_TBL_M_END)
+    }
+    out
+}
+
+fn tbl_align_of(cell: str) -> u8 {
+    let t = cell.trim()
+    let starts = t.starts_with(":")
+    let ends = t.ends_with(":")
+    if starts && ends { return MD_ALIGN_CENTER }
+    if ends { return MD_ALIGN_RIGHT }
+    MD_ALIGN_LEFT
+}
+
+fn tbl_need_of(marked: str) -> u64 {
+    let plain = tbl_plain_of_marked(marked.clone())
+    // Widest word (unbroken run), so a column can always progress.
+    let widest: u64 = 0u64
+    let word = ""
+    let bytes = std.bytes.of_str(plain.clone())
+    let i: u64 = 0u64
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == 32u8 {
+            let w = text_cols(word.clone(), 0u64, word.len())
+            if w > widest { widest = w }
+            word.clear()
+        } else {
+            let d = std.text.decode_char(plain, i)
+            let step = if d.len > 0u64 { d.len } else { 1u64 }
+            let e = i + step
+            if e <= plain.len() { word.push(plain[i..e].clone()) }
+            i += step
+            continue
+        }
+        i += 1u64
+    }
+    if widest < 1u64 { 1u64 } else { widest }
+}
+
+fn tbl_is_marker(ch: str) -> bool {
+    ch == MD_TBL_M_END || ch == MD_TBL_M_PLAIN || ch == MD_TBL_M_BOLD || ch == MD_TBL_M_BOLDITALIC || ch == MD_TBL_M_ITALIC || ch == MD_TBL_M_CODE || ch == MD_TBL_M_LINKTEXT || ch == MD_TBL_M_LINKURL || ch == MD_TBL_M_HEADING
+}
+
+/// Wrap one marked cell at `width` columns. Words stay whole when they fit;
+/// a word longer than the column is hard-broken at glyph boundaries (a wide
+/// glyph is never split across the edge). Continuation lines never start
+/// with the space that separated the words. Style markers travel with the
+/// glyph after them, so bold/code/link styling survives wrapping.
+fn tbl_lines_for_marked(marked: str, width: u64) -> Vec<str> {
+    let plain = tbl_plain_of_marked(marked.clone())
+    if width == 0u64 { return [marked.clone()] }
+    let lines: Vec<str> = []
+    if plain.trim().is_empty() {
+        lines.push("")
+        return lines
+    }
+    // Glyph table: per glyph, the raw marked bytes (leading markers + glyph),
+    // its display width, and whether it is a space.
+    let glyphs: Vec<str> = []
+    let glyph_w: Vec<u64> = []
+    let glyph_space: Vec<bool> = []
+    let pending = ""
+    let mi: u64 = 0u64
+    while mi < marked.len() {
+        let d = std.text.decode_char(marked, mi)
+        let step = if d.len > 0u64 { d.len } else { 1u64 }
+        let e = mi + step
+        if e > marked.len() { break }
+        let ch = marked[mi..e].clone()
+        if tbl_is_marker(ch.clone()) {
+            pending.push(ch.clone())
+        } else {
+            pending.push(ch.clone())
+            glyphs.push(pending.clone())
+            pending.clear()
+            glyph_w.push(text_cols(ch.clone(), 0u64, ch.len()))
+            glyph_space.push(ch == " ")
+        }
+        mi += step
+    }
+    let tail = pending.clone()
+    if glyphs.is_empty() {
+        lines.push("")
+        return lines
+    }
+    let n_g = glyphs.len()
+    let gi: u64 = 0u64
+    let line_start: u64 = 0u64
+    while line_start < n_g {
+        // Drop leading spaces of this visual line.
+        while line_start < n_g && glyph_space[line_start] {
+            line_start += 1u64
+        }
+        if line_start >= n_g { break }
+        let line_w: u64 = 0u64
+        let end_g = line_start
+        let first_word = true
+        loop {
+            if end_g >= n_g { break }
+            // Measure next word and whether it fits after `end_g`.
+            let word_start = end_g
+            let word_end = end_g
+            let word_w: u64 = 0u64
+            while word_end < n_g && !glyph_space[word_end] {
+                word_w += glyph_w[word_end]
+                word_end += 1u64
+            }
+            if word_w == 0u64 { break }
+            let sep_w = if first_word { 0u64 } else { 1u64 }
+            if line_w + sep_w + word_w <= width {
+                line_w += sep_w + word_w
+                end_g = word_end
+                first_word = false
+                // Skip separator spaces for measurement of the next word; if
+                // none follows or it does not fit, the line ends at word_end.
+                let ns = end_g
+                while ns < n_g && glyph_space[ns] {
+                    ns += 1u64
+                }
+                if ns >= n_g {
+                    end_g = ns
+                    break
+                }
+                let nw_end = ns
+                let nw_w: u64 = 0u64
+                while nw_end < n_g && !glyph_space[nw_end] {
+                    nw_w += glyph_w[nw_end]
+                    nw_end += 1u64
+                }
+                if nw_w > 0u64 && line_w + 1u64 + nw_w <= width {
+                    end_g = ns
+                    continue
+                }
+                break
+            }
+            if first_word && word_w > width {
+                // Hard-break the long word within this column width.
+                let taken_w: u64 = 0u64
+                let cut = word_start
+                while cut < word_end {
+                    let gw = glyph_w[cut]
+                    if taken_w + gw > width && cut > word_start { break }
+                    taken_w += gw
+                    cut += 1u64
+                }
+                if cut == word_start { cut = word_start + 1u64 }
+                end_g = cut
+            }
+            break
+        }
+        if end_g <= line_start { end_g = line_start + 1u64 }
+        let cur = ""
+        let k = line_start
+        while k < end_g {
+            cur.push(glyphs[k].clone())
+            k += 1u64
+        }
+        // Closing markers after the last glyph of the whole cell belong to
+        // the final visual line.
+        if end_g >= n_g && !tail.is_empty() {
+            cur.push(tail.clone())
+        }
+        lines.push(cur.clone())
+        line_start = end_g
+        gi = end_g
+    }
+    if lines.is_empty() { lines.push("") }
+    lines
+}
+
+fn tbl_push_spans(mut spans: Vec<MdSpan>, marked: str) {
+    // Turn one marked visual line into spans (markers removed, runs merged).
+    let bytes = std.bytes.of_str(marked.clone())
+    let i: u64 = 0u64
+    let cur_kind: u8 = MD_SPAN_PLAIN
+    let cur = ""
+    while i < bytes.len() {
+        let d = std.text.decode_char(marked, i)
+        let step = if d.len > 0u64 { d.len } else { 1u64 }
+        let e = i + step
+        let ch = if e <= marked.len() { marked[i..e].clone() } else { "" }
+        if ch == MD_TBL_M_END {
+            if !cur.is_empty() {
+                push_span(mut spans, cur.clone(), cur_kind)
+                cur.clear()
+            }
+            cur_kind = MD_SPAN_PLAIN
+        } else if ch == MD_TBL_M_PLAIN || ch == MD_TBL_M_BOLD || ch == MD_TBL_M_BOLDITALIC || ch == MD_TBL_M_ITALIC || ch == MD_TBL_M_CODE || ch == MD_TBL_M_LINKTEXT || ch == MD_TBL_M_LINKURL || ch == MD_TBL_M_HEADING {
+            if !cur.is_empty() {
+                push_span(mut spans, cur.clone(), cur_kind)
+                cur.clear()
+            }
+            cur_kind = tbl_kind_of_marker(ch.clone())
+        } else {
+            cur.push(ch.clone())
+        }
+        i += step
+    }
+    if !cur.is_empty() {
+        push_span(mut spans, cur, cur_kind)
+    }
+}
+
+fn tbl_pad_for(align: u8, want: u64, have: u64) -> (u64, u64) {
+    if have >= want { return (0u64, 0u64) }
+    let gap = want - have
+    if align == MD_ALIGN_RIGHT { return (gap, 0u64) }
+    if align == MD_ALIGN_CENTER { return (gap / 2u64, gap - gap / 2u64) }
+    (0u64, gap)
+}
+
+/// Layout for one table block (`lines[0]` header, `lines[1]` separator if it
+/// parses as one, remaining lines data rows). Extra cells are folded into the
+/// last column; missing cells read as empty.
+pub fn md_table_layout(lines: Vec<str>, max_width: u64) -> MdTableLayout {
+    let w = if max_width < 4u64 { 4u64 } else { max_width }
+    let empty = MdTableLayout { mode: MD_TABLE_LIST, widths: [], aligns: [], header: [] }
+    if lines.is_empty() || lines.len() > MD_TABLE_MAX_ROWS {
+        return empty
+    }
+    let header_cells = md_split_table_row(lines[0].clone())
+    let n_cols = if header_cells.is_empty() { 1u64 } else { header_cells.len() }
+    let aligns: Vec<u8> = []
+    let sep_ix: u64 = if lines.len() > 1u64 && md_is_table_sep(clean_text(lines[1].clone())) { 1u64 } else { 0u64 }
+    for ci in 0u64..n_cols {
+        if sep_ix == 1u64 {
+            let sc = md_split_table_row(lines[1].clone())
+            aligns.push(if ci < sc.len() { tbl_align_of(sc[ci].clone()) } else { MD_ALIGN_LEFT })
+        } else {
+            aligns.push(MD_ALIGN_LEFT)
+        }
+    }
+    // Marked cells per row, folded to n_cols.
+    let row_cells: Vec<Vec<str>> = []
+    let ri: u64 = 0u64
+    while ri < lines.len() {
+        if ri == sep_ix && sep_ix == 1u64 { ri += 1u64; continue }
+        let raw_cells = md_split_table_row(lines[ri].clone())
+        let marked_row: Vec<str> = []
+        for ci in 0u64..n_cols {
+            if ci + 1u64 == n_cols && raw_cells.len() > n_cols {
+                // Fold extras into the last column.
+                let joined = ""
+                for xi in n_cols - 1u64..raw_cells.len() {
+                    if xi > n_cols - 1u64 { joined.push(" | ") }
+                    joined.push(raw_cells[xi].clone())
+                }
+                marked_row.push(tbl_marked_cell(joined.clone()))
+            } else if ci < raw_cells.len() {
+                marked_row.push(tbl_marked_cell(raw_cells[ci].clone()))
+            } else {
+                marked_row.push("")
+            }
+        }
+        row_cells.push(marked_row)
+        ri += 1u64
+    }
+    let header_plain: Vec<str> = []
+    for ci in 0u64..n_cols {
+        header_plain.push(if ci < header_cells.len() { tbl_plain_of_marked(tbl_marked_cell(header_cells[ci].clone())) } else { "".clone() })
+    }
+    let budget = if w >= 3u64 * (n_cols - 1u64) + 1u64 { w - 3u64 * (n_cols - 1u64) } else { 0u64 }
+    let min_total = MD_TABLE_MIN_COL * n_cols
+    if budget < min_total {
+        return MdTableLayout { mode: MD_TABLE_LIST, widths: [], aligns, header: header_plain }
+    }
+    // Natural (widest plain cell) and need (widest word) per column.
+    let natural: Vec<u64> = []
+    let need: Vec<u64> = []
+    for ci in 0u64..n_cols { natural.push(0u64); need.push(0u64) }
+    for r in row_cells {
+        for ci in 0u64..n_cols {
+            let cell = r[ci].clone()
+            let plain = tbl_plain_of_marked(cell.clone())
+            let cw = text_cols(plain.clone(), 0u64, plain.len())
+            if cw > natural[ci] { natural[ci] = cw }
+            let nd = tbl_need_of(cell.clone())
+            if nd > need[ci] { need[ci] = nd }
+        }
+    }
+    let widths = tbl_allocate_widths(natural.clone(), need.clone(), budget)
+    // Readability: a column that gets little room while its content needs
+    // much more reads better as "Header: value" lines.
+    for ci in 0u64..n_cols {
+        if widths[ci] <= 12u64 && natural[ci] > widths[ci] {
+            return MdTableLayout { mode: MD_TABLE_LIST, widths: [], aligns, header: header_plain }
+        }
+    }
+    MdTableLayout { mode: MD_TABLE_GRID, widths, aligns, header: header_plain }
+}
+
+/// Allocate column widths from per-column `natural` (widest cell) and `need`
+/// (widest word) within `budget`. Short columns keep their full content;
+/// surplus goes to long columns in proportion to what they still need; when
+/// the needs alone overflow, the widest columns shrink first (words then
+/// hard-break only inside a column that cannot reach its need).
+fn tbl_allocate_widths(natural: Vec<u64>, need: Vec<u64>, budget: u64) -> Vec<u64> {
+    let n_cols = natural.len()
+    let widths: Vec<u64> = []
+    for ci in 0u64..n_cols {
+        let base = if need[ci] > natural[ci] { natural[ci] } else { need[ci] }
+        let base3 = if base < 3u64 && natural[ci] >= 3u64 { 3u64 } else { base }
+        widths.push(base3)
+    }
+    let total: u64 = 0u64
+    for x in widths { total += x }
+    if total < budget {
+        let extra = budget - total
+        // Proportional rounds: each pass gives every still-short column a
+        // share of the remaining surplus by its remaining need.
+        loop {
+            if extra == 0u64 { break }
+            let remaining: u64 = 0u64
+            for ci in 0u64..n_cols {
+                if natural[ci] > widths[ci] { remaining += natural[ci] - widths[ci] }
+            }
+            if remaining == 0u64 { break }
+            let progressed = false
+            for ci in 0u64..n_cols {
+                if extra == 0u64 { break }
+                if natural[ci] > widths[ci] {
+                    let share = (extra * (natural[ci] - widths[ci])) / remaining
+                    let give = if share > 0u64 { share } else { 1u64 }
+                    let room = natural[ci] - widths[ci]
+                    let amt = if give > room { room } else { give }
+                    let amt2 = if amt > extra { extra } else { amt }
+                    widths[ci] += amt2
+                    extra -= amt2
+                    progressed = true
+                }
+            }
+            if !progressed { break }
+        }
+    } else if total > budget {
+        loop {
+            let t2: u64 = 0u64
+            for x in widths { t2 += x }
+            if t2 <= budget { break }
+            let victim: i64 = -1i64
+            let victim_w: u64 = 0u64
+            for ci in 0u64..n_cols {
+                if widths[ci] > 3u64 && widths[ci] > victim_w {
+                    victim = ci.to_i64()
+                    victim_w = widths[ci]
+                }
+            }
+            if victim < 0i64 { break }
+            widths[victim.to_u64()] -= 1u64
+        }
+    }
+    widths
+}
+
+fn tbl_apply_floor(move widths: Vec<u64>, floor: Vec<u64>, budget: u64) -> Vec<u64> {
+    if floor.len() != widths.len() {
+        return widths
+    }
+    let out: Vec<u64> = []
+    let total: u64 = 0u64
+    for ci in 0u64..widths.len() {
+        let w = if floor[ci] > widths[ci] { floor[ci] } else { widths[ci] }
+        out.push(w)
+        total += w
+    }
+    if total > budget {
+        return widths
+    }
+    out
+}
+
+pub fn tbl_allocate_widths_pub(natural: Vec<u64>, need: Vec<u64>, budget: u64) -> Vec<u64> {
+    tbl_allocate_widths(natural, need, budget)
+}
+
+pub fn tbl_apply_floor_pub(move widths: Vec<u64>, floor: Vec<u64>, budget: u64) -> Vec<u64> {
+    tbl_apply_floor(move widths, floor, budget)
+}
+
+pub fn tbl_marked_pub(raw_cell: str) -> str {
+    tbl_marked_cell(raw_cell)
+}
+
+pub fn tbl_plain_pub(marked: str) -> str {
+    tbl_plain_of_marked(marked)
+}
+
+pub fn tbl_align_pub(cell: str) -> u8 {
+    tbl_align_of(cell)
+}
+
+pub fn md_table_stats_for_line(line: str, n_cols: u64) -> (Vec<str>, Vec<u64>, Vec<u64>) {
+    let raw_cells = md_split_table_row(line.clone())
+    let marked: Vec<str> = []
+    let nat: Vec<u64> = []
+    let need: Vec<u64> = []
+    for ci in 0u64..n_cols {
+        let raw = if ci + 1u64 == n_cols && raw_cells.len() > n_cols {
+            let joined = ""
+            for xi in n_cols - 1u64..raw_cells.len() {
+                if xi > n_cols - 1u64 { joined.push(" | ") }
+                joined.push(raw_cells[xi].clone())
+            }
+            joined
+        } else if ci < raw_cells.len() {
+            raw_cells[ci].clone()
+        } else {
+            "".clone()
+        }
+        let mc = tbl_marked_cell(raw.clone())
+        let plain = tbl_plain_of_marked(mc.clone())
+        marked.push(mc.clone())
+        nat.push(text_cols(plain.clone(), 0u64, plain.len()))
+        need.push(tbl_need_of(mc.clone()))
+    }
+    (marked, nat, need)
+}
+
+/// Visual heights for every logical row given marked rows and a layout.
+/// Separator contributes its divider line in grid mode; in list mode the
+/// separator row is one blank line. Header includes the divider in grid mode
+/// via the separator slot (heights are per logical line, sep included).
+/// Visual height of one logical table row from its marked cells.
+pub fn md_table_single_height(marked_row: Vec<str>, lay: MdTableLayout, is_sep: bool, w: u64) -> u64 {
+    if is_sep { return 1u64 }
+    if lay.mode == MD_TABLE_LIST {
+        let total: u64 = 0u64
+        let ci: u64 = 0u64
+        while ci < marked_row.len() {
+            let entry = tbl_list_entry_marked(lay.header.clone(), ci, marked_row[ci].clone())
+            total += tbl_lines_for_marked(entry.clone(), w).len()
+            ci += 1u64
+        }
+        if total == 0u64 { 1u64 } else { total }
+    } else {
+        let height: u64 = 1u64
+        for ci in 0u64..lay.widths.len() {
+            let mc = if ci < marked_row.len() { marked_row[ci].clone() } else { "".clone() }
+            let cl = tbl_lines_for_marked(mc, lay.widths[ci])
+            if cl.len() > height { height = cl.len() }
+        }
+        height
+    }
+}
+
+pub fn md_table_heights_from(marked_rows: Vec<Vec<str>>, lay: MdTableLayout, sep_ix: u64, n_lines: u64, w: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if lay.mode == MD_TABLE_LIST {
+        let n_cols = if lay.header.is_empty() { 1u64 } else { lay.header.len() }
+        let n_data = if n_lines > sep_ix { n_lines - sep_ix } else { 0u64 }
+        let logical: u64 = 0u64
+        while logical < n_lines {
+            if logical == 0u64 {
+                out.push(0u64)
+                logical += 1u64
+                continue
+            }
+            if sep_ix == 1u64 && logical == 1u64 {
+                out.push(0u64)
+                logical += 1u64
+                continue
+            }
+            let lr = if sep_ix == 1u64 && logical > 1u64 { logical - 1u64 } else { logical }
+            if lr >= marked_rows.len() {
+                if lr + 1u64 < n_data { out.push(0u64) } else { out.push(1u64) }
+                logical += 1u64
+                continue
+            }
+            let rrow = marked_rows[lr].clone()
+            let total: u64 = 0u64
+            let ci: u64 = 0u64
+            while ci < rrow.len() && ci < n_cols {
+                let entry = tbl_list_entry_marked(lay.header.clone(), ci, rrow[ci].clone())
+                total += tbl_lines_for_marked(entry.clone(), w).len()
+                ci += 1u64
+            }
+            let h = if total == 0u64 { 1u64 } else { total }
+            if lr + 1u64 < n_data { h += 1u64 }
+            out.push(h)
+            logical += 1u64
+        }
+        return out
+    }
+    let n_cols = lay.widths.len()
+    if n_cols == 0u64 {
+        for _ in 0u64..n_lines { out.push(1u64) }
+        return out
+    }
+    let logical2: u64 = 0u64
+    while logical2 < n_lines {
+        if sep_ix == 1u64 && logical2 == 1u64 {
+            out.push(1u64)
+            logical2 += 1u64
+            continue
+        }
+        let lr2 = if sep_ix == 1u64 && logical2 > 1u64 { logical2 - 1u64 } else { logical2 }
+        if lr2 >= marked_rows.len() {
+            out.push(1u64)
+            logical2 += 1u64
+            continue
+        }
+        let rrow = marked_rows[lr2].clone()
+        let height: u64 = 1u64
+        for ci in 0u64..n_cols {
+            let cl = tbl_lines_for_marked(rrow[ci].clone(), lay.widths[ci])
+            if cl.len() > height { height = cl.len() }
+        }
+        out.push(height)
+        logical2 += 1u64
+    }
+    out
+}
+
+fn tbl_list_entry_marked(header: Vec<str>, ci: u64, cell_marked: str) -> str {
+    let hdr = if ci < header.len() { header[ci].clone() } else { "".clone() }
+    let entry = ""
+    if !hdr.is_empty() {
+        entry.push(MD_TBL_M_PLAIN)
+        entry.push("${hdr}: ")
+        entry.push(MD_TBL_M_END)
+    }
+    entry.push(cell_marked.clone())
+    entry
+}
+
+/// Visual lines for one logical grid row from its marked cells.
+pub fn md_table_grid_row_span_lines(lay: MdTableLayout, marked_row: Vec<str>, is_header: bool) -> Vec<Vec<MdSpan>> {
+    let out: Vec<Vec<MdSpan>> = []
+    let n_cols = lay.widths.len()
+    if n_cols == 0u64 { return out }
+    let cell_lines: Vec<Vec<str>> = []
+    let height: u64 = 1u64
+    for ci in 0u64..n_cols {
+        let mc = if ci < marked_row.len() { marked_row[ci].clone() } else { "".clone() }
+        let cl = tbl_lines_for_marked(mc, lay.widths[ci])
+        if cl.len() > height { height = cl.len() }
+        cell_lines.push(cl)
+    }
+    for li in 0u64..height {
+        let spans: Vec<MdSpan> = []
+        for ci in 0u64..n_cols {
+            if ci > 0u64 { push_span(mut spans, " \u{2502} ", MD_SPAN_TABLE_BAR) }
+            let marked = if li < cell_lines[ci].len() { cell_lines[ci][li].clone() } else { "".clone() }
+            let plain = tbl_plain_of_marked(marked.clone())
+            let (lpad, rpad) = tbl_pad_for(lay.aligns[ci], lay.widths[ci], text_cols(plain.clone(), 0u64, plain.len()))
+            if lpad > 0u64 { push_span(mut spans, repeat_str(" ", lpad), MD_SPAN_PLAIN) }
+            let cell_spans: Vec<MdSpan> = []
+            tbl_push_spans(mut cell_spans, marked.clone())
+            for sp in cell_spans {
+                let kind = if is_header && sp.kind == MD_SPAN_PLAIN { MD_SPAN_BOLD } else { sp.kind }
+                push_span(mut spans, sp.text, kind)
+            }
+            if rpad > 0u64 { push_span(mut spans, repeat_str(" ", rpad), MD_SPAN_PLAIN) }
+        }
+        out.push(spans)
+    }
+    out
+}
+
+/// Divider visual line for the separator row in grid mode.
+pub fn md_table_divider_span_lines(lay: MdTableLayout) -> Vec<Vec<MdSpan>> {
+    let spans: Vec<MdSpan> = []
+    for ci in 0u64..lay.widths.len() {
+        if ci > 0u64 { push_span(mut spans, "\u{2500}\u{253c}\u{2500}", MD_SPAN_TABLE_BAR) }
+        push_span(mut spans, repeat_str("\u{2500}", lay.widths[ci]), MD_SPAN_TABLE_BAR)
+    }
+    [spans]
+}
+
+/// Visual lines for one logical row in list mode.
+pub fn md_table_list_row_span_lines(lay: MdTableLayout, marked_row: Vec<str>, w: u64) -> Vec<Vec<MdSpan>> {
+    let out: Vec<Vec<MdSpan>> = []
+    let ci: u64 = 0u64
+    while ci < marked_row.len() {
+        let entry = tbl_list_entry_marked(lay.header.clone(), ci, marked_row[ci].clone())
+        for seg in tbl_lines_for_marked(entry.clone(), w) {
+            let spans: Vec<MdSpan> = []
+            tbl_push_spans(mut spans, seg.clone())
+            out.push(spans)
+        }
+        ci += 1u64
+    }
+    if out.is_empty() { out.push([]) }
+    out
+}
+
+fn tbl_marked_rows(lines: Vec<str>, n_cols: u64, sep_ix: u64) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let ri: u64 = 0u64
+    while ri < lines.len() {
+        if sep_ix == 1u64 && ri == 1u64 { ri += 1u64; continue }
+        let raw_cells = md_split_table_row(lines[ri].clone())
+        let marked_row: Vec<str> = []
+        for ci in 0u64..n_cols {
+            if ci + 1u64 == n_cols && raw_cells.len() > n_cols {
+                let joined = ""
+                for xi in n_cols - 1u64..raw_cells.len() {
+                    if xi > n_cols - 1u64 { joined.push(" | ") }
+                    joined.push(raw_cells[xi].clone())
+                }
+                marked_row.push(tbl_marked_cell(joined.clone()))
+            } else if ci < raw_cells.len() {
+                marked_row.push(tbl_marked_cell(raw_cells[ci].clone()))
+            } else {
+                marked_row.push("")
+            }
+        }
+        rows.push(marked_row)
+        ri += 1u64
+    }
+    rows
+}
+
+/// Rendered visual lines (with span markers stripped in `visible` form via
+/// `tbl_push_spans` at draw time) — here returned as plain visible text lines
+/// for tests and as span lines via `md_table_block_span_lines`.
+pub fn md_table_block_lines(lines: Vec<str>, max_width: u16) -> Vec<str> {
+    let span_lines = md_table_block_span_lines(lines, max_width)
+    let out: Vec<str> = []
+    for sl in span_lines {
+        let t = ""
+        for sp in sl { t.push(sp.text) }
+        out.push(t)
+    }
+    out
+}
+
+/// One visual line of a table block as styled spans.
+pub fn md_table_block_span_lines(lines: Vec<str>, max_width: u16) -> Vec<Vec<MdSpan>> {
+    let w = if max_width > 4u16 { max_width.to_u64() } else { 4u64 }
+    let lay = md_table_layout(lines.clone(), w)
+    let out: Vec<Vec<MdSpan>> = []
+    if lines.is_empty() {
+        return out
+    }
+    let sep_ix: u64 = if lines.len() > 1u64 && md_is_table_sep(clean_text(lines[1].clone())) { 1u64 } else { 0u64 }
+    if lay.mode == MD_TABLE_LIST {
+        let n_cols = if lay.header.is_empty() { 1u64 } else { lay.header.len() }
+        let rows = tbl_marked_rows(lines.clone(), n_cols, sep_ix)
+        let ri: u64 = 0u64
+        while ri < rows.len() {
+            if ri > 0u64 {
+                for seg in md_table_list_row_span_lines(lay.clone(), rows[ri].clone(), w) {
+                    out.push(seg.clone())
+                }
+                if ri + 1u64 < rows.len() {
+                    out.push([])
+                }
+            }
+            ri += 1u64
+        }
+        if out.is_empty() { out.push([]) }
+        return out
+    }
+    let n_cols = lay.widths.len()
+    let rows = tbl_marked_rows(lines.clone(), n_cols, sep_ix)
+    let ri2: u64 = 0u64
+    while ri2 < rows.len() {
+        let is_header = ri2 == 0u64
+        for seg in md_table_grid_row_span_lines(lay.clone(), rows[ri2].clone(), is_header) {
+            out.push(seg.clone())
+        }
+        if is_header && sep_ix == 1u64 {
+            for seg in md_table_divider_span_lines(lay.clone()) {
+                out.push(seg.clone())
+            }
+        }
+        ri2 += 1u64
+    }
+    if out.is_empty() { out.push([]) }
+    out
+}
+
+/// Rendered lines for the transcript row at `focus` inside its table block.
+/// `lines` are the block's raw lines (header first, separator second when
+/// present) and `flags` their per-line flags. Non-table focus falls back to a
+/// single `md_render_line` result.
+pub fn md_render_lines_for_row(lines: Vec<str>, flags: Vec<u8>, max_width: u16, focus: u64) -> Vec<MdRenderedLine> {
+    let out: Vec<MdRenderedLine> = []
+    if lines.is_empty() || focus >= lines.len() {
+        return out
+    }
+    let flag = if focus < flags.len() { flags[focus] } else { MD_NORMAL }
+    let is_table = flag == MD_TABLE_ROW || flag == MD_TABLE_SEP
+    if !is_table {
+        out.push(md_render_line(lines[focus].clone(), flag, LANG_NONE, max_width))
+        return out
+    }
+    let w = max_width.to_u64()
+    let lay = md_table_layout(lines.clone(), w)
+    let sep_ix: u64 = if lines.len() > 1u64 && flags.len() > 1u64 && flags[1] == MD_TABLE_SEP { 1u64 } else if lines.len() > 1u64 && md_is_table_sep(clean_text(lines[1].clone())) { 1u64 } else { 0u64 }
+    let span_lines: Vec<Vec<MdSpan>> = []
+    if lay.mode == MD_TABLE_LIST {
+        if sep_ix == 1u64 && focus == 1u64 {
+            span_lines.push([])
+        } else {
+            let n_cols = if lay.header.is_empty() { 1u64 } else { lay.header.len() }
+            let logical_row = if sep_ix == 1u64 && focus > 1u64 { focus - 1u64 } else { focus }
+            let marked = tbl_marked_rows(lines.clone(), n_cols, sep_ix)
+            if logical_row < marked.len() {
+                for seg in md_table_list_row_span_lines(lay.clone(), marked[logical_row].clone(), w) {
+                    span_lines.push(seg.clone())
+                }
+            }
+        }
+    } else if sep_ix == 1u64 && focus == 1u64 {
+        for seg in md_table_divider_span_lines(lay.clone()) {
+            span_lines.push(seg.clone())
+        }
+    } else {
+        let logical_row = if sep_ix == 1u64 && focus > 1u64 { focus - 1u64 } else { focus }
+        let marked = tbl_marked_rows(lines.clone(), lay.widths.len(), sep_ix)
+        if logical_row < marked.len() {
+            for seg in md_table_grid_row_span_lines(lay.clone(), marked[logical_row].clone(), logical_row == 0u64) {
+                span_lines.push(seg.clone())
+            }
+        }
+    }
+    for spans in span_lines {
+        let vis = ""
+        for sp in spans { vis.push(sp.text) }
+        out.push(MdRenderedLine {
+            prefix: "",
+            prefix_kind: MD_SPAN_PLAIN,
+            spans: spans.clone(),
+            visible_text: vis,
+            is_code_block: false,
+            is_heading: false,
+            heading_level: 0u8,
+            is_rule: false,
+            indent_cols: 0u16,
+        })
+    }
+    if out.is_empty() {
+        out.push(md_render_line(lines[focus].clone(), flag, LANG_NONE, max_width))
+    }
+    out
+}
+
+pub fn md_table_row_height_fast(lines: Vec<str>, flags: Vec<u8>, max_width: u16, focus: u64) -> u64 {
+    let hs = md_table_block_heights(lines, flags, max_width)
+    if focus < hs.len() { hs[focus] } else { 1u64 }
+}
+
+pub fn md_table_row_height_floored(lines: Vec<str>, flags: Vec<u8>, max_width: u16, focus: u64, floor: Vec<u64>) -> u64 {
+    let lay0 = md_table_layout(lines.clone(), max_width.to_u64())
+    if lay0.mode != MD_TABLE_GRID || floor.len() != lay0.widths.len() {
+        return md_table_row_height_fast(lines, flags, max_width, focus)
+    }
+    let budget = if max_width.to_u64() >= 3u64 * (lay0.widths.len() - 1u64) { max_width.to_u64() - 3u64 * (lay0.widths.len() - 1u64) } else { 0u64 }
+    let widths = tbl_apply_floor(move lay0.widths.clone(), floor.clone(), budget)
+    if widths == lay0.widths {
+        return md_table_row_height_fast(lines, flags, max_width, focus)
+    }
+    let lay = MdTableLayout { mode: lay0.mode, widths, aligns: lay0.aligns.clone(), header: lay0.header.clone() }
+    let sep_ix: u64 = if lines.len() > 1u64 && flags.len() > 1u64 && flags[1] == MD_TABLE_SEP { 1u64 } else if lines.len() > 1u64 && md_is_table_sep(clean_text(lines[1].clone())) { 1u64 } else { 0u64 }
+    let hs = md_table_heights_from(tbl_marked_rows(lines.clone(), lay.widths.len(), sep_ix), lay, sep_ix, lines.len(), max_width.to_u64())
+    if focus < hs.len() { hs[focus] } else { 1u64 }
+}
+
+/// Visual heights for every logical row of a table block, layout computed once.
+pub fn md_table_block_heights(lines: Vec<str>, flags: Vec<u8>, max_width: u16) -> Vec<u64> {
+    let w = if max_width > 4u16 { max_width.to_u64() } else { 4u64 }
+    let lay = md_table_layout(lines.clone(), w)
+    let sep_ix: u64 = if lines.len() > 1u64 && flags.len() > 1u64 && flags[1] == MD_TABLE_SEP { 1u64 } else if lines.len() > 1u64 && md_is_table_sep(clean_text(lines[1].clone())) { 1u64 } else { 0u64 }
+    let n_cols = if lay.mode == MD_TABLE_LIST {
+        if lay.header.is_empty() { 1u64 } else { lay.header.len() }
+    } else {
+        lay.widths.len()
+    }
+    let marked = tbl_marked_rows(lines.clone(), if n_cols == 0u64 { 1u64 } else { n_cols }, sep_ix)
+    md_table_heights_from(marked, lay, sep_ix, lines.len(), w)
+}
+
+pub fn md_table_row_visual_count(lines: Vec<str>, flags: Vec<u8>, max_width: u16, focus: u64) -> u64 {
+    let rendered = md_render_lines_for_row(lines, flags, max_width, focus)
+    rendered.len()
+}
+
 fn render_table_line(clean: str, is_sep: bool, max_width: u16) -> MdRenderedLine {
     let w = if max_width > 4u16 { max_width.to_u64() } else { 4u64 }
     let spans: Vec<MdSpan> = []
