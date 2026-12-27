@@ -493,12 +493,12 @@ def test_main_flows(srv):
         p.send("/context\r")
         assert p.read_until("Context and cache", 5.0, start_pos=m), f"/context failed:\n{p.text()[-600:]}"
         ctx_screen = p.screen_text()
-        assert "Tools  unknown" in ctx_screen and "Files  unknown" in ctx_screen, f"Expected unknown tools/files:\n{ctx_screen}"
+        assert ctx_screen.count("not counted") == 2, f"Expected uncounted tools/files:\n{ctx_screen}"
         assert "4k" not in ctx_screen and "4.2k" not in ctx_screen, f"Conversation tokens summed instead of current:\n{ctx_screen}"
         assert "1k of 100k tokens" in ctx_screen, f"Context used should be current 1k, not 0:\n{ctx_screen}"
         assert "0 of" not in ctx_screen and "0 used" not in ctx_screen, f"Context showed zero:\n{ctx_screen}"
-        assert "System  ~" in ctx_screen and "Conversation  ~" in ctx_screen, f"Estimated parts must be approximate:\n{ctx_screen}"
-        assert ctx_screen.count("(approximate)") >= 2, f"Expected approximate parts:\n{ctx_screen}"
+        assert re.search(r"System +~", ctx_screen) and re.search(r"Conversation +~", ctx_screen), f"Estimated parts must be approximate:\n{ctx_screen}"
+        assert "in use from your setting" in ctx_screen, f"Expected where the limit comes from:\n{ctx_screen}"
         print("PASS 9-context-current-size-and-unknowns + 12-slash-batch")
         p.send("\x1b")
         assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
@@ -511,7 +511,7 @@ def test_main_flows(srv):
         assert p.wait_screen("Context and cache", 3.0), f"Palette context did not open:\n{p.screen_text()}"
         p.drain(0.15)
         pal_ctx = p.screen_text()
-        assert "1k of 100k tokens" in pal_ctx and "0 of" not in pal_ctx and "System  ~" in pal_ctx, f"Palette context wrong:\n{pal_ctx}"
+        assert "1k of 100k tokens" in pal_ctx and "0 of" not in pal_ctx and re.search(r"System +~", pal_ctx), f"Palette context wrong:\n{pal_ctx}"
         print("PASS 15-context-from-palette")
         p.send("\x1b")
         assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
@@ -637,7 +637,7 @@ def test_main_flows(srv):
         p2.drain(0.3)
         rctx = p2.screen_text()
         assert "0 of" not in rctx and "0 used" not in rctx, f"Resume context zero:\n{rctx}"
-        assert "approximate" in rctx and "System  ~" in rctx, f"Resume context not approximate:\n{rctx}"
+        assert "approximate" in rctx and re.search(r"System +~", rctx), f"Resume context not approximate:\n{rctx}"
         assert "history" in rctx.lower() or "Prompt cache" in rctx
         p2.send("\x1b")
         assert p2.wait_gone_screen("Context and cache", 3.0), p2.screen_text()
