@@ -665,6 +665,9 @@ def test_first_run_and_api_key(srv):
         p = PtyProc([], env, cwd=proj)
         assert p.read_until("Pick how to run models", 5.0)
         # empty connectors dir explained plainly
+        assert "none found" in p.text(), p.text()
+        p.send("3")
+        assert p.read_until("No connector files found", 3.0), p.text()
         assert "No connector files found" in p.text(), f"Expected no-connectors note:\n{p.text()}"
         print("PASS 14-empty-connectors-note")
 
