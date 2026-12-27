@@ -465,12 +465,31 @@ priv fn shell_job_args(action: str, job: u64) -> str {
     "{\"action\":${std.json.encode(action)},\"job\":${job}}"
 }
 
-priv fn process_gone(pid: u32) -> bool needs { std.sys.Process } {
-    try {
-        std.sys.Process.kill(pid.to_u64(), 0)?
-        false
-    } catch {
-        std.os.Errno { .. } => true,
+/// True once the process has ended, waiting a few seconds for a busy machine to get there.
+priv fn process_gone(pid: u32) -> bool needs { std.sys.Fs, std.sys.Process } {
+    for _ in 0..100u64 {
+        if !pid_alive(pid) {
+            return true
+        }
+        wait_seconds("0.05")
+    }
+    false
+}
+
+/// Wait until background job `id` is no longer running, for up to about ten seconds.
+priv fn wait_job(mut tb: Toolbox, id: u64) needs { std.sys.Fs, std.sys.Process } {
+    for _ in 0..200u64 {
+        refresh_job(mut tb, id)
+        let running = false
+        for job in tb.jobs {
+            if job.id == id && job.running {
+                running = true
+            }
+        }
+        if !running {
+            return
+        }
+        wait_seconds("0.05")
     }
 }
 
@@ -928,7 +947,7 @@ test "shell background jobs can be listed, read, stopped and shut down" {
         let bg = tb.execute("shell", shell_bg_args("echo first; sleep 0.2; echo second", 5000u64))
         assert bg.ok
         assert bg.text.contains("started job 1")
-        wait_seconds("0.35")
+        wait_job(mut tb, 1u64)
         let out = tb.execute("shell", shell_job_args("output", 1u64))
         assert out.ok
         assert out.text.contains("first")
@@ -951,11 +970,10 @@ test "shell background jobs can be listed, read, stopped and shut down" {
         }
         assert pid != 0u32
         // The pid parsed must belong to running job 2, not job 1 (which exited).
-        assert !process_gone(pid)
+        assert pid_alive(pid)
         let stopped = tb.execute("shell", shell_job_args("stop", 2u64))
         assert stopped.ok
         assert stopped.text.contains("stopped job 2")
-        wait_seconds("0.08")
         assert process_gone(pid)
         tb.shutdown()
         let left = std.sys.Fs.list(spill)?
@@ -1012,7 +1030,7 @@ test "background jobs pass spill paths as positional arguments without shell inj
         let tb = Toolbox.new(s, ctx_in(dir, config.Mode.AutoEdit), weird_spill)
         let bg = tb.execute("shell", shell_bg_args("printf 'clean-out'", 10_000u64))
         assert bg.ok
-        wait_seconds("0.3")
+        wait_job(mut tb, 1u64)
         let out = tb.execute("shell", shell_job_args("output", 1u64))
         assert out.ok
         assert out.text.contains("clean-out")
@@ -1036,7 +1054,7 @@ test "background jobs cap output at spill limit, count toward session cap and ke
         // discarded, and exit code 7 preserved (no SIGPIPE kill).
         let bg = tb.execute("shell", shell_bg_args("yes ABCD | head -c 1200000; exit 7", 10_000u64))
         assert bg.ok
-        wait_seconds("0.6")
+        wait_job(mut tb, 1u64)
         let out = tb.execute("shell", shell_job_args("output", 1u64))
         assert out.text.contains("exited code 7")
         assert out.text.contains("output capped at 1048576 bytes")
@@ -1057,7 +1075,7 @@ test "background jobs cap output at spill limit, count toward session cap and ke
         tb.record_spill(std.path.join(dir, "budget-used"), SPILL_TOTAL_MAX_BYTES - tb.spill_total())
         let bg2 = tb.execute("shell", shell_bg_args("printf 'discarded-bytes'", 10_000u64))
         assert bg2.ok
-        wait_seconds("0.3")
+        wait_job(mut tb, 2u64)
         let out2 = tb.execute("shell", shell_job_args("output", 2u64))
         assert out2.text.contains("exited code 0")
         assert out2.text.contains("output capped at 0 bytes")
@@ -1101,7 +1119,6 @@ test "background jobs enforce 8 running limit and timeout_ms without polling" {
             pids.push(p)
         }
         tb1.shutdown()
-        wait_seconds("0.05")
         for p in pids {
             assert process_gone(p)
         }
@@ -1112,8 +1129,7 @@ test "background jobs enforce 8 running limit and timeout_ms without polling" {
         assert tbg.ok
         let pid: u32 = parse_started_pid(tbg.text) ?? 0u32
         assert pid != 0u32
-        assert !process_gone(pid)
-        wait_seconds("0.8")
+        assert pid_alive(pid)
         assert process_gone(pid)
         let after = tb2.execute("shell", shell_action_args("jobs"))
         assert !after.text.contains("running")
@@ -1190,10 +1206,12 @@ test "read tracking follows file identity across case, hard links and atomic rep
         // Case variation on APFS: read lowercase, write uppercase.
         let p1: str = std.path.join(dir, "note.txt")
         std.sys.write_text(p1, "alpha\n")?
+        // macOS usually treats the two spellings as one file, Linux as two.
+        let same_file = std.sys.Fs.exists(std.path.join(dir, "NOTE.TXT"))?
         assert tb.execute("read", read_args("note.txt")).ok
         let w1 = tb.execute("write", write_args("NOTE.TXT", "beta\n"))
         assert w1.ok
-        assert std.sys.Fs.read_text(p1)? == "beta\n"
+        assert std.sys.Fs.read_text(p1)? == (if same_file { "beta\n" } else { "alpha\n" })
         // Case variation after external modification still fails via the hash.
         let p2: str = std.path.join(dir, "note2.txt")
         std.sys.write_text(p2, "one\n")?
@@ -1201,7 +1219,7 @@ test "read tracking follows file identity across case, hard links and atomic rep
         std.sys.write_text(p2, "outside\n")?
         let e2 = tb.execute("edit", edit_args("NOTE2.TXT", "outside", "hacked"))
         assert !e2.ok
-        assert e2.text.contains("changed since it was read")
+        assert !same_file || e2.text.contains("changed since it was read")
         assert std.sys.Fs.read_text(p2)? == "outside\n"
         // Hard link to the same inode is found through identity, not name.
         let p3: str = std.path.join(dir, "hard.txt")
@@ -1220,7 +1238,7 @@ test "read tracking follows file identity across case, hard links and atomic rep
         assert wa.ok
         let wb = tb.execute("write", write_args("ATOM.TXT", "third\n"))
         assert wb.ok
-        assert std.sys.Fs.read_text(p4)? == "third\n"
+        assert std.sys.Fs.read_text(p4)? == (if same_file { "third\n" } else { "second\n" })
         tb.shutdown()
     }
 }
@@ -1459,4 +1477,11 @@ test "a finished background job leaves no timeout process behind" {
         assert !left
         tb.shutdown()
     }
+}
+
+test "a killed process that Linux still lists does not count as running" {
+    assert is_ended_state("4321 (sh) Z 1 4320 4320 0 -1")
+    assert is_ended_state("4321 (odd) name) Z 1 4320")
+    assert !is_ended_state("4321 (sh) S 1 4320 4320 0 -1")
+    assert !is_ended_state("4321 (a) Z b) R 1 4320")
 }
