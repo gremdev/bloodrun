@@ -449,6 +449,10 @@ class LoopbackServer:
         self.srv.shutdown()
 
 
+def _init_git_project(proj):
+    subprocess.run(["git", "init", "-q", "-b", "main", proj], env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+
+
 def make_env(td, port, with_provider=True, with_project_cfg=False):
     home = os.path.join(td, "home")
     cfg_dir = os.path.join(home, ".config", "bloodrun")
@@ -457,6 +461,7 @@ def make_env(td, port, with_provider=True, with_project_cfg=False):
     os.makedirs(cfg_dir, exist_ok=True)
     os.makedirs(data_dir, exist_ok=True)
     os.makedirs(proj, exist_ok=True)
+    _init_git_project(proj)
     cfg_path = os.path.join(cfg_dir, "config.toml")
     if with_provider:
         with open(cfg_path, "w") as f:
@@ -2379,6 +2384,278 @@ def test_skill_queued_shows_slash_and_sends_full_text_after_restart(srv):
         assert rc2 == 0
         print("PASS 33b-queued-skill-after-quit-and-restart")
 
+
+def _install_fake_orch_connector(cfg_dir, bin_path, cid="fake-w", log_file="", account_folder="FAKE_ACCT_HOME"):
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    map_src = os.path.join(repo_root, "connectors", "claude-code", "map.lua")
+    cdir = os.path.join(cfg_dir, "bloodrun", "connectors", cid)
+    os.makedirs(cdir, exist_ok=True)
+    worker_py = os.path.join(cdir, "fake_worker.py")
+    script = f"""#!{sys.executable}
+import json, os, subprocess, sys, time
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+def run_task_done(msg):
+    env = os.environ.copy()
+    r = subprocess.run([{bin_path!r}, "task", "done", "--text", msg], env=env, capture_output=True, text=True)
+    if {log_file!r}:
+        with open({log_file!r}, "a") as lf:
+            lf.write(f"DONE rc={{r.returncode}} pid={{os.getpid()}} out={{r.stdout.strip()}} err={{r.stderr.strip()}}\\n")
+
+if "--status" in sys.argv:
+    print("signed in as fake@example.test")
+    sys.exit(0)
+
+if "--login" in sys.argv:
+    sys.stdout.write("Enter code: ")
+    sys.stdout.flush()
+    line = sys.stdin.readline().strip()
+    home = os.environ.get({account_folder!r}, "")
+    if home:
+        os.makedirs(home, exist_ok=True)
+        with open(os.path.join(home, "login_marker.txt"), "w") as mf:
+            mf.write(line)
+    print(f"SIGNED_IN_OK:{{line}}", flush=True)
+    time.sleep(0.2)
+    sys.exit(0)
+
+emit({{"type": "system", "subtype": "init", "session_id": f"sess-{{os.getpid()}}"}})
+raw = sys.stdin.readline()
+prompt = ""
+if raw:
+    try:
+        obj = json.loads(raw)
+        prompt = json.dumps(obj)
+    except Exception:
+        prompt = raw
+if {log_file!r}:
+    with open({log_file!r}, "a") as lf:
+        lf.write(f"START pid={{os.getpid()}} sock={{bool(os.environ.get('BLOODRUN_SOCK'))}} tok={{len(os.environ.get('BLOODRUN_TOKEN', ''))}}\\n")
+
+if "MODE:perm" in prompt:
+    emit({{
+        "type": "control_request",
+        "request_id": "perm-w1",
+        "request": {{
+            "subtype": "can_use_tool",
+            "tool_name": "Bash",
+            "input": {{"command": "echo worker-approved"}},
+            "description": "Worker needs approval",
+            "tool_use_id": "tu-1",
+        }},
+    }})
+    while True:
+        resp_line = sys.stdin.readline()
+        if not resp_line:
+            sys.exit(1)
+        if "control_response" in resp_line and "perm-w1" in resp_line:
+            break
+    run_task_done("w1 approved and finished")
+    emit({{"type": "result", "subtype": "success", "session_id": f"sess-{{os.getpid()}}", "result": "w1 done"}})
+    sys.exit(0)
+
+if "MODE:sleep" in prompt:
+    time.sleep(30)
+    sys.exit(0)
+
+run_task_done("w2 fast finished")
+emit({{"type": "result", "subtype": "success", "session_id": f"sess-{{os.getpid()}}", "result": "w2 done"}})
+"""
+    with open(worker_py, "w") as f:
+        f.write(script)
+    os.chmod(worker_py, 0o755)
+    toml_txt = f"""[connector]
+id = "{cid}"
+program = "{worker_py}"
+speaks = "jsonl"
+start = ["--jsonl"]
+resume = ["--jsonl", "--resume", "{{session}}"]
+tested = "1.0.0"
+enabled = true
+
+[account]
+folder = "{account_folder}"
+login = ["--login"]
+status = ["--status"]
+"""
+    with open(os.path.join(cdir, "connector.toml"), "w") as f:
+        f.write(toml_txt)
+    with open(map_src, "r") as sf, open(os.path.join(cdir, "map.lua"), "w") as df:
+        df.write(sf.read())
+    return cdir
+
+
+def _no_agent_leftovers(data_dir):
+    """The project's task folder exists and names no process that still runs."""
+    folders = glob.glob(os.path.join(data_dir, "orch-graph", "*"))
+    assert len(folders) == 1, folders
+    for path in glob.glob(os.path.join(folders[0], "orch-pids.json")):
+        with open(path) as f:
+            for e in json.load(f).get("entries", []):
+                try:
+                    os.kill(e["pid"], 0)
+                    return False
+                except ProcessLookupError:
+                    pass
+    return True
+
+
+def test_agents_end_to_end_lead_two_workers_approval_and_quits(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg_dir = env["XDG_CONFIG_HOME"]
+        log_file = os.path.join(td, "workers.log")
+        _install_fake_orch_connector(cfg_dir, BIN, cid="fake-w", log_file=log_file)
+        # First check: shell tool sees NO BLOODRUN_TOKEN / BLOODRUN_SOCK.
+        # Second: model calls agents tool twice (w1 needs approval, w2 fast).
+        # Third: woken lead answers ALL_WORKERS_DONE.
+        srv.set_script([
+            ("fast", reply(calls=[("sh1", "shell", {"command": "env | grep -E 'BLOODRUN_(TOKEN|SOCK)=' || echo NO_ORCH_TOKEN"})])),
+            ("fast", reply(calls=[
+                ("ag1", "agents", {"command": "task start --agent fake-w --id w1 --read-only", "text": "MODE:perm"}),
+                ("ag2", "agents", {"command": "task start --agent fake-w --id w2 --read-only", "text": "MODE:fast"}),
+            ])),
+            ("fast", reply("STARTED_TWO")),
+            ("fast", reply("ALL_WORKERS_DONE")),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("check env and start two workers\r")
+        # Approve shell tool call
+        assert p.wait_screen("Allow", 6.0), p.screen_text()
+        time.sleep(0.5)
+        p.send("y\r")
+        # Verify shell tool output has NO_ORCH_TOKEN
+        assert wait_seen(srv, base + 2, 6.0, p), "second request after shell did not arrive"
+        assert "NO_ORCH_TOKEN" in srv.seen[base + 1][1], f"Token leaked into shell env:\n{srv.seen[base + 1][1]}"
+        # Approve first agents tool call (other(agents))
+        assert p.wait_screen("command: task start --agent fake-w --id w1", 6.0), p.screen_text()
+        time.sleep(0.5)
+        p.send("y\r")
+        # Approve second agents tool call
+        assert p.wait_screen("command: task start --agent fake-w --id w2", 6.0), p.screen_text()
+        time.sleep(0.5)
+        p.send("y\r")
+        assert p.wait_screen("STARTED_TWO", 8.0), p.screen_text()
+        # Open agents screen with Ctrl+G and wait for worker w1's approval card
+        p.send("\x07")
+        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("worker-approved", 8.0), f"Worker approval not shown on agents screen:\n{p.screen_text()}"
+        time.sleep(0.5)
+        p.send("y\r")
+        # Return to session and wait for woken lead answer
+        p.send("\x07")
+        assert p.wait_screen("ALL_WORKERS_DONE", 12.0), f"Lead was not woken after workers finished:\n{p.screen_text()}"
+        # Verify prefix stability across all requests in this session
+        p_bytes0 = _prefix_bytes(srv.seen[base][1])
+        for idx in range(base + 1, len(srv.seen)):
+            assert _prefix_bytes(srv.seen[idx][1]) == p_bytes0, f"Prefix changed on request {idx - base}"
+        # Quit way 1: /exit
+        p.send("/exit\r")
+        rc = p.wait_exit(10.0)
+        p.close()
+        assert rc == 0, f"/exit returned {rc}:\n{p.screen_text()}"
+        assert _no_agent_leftovers(data_dir)
+        # Quit way 2: Ctrl+C twice
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        p2.send("\x03")
+        time.sleep(0.15)
+        p2.send("\x03")
+        rc2 = p2.wait_exit(10.0)
+        p2.close()
+        assert rc2 == 0, f"Ctrl+C twice returned {rc2}"
+        assert _no_agent_leftovers(data_dir)
+        # Quit way 3: close PTY master (closed terminal)
+        p3 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p3.read_until("m1", 5.0), p3.screen_text()
+        p3.close()
+        rc3 = p3.proc.wait(timeout=10.0)
+        assert _no_agent_leftovers(data_dir)
+        print("PASS 34-agents-e2e-two-workers-approval-wake-and-three-quits")
+
+
+def test_ctrl_g_during_stream_and_approval_isolation(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        gate = threading.Event()
+        srv.set_script([
+            ("hold", (gate, reply("STREAMED_AFTER_CTRL_G"))),
+            ("fast", reply(calls=[("iso1", "shell", {"command": "true; echo ISOLATION_CHECK"})])),
+            ("fast", reply("ISOLATION_DONE")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        # 1. Ctrl+G while the model is answering
+        p.send("hold reply\r")
+        time.sleep(0.25)
+        p.send("\x07")
+        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        p.send("\x07")
+        gate.set()
+        assert p.wait_screen("STREAMED_AFTER_CTRL_G", 8.0), p.screen_text()
+        # 2. Ctrl+G while a session approval is open; keys on agents screen must NOT answer it
+        p.send("trigger approval\r")
+        assert p.wait_screen("ISOLATION_CHECK", 6.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        time.sleep(0.5)
+        p.send("y\r")
+        p.send("n\r")
+        time.sleep(0.2)
+        p.send("\x07")
+        assert p.wait_screen("ISOLATION_CHECK", 4.0), "Session approval disappeared after keys on agents screen"
+        # Now explicitly allow the session approval
+        time.sleep(0.5)
+        p.send("y\r")
+        assert p.wait_screen("ISOLATION_DONE", 6.0), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 35-ctrl-g-during-stream-and-approval-isolation")
+
+
+def test_account_signin_in_term_pane(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg_dir = env["XDG_CONFIG_HOME"]
+        _install_fake_orch_connector(cfg_dir, BIN, cid="fake-acct", account_folder="FAKE_ACCT_HOME")
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        p.send("+")
+        assert p.wait_screen("Agents and accounts", 4.0), p.screen_text()
+        assert p.wait_screen("fake-acct", 5.0), p.screen_text()
+        # Add a non-default account 'work' (default is left alone per policy)
+        p.send("a")
+        assert p.wait_screen("Add account", 4.0), p.screen_text()
+        p.send("work\r")
+        assert p.wait_screen("fake-acct, work", 5.0), f"New account 'work' did not appear:\n{p.screen_text()}"
+        # Move selection down to 'work' and start official sign-in command inside TermPane
+        p.send("\x1b[B")
+        p.send("s")
+        assert p.wait_screen("Enter code:", 6.0), f"Sign-in pane did not prompt:\n{p.screen_text()}"
+        p.send("my-login-code\r")
+        assert p.wait_screen("SIGNED_IN_OK:my-login-code", 6.0), f"Sign-in pane did not echo result:\n{p.screen_text()}"
+        # Close pane with Ctrl+] and return cleanly to accounts screen
+        p.send("\x1d")
+        assert p.wait_screen("Agents and accounts", 4.0), f"Did not return to accounts screen:\n{p.screen_text()}"
+        p.send("\x1b")
+        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_screen("^k commands", 4.0), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(6.0)
+        p.close()
+        assert rc == 0, f"quit returned {rc}:\n{p.screen_text()}"
+        print("PASS 36-account-signin-in-term-pane")
+
 def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
@@ -2412,6 +2689,8 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
         folded = p.screen_text()
         assert "▸ ran 5 commands" in folded or "ran 5 commands" in folded, f"Expected folded group:\n{folded}"
         assert "=== FILES ===" not in folded, f"Heading echo leaked into folded view:\n{folded}"
+        print("--- FOLDED 120x30 ---")
+        print(folded)
 
         # Find the row (1-based) containing the folded group and click it to open
         rows = folded.splitlines()
@@ -2428,6 +2707,8 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
         opened = p.screen_text()
         assert "cat notes.txt" in opened and "+1 more" in opened, f"Short command or +1 more missing:\n{opened}"
         assert "=== NOTES ===" not in opened, f"Heading echo leaked into opened row:\n{opened}"
+        print("--- OPENED 120x30 ---")
+        print(opened)
 
         # Click again to close
         p.send(f"\x1b[<0;5;{grp_row}M\x1b[<0;5;{grp_row}m")
@@ -2437,6 +2718,8 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
         p.send("check again\r")
         if p.wait_screen("cat notes.txt", 8.0):
             p.drain(0.05)
+            print("--- RUNNING 120x30 ---")
+            print(p.screen_text())
         if p.wait_screen("Run this command?", 5.0):
             assert "cat notes.txt | head -2 && sleep 1" in p.screen_text(), f"Approval must show full command:\n{p.screen_text()}"
             time.sleep(0.4)
@@ -2448,6 +2731,311 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
         p.close()
         assert rc == 0, f"quit returned {rc}"
         print("PASS 37-folded-tools-short-cmds-and-blood-scrollbar")
+
+
+
+def _install_wire_connector(cfg_dir, cid="fake-wire", status_log="", status_delay=0.0, logout_log="", logout_delay=0.0, account_folder="WIRE_ACCT_HOME"):
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    map_src = os.path.join(repo_root, "connectors", "claude-code", "map.lua")
+    cdir = os.path.join(cfg_dir, "bloodrun", "connectors", cid)
+    os.makedirs(cdir, exist_ok=True)
+    worker_py = os.path.join(cdir, "wire_worker.py")
+    script = f"""#!{sys.executable}
+import json, os, sys, time
+
+def mark(path, line):
+    if path:
+        with open(path, "a") as f:
+            f.write(line + "\\n")
+
+if "--status" in sys.argv:
+    mark({status_log!r}, "status-start %d" % os.getpid())
+    if {status_delay!r} > 0:
+        time.sleep({status_delay!r})
+    mark({status_log!r}, "status-end %d" % os.getpid())
+    print("signed in as wire@example.test")
+    sys.exit(0)
+
+if "--logout" in sys.argv:
+    mark({logout_log!r}, "logout-start %d" % os.getpid())
+    if {logout_delay!r} > 0:
+        time.sleep({logout_delay!r})
+    mark({logout_log!r}, "logout-end %d" % os.getpid())
+    print("SIGNED_OUT", flush=True)
+    sys.exit(0)
+
+if "--login" in sys.argv:
+    sys.stdout.write("Enter code: ")
+    sys.stdout.flush()
+    line = sys.stdin.readline().strip()
+    print("SIGNED_IN_OK:" + line, flush=True)
+    time.sleep(0.2)
+    sys.exit(0)
+
+sys.stdout.write(json.dumps({{"type": "system", "subtype": "init", "session_id": "wire-%d" % os.getpid()}}) + "\\n")
+sys.stdout.flush()
+raw = sys.stdin.readline()
+if "MODE:sleep" in raw:
+    time.sleep(30)
+    sys.exit(0)
+sys.stdout.write(json.dumps({{"type": "result", "subtype": "success", "session_id": "wire-%d" % os.getpid(), "result": "wire worker done"}}) + "\\n")
+sys.stdout.flush()
+"""
+    with open(worker_py, "w") as f:
+        f.write(script)
+    os.chmod(worker_py, 0o755)
+    toml_txt = f"""[connector]
+id = "{cid}"
+program = "{worker_py}"
+speaks = "jsonl"
+start = ["--jsonl"]
+resume = ["--jsonl", "--resume", "{{session}}"]
+tested = "1.0.0"
+enabled = true
+
+[account]
+folder = "{account_folder}"
+login = ["--login"]
+logout = ["--logout"]
+status = ["--status"]
+"""
+    with open(os.path.join(cdir, "connector.toml"), "w") as f:
+        f.write(toml_txt)
+    with open(map_src, "r") as sf, open(os.path.join(cdir, "map.lua"), "w") as df:
+        df.write(sf.read())
+    return cdir
+
+
+def _tool_names(raw):
+    return [t.get("name", "") for t in json.loads(raw).get("tools", [])]
+
+
+def test_wire_startup_status_demo_and_quit_during_status(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg_dir = env["XDG_CONFIG_HOME"]
+        slog = os.path.join(td, "status.log")
+        _install_wire_connector(cfg_dir, cid="fake-slow", status_log=slog, status_delay=8.0)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        t0 = time.monotonic()
+        assert p.read_until("m1", 3.0), p.screen_text()
+        assert time.monotonic() - t0 < 2.0, "first paint waited for connector status"
+        p.drain(0.3)
+        assert not os.path.exists(slog), "startup ran connector status before agents were opened"
+        # Early Add Account uses real connectors only, never the demo list.
+        p.send("\x07")
+        assert p.wait_screen("Your agents", 3.0), p.screen_text()
+        p.send("+")
+        assert p.wait_screen("Agents and accounts", 3.0), p.screen_text()
+        assert p.wait_screen("fake-slow", 3.0), p.screen_text()
+        p.send("a")
+        assert p.wait_screen("Add account", 3.0), p.screen_text()
+        scr = p.screen_text()
+        for demo in ("Claude Code", "Codex", "Antigravity", "OpenCode", "Pi"):
+            assert not re.search(r"\b" + re.escape(demo) + r"\b", scr), f"demo agent {demo} shown on Add account:\n{scr}"
+        assert "fake-slow" in scr, f"installed connector missing from Add account:\n{scr}"
+        # Opening agents started one status check; quitting must cancel it fast.
+        assert wait_seen_file(slog, 1.0), "status refresh did not start"
+        assert len([ln for ln in open(slog).read().splitlines() if ln.startswith("status-start")]) == 1
+        t1 = time.monotonic()
+        p.send("/quit\r")
+        rc = p.wait_exit(3.0)
+        dt = time.monotonic() - t1
+        p.close()
+        assert rc == 0, f"quit during status returned {rc}"
+        assert dt < 2.0, f"quit waited on slow status: {dt:.2f}s"
+        print("PASS 38-wire-startup-status-demo-and-quit")
+
+
+def wait_seen_file(path, timeout=2.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            return True
+        time.sleep(0.03)
+    return os.path.exists(path) and os.path.getsize(path) > 0
+
+
+def test_wire_remove_account_off_ui_thread_and_quit(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg_dir = env["XDG_CONFIG_HOME"]
+        llog = os.path.join(td, "logout.log")
+        _install_wire_connector(cfg_dir, cid="fake-acct", logout_log=llog, logout_delay=6.0)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        p.send("+")
+        assert p.wait_screen("Agents and accounts", 4.0), p.screen_text()
+        assert p.wait_screen("fake-acct", 4.0), p.screen_text()
+        p.send("a")
+        assert p.wait_screen("Add account", 4.0), p.screen_text()
+        p.send("work\r")
+        assert p.wait_screen("fake-acct, work", 5.0), p.screen_text()
+        p.send("\x1b[B")
+        time.sleep(0.15)
+        p.send("r")
+        assert p.wait_screen("Remove account 'work'", 4.0), p.screen_text()
+        p.send("y")
+        t0 = time.monotonic()
+        assert p.wait_screen("Removing account", 1.5), f"screen froze during sign-out:\n{p.screen_text()}"
+        assert "Remove account 'work' for fake-acct?" not in p.screen_text()
+        assert p.wait_screen("Removed account 'work'", 9.0), p.screen_text()
+        assert time.monotonic() - t0 >= 4.0, "sign-out did not actually run"
+        assert os.path.exists(llog) and "logout-end" in open(llog).read()
+        # Start another slow sign-out, then quit: quit must not wait for it.
+        p.send("a")
+        assert p.wait_screen("Add account", 4.0), p.screen_text()
+        p.send("work2\r")
+        assert p.wait_screen("fake-acct, work2", 5.0), p.screen_text()
+        p.send("\x1b[B")
+        p.send("\x1b[B")
+        time.sleep(0.15)
+        p.send("r")
+        assert p.wait_screen("Remove account 'work2'", 4.0), p.screen_text()
+        p.send("y")
+        assert p.wait_screen("Removing account", 1.5), p.screen_text()
+        assert wait_seen_file(llog, 1.0) and "logout-start" in open(llog).read()
+        t1 = time.monotonic()
+        p.send("/quit\r")
+        rc = p.wait_exit(3.0)
+        dt = time.monotonic() - t1
+        p.close()
+        assert rc == 0, f"quit during sign-out returned {rc}"
+        assert dt < 2.0, f"quit waited on slow sign-out: {dt:.2f}s"
+        print("PASS 39-wire-remove-account-off-ui-thread-and-quit")
+
+
+def test_wire_second_window_no_agents_tool_and_reopen_notice(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        _install_wire_connector(env["XDG_CONFIG_HOME"], cid="fake-wire")
+        srv.set_script([
+            ("fast", reply("P1_OK")),
+            ("fast", reply("P2_OK")),
+            ("fast", reply("P2B_OK")),
+        ])
+        base = len(srv.seen)
+        p1 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p1.read_until("m1", 5.0), p1.screen_text()
+        p1.send("hello one\r")
+        assert p1.wait_screen("P1_OK", 8.0), p1.screen_text()
+        assert wait_seen(srv, base + 1, 5.0, p1)
+        tools1 = _tool_names(srv.seen[base][1])
+        assert "agents" in tools1, f"first window lacks agents tool: {tools1}"
+        time.sleep(0.4)
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        assert p2.wait_screen("Another Bloodrun", 5.0), f"main screen has no second-window notice:\n{p2.screen_text()}"
+        assert "reopen" in p2.screen_text().lower(), p2.screen_text()
+        p2.send("hello two\r")
+        assert p2.wait_screen("P2_OK", 8.0), p2.screen_text()
+        assert wait_seen(srv, base + 2, 5.0, p2)
+        tools2 = _tool_names(srv.seen[base + 1][1])
+        assert "agents" not in tools2, f"second window advertised agents: {tools2}"
+        assert "read" in tools2, tools2
+        p2.send("\x07")
+        assert p2.wait_screen("Your agents", 4.0), p2.screen_text()
+        scr2 = p2.screen_text()
+        assert "another bloodrun" in scr2.lower() and "reopen" in scr2.lower(), f"agents screen lacks notice:\n{scr2}"
+        p1.send("/quit\r")
+        rc1 = p1.wait_exit(6.0)
+        p1.close()
+        assert rc1 == 0, f"first window quit returned {rc1}"
+        time.sleep(0.3)
+        p2.send("\x07")
+        assert p2.wait_screen("^k commands", 4.0), p2.screen_text()
+        p2.send("after close\r")
+        assert p2.wait_screen("P2B_OK", 8.0), p2.screen_text()
+        assert wait_seen(srv, base + 3, 5.0, p2)
+        tools3 = _tool_names(srv.seen[base + 2][1])
+        assert "agents" not in tools3, f"second window changed its tool list or took over: {tools3}"
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(5.0)
+        p2.close()
+        assert rc2 == 0, f"second window quit returned {rc2}"
+        print("PASS 40-wire-second-window-no-agents-tool-reopen-notice")
+
+
+def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
+    # /quit on the agents overview
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0, f"/quit on agents screen returned {rc}"
+    # /exit on the accounts screen
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        p.send("+")
+        assert p.wait_screen("Agents and accounts", 4.0), p.screen_text()
+        p.send("/exit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0, f"/exit on accounts screen returned {rc}"
+    # Ctrl+C twice on the agents overview
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        p.send("\x03")
+        assert p.wait_screen("Press Ctrl+C again to quit", 3.0), p.screen_text()
+        time.sleep(0.15)
+        p.send("\x03")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0, f"Ctrl+C twice quit on agents overview returned {rc}"
+    # Ctrl+C twice on accounts, and Ctrl+C never inserts c into an account name.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        p.send("+")
+        assert p.wait_screen("Agents and accounts", 4.0), p.screen_text()
+        p.send("\x03")
+        assert p.wait_screen("Press Ctrl+C again to quit", 3.0), p.screen_text()
+        assert "Select a task first" not in p.screen_text(), f"Ctrl+C ran the c shortcut:\n{p.screen_text()}"
+        time.sleep(0.15)
+        p.send("\x03")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0, f"Ctrl+C twice quit on accounts returned {rc}"
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        p.send("+")
+        assert p.wait_screen("Agents and accounts", 4.0), p.screen_text()
+        p.send("a")
+        assert p.wait_screen("Add account", 4.0), p.screen_text()
+        p.send("work")
+        assert p.wait_screen("work", 2.0), p.screen_text()
+        p.send("\x03")
+        assert p.wait_screen("Press Ctrl+C again to quit", 3.0), p.screen_text()
+        scr = p.screen_text()
+        assert "workc" not in scr, f"Ctrl+C inserted c into account name:\n{scr}"
+        time.sleep(0.15)
+        p.send("\x03")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0, f"Ctrl+C twice quit on Add account returned {rc}"
+    print("PASS 41-wire-quit-keys-on-agents-and-accounts")
 
 
 def main():
@@ -2480,7 +3068,14 @@ def main():
         ("test_context_size_from_model_list_reaches_session_switcher_context_and_next_start", test_context_size_from_model_list_reaches_session_switcher_context_and_next_start),
         ("test_all_models_switcher_survives_restart_and_refresh", test_all_models_switcher_survives_restart_and_refresh),
         ("test_skill_queued_shows_slash_and_sends_full_text_after_restart", test_skill_queued_shows_slash_and_sends_full_text_after_restart),
+        ("test_agents_end_to_end_lead_two_workers_approval_and_quits", test_agents_end_to_end_lead_two_workers_approval_and_quits),
+        ("test_ctrl_g_during_stream_and_approval_isolation", test_ctrl_g_during_stream_and_approval_isolation),
+        ("test_account_signin_in_term_pane", test_account_signin_in_term_pane),
         ("test_folded_tools_short_cmds_and_blood_scrollbar", test_folded_tools_short_cmds_and_blood_scrollbar),
+        ("test_wire_startup_status_demo_and_quit_during_status", test_wire_startup_status_demo_and_quit_during_status),
+        ("test_wire_remove_account_off_ui_thread_and_quit", test_wire_remove_account_off_ui_thread_and_quit),
+        ("test_wire_second_window_no_agents_tool_and_reopen_notice", test_wire_second_window_no_agents_tool_and_reopen_notice),
+        ("test_wire_quit_keys_on_agents_and_accounts_screens", test_wire_quit_keys_on_agents_and_accounts_screens),
     ]
     try:
         for name, fn in tests:

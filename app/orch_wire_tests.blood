@@ -1,0 +1,229 @@
+namespace app
+
+// Wiring fixes: account removal in use, startup status checks, agents tool
+// availability and frozen resume tools, and modified keys on agent screens.
+
+priv fn wire_tools_of(now_ms: u64, move lp: Loop) -> Vec<wire.Tool> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let res: Result<wire.Request, context.Error> = try { lp.ctx.prepare([], now_ms)? }
+    let out: Vec<wire.Tool> = []
+    match move res {
+        .Ok(r) => {
+            for t in r.tools {
+                out.push(t.clone())
+            }
+        },
+        .Err(_) => assert false,
+    }
+    close_loop_session(move lp)
+    out
+}
+
+test "account removal refuses in a plain sentence while a worker or waiting task uses it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("wireuse")?
+            defer ou_rm_tree(root)
+            let st = ou_setup(root, ["fake-a"])?
+            let cdir = ou_make_connector(root, "fake-acct", st.script.clone(), "jsonl")?
+            let toml_path = std.path.join(cdir.clone(), "connector.toml")
+            let toml_txt = ou_read_file(toml_path.clone()).replace("folder = \"\"", "folder = \"FAKE_ACCT_HOME\"")
+            assert ou_write_file(toml_path, toml_txt)
+
+            let loaded = agents.load(cdir.clone(), false)?
+            let acct_root = std.path.join(root, "accounts")
+            let store = agents.AccountStore.new(acct_root.clone())
+            let _work = agents.AccountStore.add(store.clone(), loaded.connector.clone(), "work")?
+            let _wait = agents.AccountStore.add(store.clone(), loaded.connector.clone(), "wait")?
+            let work_folder = std.path.join(acct_root.clone(), "fake-acct-work")
+            let wait_folder = std.path.join(acct_root.clone(), "fake-acct-wait")
+            assert std.sys.Fs.exists(work_folder.clone()) ?? false
+            assert std.sys.Fs.exists(wait_folder.clone()) ?? false
+
+            let cfg = st.cfg.clone()
+            cfg.extra_connectors = [cdir.clone()]
+            cfg.lead_agent = "none"
+            cfg.initial_tasks = [
+                agents.TaskSpec { id: "u1", title: "holding", brief: "MODE:hold\nLOGDIR: ${st.logdir}\n", agent: "fake-acct", account: .Some("work".clone()), read_only: true },
+                agents.TaskSpec { id: "u2", title: "waiting", brief: "MODE:generic\nLOGDIR: ${st.logdir}\n", agent: "fake-acct", account: .Some("wait".clone()), needs: ["u1"], read_only: true },
+            ]
+            run_orch(cfg, { move rt =>
+                assert ou_wait_until(12_000u64, { =>
+                    rt.tick()
+                    ou_file_exists(std.path.join(st.logdir, "active-u1"))
+                })
+                rt.handle_action(.AccountRemove { agent: "fake-acct", account: "work".clone() })
+                assert ou_wait_until(4_000u64, { =>
+                    rt.tick()
+                    rt.view.status_msg.contains("still in use") && rt.view.status_msg.contains("task u1")
+                })
+                assert std.sys.Fs.exists(work_folder.clone()) ?? false
+
+                rt.handle_action(.AccountRemove { agent: "fake-acct", account: "wait".clone() })
+                assert ou_wait_until(4_000u64, { =>
+                    rt.tick()
+                    rt.view.status_msg.contains("still in use") && rt.view.status_msg.contains("task u2")
+                })
+                assert std.sys.Fs.exists(wait_folder.clone()) ?? false
+
+                let _ = ou_write_file(std.path.join(st.logdir, "release"), "1")
+                rt.close()
+                rt
+            })
+        }
+    }
+}
+
+test "startup never runs a connector status command; refresh does off the screen thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("wirestatus")?
+            defer ou_rm_tree(root)
+            let st = ou_setup(root, [])?
+            let log_path = std.path.join(root, "status-calls.log")
+            let script = std.path.join(root, "status-logger")
+            let body = "#!/bin/sh\nif [ \"$1\" = \"--fake-status\" ]; then\n  printf 'called\\n' >> \"${log_path}\"\n  printf 'signed in as fake@example.test\\n'\n  exit 0\nfi\ncat >/dev/null\n"
+            ou_write_exec(script.clone(), body)?
+            let cdir = ou_make_connector(root, "fake-st", script.clone(), "jsonl")?
+            let cfg = st.cfg.clone()
+            cfg.extra_connectors = [cdir.clone()]
+            cfg.lead_agent = "none"
+            cfg.initial_tasks = []
+            run_orch(cfg, { move rt =>
+                assert ou_wait_until(5_000u64, { =>
+                    rt.tick()
+                    rt.socket_path().len() > 0u64
+                })
+                ou_sleep_ms(200u64)
+                rt.tick()
+                assert !ou_file_exists(log_path.clone())
+                rt.refresh_accounts()
+                assert ou_wait_until(5_000u64, { =>
+                    rt.tick()
+                    ou_file_exists(log_path.clone())
+                })
+                rt.close()
+                rt
+            })
+        }
+    }
+}
+
+test "agents tool is offered only in a trusted, free git project with a connected agent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("wiretool")?
+            defer ou_rm_tree(root)
+            let st = ou_setup(root, ["fake-a"])?
+            let cfg = st.cfg.clone()
+            cfg.lead_agent = "none"
+            assert orch_agents_tool_available(cfg.clone(), true)
+            assert !orch_agents_tool_available(cfg.clone(), false)
+
+            let no_agent = cfg.clone()
+            no_agent.extra_connectors = []
+            assert !orch_agents_tool_available(no_agent, true)
+
+            let not_git = cfg.clone()
+            not_git.repo_root = root.clone()
+            assert !orch_agents_tool_available(not_git, true)
+
+            // Another window holds the project's agents lock.
+            let resolved = std.path.resolve(cfg.graph_dir.clone()) ?? cfg.graph_dir
+            let lock_path = std.path.join(resolved, "orch-engine")
+            let lk_res: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try { std.sys.Fs.try_lock_path(lock_path, .Exclusive)? }
+            match lk_res {
+                .Ok(lock_opt) => match lock_opt {
+                    .Some(l) => {
+                        assert !orch_agents_tool_available(cfg.clone(), true)
+                        std.sys.Fs.Lock.release(move l)
+                    },
+                    .None => assert false,
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "resuming a session keeps the exact saved tool list bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("wireprefix")?
+            defer ou_rm_tree(root)
+            let cwd = ou_make_git_repo(root)?
+            let settings = config.Settings.defaults()
+            let prov = provider.Provider.from_config("local", config.Provider { wire: core.Wire.AnthropicMessages, url: "http://127.0.0.1:1", key: "" })
+            let cache = provider.LimitCache.new("")
+            let (model, _price, _res) = build_model(settings.clone(), cache.clone(), prov.clone(), "local", "m1", 1000u64)
+            let resources = load_session_resources(cwd.clone(), false, "")
+            let store = session.Store.new(root.clone())
+
+            // Pre-change session: five built-in tools, sidecar without tools.
+            let s0 = open_or_create(store.clone(), "", cwd.clone(), "m1")?
+            let lp0 = build_loop(settings.clone(), cwd.clone(), root.clone(), prov.clone(), model.clone(), .None, cache.clone(), move s0, 4u64, false, 4u64, resources.clone())
+            let sid0 = lp0.store_session.meta.id.clone()
+            let tools0 = wire_tools_of(1000u64, move lp0)
+
+            // Resume it in a context where agents could now be offered; the old
+            // five-tool frozen prefix must not gain the agents tool.
+            let s1 = open_or_create(store.clone(), sid0.clone(), cwd.clone(), "m1")?
+            let inbox1 = std.sync.Shared.new_mutex<OrchToolInbox>(OrchToolInbox {})
+            let bridge1: Option<OrchToolBridge> = .Some(OrchToolBridge { inbox: inbox1.share() })
+            let lp1 = build_loop(settings.clone(), cwd.clone(), root.clone(), prov.clone(), model.clone(), .None, cache.clone(), move s1, 4u64, false, 4u64, resources.clone(), move bridge1)
+            let tools1 = wire_tools_of(2000u64, move lp1)
+            assert tools1 == tools0
+            std.sync.Shared.release_mutex(move inbox1)
+
+            // New session with the agents tool saved: resuming without the
+            // bridge must keep the exact same tool list bytes.
+            let s2 = open_or_create(store.clone(), "", cwd.clone(), "m1")?
+            let inbox2 = std.sync.Shared.new_mutex<OrchToolInbox>(OrchToolInbox {})
+            let bridge2: Option<OrchToolBridge> = .Some(OrchToolBridge { inbox: inbox2.share() })
+            let lp2 = build_loop(settings.clone(), cwd.clone(), root.clone(), prov.clone(), model.clone(), .None, cache.clone(), move s2, 4u64, false, 4u64, resources.clone(), move bridge2)
+            let sid2 = lp2.store_session.meta.id.clone()
+            let tools2 = wire_tools_of(1000u64, move lp2)
+            let saw_agents = false
+            for t in tools2 {
+                if t.name == "agents" {
+                    saw_agents = true
+                }
+            }
+            assert saw_agents
+            std.sync.Shared.release_mutex(move inbox2)
+
+            let s3 = open_or_create(store.clone(), sid2.clone(), cwd.clone(), "m1")?
+            let lp3 = build_loop(settings.clone(), cwd.clone(), root.clone(), prov.clone(), model.clone(), .None, cache.clone(), move s3, 4u64, false, 4u64, resources.clone())
+            let tools3 = wire_tools_of(2000u64, move lp3)
+            assert tools3 == tools2
+        }
+    }
+}
+
+test "real agents state has no demo agents and ignores Ctrl-modified shortcut letters" {
+    let now = 1_000_000_000u64
+    let s = bloodrun_tui.AgentsState.new(
+        "test",
+        bloodrun_tui.AgentsLeadState { name: "lead", sleeping: true },
+        [],
+        [bloodrun_tui.AgentsAccountRow { id: "fake:work", name: "fake", account: "work" }],
+        100u16, 30u16, bloodrun_tui.palette_dark(),
+    )
+    assert s.agent_choices.is_empty()
+
+    s.mode = bloodrun_tui.AgentsScreenMode.Accounts
+    s.selected_account = 0u64
+    assert !bloodrun_tui.agents_handle_key(mut s, 99u32, terminal.MOD_CTRL, terminal.KEY_PRESS, now)
+    assert s.status_msg.is_empty()
+
+    let s2 = bloodrun_tui.AgentsState.new(
+        "test",
+        bloodrun_tui.AgentsLeadState { name: "lead", sleeping: true },
+        [],
+        [],
+        100u16, 30u16, bloodrun_tui.palette_dark(),
+    )
+    s2.mode = bloodrun_tui.AgentsScreenMode.AddAccount
+    s2.input_buf = "work"
+    assert !bloodrun_tui.agents_handle_key(mut s2, 99u32, terminal.MOD_CTRL, terminal.KEY_PRESS, now)
+    assert s2.input_buf == "work"
+}

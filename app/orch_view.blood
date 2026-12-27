@@ -312,7 +312,65 @@ priv fn orch_signed_in_text(subj: str) -> bool {
     low.contains("signed in") || low.contains("logged in") || low.contains("@")
 }
 
-pub fn orch_load_catalog(cfg: OrchConfig) -> OrchAgentCatalog needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn orch_exe_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw_opt = std.os.argv0_bytes()
+    let raw_s = match raw_opt {
+        .Some(b) => b.to_str() ?? "",
+        .None => "",
+    }
+    if raw_s.is_empty() {
+        return .None
+    }
+    let exe_path = if raw_s.contains("/") {
+        raw_s
+    } else {
+        std.sys.which(raw_s, .BinaryOnly) ?? ""
+    }
+    if exe_path.is_empty() {
+        return .None
+    }
+    let resolved = std.path.resolve(exe_path) ?? exe_path
+    match try std.path.parent(resolved) {
+        .Ok(p) => if p.is_empty() { .None } else { .Some(p) },
+        .Err(_) => .None,
+    }
+}
+
+/// Candidate directories containing bundled connectors, in search order:
+/// 1. `<exe_dir>/connectors` (alongside the binary)
+/// 2. `<exe_dir>/../share/bloodrun/connectors` (standard install layout)
+/// 3. `<repo_root>/connectors` (development checkout)
+pub fn orch_bundled_connectors_dirs(repo_root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let cands: Vec<str> = []
+    match orch_exe_dir() {
+        .Some(ed) => {
+            cands.push(std.path.join(ed.clone(), "connectors"))
+            cands.push(std.path.join(ed, "../share/bloodrun/connectors"))
+        },
+        .None => {},
+    }
+    if !repo_root.is_empty() {
+        cands.push(std.path.join(repo_root, "connectors"))
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for c in cands {
+        if !(std.sys.Fs.exists(c) ?? false) {
+            continue
+        }
+        let norm = std.path.resolve(c) ?? c.clone()
+        if !seen.contains(norm.clone()) {
+            let _ = seen.insert(norm.clone())
+            out.push(norm)
+        }
+    }
+    out
+}
+
+/// Load connector files without running any connector command or status
+/// check. Shared by the fast startup catalog, the refresh catalog and the
+/// preflight check for whether the `agents` tool should be offered.
+priv fn orch_scan_connectors(cfg: OrchConfig) -> (Vec<agents.LoadedConnector>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let loaded: Vec<agents.LoadedConnector> = []
     let seen_ids: Set<str> = Set.new()
     let notes: Vec<str> = []
@@ -327,26 +385,94 @@ pub fn orch_load_catalog(cfg: OrchConfig) -> OrchAgentCatalog needs { std.sys.Fs
             .Err(e) => notes.push("connector ${extra_path} could not be loaded: ${e.detail}"),
         }
     }
-    let cdir: Option<str> = match cfg.connectors_dir {
-        .Some(d) => .Some(d.clone()),
-        .None => agents.connectors_dir(),
-    }
-    match cdir {
-        .Some(d) => {
-            for path in agents.list_in(d) {
-                match try { agents.load(path, false)? } {
-                    .Ok(l) => {
-                        if !seen_ids.contains(l.connector.id.clone()) {
-                            let _ = seen_ids.insert(l.connector.id.clone())
-                            loaded.push(l)
-                        }
-                    },
-                    .Err(e) => notes.push("connector ${path}: ${e.detail}"),
-                }
+    let scan_dirs: Vec<str> = []
+    match cfg.connectors_dir {
+        .Some(d) => scan_dirs.push(d.clone()),
+        .None => {
+            match agents.connectors_dir() {
+                .Some(d) => scan_dirs.push(d),
+                .None => {},
+            }
+            for bd in orch_bundled_connectors_dirs(cfg.repo_root) {
+                scan_dirs.push(bd.clone())
             }
         },
-        .None => {},
     }
+    for d in scan_dirs {
+        for path in agents.list_in(d) {
+            match try { agents.load(path, false)? } {
+                .Ok(l) => {
+                    if !seen_ids.contains(l.connector.id.clone()) {
+                        let _ = seen_ids.insert(l.connector.id.clone())
+                        loaded.push(l)
+                    }
+                },
+                .Err(e) => notes.push("connector ${path}: ${e.detail}"),
+            }
+        }
+    }
+    (loaded, notes)
+}
+
+/// True when at least one connected, enabled pipe connector is installed.
+pub fn orch_has_connected_agent(cfg: OrchConfig) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let scanned = orch_scan_connectors(cfg)
+    for l in scanned.0 {
+        let c = l.connector
+        if c.enabled && c.speaks != agents.Speaks.Screen && orch_program_installed(c.program) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a git project is healthy enough to offer Bloodrun's own lead
+/// the `agents` tool: the folder is trusted, it is a git repository, at least
+/// one connected agent exists, and no other Bloodrun owns the agents lock.
+pub fn orch_agents_tool_available(cfg: OrchConfig, trusted: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !trusted {
+        return false
+    }
+    if !(std.sys.Fs.exists(std.path.join(cfg.repo_root.clone(), ".git")) ?? false) {
+        return false
+    }
+    if !orch_has_connected_agent(cfg.clone()) {
+        return false
+    }
+    if cfg.graph_dir.is_empty() {
+        return true
+    }
+    let mk_res: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(cfg.graph_dir)? }
+    if mk_res.is_err() {
+        return false
+    }
+    let resolved = std.path.resolve(cfg.graph_dir) ?? cfg.graph_dir
+    let lock_path = std.path.join(resolved, "orch-engine")
+    let lk_res: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try { std.sys.Fs.try_lock_path(lock_path, .Exclusive)? }
+    match lk_res {
+        .Ok(lock_opt) => match lock_opt {
+            .Some(l) => {
+                std.sys.Fs.Lock.release(move l)
+                true
+            },
+            .None => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn orch_cancel_requested(cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex<bool, bool>(cancel, { b => b })
+}
+
+priv fn orch_load_catalog_impl(
+    cfg: OrchConfig,
+    check_status: bool,
+    cancel: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> OrchAgentCatalog needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let scanned = orch_scan_connectors(cfg.clone())
+    let loaded = scanned.0
+    let notes = scanned.1
 
     let store_opt: Option<agents.AccountStore> = match cfg.accounts_root {
         .Some(root) => .Some(agents.AccountStore.new(root)),
@@ -387,8 +513,8 @@ pub fn orch_load_catalog(cfg: OrchConfig) -> OrchAgentCatalog needs { std.sys.Fs
                     let st_now = base_st
                     let note_now = ""
                     if ai.is_default {
-                        if c.account.status.len() > 0u64 && c.enabled && installed {
-                            match try { agents.AccountStore.status(st, c, "default")? } {
+                        if check_status && c.account.status.len() > 0u64 && c.enabled && installed && !orch_cancel_requested(cancel) {
+                            match try { agents.AccountStore.status_cancellable(st, c, "default", cancel)? } {
                                 .Ok(subj) => {
                                     if orch_signed_in_text(subj) {
                                         st_now = bloodrun_tui.AgentsAccountStatus.SignedIn
@@ -414,6 +540,9 @@ pub fn orch_load_catalog(cfg: OrchConfig) -> OrchAgentCatalog needs { std.sys.Fs
                         account: ai.name.clone(),
                         status: st_now,
                         note: note_now,
+                        is_default: ai.is_default,
+                        can_sign_in: c.account.login.len() > 0u64 && installed && c.enabled,
+                        can_remove: !ai.is_default,
                     })
                 }
             },
@@ -427,6 +556,9 @@ pub fn orch_load_catalog(cfg: OrchConfig) -> OrchAgentCatalog needs { std.sys.Fs
                 account: "default",
                 status: if installed && def_signed { bloodrun_tui.AgentsAccountStatus.SignedIn } else { bloodrun_tui.AgentsAccountStatus.SignIn },
                 note: def_note,
+                is_default: true,
+                can_sign_in: c.account.login.len() > 0u64 && installed && c.enabled,
+                can_remove: false,
             })
         }
         let avail = c.enabled && installed && c.speaks != agents.Speaks.Screen
@@ -442,6 +574,29 @@ pub fn orch_load_catalog(cfg: OrchConfig) -> OrchAgentCatalog needs { std.sys.Fs
         })
     }
     OrchAgentCatalog { connectors: loaded, accounts: rows, lead_infos: infos, notes: notes }
+}
+
+/// Full catalog including connector status checks (synchronous form for
+/// callers that have no closing flag).
+pub fn orch_load_catalog(cfg: OrchConfig) -> OrchAgentCatalog needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let cancel = std.sync.Shared.new_mutex<bool>(false)
+    let result = orch_load_catalog_impl(cfg, true, cancel)
+    std.sync.Shared.release_mutex(move cancel)
+    result
+}
+
+/// Fast startup catalog: connectors and accounts only, never runs a status
+/// command, so a slow connector cannot delay first paint or quitting.
+pub fn orch_load_catalog_cheap(cfg: OrchConfig) -> OrchAgentCatalog needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let cancel = std.sync.Shared.new_mutex<bool>(false)
+    let result = orch_load_catalog_impl(cfg, false, cancel)
+    std.sync.Shared.release_mutex(move cancel)
+    result
+}
+
+/// Refresh catalog with status checks that abort as soon as `cancel` is set.
+pub fn orch_load_catalog_refresh(cfg: OrchConfig, cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> OrchAgentCatalog needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    orch_load_catalog_impl(cfg, true, cancel)
 }
 
 /// Finds a loaded, enabled connector by id.

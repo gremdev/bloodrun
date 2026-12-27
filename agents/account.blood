@@ -699,7 +699,114 @@ priv fn acct_looks_secret(s: str) -> bool {
     low.contains("token") || low.contains("api_key") || low.contains("apikey") || low.contains("api-key") || low.contains("secret") || low.contains("password") || low.contains("bearer")
 }
 
-pub fn AccountStore.status(store: AccountStore, c: Connector, name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+priv struct AcctStatusOut {
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub exit_ok: bool = false
+    pub timed_out: bool = false
+    pub cancelled: bool = false
+    pub spawn_error: str = ""
+}
+
+priv fn acct_status_cancelled(cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex<bool, bool>(cancel, { b => b })
+}
+
+priv fn acct_status_append(mut buf: std.bytes.Bytes, scratch: std.bytes.Bytes) -> () {
+    let room = if buf.len() < ACCT_MAX_STATUS_BYTES { ACCT_MAX_STATUS_BYTES - buf.len() } else { 0u64 }
+    let n = scratch.len()
+    let take = if n < room { n } else { room }
+    if take > 0u64 {
+        buf.push_bytes(scratch.view_of()[0..take])
+    }
+}
+
+/// Run the connector's own status command while watching `cancel`, so a slow
+/// or hung status check is aborted as soon as Bloodrun closes.
+priv fn acct_status_process(cmd: std.sys.Command, cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> AcctStatusOut needs { std.sys.Process, std.sys.Clock } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, opts)? }
+    let child0 = match move spawn_res {
+        .Ok(c) => c,
+        .Err(e) => return AcctStatusOut { spawn_error: std.sys.IoKind.message(e.kind) },
+    }
+    let mut_child = child0
+    let out_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let err_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    let deadline = std.perf.now_ns() + ACCT_STATUS_TIMEOUT_NS
+    let exit_ok = false
+    let timed_out = false
+    let cancelled = false
+    let exited = false
+    loop {
+        if acct_status_cancelled(cancel) {
+            cancelled = true
+            break
+        }
+        if std.perf.now_ns() >= deadline {
+            timed_out = true
+            break
+        }
+        scratch.clear()
+        let r1: Result<u64, std.sys.IoError> = try { mut_child.read_stdout_within(mut scratch, 2_000_000u64)? }
+        match move r1 {
+            .Ok(n) => if n > 0u64 { acct_status_append(mut out_buf, scratch) },
+            .Err(_) => {},
+        }
+        scratch.clear()
+        let r2: Result<u64, std.sys.IoError> = try { mut_child.read_stderr_within(mut scratch, 2_000_000u64)? }
+        match move r2 {
+            .Ok(n) => if n > 0u64 { acct_status_append(mut err_buf, scratch) },
+            .Err(_) => {},
+        }
+        let w: Result<Option<std.sys.Exit>, std.sys.IoError> = try { mut_child.try_wait()? }
+        match move w {
+            .Ok(.Some(ex)) => {
+                exit_ok = exit_code_of(ex) == 0
+                exited = true
+                break
+            },
+            _ => {},
+        }
+    }
+    if exited {
+        for _ in 0..64u64 {
+            scratch.clear()
+            let d1: Result<u64, std.sys.IoError> = try { mut_child.read_stdout_within(mut scratch, 1_000_000u64)? }
+            let n1 = match move d1 { .Ok(v) => v, .Err(_) => 0u64 }
+            if n1 > 0u64 { acct_status_append(mut out_buf, scratch) }
+            scratch.clear()
+            let d2: Result<u64, std.sys.IoError> = try { mut_child.read_stderr_within(mut scratch, 1_000_000u64)? }
+            let n2 = match move d2 { .Ok(v) => v, .Err(_) => 0u64 }
+            if n2 > 0u64 { acct_status_append(mut err_buf, scratch) }
+            if n1 == 0u64 && n2 == 0u64 { break }
+        }
+    }
+    std.sys.IoChild.abort(move mut_child)
+    AcctStatusOut {
+        stdout: out_buf.to_str() ?? "",
+        stderr: err_buf.to_str() ?? "",
+        exit_ok: exit_ok,
+        timed_out: timed_out,
+        cancelled: cancelled,
+        spawn_error: "",
+    }
+}
+
+priv fn acct_status_impl(
+    store: AccountStore,
+    c: Connector,
+    name: str,
+    cancel: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
     acct_require_enabled(c)?
     if name != ACCT_DEFAULT {
         acct_require_supported(c)?
@@ -737,10 +844,12 @@ pub fn AccountStore.status(store: AccountStore, c: Connector, name: str) -> str 
     cmd.stdout = std.sys.Stream.Capture
     cmd.stderr = std.sys.Stream.Capture
     cmd.timeout_ns = ACCT_STATUS_TIMEOUT_NS
-    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
-    let out = match move ran {
-        .Ok(o) => o,
-        .Err(e) => fail acct_err(.Io, "status command for ${c.id} could not run (${std.sys.IoKind.message(e.kind)} at ${e.path}); check the agent is installed, then try status again"),
+    let out = acct_status_process(cmd, cancel)
+    if !out.spawn_error.is_empty() {
+        fail acct_err(.Io, "status command for ${c.id} could not run (${out.spawn_error}); check the agent is installed, then try status again")
+    }
+    if out.cancelled {
+        fail acct_err(.Io, "status check for ${c.id} cancelled because Bloodrun is closing")
     }
     if out.timed_out {
         fail acct_err(.Io, "status command for ${c.id} timed out, so nothing was saved; try again in a moment")
@@ -748,7 +857,7 @@ pub fn AccountStore.status(store: AccountStore, c: Connector, name: str) -> str 
     let so = out.stdout.trim()
     let se = out.stderr.trim()
     let raw: str = if !so.is_empty() { so } else { se }
-    let exit_ok = out.status == std.sys.Exit.Code { code: 0 }
+    let exit_ok = out.exit_ok
     let subject = acct_status_subject(raw.clone(), exit_ok)
     if name != ACCT_DEFAULT {
         match existing {
@@ -762,6 +871,19 @@ pub fn AccountStore.status(store: AccountStore, c: Connector, name: str) -> str 
         }
     }
     subject
+}
+
+pub fn AccountStore.status(store: AccountStore, c: Connector, name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    let cancel = std.sync.Shared.new_mutex<bool>(false)
+    let res: Result<str, Error> = try { acct_status_impl(store, c, name, cancel)? }
+    std.sync.Shared.release_mutex(move cancel)
+    res?
+}
+
+/// Status check that can be cancelled while Bloodrun closes; a cancelled or
+/// slow child is killed and reaped before returning.
+pub fn AccountStore.status_cancellable(store: AccountStore, c: Connector, name: str, cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    acct_status_impl(store, c, name, cancel)?
 }
 
 pub fn AccountStore.choose(store: AccountStore, c: Connector, name: str) -> () needs { std.sys.Fs } fails { Error } {

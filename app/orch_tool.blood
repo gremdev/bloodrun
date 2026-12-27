@@ -259,7 +259,7 @@ priv fn ot_build_request(a: OrchToolArgsIn, tokens: Vec<str>) -> (Option<agents.
 /// with `LeadRole.Lead` identity (in memory, through the server's own request
 /// handler so role rules, dedup, limits and answers match the CLI exactly).
 /// `task wait` returns `finished: false` for non-blocking parking on engine.
-priv fn orch_tool_exec_on_engine(mut srv: agents.LeadServer, args_json: str, now_ms: u64) -> OrchToolOutcome needs { std.sys.Fs, std.sys.Random } {
+priv fn orch_tool_exec_on_engine(mut srv: agents.LeadServer, args_json: str, now_ms: u64, known_agents: Vec<agents.LeadAgentInfo>) -> OrchToolOutcome needs { std.sys.Fs, std.sys.Random } {
     let parsed: Result<OrchToolArgsIn, std.json.Bad> = try { std.json.decode<OrchToolArgsIn>(args_json)? }
     let a = match parsed {
         .Ok(v) => v,
@@ -295,8 +295,18 @@ priv fn orch_tool_exec_on_engine(mut srv: agents.LeadServer, args_json: str, now
                 return ot_err_text("error: invalid request id")
             }
             if req.op.is_empty() { req.request_id = "" }
-            if !req.request_id.is_empty() {
-                // non-mutating ops do not need a request id, but empty is accepted
+            if req.op == "start" && !req.account.is_empty() && req.account != "default" {
+                let known = false
+                for ai in known_agents {
+                    if ai.id == req.agent {
+                        for ac in ai.accounts {
+                            if ac == req.account { known = true }
+                        }
+                    }
+                }
+                if !known {
+                    return ot_err_text("error: account '${req.account}' for agent '${req.agent}' was not added by the user")
+                }
             }
             let h = agents.ls_exec_request(mut srv, agents.LeadRole.Lead, req, now_ms)
             if h.park_wait {
@@ -339,6 +349,7 @@ pub fn orch_service_tool_inbox(
     mut srv: agents.LeadServer,
     mut waits: Vec<OrchToolWaitEntry>,
     now_ms: u64,
+    known_agents: Vec<agents.LeadAgentInfo> = [],
 ) -> () needs { std.sys.Fs, std.sys.Random } {
     let to_run: Vec<(str, str)> = []
     std.sync.Shared.with_mutex<OrchToolInbox, ()>(inbox, { mut bx =>
@@ -353,7 +364,7 @@ pub fn orch_service_tool_inbox(
         }
     })
     for pair in to_run {
-        let out = orch_tool_exec_on_engine(mut srv, pair.1, now_ms)
+        let out = orch_tool_exec_on_engine(mut srv, pair.1, now_ms, known_agents)
         if out.finished {
             orch_write_tool_results(inbox, [(pair.0.clone(), out.ok, out.text)])
         } else {
@@ -395,10 +406,48 @@ priv fn orch_write_tool_results(inbox: std.sync.Shared<std.sync.Mutex<OrchToolIn
     })
 }
 
+/// Computes caller wait budget for `orch_tool_execute` from `--timeout SECONDS`
+/// in the command when present (plus a 5 s margin, capped at
+/// `lead_max_wait_timeout_ms() + 10_000`). Defaults to 65 s when absent.
+pub fn orch_tool_wait_budget_ms(args_json: str) -> u64 {
+    let default_ms: u64 = 65_000u64
+    let parsed: Result<OrchToolArgsIn, std.json.Bad> = try { std.json.decode<OrchToolArgsIn>(args_json)? }
+    let a = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return default_ms,
+    }
+    let toks = match ot_tokenize(a.command) {
+        .Some(v) => v,
+        .None => return default_ms,
+    }
+    if toks.len() < 3u64 || toks[0] != "task" || toks[1] != "wait" {
+        return default_ms
+    }
+    let flag_args = toks[2..].to_vec()
+    let p = match agents.lead_parse_args(flag_args) {
+        .Ok(v) => v,
+        .Err(_) => return default_ms,
+    }
+    let raw = agents.lead_cf_get(p, "--timeout")
+    if raw.is_empty() {
+        return default_ms
+    }
+    let n_opt: Option<u64> = try std.num.parse_u64(raw)
+    match n_opt {
+        .Some(n) => {
+            let max_wait = agents.lead_max_wait_timeout_ms()
+            let req_ms = if n == 0u64 { 1_000u64 } else if n > max_wait / 1_000u64 { max_wait } else { n * 1_000u64 }
+            req_ms + 5_000u64
+        },
+        .None => default_ms,
+    }
+}
+
 /// Caller side (e.g. `Loop`'s tool runner on `ui_worker_loop`): sends `args_json`
 /// to the engine in memory and waits for its reply without blocking engine.
+/// Checks `std.tasks.scope_cancelled()` every 5 ms so Esc cancels immediately.
 /// Never touches a shell, never creates a token, never writes any file.
-pub fn orch_tool_execute(bridge: OrchToolBridge, args_json: str, timeout_ms: u64) -> tools.ToolResult needs { std.sys.Clock, std.sys.Random } {
+pub fn orch_tool_execute(bridge: OrchToolBridge, args_json: str, timeout_ms: u64) -> tools.ToolResult needs { std.sys.Clock } {
     let res = orch_tool_call_inner(bridge, args_json, timeout_ms)
     if res.0 {
         tools.result_ok(res.1)
@@ -407,13 +456,14 @@ pub fn orch_tool_execute(bridge: OrchToolBridge, args_json: str, timeout_ms: u64
     }
 }
 
-priv fn orch_tool_call_inner(bridge: OrchToolBridge, args_json: str, timeout_ms: u64) -> (bool, str) needs { std.sys.Clock, std.sys.Random } {
-    let id = "t${agents.lead_new_request_id()}"
+priv fn orch_tool_call_inner(bridge: OrchToolBridge, args_json: str, timeout_ms: u64) -> (bool, str) needs { std.sys.Clock } {
+    let id = ""
     let added = std.sync.Shared.with_mutex<OrchToolInbox, bool>(bridge.inbox, { mut bx =>
         if bx.closed || bx.items.len() >= 128u64 {
             false
         } else {
             bx.seq += 1u64
+            id = "t${bx.seq}"
             bx.items.push(OrchToolItem { id: id.clone(), args_json: args_json.clone() })
             true
         }
@@ -421,9 +471,21 @@ priv fn orch_tool_call_inner(bridge: OrchToolBridge, args_json: str, timeout_ms:
     if !added {
         return (false, "orchestration is not running or its tool queue is full")
     }
-    let budget = if timeout_ms == 0u64 { 30_000u64 } else { timeout_ms }
+    let budget = if timeout_ms == 0u64 { orch_tool_wait_budget_ms(args_json) } else { timeout_ms }
     let deadline = std.perf.now_ns() + budget * 1_000_000u64
     loop {
+        if std.tasks.scope_cancelled() {
+            std.sync.Shared.with_mutex<OrchToolInbox, ()>(bridge.inbox, { mut bx =>
+                let kept: Vec<OrchToolItem> = []
+                for it in bx.items {
+                    if it.id != id {
+                        kept.push(it.clone())
+                    }
+                }
+                bx.items = kept
+            })
+            return (false, "cancelled")
+        }
         let state: (bool, bool, bool, str) = std.sync.Shared.with_mutex<OrchToolInbox, (bool, bool, bool, str)>(bridge.inbox, { bx =>
             let found_st: (bool, bool, bool, str) = (false, false, false, "")
             for it in bx.items {

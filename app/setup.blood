@@ -165,12 +165,23 @@ pub struct SavedSkill {
 }
 
 @derive(std.Json)
+pub struct SavedTool {
+    pub name: str
+    pub description: str
+    pub parameters: str
+}
+
+@derive(std.Json)
 pub struct SavedPrefix {
     pub version: u64
     pub system: str
     pub skills: Vec<SavedSkill>
     pub shown: u64
     pub omitted: u64
+    /// Exact tool list frozen with this session; empty in older sidecars
+    /// written before tools were saved (those sessions used the five built-in
+    /// tools only).
+    pub tools: Vec<SavedTool> = []
 }
 
 /// Load skills and memory once, read-only, and freeze the system prefix bytes.
@@ -223,8 +234,9 @@ pub fn prefix_sidecar_path(root: str, session_id: str) -> str {
     std.path.join(std.path.join(root.clone(), "sessions"), "${session_id}.prefix.json")
 }
 
-/// Read the frozen prefix for a session, if it was saved.
-pub fn load_saved_prefix(root: str, session_id: str) -> Option<(str, context.Catalog)> needs { std.sys.Fs } {
+/// Read the frozen prefix for a session, if it was saved. The third value is
+/// the saved tool list, or `.None` for an older sidecar without tools.
+pub fn load_saved_prefix(root: str, session_id: str) -> Option<(str, context.Catalog, Option<Vec<wire.Tool>>)> needs { std.sys.Fs } {
     let path = prefix_sidecar_path(root.clone(), session_id.clone())
     if !(std.sys.Fs.exists(path.clone()) ?? false) {
         return .None
@@ -261,11 +273,20 @@ pub fn load_saved_prefix(root: str, session_id: str) -> Option<(str, context.Cat
         omitted: saved.omitted,
         warnings: [],
     }
-    .Some((saved.system, catalog))
+    let saved_tools: Option<Vec<wire.Tool>> = if saved.tools.is_empty() {
+        .None
+    } else {
+        let tools: Vec<wire.Tool> = []
+        for t in saved.tools {
+            tools.push(wire.Tool.new(t.name.clone(), t.description.clone(), t.parameters.clone()))
+        }
+        .Some(tools)
+    }
+    .Some((saved.system, catalog, saved_tools))
 }
 
-/// Save the exact frozen prefix and skill catalog for resume.
-pub fn save_saved_prefix(root: str, session_id: str, system: str, catalog: context.Catalog) needs { std.sys.Fs } {
+/// Save the exact frozen prefix, tool list and skill catalog for resume.
+pub fn save_saved_prefix(root: str, session_id: str, system: str, catalog: context.Catalog, tools: Vec<wire.Tool>) needs { std.sys.Fs } {
     let skills: Vec<SavedSkill> = []
     for sk in catalog.skills {
         skills.push(SavedSkill {
@@ -276,12 +297,17 @@ pub fn save_saved_prefix(root: str, session_id: str, system: str, catalog: conte
             digest: sk.digest.clone(),
         })
     }
+    let saved_tools: Vec<SavedTool> = []
+    for t in tools {
+        saved_tools.push(SavedTool { name: t.name.clone(), description: t.description.clone(), parameters: t.parameters.clone() })
+    }
     let saved = SavedPrefix {
         version: 1u64,
         system: system.clone(),
         skills,
         shown: catalog.shown,
         omitted: catalog.omitted,
+        tools: saved_tools,
     }
     let encoded = std.json.encode(saved)
     let path = prefix_sidecar_path(root.clone(), session_id.clone())
@@ -421,7 +447,7 @@ pub fn open_or_create(store: session.Store, id: str, cwd: str, model_id: str) ->
 }
 
 pub fn close_loop_session(move lp: Loop) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let Loop { prov: _, model: _, ctx: _, store_session: sess, toolbox: tb, cfg: _, queued: q, sink: sk, evt_ch: ch_opt, summary_provider: _, summary_model: _, summary_price: _, model_price: _, limit_cache: _, history_path: _, session_usage: _, session_cost: _, skill_catalog: _, skill_opts: _, skill_snapshot: _, memory_opts: _, memory_snapshot: _, resource_warnings: _, last_reason: _, last_usage: _, answer_text: _, step_count: _, unsent: _, compact_blocked: _ } = move lp
+    let Loop { prov: _, model: _, ctx: _, store_session: sess, toolbox: tb, cfg: _, queued: q, sink: sk, evt_ch: ch_opt, summary_provider: _, summary_model: _, summary_price: _, model_price: _, limit_cache: _, history_path: _, session_usage: _, session_cost: _, skill_catalog: _, skill_opts: _, skill_snapshot: _, memory_opts: _, memory_snapshot: _, resource_warnings: _, orch_tool: ot_tool, last_reason: _, last_usage: _, answer_text: _, step_count: _, unsent: _, compact_blocked: _ } = move lp
     tb.shutdown()
     session.Session.close(move sess)
     std.sync.Sink.release(move sk)
@@ -431,6 +457,10 @@ pub fn close_loop_session(move lp: Loop) needs { std.sys.Fs, std.sys.Clock, std.
     }
     let _qdrained = q.drain()
     std.sync.Shared.release_mutex(move q.inner)
+    match ot_tool {
+        .Some(b) => orch_tool_bridge_close(b),
+        .None => {},
+    }
 }
 
 /// Everything prepared before running a headless turn or opening the screen.
@@ -892,21 +922,32 @@ pub fn build_loop(
     json_mode: bool,
     chan_cap: u64,
     resources: SessionResources,
+    move orch_tool_bridge: Option<OrchToolBridge> = .None,
 ) -> Loop needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let stored_sid = sess.meta.id.clone()
-    let wire_tools: Vec<wire.Tool> = []
+    let base_tools: Vec<wire.Tool> = []
     for d in tools.definitions() {
-        wire_tools.push(wire.Tool.new(d.name.clone(), d.description.clone(), d.parameters.clone()))
+        base_tools.push(wire.Tool.new(d.name.clone(), d.description.clone(), d.parameters.clone()))
     }
+    let current_tools: Vec<wire.Tool> = base_tools.clone()
+    if orch_tool_bridge.is_some() {
+        current_tools.push(wire.Tool.new(orch_tool_name(), orch_tool_description(), orch_tool_schema()))
+    }
+    let wire_tools: Vec<wire.Tool> = base_tools.clone()
     let system_used = resources.frozen_system.clone()
     let catalog_used = resources.catalog.clone()
     match load_saved_prefix(root.clone(), stored_sid.clone()) {
-        .Some(pair) => {
-            system_used = pair.0
-            catalog_used = pair.1
+        .Some(triple) => {
+            system_used = triple.0
+            catalog_used = triple.1
+            match triple.2 {
+                .Some(saved_tools) => { wire_tools = saved_tools },
+                .None => {},
+            }
         },
         .None => {
-            save_saved_prefix(root.clone(), stored_sid.clone(), system_used.clone(), resources.catalog.clone())
+            wire_tools = current_tools.clone()
+            save_saved_prefix(root.clone(), stored_sid.clone(), system_used.clone(), resources.catalog.clone(), current_tools.clone())
         },
     }
     let prefix = context.Prefix { system: system_used, tools: wire_tools }
@@ -942,6 +983,10 @@ pub fn build_loop(
     lp.memory_opts = .Some(resources.memory_opts.clone())
     lp.memory_snapshot = .Some(resources.memory.clone())
     lp.resource_warnings = resources.warnings.clone()
+    match move std.mem.replace(mut lp.orch_tool, move orch_tool_bridge) {
+        .Some(old_b) => orch_tool_bridge_close(old_b),
+        .None => {},
+    }
     configure_summary_model(mut lp, settings, cache, prov, model.provider.clone())
     lp
 }

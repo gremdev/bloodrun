@@ -75,6 +75,7 @@ pub enum OrchHostRequest {
     Back
     OpenOwnScreen { task_id: str }
     AddAgentOrAccount
+    OpenSignIn { conn: agents.Connector, launch: agents.AccountLaunch }
 }
 
 pub enum OrchJob {
@@ -89,6 +90,11 @@ pub enum OrchJob {
     LeadWakeDelivered { batch_id: u64 }
     LeadWakeFailed { batch_id: u64 }
     LeadPermAnswer { id: str, allow: bool, why: str }
+    SetTaskAccount { task_id: str, agent: str, account: str }
+    AccountAdd { agent: str, name: str }
+    AccountSignIn { agent: str, account: str }
+    AccountRemove { agent: str, account: str }
+    RefreshAccounts
     Shutdown
 }
 
@@ -174,6 +180,7 @@ pub struct OrchRuntime {
     last_status_seq: u64 = 0
     last_mem_seq: u64 = 0
     tool_inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>
+    cancel_flag: std.sync.Shared<std.sync.Mutex<bool>>
     pending_diff_task: str = ""
 }
 
@@ -386,6 +393,18 @@ priv fn orch_dispatch_view_action(mut rt: OrchRuntime, act: bloodrun_tui.AgentsA
                 orch_publish_status(rt.shared, "Adding an agent or account is done from the main screen's agent setup.", false)
             }
         }
+        .AccountAdd { agent, name } => {
+            let _ = rt.sink.try_send(.AccountAdd { agent: agent.clone(), name: name.clone() })
+        }
+        .AccountSignIn { agent, account } => {
+            let _ = rt.sink.try_send(.AccountSignIn { agent: agent.clone(), account: account.clone() })
+        }
+        .AccountRemove { agent, account } => {
+            let _ = rt.sink.try_send(.AccountRemove { agent: agent.clone(), account: account.clone() })
+        }
+        .AccountChooseForTask { task_id, agent, account } => {
+            let _ = rt.sink.try_send(.SetTaskAccount { task_id: task_id.clone(), agent: agent.clone(), account: account.clone() })
+        }
     }
 }
 
@@ -427,6 +446,16 @@ pub fn OrchRuntime.continue_run(rt: OrchRuntime) {
 /// User chose not to continue right now; keeps the run held until `continue_run`.
 pub fn OrchRuntime.dismiss_continue(rt: OrchRuntime) {
     let _ = rt.sink.try_send(.DismissContinue)
+}
+
+/// Request the engine thread to assign a known account to an unstarted task.
+pub fn OrchRuntime.set_task_account(rt: OrchRuntime, task_id: str, agent: str, account: str) {
+    let _ = rt.sink.try_send(.SetTaskAccount { task_id: task_id.clone(), agent: agent.clone(), account: account.clone() })
+}
+
+/// Request the engine thread to reload the account list and connector statuses.
+pub fn OrchRuntime.refresh_accounts(rt: OrchRuntime) {
+    let _ = rt.sink.try_send(.RefreshAccounts)
 }
 
 /// For Bloodrun's own lead loop in app/ui.blood: mark lead turn busy/idle.
@@ -524,6 +553,9 @@ pub fn OrchRuntime.close(mut rt: OrchRuntime) needs { std.sys.Clock } {
     std.sync.Shared.with_mutex<OrchShared, ()>(rt.shared, { mut s =>
         s.closing = true
     })
+    std.sync.Shared.with_mutex<bool, ()>(rt.cancel_flag, { mut b =>
+        b = true
+    })
     let _ = rt.sink.try_send(.Shutdown)
     let deadline = std.perf.now_ns() + 15_000_000_000u64
     loop {
@@ -553,6 +585,73 @@ pub fn run_orch(cfg: OrchConfig, body: (move OrchRuntime) -> OrchRuntime) -> () 
     let job_sink = job_ch.sink()
     let sh = std.sync.Shared.new_mutex<OrchShared>(OrchShared {})
     let tool_inbox_root = std.sync.Shared.new_mutex<OrchToolInbox>(OrchToolInbox {})
+    let cancel_flag = std.sync.Shared.new_mutex<bool>(false)
+    let title = cfg.title.clone()
+    let palette = bloodrun_tui.palette_dark()
+    let lead_state = bloodrun_tui.AgentsLeadState { name: cfg.lead_agent.clone(), sleeping: true, note: "starting" }
+    let mut_view = bloodrun_tui.AgentsState.new(title, lead_state, [], [], 100u16, 30u16, palette)
+    mut_view.step_mode = match cfg.step_approval {
+        .Ask => bloodrun_tui.AgentsStepMode.Ask
+        .Run => bloodrun_tui.AgentsStepMode.Run
+    }
+    let view = mut_view
+    let worker_cfg = cfg.clone()
+    scope {
+        let worker = fork {
+            orch_engine_main(job_ch, tool_inbox_root.share(), cancel_flag.share(), worker_cfg, sh)
+        }
+        let rt = OrchRuntime {
+            view: view,
+            cfg: cfg.clone(),
+            closed: false,
+            sink: job_sink.share(),
+            shared: sh.share(),
+            tool_inbox: tool_inbox_root.share(),
+            cancel_flag: cancel_flag.share(),
+        }
+        let rt_back = body(move rt)
+        if !rt_back.closed {
+            rt_back.close()
+        }
+        std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s => s.closing = true })
+        std.sync.Shared.with_mutex<bool, ()>(cancel_flag, { mut b => b = true })
+        let _ = job_sink.try_send(.Shutdown)
+        std.sync.Channel.close(job_ch)
+        match std.tasks.Task.join(move worker) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        std.sync.Sink.release(move rt_back.sink)
+        std.sync.Shared.release_mutex(move rt_back.shared)
+        std.sync.Shared.release_mutex(move rt_back.tool_inbox)
+        std.sync.Shared.release_mutex(move rt_back.cancel_flag)
+    }
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move job_ch)
+    std.sync.Shared.release_mutex(move sh)
+    std.sync.Shared.release_mutex(move tool_inbox_root)
+    std.sync.Shared.release_mutex(move cancel_flag)
+}
+
+@inline
+pub fn run_orch_with_inbox(
+    cfg: OrchConfig,
+    move tool_inbox_root: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>,
+    body: (move OrchRuntime) -> OrchRuntime,
+) -> () needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let job_ch = std.sync.Channel.new<OrchJob>(0u64)
+    let job_sink = job_ch.sink()
+    let sh = std.sync.Shared.new_mutex<OrchShared>(OrchShared {})
+    let cancel_flag = std.sync.Shared.new_mutex<bool>(false)
     let title = cfg.title.clone()
     let palette = bloodrun_tui.palette_dark()
     let lead_state = bloodrun_tui.AgentsLeadState { name: cfg.lead_agent.clone(), sleeping: true, note: "starting" }
@@ -568,7 +667,7 @@ pub fn run_orch(cfg: OrchConfig, body: (move OrchRuntime) -> OrchRuntime) -> () 
     // is the shareable snapshot, never raw C `environ`.
     scope {
         let worker = fork {
-            orch_engine_main(job_ch, tool_inbox_root.share(), worker_cfg, sh)
+            orch_engine_main(job_ch, tool_inbox_root.share(), cancel_flag.share(), worker_cfg, sh)
         }
         let rt = OrchRuntime {
             view: view,
@@ -577,12 +676,14 @@ pub fn run_orch(cfg: OrchConfig, body: (move OrchRuntime) -> OrchRuntime) -> () 
             sink: job_sink.share(),
             shared: sh.share(),
             tool_inbox: tool_inbox_root.share(),
+            cancel_flag: cancel_flag.share(),
         }
         let rt_back = body(move rt)
         if !rt_back.closed {
             rt_back.close()
         }
         std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s => s.closing = true })
+        std.sync.Shared.with_mutex<bool, ()>(cancel_flag, { mut b => b = true })
         let _ = job_sink.try_send(.Shutdown)
         std.sync.Channel.close(job_ch)
         match std.tasks.Task.join(move worker) {
@@ -592,9 +693,11 @@ pub fn run_orch(cfg: OrchConfig, body: (move OrchRuntime) -> OrchRuntime) -> () 
         std.sync.Sink.release(move rt_back.sink)
         std.sync.Shared.release_mutex(move rt_back.shared)
         std.sync.Shared.release_mutex(move rt_back.tool_inbox)
+        std.sync.Shared.release_mutex(move rt_back.cancel_flag)
     }
     std.sync.Sink.release(move job_sink)
     std.sync.Channel.release(move job_ch)
     std.sync.Shared.release_mutex(move sh)
     std.sync.Shared.release_mutex(move tool_inbox_root)
+    std.sync.Shared.release_mutex(move cancel_flag)
 }
