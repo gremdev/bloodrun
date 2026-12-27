@@ -1,0 +1,778 @@
+namespace app
+
+// Chat history: list saved chats without reading transcripts, open one in
+// place (closing the old one), start a fresh chat, rename, delete and export.
+
+pub fn has_arg(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+fn session_file_nonempty(store: session.Store, id: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(store.root.clone(), "sessions"), "${id}.jsonl")
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == std.sys.FileKind.File && st.len > 0u64
+}
+
+fn format_chat_age(updated_ms: u64, now_ms: u64) -> str {
+    if updated_ms == 0u64 || updated_ms >= now_ms {
+        return "just now"
+    }
+    let diff = now_ms - updated_ms
+    let mins = diff / 60000u64
+    if mins < 1u64 {
+        "just now"
+    } else if mins < 60u64 {
+        "${mins} m ago"
+    } else {
+        let hours = mins / 60u64
+        if hours < 24u64 {
+            "${hours} h ago"
+        } else {
+            let days = hours / 24u64
+            "${days} d ago"
+        }
+    }
+}
+
+/// Saved chats, newest first, empty chats left out. Uses Store.list only.
+pub fn load_chats(store: session.Store, cwd: str) -> Vec<bloodrun_tui.ChatItem> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<bloodrun_tui.ChatItem> = []
+    let metas = match try session.Store.list(store.clone()) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let now = session.now_ms()
+    for back in 0u64..metas.len() {
+        let m = metas[metas.len() - 1u64 - back].clone()
+        if !session_file_nonempty(store.clone(), m.id.clone()) {
+            continue
+        }
+        let title = if m.title.trim().is_empty() { "(untitled)" } else { m.title.clone() }
+        let model = if m.model.trim().is_empty() { "no model" } else { m.model.clone() }
+        out.push(bloodrun_tui.ChatItem {
+            id: m.id.clone(),
+            title,
+            model,
+            folder: m.cwd.clone(),
+            age: format_chat_age(m.updated, now),
+            same_folder: m.cwd == cwd,
+        })
+    }
+    out
+}
+
+/// Newest non-empty chat started in this folder, if any.
+pub fn last_chat_id(store: session.Store, cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    for c in load_chats(store, cwd) {
+        if c.same_folder {
+            return .Some(c.id.clone())
+        }
+    }
+    .None
+}
+
+pub fn open_history(mut state: bloodrun_tui.SessionState, store: session.Store, cwd: str) needs { std.sys.Fs, std.sys.Clock } {
+    let chats = load_chats(store, cwd)
+    state.sessions_screen = bloodrun_tui.SessionsState.new(chats)
+    state.active_screen = .Sessions
+    state.input_dirty = true
+}
+
+pub fn refresh_history(mut state: bloodrun_tui.SessionState, store: session.Store, cwd: str) needs { std.sys.Fs, std.sys.Clock } {
+    let chats = load_chats(store, cwd)
+    bloodrun_tui.set_sessions_chats(mut state.sessions_screen, move chats)
+    state.input_dirty = true
+}
+
+fn open_error_message(e: session.Error) -> str {
+    match e {
+        session.Error.Io { kind, path: _ } => {
+            if kind == std.sys.IoKind.WouldBlock {
+                "this chat is open in another Bloodrun window; close it there first".clone()
+            } else {
+                session.Error.message(e)
+            }
+        },
+        session.Error.MissingSession { id } => "chat ${id} no longer exists".clone(),
+        other => session.Error.message(other),
+    }
+}
+
+/// Put one opened chat into the screen state: fresh transcript, title, model,
+/// limits, counters and the saved draft.
+pub fn apply_opened(
+    mut state: bloodrun_tui.SessionState,
+    id: str,
+    title: str,
+    provider: str,
+    model_id: str,
+    limits: core.Limits,
+    price: Option<core.Price>,
+    entries: Vec<core.Entry>,
+    note: str,
+    draft: str,
+) {
+    bloodrun_tui.reset_transcript_for_chat(mut state)
+    state.active_screen = .Session
+    state.model_label = bloodrun_tui.clean_text(model_id)
+    state.model_screen.current_provider = provider.clone()
+    state.model_screen.current_model = model_id.clone()
+    state.model_screen.current_price = price
+    bloodrun_tui.set_limits(mut state, limits)
+    apply_context_from_estimate(mut state, 0u64, approx_system_tokens())
+    state.context_screen.limits = state.limits
+    for e in entries {
+        bloodrun_tui.apply_entry(mut state, e)
+    }
+    if !note.is_empty() {
+        let _ = bloodrun_tui.push_inline_row(mut state, plain_text(note), bloodrun_tui.KIND_NOTE)
+    }
+    let tab_title = if title.is_empty() {
+        "new session".clone()
+    } else {
+        let t = bloodrun_tui.tab_title_from_prompt(title.clone(), 32u64)
+        if t.is_empty() { "new session".clone() } else { t }
+    }
+    // Messages that were still waiting when the chat was closed come back as text to send.
+    let draft = draft.clone()
+    if draft.is_empty() {
+        for e in entries {
+            if queued_text_from_entry(e) is .Some(q) {
+                if !draft.is_empty() {
+                    draft.push("\n")
+                }
+                draft.push(q)
+            }
+        }
+    }
+    state.tabs = [bloodrun_tui.SessionTab { id: id.clone(), title: tab_title, active: true }]
+    state.session_index = 1u32
+    state.session_total = 1u32
+    bloodrun_tui.restore_composer_text(mut state, draft)
+    bloodrun_tui.refresh_viewport_h(mut state)
+    state.vlist.set_follow_tail(true, state.viewport_h.to_i64())
+    state.stream_dirty = true
+    state.input_dirty = true
+}
+
+pub fn apply_open_failed(mut state: bloodrun_tui.SessionState, message: str) {
+    let safe = plain_text(message)
+    if state.active_screen == .Sessions {
+        state.sessions_screen.notice = safe
+        state.sessions_screen.confirm_other_id = ""
+        state.sessions_screen.confirm_stop_id = ""
+    } else {
+        let _ = bloodrun_tui.push_inline_row(mut state, safe, bloodrun_tui.KIND_ERROR)
+    }
+    state.input_dirty = true
+}
+
+pub fn apply_chat_action(mut state: bloodrun_tui.SessionState, ok: bool, message: str, new_title: str) {
+    let safe = plain_text(message)
+    if ok {
+        if !new_title.is_empty() {
+            let tab_title = bloodrun_tui.tab_title_from_prompt(new_title.clone(), 32u64)
+            for ti in 0u64..state.tabs.len() {
+                if state.tabs[ti].active {
+                    state.tabs[ti].title = if tab_title.is_empty() { new_title.clone() } else { tab_title.clone() }
+                }
+            }
+        }
+        if !safe.is_empty() {
+            if state.active_screen == .Sessions {
+                state.sessions_screen.notice = safe
+            } else {
+                let _ = bloodrun_tui.push_inline_row(mut state, safe, bloodrun_tui.KIND_NOTE)
+            }
+        }
+    } else if !safe.is_empty() {
+        if state.active_screen == .Sessions {
+            state.sessions_screen.notice = safe
+        } else {
+            let _ = bloodrun_tui.push_inline_row(mut state, "error: ${safe}", bloodrun_tui.KIND_ERROR)
+        }
+    }
+    state.input_dirty = true
+}
+
+pub fn rename_other_chat(store: session.Store, id: str, title: str) -> (bool, str) needs { std.sys.Fs } {
+    match try session.Store.open(store, id) {
+        .Ok(sess) => {
+            let s = sess
+            let err = ""
+            match try session.Session.set_title(mut s, title.clone()) {
+                .Ok(_) => {},
+                .Err(e) => { err = session.Error.message(e) },
+            }
+            session.Session.close(move s)
+            if err.is_empty() {
+                (true, "renamed chat".clone())
+            } else {
+                (false, err)
+            }
+        },
+        .Err(e) => (false, open_error_message(e)),
+    }
+}
+
+pub fn delete_other_chat(store: session.Store, id: str) -> (bool, str) needs { std.sys.Fs } {
+    match try session.Store.delete(store, id) {
+        .Ok(true) => (true, "deleted chat".clone()),
+        .Ok(false) => (false, "that chat no longer exists".clone()),
+        .Err(e) => {
+            let msg = match e {
+                session.Error.Corrupt { what } => {
+                    if what == "session is open" {
+                        "this chat is open in another Bloodrun window; close it there first".clone()
+                    } else {
+                        session.Error.message(session.Error.Corrupt { what: what.clone() })
+                    }
+                },
+                other => open_error_message(other),
+            }
+            (false, msg)
+        },
+    }
+}
+
+fn model_configured(settings: config.Settings, p: str, m: str) -> bool {
+    if p.is_empty() || m.is_empty() {
+        return false
+    }
+    match settings.providers.lookup(p) {
+        .Some(pe) => {
+            if pe.all_models {
+                return true
+            }
+            if pe.model == m || pe.models.contains(m) {
+                return true
+            }
+            pe.models.is_empty() && pe.model.is_empty()
+        },
+        .None => false,
+    }
+}
+
+fn default_provider_model(settings: config.Settings) -> Option<(str, str)> {
+    let keys: Vec<str> = []
+    for k in settings.providers.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    for k in keys {
+        match settings.providers.lookup(k.clone()) {
+            .Some(pe) => {
+                if !pe.model.is_empty() {
+                    return .Some((k.clone(), pe.model.clone()))
+                }
+                if !pe.models.is_empty() {
+                    return .Some((k.clone(), pe.models[0].clone()))
+                }
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+pub struct OpenedChat {
+    pub lp: Loop
+    pub entries: Vec<core.Entry>
+    pub note: str,
+}
+
+fn join_note(a: str, b: str) -> str {
+    if a.is_empty() {
+        b.clone()
+    } else if b.is_empty() {
+        a.clone()
+    } else {
+        "${a} · ${b}"
+    }
+}
+
+fn open_chat_loop(
+    settings: config.Settings,
+    cache: provider.LimitCache,
+    root: str,
+    cwd: str,
+    store: session.Store,
+    id: str,
+    fb_provider: str,
+    fb_model: str,
+    max_steps: u64,
+    resources: SessionResources,
+    orch_tools_on: bool,
+    move orch_inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>,
+) -> Result<OpenedChat, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    defer std.sync.Shared.release_mutex(move orch_inbox)
+    let sess = match try session.Store.open(store.clone(), id.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(open_error_message(e)),
+    }
+    let saved_model = sess.meta.model.clone()
+    let (meta_p, meta_m) = split_provider_model(saved_model.clone())
+    let chosen_p = ""
+    let chosen_m = ""
+    let note = ""
+    if model_configured(settings.clone(), meta_p.clone(), meta_m.clone()) {
+        chosen_p = meta_p.clone()
+        chosen_m = meta_m.clone()
+    } else if !fb_provider.is_empty() && !fb_model.is_empty() && model_configured(settings.clone(), fb_provider.clone(), fb_model.clone()) {
+        chosen_p = fb_provider.clone()
+        chosen_m = fb_model.clone()
+        if saved_model.is_empty() {
+            note = "this chat has no saved model; opened with ${chosen_p}/${chosen_m}".clone()
+        } else {
+            note = "model ${saved_model} is not configured any more; opened with ${chosen_p}/${chosen_m}".clone()
+        }
+    } else if default_provider_model(settings.clone()) is .Some(pair) {
+        let (p, m) = pair
+        chosen_p = p.clone()
+        chosen_m = m.clone()
+        note = "model ${saved_model} is not configured any more; opened with ${chosen_p}/${chosen_m}".clone()
+    } else {
+        session.Session.close(move sess)
+        return .Err("No model is connected any more. Type /connect, then open this chat again.".clone())
+    }
+    let entry = match settings.providers.lookup(chosen_p.clone()) {
+        .Some(e) => e.clone(),
+        .None => {
+            session.Session.close(move sess)
+            return .Err("provider ${chosen_p} is not configured any more".clone())
+        },
+    }
+    let prov = provider.Provider.from_config(chosen_p.clone(), entry)
+    match probe_wire_supported(prov.wire) {
+        .Ok(_) => {},
+        .Err(msg) => {
+            session.Session.close(move sess)
+            return .Err(msg)
+        },
+    }
+    let (new_model, price, _) = build_model(settings.clone(), cache.clone(), prov.clone(), chosen_p.clone(), chosen_m.clone(), session.now_ms())
+    let model_label = "${chosen_p}/${chosen_m}"
+    if sess.meta.model != model_label {
+        match try session.Session.set_model(mut sess, model_label) {
+            .Ok(_) => {},
+            .Err(e) => {
+                let msg = session.Error.message(e)
+                session.Session.close(move sess)
+                return .Err(msg)
+            },
+        }
+    }
+    let ot_bridge: Option<OrchToolBridge> = if orch_tools_on {
+        .Some(OrchToolBridge { inbox: orch_inbox.share() })
+    } else {
+        .None
+    }
+    let lp = build_loop(settings, cwd, root, prov, new_model.clone(), price, cache, move sess, max_steps, false, 64u64, resources, move ot_bridge)
+    let repair_note = match repair_pending(mut lp) {
+        .Ok(n) => if n > 0u64 { "repaired ${n} interrupted tool call(s)".clone() } else { "" },
+        .Err(se) => "could not repair session: ${session.Error.message(se)}".clone(),
+    }
+    let final_note = join_note(note, repair_note)
+    let entries = match try session.Session.entries(lp.store_session) {
+        .Ok(es) => effective_entries(es.view_of()),
+        .Err(e) => {
+            let msg = session.Error.message(e)
+            close_loop_session(move lp)
+            return .Err(msg)
+        },
+    }
+    .Ok(OpenedChat { lp, entries, note: final_note })
+}
+
+pub fn open_chat_job(
+    mut lp_opt: Option<Loop>,
+    settings: config.Settings,
+    cache: provider.LimitCache,
+    root: str,
+    cwd: str,
+    store: session.Store,
+    id: str,
+    target_cwd: str,
+    max_steps: u64,
+    resources: SessionResources,
+    orch_tools_on: bool,
+    move orch_inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>,
+) -> UiEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    defer std.sync.Shared.release_mutex(move orch_inbox)
+    match move std.mem.replace(mut lp_opt, .None) {
+        .Some(old_lp) => {
+            let old_sid = old_lp.store_session.meta.id.clone()
+            let old_empty = session.Session.count(old_lp.store_session) == 0u64
+            let fb_p = old_lp.model.provider.clone()
+            let fb_m = old_lp.model.id.clone()
+            if old_sid == id {
+                match move std.mem.replace(mut lp_opt, .Some(move old_lp)) {
+                    .Some(prev) => close_loop_session(move prev),
+                    .None => {},
+                }
+                return UiEvent.SessionOpenFailed { message: "that chat is already open".clone() }
+            }
+            let opened = open_chat_loop(settings, cache, root, cwd, store.clone(), id.clone(), fb_p, fb_m, max_steps, resources, orch_tools_on, orch_inbox.share())
+            match move opened {
+                .Ok(oc) => {
+                    let OpenedChat { lp, entries, note } = oc
+                    let title = lp.store_session.meta.title.clone()
+                    let provider_name = lp.model.provider.clone()
+                    let model_id = lp.model.id.clone()
+                    let limits = lp.model.limits
+                    let price = lp.model_price
+                    let thinking = lp.model.thinking
+                    let todos = lp.todos.clone()
+                    match move std.mem.replace(mut lp_opt, .Some(move lp)) {
+                        .Some(prev) => close_loop_session(move prev),
+                        .None => {},
+                    }
+                    close_loop_session(move old_lp)
+                    if old_empty {
+                        match try session.Store.delete(store, old_sid) {
+                            .Ok(_) => {},
+                            .Err(_) => {},
+                        }
+                    }
+                    UiEvent.SessionOpened {
+                        id: id.clone(),
+                        title,
+                        cwd: target_cwd.clone(),
+                        provider: provider_name,
+                        model_id,
+                        limits,
+                        price,
+                        thinking,
+                        todos,
+                        entries: move entries,
+                        note,
+                    }
+                },
+                .Err(msg) => {
+                    match move std.mem.replace(mut lp_opt, .Some(move old_lp)) {
+                        .Some(prev) => close_loop_session(move prev),
+                        .None => {},
+                    }
+                    UiEvent.SessionOpenFailed { message: msg }
+                },
+            }
+        },
+        .None => UiEvent.SessionOpenFailed { message: "No model connected yet. Type /connect to connect a provider, then open this chat again.".clone() },
+    }
+}
+
+pub fn new_chat_job(
+    mut lp_opt: Option<Loop>,
+    settings: config.Settings,
+    cache: provider.LimitCache,
+    root: str,
+    cwd: str,
+    store: session.Store,
+    max_steps: u64,
+    resources: SessionResources,
+    orch_tools_on: bool,
+    move orch_inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>,
+) -> UiEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    defer std.sync.Shared.release_mutex(move orch_inbox)
+    match move std.mem.replace(mut lp_opt, .None) {
+        .Some(old_lp) => {
+            let old_sid = old_lp.store_session.meta.id.clone()
+            let old_empty = session.Session.count(old_lp.store_session) == 0u64
+            let sp = old_lp.model.provider.clone()
+            let sm = old_lp.model.id.clone()
+            let sess = match try session.Store.create(store.clone(), "", cwd.clone()) {
+                .Ok(s) => s,
+                .Err(e) => {
+                    match move std.mem.replace(mut lp_opt, .Some(move old_lp)) {
+                        .Some(prev) => close_loop_session(move prev),
+                        .None => {},
+                    }
+                    return UiEvent.SessionOpenFailed { message: session.Error.message(e) }
+                },
+            }
+            let entry = match settings.providers.lookup(sp.clone()) {
+                .Some(e) => e.clone(),
+                .None => {
+                    session.Session.close(move sess)
+                    match move std.mem.replace(mut lp_opt, .Some(move old_lp)) {
+                        .Some(prev) => close_loop_session(move prev),
+                        .None => {},
+                    }
+                    return UiEvent.SessionOpenFailed { message: "provider ${sp} is not connected any more. Type /connect to connect it again.".clone() }
+                },
+            }
+            let prov = provider.Provider.from_config(sp.clone(), entry)
+            match probe_wire_supported(prov.wire) {
+                .Ok(_) => {},
+                .Err(msg) => {
+                    session.Session.close(move sess)
+                    match move std.mem.replace(mut lp_opt, .Some(move old_lp)) {
+                        .Some(prev) => close_loop_session(move prev),
+                        .None => {},
+                    }
+                    return UiEvent.SessionOpenFailed { message: msg }
+                },
+            }
+            let (new_model, price, _) = build_model(settings.clone(), cache.clone(), prov.clone(), sp.clone(), sm.clone(), session.now_ms())
+            match try session.Session.set_model(mut sess, "${sp}/${sm}") {
+                .Ok(_) => {},
+                .Err(e) => {
+                    let msg = session.Error.message(e)
+                    session.Session.close(move sess)
+                    match move std.mem.replace(mut lp_opt, .Some(move old_lp)) {
+                        .Some(prev) => close_loop_session(move prev),
+                        .None => {},
+                    }
+                    return UiEvent.SessionOpenFailed { message: msg }
+                },
+            }
+            let ot_bridge: Option<OrchToolBridge> = if orch_tools_on {
+                .Some(OrchToolBridge { inbox: orch_inbox.share() })
+            } else {
+                .None
+            }
+            let new_lp = build_loop(settings, cwd.clone(), root, prov, new_model.clone(), price, cache, move sess, max_steps, false, 64u64, resources, move ot_bridge)
+            match repair_pending(mut new_lp) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            let id = new_lp.store_session.meta.id.clone()
+            let limits = new_lp.model.limits
+            match move std.mem.replace(mut lp_opt, .Some(move new_lp)) {
+                .Some(prev) => close_loop_session(move prev),
+                .None => {},
+            }
+            close_loop_session(move old_lp)
+            if old_empty {
+                match try session.Store.delete(store, old_sid) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+            }
+            UiEvent.SessionOpened {
+                id,
+                title: "",
+                cwd: cwd.clone(),
+                provider: sp,
+                model_id: sm,
+                limits,
+                price,
+                thinking: new_model.thinking,
+                todos: [],
+                entries: [],
+                note: "",
+            }
+        },
+        .None => UiEvent.SessionOpenFailed { message: "No model connected yet. Type /connect to connect a provider.".clone() },
+    }
+}
+
+pub fn rename_current_job(mut lp_opt: Option<Loop>, title: str) -> UiEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move std.mem.replace(mut lp_opt, .None) {
+        .Some(lp) => {
+            let cur = lp
+            let err = ""
+            match try session.Session.set_title(mut cur.store_session, title.clone()) {
+                .Ok(_) => {},
+                .Err(e) => { err = session.Error.message(e) },
+            }
+            match move std.mem.replace(mut lp_opt, .Some(move cur)) {
+                .Some(prev) => close_loop_session(move prev),
+                .None => {},
+            }
+            if err.is_empty() {
+                UiEvent.ChatAction { ok: true, message: "renamed chat to ${title}", new_title: title.clone() }
+            } else {
+                UiEvent.ChatAction { ok: false, message: err, new_title: "" }
+            }
+        },
+        .None => UiEvent.ChatAction { ok: false, message: "no chat is open".clone(), new_title: "" },
+    }
+}
+
+fn blocks_markdown(blocks: Vec<core.Block>) -> str {
+    let out = ""
+    for b in blocks {
+        match b {
+            core.Block.Text { text } => {
+                if !out.is_empty() {
+                    out.push("\n\n")
+                }
+                out.push(text)
+            },
+            core.Block.Thinking { text, sig: _ } => {
+                if !text.trim().is_empty() {
+                    if !out.is_empty() {
+                        out.push("\n\n")
+                    }
+                    out.push("> thinking: ${text.trim().replace("\n", "\n> ")}")
+                }
+            },
+            core.Block.ToolUse { id: _, name, args } => {
+                if !out.is_empty() {
+                    out.push("\n\n")
+                }
+                out.push("> tool call: ${name} ${args}")
+            },
+            core.Block.ToolResult { id: _, blocks: inner, error } => {
+                let inner_txt = blocks_markdown(inner)
+                if !out.is_empty() {
+                    out.push("\n\n")
+                }
+                out.push("> tool result${if error { " (error)" } else { "" }}:\n\n${inner_txt}")
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+fn export_markdown(lp: Loop, entries: Vec<core.Entry>) -> str {
+    let meta = lp.store_session.meta.clone()
+    let out = "# ${meta.title}\n\n"
+    if !meta.model.is_empty() {
+        out.push("- model: ${meta.model}\n")
+    }
+    if !meta.cwd.is_empty() {
+        out.push("- folder: ${meta.cwd}\n")
+    }
+    out.push("\n")
+    for e in entries {
+        match e.kind {
+            core.EntryKind.User { blocks } => {
+                let body = blocks_markdown(blocks)
+                if !body.is_empty() {
+                    out.push("## You\n\n${body}\n\n")
+                }
+            },
+            core.EntryKind.Assistant { blocks } => {
+                let body = blocks_markdown(blocks)
+                if !body.is_empty() {
+                    out.push("## Assistant\n\n${body}\n\n")
+                }
+            },
+            core.EntryKind.Tool { call, blocks, error } => {
+                let body = blocks_markdown(blocks)
+                out.push("### Tool ${call}${if error { " (error)" } else { "" }}\n\n")
+                if !body.is_empty() {
+                    out.push("${body}\n\n")
+                }
+            },
+            core.EntryKind.Compact { summary } => {
+                out.push("> compacted: ${summary}\n\n")
+            },
+            core.EntryKind.Model { provider, model } => {
+                out.push("> model: ${provider}/${model}\n\n")
+            },
+            core.EntryKind.Note { text } => {
+                out.push("> note: ${text}\n\n")
+            },
+            core.EntryKind.Undo { target } => {
+                out.push("> undid back to ${target}\n\n")
+            },
+        }
+    }
+    out
+}
+
+fn export_stem(title: str, id: str) -> str {
+    let base = if title.trim().is_empty() { "chat-${id}" } else { title.trim().clone() }
+    let out = ""
+    for c: u32 in base.chars() {
+        if out.len() >= 48u64 {
+            break
+        }
+        if (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 45u32 || c == 95u32 {
+            out.push(std.text.from_scalar(c))
+        } else if c == 32u32 || c == 9u32 {
+            if !out.is_empty() && !out.ends_with("-") {
+                out.push("-")
+            }
+        }
+    }
+    let trimmed = out.trim()
+    if trimmed.is_empty() {
+        "chat-${id}".clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+pub fn export_chat_job(mut lp_opt: Option<Loop>, cwd: str) -> UiEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move std.mem.replace(mut lp_opt, .None) {
+        .Some(lp) => {
+            let cur = lp
+            let entries = match try session.Session.entries(cur.store_session) {
+                .Ok(es) => effective_entries(es.view_of()),
+                .Err(e) => {
+                    let msg = session.Error.message(e)
+                    match move std.mem.replace(mut lp_opt, .Some(move cur)) {
+                        .Some(prev) => close_loop_session(move prev),
+                        .None => {},
+                    }
+                    return UiEvent.ChatAction { ok: false, message: msg, new_title: "" }
+                },
+            }
+            let stem = export_stem(cur.store_session.meta.title.clone(), cur.store_session.meta.id.clone())
+            let path = std.path.join(cwd.clone(), "${stem}.md")
+            let n: u64 = 1
+            while std.sys.Fs.exists(path.clone()) ?? false {
+                n += 1u64
+                path = std.path.join(cwd.clone(), "${stem}-${n}.md")
+            }
+            let markdown = export_markdown(cur, entries)
+            let write_err = ""
+            try {
+                std.sys.write_text(path.clone(), markdown)?
+            } catch {
+                std.sys.IoError { kind, path: _ } => { write_err = std.sys.IoKind.message(kind).clone() },
+            }
+            match move std.mem.replace(mut lp_opt, .Some(move cur)) {
+                .Some(prev) => close_loop_session(move prev),
+                .None => {},
+            }
+            if write_err.is_empty() {
+                UiEvent.ChatAction { ok: true, message: "exported chat to ${path}", new_title: "" }
+            } else {
+                UiEvent.ChatAction { ok: false, message: "could not write ${path}: ${write_err}", new_title: "" }
+            }
+        },
+        .None => UiEvent.ChatAction { ok: false, message: "no chat is open to export".clone(), new_title: "" },
+    }
+}
+
+/// Short title for a new chat, taken from its first message.
+pub fn first_chat_title(prompt: str) -> str {
+    let nl = prompt.find("\n") ?? prompt.len()
+    let line = prompt[0u64..nl].clone()
+    let clean = plain_text(line).trim().clone()
+    if clean.len() > 60u64 {
+        clean[0u64..clean.floor_char_boundary(60u64)].trim().clone()
+    } else {
+        clean
+    }
+}
+
+/// What to keep for a chat that is being left: the text in the message box and
+/// any messages still waiting, so nothing typed is lost.
+pub fn draft_with_waiting(typed: str, waiting: Vec<QueuedMessage>) -> str {
+    let out = ""
+    for m in waiting {
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push(m.shown)
+    }
+    if !typed.is_empty() {
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push(typed)
+    }
+    out
+}

@@ -43,6 +43,9 @@ pub enum UiEvent {
     ThinkingSaveFailed { message: str }
     CatalogUpdated { provider: str, model: str, limits: core.Limits, price: Option<core.Price>, thinking: core.ThinkingSupport }
     CatalogFetched { ok: bool }
+    SessionOpened { id: str, title: str, cwd: str, provider: str, model_id: str, limits: core.Limits, price: Option<core.Price>, thinking: core.ThinkingSupport, todos: Vec<core.TodoItem>, entries: Vec<core.Entry>, note: str }
+    SessionOpenFailed { message: str }
+    ChatAction { ok: bool, message: str, new_title: str }
 }
 
 pub enum WorkerJob {
@@ -59,6 +62,11 @@ pub enum WorkerJob {
     SyncContext
     Undo { action: str }
     ResolveUndo { restore: bool }
+    OpenSession { id: str, cwd: str }
+    NewSession
+    RenameSession { title: str }
+    ExportSession
+    DeleteChat { id: str }
     Shutdown { note: str }
 }
 
@@ -190,6 +198,12 @@ priv fn show_queue(mut state: bloodrun_tui.SessionState, queued: Queued) {
 pub fn build_palette_commands() -> Vec<bloodrun_tui.PaletteCommand> {
     let out: Vec<bloodrun_tui.PaletteCommand> = []
     for c in bloodrun_tui.default_palette_commands() {
+        if c.id == "quit" {
+            out.push(bloodrun_tui.PaletteCommand { id: "sessions", group: "Session", label: "Chat history", detail: "resume a saved chat", key_hint: "^r", slash: "/sessions" })
+            out.push(bloodrun_tui.PaletteCommand { id: "new", group: "Session", label: "New chat", detail: "start fresh", key_hint: "^t", slash: "/new" })
+            out.push(bloodrun_tui.PaletteCommand { id: "rename", group: "Session", label: "Rename this chat", detail: "usage: /rename TITLE", key_hint: "/rename TITLE", slash: "/rename" })
+            out.push(bloodrun_tui.PaletteCommand { id: "export", group: "Session", label: "Export chat as Markdown", detail: "writes into this folder", key_hint: "/export", slash: "/export" })
+        }
         if c.id == "undo" {
             out.push(bloodrun_tui.PaletteCommand {
                 id: "undo",
@@ -1364,6 +1378,15 @@ priv fn ui_worker_loop(
                 }
                 match move std.mem.replace(mut lp_opt, .None) {
                     .Some(lp) => {
+                        if session.Session.count(lp.store_session) == 0u64 && !prompt.trim().is_empty() {
+                            let ttl = first_chat_title(prompt.clone())
+                            if !ttl.is_empty() {
+                                match try session.Session.set_title(mut lp.store_session, ttl) {
+                                    .Ok(_) => {},
+                                    .Err(_) => {},
+                                }
+                            }
+                        }
                         let csrc = std.tasks.CancelSource.new()
                         let csrc_task = csrc.share()
                         set_csrc_slot(csrc_slot, .Some(move csrc))
@@ -1900,6 +1923,35 @@ priv fn ui_worker_loop(
                 })
                 let _ = waker.wake()
             },
+            WorkerJob.OpenSession { id, cwd: target_cwd } => {
+                last_usage = .None
+                pending_conflict = .None
+                let ev = open_chat_job(mut lp_opt, settings.clone(), cache.clone(), root.clone(), cwd.clone(), store.clone(), id, target_cwd, max_steps, resources_init.clone(), orch_tools_on, orch_inbox.share())
+                let _ = std.sync.Sink.send(ui_sink, ev)
+                let _ = waker.wake()
+            },
+            WorkerJob.NewSession => {
+                last_usage = .None
+                pending_conflict = .None
+                let ev = new_chat_job(mut lp_opt, settings.clone(), cache.clone(), root.clone(), cwd.clone(), store.clone(), max_steps, resources_init.clone(), orch_tools_on, orch_inbox.share())
+                let _ = std.sync.Sink.send(ui_sink, ev)
+                let _ = waker.wake()
+            },
+            WorkerJob.RenameSession { title } => {
+                let ev = rename_current_job(mut lp_opt, title)
+                let _ = std.sync.Sink.send(ui_sink, ev)
+                let _ = waker.wake()
+            },
+            WorkerJob.ExportSession => {
+                let ev = export_chat_job(mut lp_opt, cwd.clone())
+                let _ = std.sync.Sink.send(ui_sink, ev)
+                let _ = waker.wake()
+            },
+            WorkerJob.DeleteChat { id } => {
+                let (ok, msg) = delete_other_chat(store.clone(), id)
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.ChatAction { ok, message: msg, new_title: "" })
+                let _ = waker.wake()
+            },
             WorkerJob.SyncContext => {
                 let est_opt: Option<u64> = .None
                 let lims: core.Limits = match move std.mem.replace(mut lp_opt, .None) {
@@ -2151,7 +2203,7 @@ priv fn send_ui_notification(
     }
 }
 
-priv fn queued_text_from_entry(entry: core.Entry) -> Option<str> {
+pub fn queued_text_from_entry(entry: core.Entry) -> Option<str> {
     match entry.kind {
         core.EntryKind.Note { text } => {
             if text.starts_with(QUEUED_NOTE_PREFIX) {
@@ -2228,12 +2280,24 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     std.os.Libc,
     std.os.ExitCleanup,
 } {
+    let want_continue = has_arg(args.view_of(), "--continue")
+    let want_resume = has_arg(args.view_of(), "--resume")
     let setup = match load_app_setup(args, true) {
         .Ok(s) => s,
         .Err(msg) => {
             err_line("bloodrun: ${msg}")
             return 1u8
         },
+    }
+    let continue_found = false
+    if want_continue && setup.sess_id.is_empty() {
+        match last_chat_id(setup.store.clone(), setup.cwd.clone()) {
+            .Some(cid) => {
+                setup.sess_id = cid
+                continue_found = true
+            },
+            .None => {},
+        }
     }
     let settings = setup.settings.clone()
     let cwd = setup.cwd.clone()
@@ -2286,6 +2350,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     let lp_init_slot: std.sync.Shared<std.sync.Mutex<Option<Loop>>> = std.sync.Shared.new_mutex<Option<Loop>>(.None)
     let orch_inbox_root = std.sync.Shared.new_mutex<OrchToolInbox>(OrchToolInbox {})
     let active_tab_title = if !setup.model_id.is_empty() { setup.model_id.clone() } else { "new session" }
+    let current_sid = ""
     let has_loop = false
     let restored_queue = ""
     let session_catalog = setup.resources.catalog.clone()
@@ -2354,6 +2419,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                     .Err(_) => {},
                 }
                 active_tab_title = if !sess.meta.title.is_empty() { sess.meta.title.clone() } else { setup.model_id.clone() }
+                current_sid = sess.meta.id.clone()
                 let initial_tools_ok = orch_agents_tool_available(orch_cfg.clone(), trust_opt.is_none())
                 let init_ot_bridge: Option<OrchToolBridge> = if initial_tools_ok { .Some(OrchToolBridge { inbox: orch_inbox_root.share() }) } else { .None }
                 let lp = build_loop(
@@ -2455,6 +2521,12 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     if !restored_queue.is_empty() {
         bloodrun_tui.restore_composer_text(mut state, restored_queue)
     }
+    if want_continue && !continue_found {
+        let _ = bloodrun_tui.push_inline_row(mut state, "no earlier chat in this folder; started a new one", bloodrun_tui.KIND_NOTE)
+    }
+    if want_resume && !saved_key_missing {
+        open_history(mut state, store.clone(), cwd.clone())
+    }
 
     bloodrun_tui.refresh_viewport_h(mut state)
     state.vlist.set_follow_tail(true, state.viewport_h.to_i64())
@@ -2496,6 +2568,10 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     let active_turn_running = false
     let pending_auto_compact: Option<bool> = .None
     let pending_model_switch: Option<(str, str, bool)> = .None
+    let pending_open_chat: Option<(str, str)> = .None
+    let pending_new_chat = false
+    let revisit_sessions = false
+    let drafts: Map<str, str> = Map.new()
     let model_switch_running = false
     let pending_after_stop: Option<str> = .None
     let last_undo_text = ""
@@ -2725,7 +2801,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                     let _ = job_sink.try_send(WorkerJob.Undo { action: act.clone() })
                                     state.queued_count = queued.len().to_u32()
                                     state.input_dirty = true
-                                } else if !state.quit && queued.len() > 0u64 && !model_switch_running {
+                                } else if !state.quit && queued.len() > 0u64 && !model_switch_running && pending_open_chat.is_none() && !pending_new_chat {
                                     let drained = queued.drain()
                                     if drained.len() > 0u64 {
                                         // Everything still waiting goes in together, in order.
@@ -3000,6 +3076,40 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                     let _ = job_sink.try_send(WorkerJob.ReloadCatalog)
                                 }
                             },
+                            UiEvent.SessionOpened { id, title, cwd: _tcwd, provider, model_id, limits, price, thinking, todos, entries, note } => {
+                                model_switch_running = false
+                                let draft = drafts.lookup(id.clone()) ?? ""
+                                state.thinking_support = thinking
+                                state.thinking_level = initial_thinking_level(settings.clone(), provider.clone(), model_id.clone(), thinking)
+                                apply_opened(mut state, id.clone(), title.clone(), provider, model_id, limits, price, entries, note, draft)
+                                bloodrun_tui.set_todos(mut state, todos)
+                                turn_counter = 0u64
+                                last_undo_text = ""
+                                let _ = job_sink.try_send(WorkerJob.SyncContext)
+                                current_sid = id.clone()
+                                active_tab_title = if title.is_empty() { "new session".clone() } else { title.clone() }
+                                state.working = false
+                                state.status_note = "idle"
+                                state.queued_count = 0u32
+                                state.input_dirty = true
+                                if revisit_sessions {
+                                    revisit_sessions = false
+                                    open_history(mut state, store.clone(), cwd.clone())
+                                }
+                            },
+                            UiEvent.SessionOpenFailed { message } => {
+                                model_switch_running = false
+                                apply_open_failed(mut state, message)
+                            },
+                            UiEvent.ChatAction { ok, message, new_title } => {
+                                if ok && !new_title.is_empty() {
+                                    active_tab_title = new_title.clone()
+                                }
+                                apply_chat_action(mut state, ok, message, new_title)
+                                if state.active_screen == .Sessions {
+                                    refresh_history(mut state, store.clone(), cwd.clone())
+                                }
+                            },
                         }
                     },
                     .Err(.Empty) => break,
@@ -3008,6 +3118,32 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
             }
             if got_stream {
                 state.stream_dirty = true
+            }
+
+            // A switch that waited for the running turn to stop starts now.
+            if !active_turn_running && !model_switch_running {
+                if pending_new_chat {
+                    pending_new_chat = false
+                    drafts.insert(current_sid.clone(), draft_with_waiting(state.composer.text.clone(), queued.drain()))
+                    state.queued_count = 0u32
+                    state.working = false
+                    state.status_note = "idle"
+                    model_switch_running = job_sink.try_send(WorkerJob.NewSession).is_ok()
+                    state.input_dirty = true
+                } else {
+                    match std.mem.replace(mut pending_open_chat, .None) {
+                        .Some(pair) => {
+                            let (pid, pcwd) = pair
+                            drafts.insert(current_sid.clone(), draft_with_waiting(state.composer.text.clone(), queued.drain()))
+                            state.queued_count = 0u32
+                            state.working = false
+                            state.status_note = "idle"
+                            model_switch_running = job_sink.try_send(WorkerJob.OpenSession { id: pid, cwd: pcwd }).is_ok()
+                            state.input_dirty = true
+                        },
+                        .None => {},
+                    }
+                }
             }
 
             let now = std.perf.now_ns()
@@ -3460,6 +3596,102 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                     }
                                 }
                                 show_queue(mut state, queued)
+                                changed = true
+                            },
+                            .OpenSessions => {
+                                open_history(mut state, store.clone(), cwd.clone())
+                                changed = true
+                            },
+                            .NewSession => {
+                                if active_turn_running {
+                                    pending_new_chat = true
+                                    pending_open_chat = .None
+                                    flag_set(cancel_req, true)
+                                    cancel_csrc_slot(csrc_slot)
+                                    if state.pending_approval is .Some(req) {
+                                        send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
+                                        state.pending_approval = .None
+                                        bloodrun_tui.refresh_viewport_h(mut state)
+                                    }
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "stopping the current turn before starting a new chat", bloodrun_tui.KIND_NOTE)
+                                } else if model_switch_running {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "wait for the model switch to finish, then start a new chat", bloodrun_tui.KIND_NOTE)
+                                } else {
+                                    drafts.insert(current_sid.clone(), draft_with_waiting(state.composer.text.clone(), queued.drain()))
+                                    state.queued_count = 0u32
+                                    state.working = false
+                                    model_switch_running = job_sink.try_send(WorkerJob.NewSession).is_ok()
+                                }
+                                changed = true
+                            },
+                            .OpenChat { id, cwd: target_cwd } => {
+                                if id == current_sid {
+                                    state.active_screen = .Session
+                                    state.input_dirty = true
+                                } else if active_turn_running {
+                                    pending_open_chat = .Some((id.clone(), target_cwd.clone()))
+                                    pending_new_chat = false
+                                    flag_set(cancel_req, true)
+                                    cancel_csrc_slot(csrc_slot)
+                                    if state.pending_approval is .Some(req) {
+                                        send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
+                                        state.pending_approval = .None
+                                        bloodrun_tui.refresh_viewport_h(mut state)
+                                    }
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "stopping the current turn before opening that chat", bloodrun_tui.KIND_NOTE)
+                                } else if model_switch_running {
+                                    state.sessions_screen.notice = "wait for the model switch to finish, then open this chat"
+                                    state.input_dirty = true
+                                } else {
+                                    drafts.insert(current_sid.clone(), draft_with_waiting(state.composer.text.clone(), queued.drain()))
+                                    state.queued_count = 0u32
+                                    state.working = false
+                                    model_switch_running = job_sink.try_send(WorkerJob.OpenSession { id: id.clone(), cwd: target_cwd.clone() }).is_ok()
+                                }
+                                changed = true
+                            },
+                            .RenameSession { title } => {
+                                let ttl = plain_text(title.trim().clone())
+                                if ttl.is_empty() {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "usage: /rename NEW TITLE", bloodrun_tui.KIND_NOTE)
+                                } else {
+                                    let _ = job_sink.try_send(WorkerJob.RenameSession { title: ttl })
+                                }
+                                changed = true
+                            },
+                            .RenameChat { id, title } => {
+                                if id == current_sid {
+                                    let _ = job_sink.try_send(WorkerJob.RenameSession { title: plain_text(title.trim().clone()) })
+                                } else {
+                                    let (ok, msg) = rename_other_chat(store.clone(), id.clone(), plain_text(title.trim().clone()))
+                                    refresh_history(mut state, store.clone(), cwd.clone())
+                                    apply_chat_action(mut state, ok, msg, "")
+                                }
+                                changed = true
+                            },
+                            .DeleteChat { id } => {
+                                if id == current_sid {
+                                    if active_turn_running {
+                                        state.sessions_screen.notice = "A turn is running. Stop it first, then delete this chat."
+                                        state.input_dirty = true
+                                    } else {
+                                        drafts.insert(current_sid.clone(), draft_with_waiting(state.composer.text.clone(), queued.drain()))
+                                        state.queued_count = 0u32
+                                        revisit_sessions = true
+                                        if job_sink.try_send(WorkerJob.NewSession).is_ok() {
+                                            model_switch_running = true
+                                            let _ = job_sink.try_send(WorkerJob.DeleteChat { id: id.clone() })
+                                        }
+                                    }
+                                } else {
+                                    let (ok, msg) = delete_other_chat(store.clone(), id.clone())
+                                    refresh_history(mut state, store.clone(), cwd.clone())
+                                    apply_chat_action(mut state, ok, msg, "")
+                                }
+                                changed = true
+                            },
+                            .ExportSession => {
+                                let _ = job_sink.try_send(WorkerJob.ExportSession)
                                 changed = true
                             },
                             .RunCommand { id, slash } => {
@@ -3954,7 +4186,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                 .Ok(UiEvent.ModelSwitched { .. }) => {
                     model_switch_running = false
                 },
-                .Ok(UiEvent.ProviderConfigured { .. }) => {
+                .Ok(UiEvent.ProviderConfigured { .. }) | .Ok(UiEvent.SessionOpened { .. }) | .Ok(UiEvent.SessionOpenFailed { .. }) => {
                     model_switch_running = false
                 },
                 .Ok(_) => {},

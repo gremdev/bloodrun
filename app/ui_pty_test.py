@@ -3158,6 +3158,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
     print("PASS 41-wire-quit-keys-on-agents-and-accounts")
 
 
+
 def test_todo_strip_and_env_prefix(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
@@ -3780,6 +3781,344 @@ def test_prices_model_list_catalog_cost_and_omitted_unknown(srv):
         print("PASS 36c-provider-usage-cost")
 
 
+def test_chat_history_sessions(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([
+            ("fast", reply("FIRST_REPLY")),
+            ("fast", reply("SECOND_REPLY")),
+            ("fast", reply("THIRD_REPLY")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=100, rows=30)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("first chat topic\r")
+        assert p.read_until("FIRST_REPLY", 10.0), p.screen_text()
+        p.drain(0.2)
+        assert "first chat topic" in p.screen_text(), p.screen_text()
+        print("PASS history-new-chat-title")
+
+        p.send("/new\r")
+        assert p.wait_screen("new session", 5.0), p.screen_text()
+        p.drain(0.2)
+        assert "FIRST_REPLY" not in p.screen_text(), p.screen_text()
+        p.send("second chat topic\r")
+        assert p.read_until("SECOND_REPLY", 10.0), p.screen_text()
+        p.drain(0.2)
+        print("PASS history-new-starts-fresh")
+
+        p.send("/rename Second Renamed\r")
+        assert p.wait_screen("Second Renamed", 5.0), p.screen_text()
+        p.drain(0.2)
+        print("PASS history-rename")
+
+        p.send("/export\r")
+        assert p.read_until("exported chat to", 5.0), p.screen_text()
+        p.drain(0.2)
+        mds = glob.glob(os.path.join(proj, "*.md"))
+        assert mds, "no markdown export written"
+        exported = open(mds[0]).read()
+        assert "second chat topic" in exported and "SECOND_REPLY" in exported, exported
+        assert "Second Renamed" in exported, exported
+        print("PASS history-export")
+
+        # A draft stays with its own chat across new and switch.
+        p.send("draft for second")
+        p.send("\x14")
+        assert p.wait_screen("new session", 5.0), p.screen_text()
+        p.drain(0.2)
+        assert "draft for second" not in p.screen_text(), p.screen_text()
+        p.send("\x12")
+        assert p.wait_screen("Chat history", 5.0), p.screen_text()
+        p.send("Second")
+        p.drain(0.2)
+        p.send("\r")
+        assert p.wait_screen("SECOND_REPLY", 5.0), p.screen_text()
+        p.drain(0.2)
+        assert "draft for second" in p.screen_text(), p.screen_text()
+        print("PASS history-drafts-stay-with-chat")
+
+        p.send("\x12")
+        assert p.wait_screen("Chat history", 5.0), p.screen_text()
+        p.drain(0.2)
+        hist = p.screen_text()
+        print("HISTORY SCREEN 100x30:\n" + hist)
+        assert "Second Renamed" in hist and "first chat topic" in hist, hist
+        assert "local/m1" in hist and ("ago" in hist or "just now" in hist), hist
+        assert hist.index("Second Renamed") < hist.index("first chat topic"), hist
+        assert "enter open" in hist and "^r rename" in hist and "^d delete" in hist, hist
+        p.send("first")
+        p.drain(0.2)
+        filt = p.screen_text()
+        assert "first chat topic" in filt and "Second Renamed" not in filt, filt
+        p.send("\r")
+        assert p.wait_screen("FIRST_REPLY", 5.0), p.screen_text()
+        p.drain(0.2)
+        assert "SECOND_REPLY" not in p.screen_text(), p.screen_text()
+        p.send("third message\r")
+        assert p.read_until("THIRD_REPLY", 10.0), p.screen_text()
+        p.drain(0.2)
+        print("PASS history-filter-open-and-switch")
+
+        p.send("/sessions\r")
+        assert p.wait_screen("Chat history", 5.0), p.screen_text()
+        p.send("Second")
+        p.drain(0.2)
+        p.send("\x04")
+        assert p.wait_screen('Delete "Second Renamed"?', 5.0), p.screen_text()
+        p.send("n")
+        p.drain(0.15)
+        assert 'Delete "' not in p.screen_text(), p.screen_text()
+        p.send("\x04")
+        assert p.wait_screen('Delete "Second Renamed"?', 5.0), p.screen_text()
+        p.send("y")
+        p.drain(0.35)
+        assert "Second Renamed" not in p.screen_text(), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Chat history", 3.0), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(5.0)
+        p.close()
+        assert rc == 0
+        print("PASS history-delete-with-confirmation")
+
+        srv.set_script([("fast", reply("CONTINUE_REPLY"))])
+        p2 = PtyProc(["--continue", "--model", "local/m1"], env, cwd=proj)
+        assert p2.wait_screen("FIRST_REPLY", 5.0), p2.screen_text()
+        p2.drain(0.2)
+        assert "first chat topic" in p2.screen_text(), p2.screen_text()
+        p2.send("four\r")
+        assert p2.read_until("CONTINUE_REPLY", 10.0), p2.screen_text()
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(5.0)
+        p2.close()
+        assert rc2 == 0
+        print("PASS history-cli-continue")
+
+        srv.set_script([])
+        p3 = PtyProc(["--resume", "--model", "local/m1"], env, cwd=proj)
+        assert p3.wait_screen("Chat history", 5.0), p3.screen_text()
+        p3.drain(0.2)
+        assert "first chat topic" in p3.screen_text(), p3.screen_text()
+        p3.send("\x1b")
+        assert p3.wait_gone_screen("Chat history", 3.0), p3.screen_text()
+        p3.send("/quit\r")
+        rc3 = p3.wait_exit(5.0)
+        p3.close()
+        assert rc3 == 0
+        print("PASS history-cli-resume")
+
+
+def test_chat_history_keeps_undo_and_todo(srv):
+    """A reopened chat shows what the user left: undone answers stay undone, its to-do list is its own."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        items = [{"text": "Read the code", "status": "done"}, {"text": "Fix the bug", "status": "active"}]
+        srv.set_script([
+            ("fast", reply(calls=[("c1", "todo", {"items": items})])),
+            ("fast", reply("KEPT_ANSWER")),
+            ("fast", reply("TAKEN_BACK_ANSWER")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=100, rows=30)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("plan the work\r")
+        assert p.wait_screen("KEPT_ANSWER", 8.0), p.screen_text()
+        assert p.wait_screen("To-do", 3.0), p.screen_text()
+        p.send("one more thing\r")
+        assert p.wait_screen("TAKEN_BACK_ANSWER", 8.0), p.screen_text()
+        p.drain(0.2)
+        p.send("/undo\r")
+        assert p.wait_screen("Took back 1 message", 8.0), p.screen_text()
+        p.drain(0.2)
+        p.send("\x15")
+        p.drain(0.2)
+        p.send("/new\r")
+        assert p.wait_screen("new session", 5.0), p.screen_text()
+        p.drain(0.3)
+        assert "To-do" not in p.screen_text(), f"The new chat shows the old to-do list:\n{p.screen_text()}"
+        p.send("\x12")
+        assert p.wait_screen("Chat history", 5.0), p.screen_text()
+        p.drain(0.2)
+        p.send("\r")
+        assert p.wait_screen("KEPT_ANSWER", 5.0), p.screen_text()
+        p.drain(0.3)
+        now = p.screen_text()
+        assert "TAKEN_BACK_ANSWER" not in now, f"An undone answer came back:\n{now}"
+        assert "To-do" in now, f"The to-do list did not come back:\n{now}"
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS history-keeps-undo-and-todo")
+
+
+def test_chat_history_edges(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        proj2 = os.path.join(td, "proj2")
+        os.makedirs(proj2, exist_ok=True)
+        _init_git_project(proj2)
+        srv.set_script([("fast", reply("OTHER_REPLY"))])
+        po = PtyProc(["--model", "local/m1"], env, cwd=proj2)
+        assert po.wait_screen("m1", 5.0), po.screen_text()
+        po.send("other folder chat\r")
+        assert po.read_until("OTHER_REPLY", 10.0), po.screen_text()
+        po.drain(0.2)
+        po.send("/quit\r")
+        assert po.wait_exit(5.0) == 0
+        po.close()
+
+        srv.set_script([("fast", reply("HERE_REPLY"))])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.wait_screen("m1", 5.0), p.screen_text()
+        p.send("here chat\r")
+        assert p.read_until("HERE_REPLY", 10.0), p.screen_text()
+        p.drain(0.2)
+
+        p.send("\x12")
+        assert p.wait_screen("Chat history", 5.0), p.screen_text()
+        p.drain(0.2)
+        assert "here chat" in p.screen_text() and "other folder chat" not in p.screen_text(), p.screen_text()
+        p.send("\t")  # all folders
+        p.drain(0.2)
+        assert "other folder chat" in p.screen_text() and "proj2" in p.screen_text(), p.screen_text()
+        print("PASS history-folders-toggle")
+        p.send("other")
+        p.drain(0.2)
+        p.send("\r")
+        assert p.wait_screen("belongs to another folder", 5.0), p.screen_text()
+        other_screen = p.screen_text()
+        assert "proj2" in other_screen and "Open here" in other_screen, other_screen
+        p.send("n")
+        p.drain(0.15)
+        assert "belongs to another folder" not in p.screen_text(), p.screen_text()
+        p.send("\r")
+        assert p.wait_screen("belongs to another folder", 5.0), p.screen_text()
+        p.send("y")
+        assert p.wait_screen("OTHER_REPLY", 5.0), p.screen_text()
+        p.drain(0.2)
+        assert "other folder chat" in p.screen_text(), p.screen_text()
+        print("PASS history-other-folder-confirm-open")
+
+        # Opening a chat while a turn is running asks to stop it first.
+        gate = threading.Event()
+        srv.set_script([("hold", (gate, reply("SLOW_REPLY")))])
+        p.send("slow request\r")
+        assert wait_seen(srv, len(srv.seen) + 1, 5.0, p), p.screen_text()
+        p.send("\x12")
+        assert p.wait_screen("Chat history", 5.0), p.screen_text()
+        p.send("\t")
+        p.send("here")
+        p.drain(0.2)
+        p.send("\r")
+        assert p.wait_screen("A turn is running.", 5.0), p.screen_text()
+        p.send("y")
+        assert p.wait_screen("HERE_REPLY", 8.0), p.screen_text()
+        p.drain(0.2)
+        assert "SLOW_REPLY" not in p.screen_text(), p.screen_text()
+        gate.set()
+        time.sleep(0.1)
+        print("PASS history-stop-running-before-open")
+
+        # + in the tab bar starts a new chat; the old one stays in the list.
+        plus = p.screen.find("+")
+        assert plus is not None, p.screen_text()
+        p.mouse_click(plus[1], plus[0])
+        assert p.wait_screen("new session", 5.0), p.screen_text()
+        p.drain(0.2)
+        assert "HERE_REPLY" not in p.screen_text(), p.screen_text()
+        print("PASS history-plus-button-new")
+
+        # A chat whose saved model is gone opens with the current model and says so.
+        meta_files = glob.glob(os.path.join(data_dir, "sessions", "*.json"))
+        other_id = None
+        here_id = None
+        for mf in meta_files:
+            meta = json.load(open(mf))
+            if meta.get("title") == "other folder chat":
+                meta["model"] = "gone/missing"
+                open(mf, "w").write(json.dumps(meta))
+                other_id = meta["id"]
+            if meta.get("title") == "here chat":
+                here_id = meta["id"]
+        assert other_id and here_id, "session metas not found"
+        p.send("/sessions\r")
+        assert p.wait_screen("Chat history", 5.0), p.screen_text()
+        p.send("\t")
+        p.send("other")
+        p.drain(0.2)
+        p.send("\r")
+        assert p.wait_screen("belongs to another folder", 5.0), p.screen_text()
+        p.send("y")
+        assert p.wait_screen("not configured any more", 5.0), p.screen_text()
+        p.drain(0.25)
+        assert "opened with local/m1" in p.screen_text(), p.screen_text()
+        assert "OTHER_REPLY" in p.screen_text(), p.screen_text()
+        print("PASS history-model-fallback-note")
+
+        # A chat open in another Bloodrun window is not opened or damaged.
+        p2 = PtyProc(["--session", here_id, "--model", "local/m1"], env, cwd=proj)
+        assert p2.wait_screen("HERE_REPLY", 5.0), p2.screen_text()
+        p.send("\x12")
+        assert p.wait_screen("Chat history", 5.0), p.screen_text()
+        p.send("here")
+        p.drain(0.2)
+        p.send("\r")
+        assert p.wait_screen("open in another Bloodrun", 5.0), p.screen_text()
+        p2.send("/quit\r")
+        assert p2.wait_exit(5.0) == 0
+        p2.close()
+        print("PASS history-lock-protects-open-chat")
+
+        # Rename from the history screen, with the list updated in place.
+        assert "Chat history" in p.screen_text(), p.screen_text()
+        for _ in range(4):
+            p.send("\x7f")
+        p.send("\t")
+        p.send("other")
+        p.drain(0.2)
+        p.send("\x12")  # ctrl+r starts rename of the selected row
+        assert p.wait_screen("Rename chat:", 5.0), p.screen_text()
+        for _ in range(len("other folder chat")):
+            p.send("\x7f")
+        p.send("Other Renamed\r")
+        assert p.wait_screen("Other Renamed", 5.0), p.screen_text()
+        p.drain(0.3)
+        # Deleting the chat that is open starts a fresh chat behind the list.
+        p.send("\x04")
+        assert p.wait_screen('Delete "Other Renamed"?', 5.0), p.screen_text()
+        p.send("y")
+        p.drain(0.4)
+        assert "Other Renamed" not in p.screen_text(), p.screen_text()
+        assert "Chat history" in p.screen_text(), p.screen_text()
+        print("PASS history-delete-current-chat")
+        p.send("\x1b")
+        assert p.wait_gone_screen("Chat history", 3.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(5.0) == 0
+        p.close()
+        print("PASS history-rename-in-list")
+
+        # 80x24 layout check from --resume.
+        p80 = PtyProc(["--resume", "--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p80.wait_screen("Chat history", 5.0), p80.screen_text()
+        p80.drain(0.25)
+        print("HISTORY SCREEN 80x24:\n" + p80.screen_text())
+        p80.send("\x1b")
+        assert p80.wait_gone_screen("Chat history", 3.0), p80.screen_text()
+        p80.send("/quit\r")
+        assert p80.wait_exit(5.0) == 0
+        p80.close()
+        p120 = PtyProc(["--resume", "--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        assert p120.wait_screen("Chat history", 5.0), p120.screen_text()
+        p120.drain(0.25)
+        print("HISTORY SCREEN 120x40:\n" + p120.screen_text())
+        p120.send("\x1b")
+        assert p120.wait_gone_screen("Chat history", 3.0), p120.screen_text()
+        p120.send("/quit\r")
+        assert p120.wait_exit(5.0) == 0
+        p120.close()
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -3825,6 +4164,9 @@ def main():
         ("test_empty_state_connect_and_slash_commands", test_empty_state_connect_and_slash_commands),
         ("test_thinking_picker_cycle_saved_refusal_and_headless", test_thinking_picker_cycle_saved_refusal_and_headless),
         ("test_prices_model_list_catalog_cost_and_omitted_unknown", test_prices_model_list_catalog_cost_and_omitted_unknown),
+        ("test_chat_history_sessions", test_chat_history_sessions),
+        ("test_chat_history_keeps_undo_and_todo", test_chat_history_keeps_undo_and_todo),
+        ("test_chat_history_edges", test_chat_history_edges),
     ]
     try:
         for name, fn in tests:
