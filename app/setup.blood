@@ -1,0 +1,552 @@
+namespace app
+
+// Shared setup used by both headless mode (`-p` / `--json`) and the terminal
+// screen mode. Nothing here touches the network before the first request:
+// limit lookups are memory/disk only, and no timers or servers are started.
+
+/// Text from a model, tool or agent without the codes that could move the
+/// cursor, recolor or retitle the terminal. New lines and tabs stay.
+pub fn plain_text(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        // U+0080 to U+009F are control codes too, two bytes in UTF-8.
+        if b == 0xC2u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] <= 0x9Fu8 {
+            i += 2u64
+            continue
+        }
+        if b == 0x0Au8 || b == 0x09u8 || (b >= 0x20u8 && b != 0x7Fu8) {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn env_or(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+pub fn data_root() -> str needs { std.sys.Env } {
+    let explicit = env_or("BLOODRUN_DATA_HOME")
+    if !explicit.is_empty() {
+        return explicit
+    }
+    let xdg = env_or("XDG_DATA_HOME")
+    if !xdg.is_empty() {
+        return std.path.join(xdg, "bloodrun")
+    }
+    let home = env_or("HOME")
+    if !home.is_empty() {
+        return std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "bloodrun")
+    }
+    "/tmp/bloodrun"
+}
+
+pub fn civil_date(days: i64) -> str {
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z } else { z - 146096i64 } / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    if m <= 2i64 {
+        y += 1i64
+    }
+    let ys: str = "${y}"
+    let ms_raw: str = "${m}"
+    let ds_raw: str = "${d}"
+    let ms = if ms_raw.len() < 2u64 { "0${ms_raw}" } else { ms_raw }
+    let ds = if ds_raw.len() < 2u64 { "0${ds_raw}" } else { ds_raw }
+    "${ys}-${ms}-${ds}"
+}
+
+pub fn today() -> str needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        return ""
+    }
+    let days: i64 = (ns / 86_400_000_000_000i64)
+    civil_date(days)
+}
+
+pub fn split_provider_model(s: str) -> (str, str) {
+    let slash = s.find("/") ?? s.len()
+    if slash < s.len() && slash > 0u64 && slash + 1u64 < s.len() {
+        (s[0..slash].clone(), s[slash + 1..s.len()].clone())
+    } else {
+        ("", s.clone())
+    }
+}
+
+pub fn first_provider(settings: config.Settings) -> str {
+    let keys: Vec<str> = []
+    for k in settings.providers.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    if keys.len() > 0 {
+        keys[0].clone()
+    } else {
+        ""
+    }
+}
+
+pub fn cache_mode_for(w: core.Wire) -> core.CacheMode {
+    match w {
+        core.Wire.AnthropicMessages => core.CacheMode.Explicit,
+        core.Wire.OpenAiChat => core.CacheMode.Automatic,
+        _ => core.CacheMode.Off,
+    }
+}
+
+pub fn usage_text() -> str {
+    "usage: bloodrun -p \"task\" [--json] [--model provider/model] [--provider NAME --model ID] [--session ID] [--max-steps N]\n"
+}
+
+/// Session note prefix for messages that were still queued when the user quit.
+pub const QUEUED_NOTE_PREFIX: str = "queued message not sent: "
+
+/// Fingerprint of project content gated by folder trust, including AGENTS.md.
+pub fn app_project_fingerprint(cwd: str) -> str needs { std.sys.Fs } {
+    let base = config.project_fingerprint(cwd.clone())
+    let path = std.path.join(cwd.clone(), "AGENTS.md")
+    let agents: str = if std.sys.Fs.exists(path.clone()) ?? false {
+        match try std.sys.Fs.read(path) {
+            .Ok(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+            .Err(_) => "",
+        }
+    } else {
+        "<missing>"
+    }
+    config.fingerprint("${base}\nAGENTS.md\n${agents}")
+}
+
+/// Read project AGENTS.md only when project content is allowed. The flag is
+/// true when the file exists but was skipped because the folder is not trusted.
+pub fn load_agents_md(cwd: str, allowed: bool) -> (str, bool) needs { std.sys.Fs } {
+    let path = std.path.join(cwd.clone(), "AGENTS.md")
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return ("", false)
+    }
+    if !allowed {
+        return ("", true)
+    }
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => (std.text.from_utf8_lossy(bytes.view_of()), false),
+        .Err(_) => ("", false),
+    }
+}
+
+pub struct ExtraFlags {
+    pub session_id: str = ""
+    pub max_steps: u64 = 0
+}
+
+pub fn extra_flags(args: [str]) -> ExtraFlags {
+    let f: ExtraFlags = ExtraFlags {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        i += 1
+        if a == "--session" && i < args.len() {
+            f.session_id = args[i].clone()
+            i += 1
+        } else if a == "--max-steps" && i < args.len() {
+            let raw: str = args[i].clone()
+            i += 1
+            let parsed: Option<u64> = try {
+                let n = std.num.parse_u64(raw)?
+                .Some(n)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(n) {
+                if n > 0u64 {
+                    f.max_steps = n
+                }
+            }
+        }
+    }
+    f
+}
+
+pub fn probe_wire_supported(w: core.Wire) -> Result<(), str> {
+    match try provider.check_wire(w) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(provider.Error.message(e)),
+    }
+}
+
+pub fn open_or_create(store: session.Store, id: str, cwd: str, model_id: str) -> session.Session needs { std.sys.Fs, std.sys.Clock } fails { session.Error } {
+    if !id.is_empty() {
+        let s = session.Store.open(store, id.clone())?
+        return s
+    }
+    let title: str = model_id.clone()
+    let created = session.Store.create(store, title, cwd.clone())?
+    created
+}
+
+pub fn close_loop_session(move lp: Loop) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let Loop { prov: _, model: _, ctx: _, store_session: sess, toolbox: tb, cfg: _, queued: q, sink: sk, evt_ch: ch_opt, summary_provider: _, summary_model: _, summary_price: _, model_price: _, limit_cache: _, history_path: _, session_usage: _, session_cost: _, last_reason: _, last_usage: _, answer_text: _, step_count: _, unsent: _, compact_blocked: _ } = move lp
+    tb.shutdown()
+    session.Session.close(move sess)
+    std.sync.Sink.release(move sk)
+    match ch_opt {
+        .Some(ch) => std.sync.Channel.release(move ch),
+        .None => {},
+    }
+    let _qdrained = q.drain()
+    std.sync.Shared.release_mutex(move q.inner)
+}
+
+/// Everything prepared before running a headless turn or opening the screen.
+pub struct AppSetup {
+    pub flags: config.Flags
+    pub extra: ExtraFlags
+    pub cwd: str
+    pub root: str
+    pub user_cfg: str
+    pub project_cfg: str
+    pub settings: config.Settings
+    pub refused: Vec<str>
+    pub project_trusted: bool
+    pub allow_agents_md: bool
+    pub agents_md_skipped: bool
+    pub warnings: Vec<str>
+    pub prov: Option<provider.Provider>
+    pub provider_name: str
+    pub model_id: str
+    pub model: Option<core.Model>
+    pub model_price: Option<core.Price>
+    pub resolved: Option<provider.Resolved>
+    pub cache: provider.LimitCache
+    pub store: session.Store
+    pub sess_id: str
+    pub max_steps: u64
+}
+
+pub fn resolve_cwd() -> str needs { std.sys.Fs, std.sys.Env } {
+    match try std.sys.Fs.resolve(".") {
+        .Ok(c) => c,
+        .Err(_) => {
+            let pwd = env_or("PWD")
+            if pwd.is_empty() { "." } else { pwd }
+        },
+    }
+}
+
+/// Build a `core.Model` using memory/disk limit lookup only (no network probe).
+pub fn build_model(
+    settings: config.Settings,
+    cache: provider.LimitCache,
+    prov: provider.Provider,
+    provider_name: str,
+    model_id: str,
+    at_ms: u64,
+) -> (core.Model, Option<core.Price>, provider.Resolved) {
+    let resolved = provider.LimitCache.resolve(cache, settings.clone(), prov, model_id.clone(), at_ms)
+    let limits: core.Limits = if resolved.limits.source == core.LimitSource.Unknown {
+        config.limits_of(settings.clone(), provider_name.clone(), model_id.clone())
+    } else {
+        resolved.limits.clone()
+    }
+    let price: core.Price = resolved.price ?? core.Price { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 }
+    let inputs: Vec<core.Modality> = if resolved.inputs.len() > 0 { resolved.inputs.clone() } else { [core.Modality.Text] }
+    let model: core.Model = core.Model {
+        id: model_id.clone(),
+        provider: provider_name.clone(),
+        wire: prov.wire,
+        limits: limits.clone(),
+        r#in: inputs.clone(),
+        tools: true,
+        price,
+        cache: core.Cache { mode: cache_mode_for(prov.wire), min_tokens: 1024, ttls: [300] },
+        thinking: resolved.thinking,
+    }
+    (model, resolved.price, resolved)
+}
+
+/// Resolve provider and model from flags, env, and settings.
+/// When `allow_missing` is false, returns an Err with the CLI message.
+pub fn resolve_provider_entry(
+    settings: config.Settings,
+    flags: config.Flags,
+    allow_missing: bool,
+) -> Result<(Option<provider.Provider>, str, str, Vec<str>), str> needs { std.sys.Env } {
+    let warnings: Vec<str> = []
+    let provider_name: str = ""
+    let model_id: str = ""
+    match flags.model.clone() {
+        .Some(m) => {
+            let (pname, mid) = split_provider_model(m.clone())
+            if !pname.is_empty() {
+                provider_name = pname.clone()
+                model_id = mid.clone()
+            } else {
+                model_id = m.clone()
+            }
+        },
+        .None => {},
+    }
+    match flags.provider.clone() {
+        .Some(p) => {
+            if provider_name.is_empty() {
+                provider_name = p.clone()
+            }
+        },
+        .None => {},
+    }
+    if model_id.is_empty() {
+        let env_model = env_or("BLOODRUN_MODEL")
+        if !env_model.is_empty() {
+            let (pname, mid) = split_provider_model(env_model.clone())
+            if !pname.is_empty() {
+                if provider_name.is_empty() {
+                    provider_name = pname.clone()
+                }
+                model_id = mid.clone()
+            } else {
+                model_id = env_model.clone()
+            }
+        }
+    }
+    if provider_name.is_empty() {
+        provider_name = first_provider(settings.clone())
+    }
+    let env_provider = env_or("BLOODRUN_PROVIDER")
+    if provider_name.is_empty() && !env_provider.is_empty() {
+        provider_name = env_provider.clone()
+    }
+    if provider_name.is_empty() {
+        if allow_missing {
+            return .Ok((.None, "", model_id, warnings))
+        }
+        return .Err("no provider is configured; add a [provider.NAME] table to your config or pass --provider NAME --model ID")
+    }
+    if model_id.is_empty() {
+        if allow_missing {
+            let prov_entry_opt = settings.providers.lookup(provider_name.clone())
+            if prov_entry_opt is .Some(pe) {
+                let p = provider.Provider.from_config(provider_name.clone(), pe.clone())
+                return .Ok((.Some(p), provider_name, "", warnings))
+            }
+            return .Ok((.None, provider_name, "", warnings))
+        }
+        return .Err("no model is configured; pass --model ID (or provider/model)")
+    }
+
+    let prov_entry: config.Provider = match settings.providers.lookup(provider_name.clone()) {
+        .Some(e) => e.clone(),
+        .None => {
+            let env_url = env_or("BLOODRUN_PROVIDER_URL")
+            if env_url.is_empty() {
+                return .Err("unknown provider \"${provider_name}\" in settings")
+            }
+            let env_wire_name = env_or("BLOODRUN_WIRE")
+            let parsed_wire: Option<core.Wire> = if env_wire_name == "anthropic-messages" {
+                .Some(core.Wire.AnthropicMessages)
+            } else if env_wire_name == "openai-chat" || env_wire_name.is_empty() {
+                .Some(core.Wire.OpenAiChat)
+            } else {
+                .None
+            }
+            match parsed_wire {
+                .Some(w) => config.Provider { wire: w, url: env_url.clone(), key: "env:BLOODRUN_PROVIDER_KEY".clone() },
+                .None => {
+                    return .Err("BLOODRUN_WIRE \"${env_wire_name}\" is not supported; use anthropic-messages or openai-chat")
+                },
+            }
+        },
+    }
+    let prov_url_env = env_or("BLOODRUN_PROVIDER_URL")
+    let entry: config.Provider = if !prov_url_env.is_empty() && settings.providers.lookup(provider_name.clone()) is .Some(_) {
+        config.Provider { wire: prov_entry.wire, url: prov_url_env.clone(), key: prov_entry.key.clone() }
+    } else {
+        prov_entry.clone()
+    }
+    let prov = provider.Provider.from_config(provider_name.clone(), entry.clone())
+    match probe_wire_supported(prov.wire) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    match provider.Provider.warning(prov) {
+        .Some(w) => warnings.push(w),
+        .None => {},
+    }
+    .Ok((.Some(prov), provider_name, model_id, warnings))
+}
+
+/// Shared setup for headless (`allow_missing_provider = false`) and screen mode
+/// (`allow_missing_provider = true`).
+pub fn load_app_setup(args: Vec<str>, allow_missing_provider: bool) -> Result<AppSetup, str> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+} {
+    let flags = config.parse_flags(args.clone())
+    let extra = extra_flags(args.view_of())
+    let cwd = resolve_cwd()
+    let user_cfg: str = config.user_config_path() ?? ""
+    let project_cfg: str = config.project_config_path(cwd.clone())
+    // Check folder trust before allowing project settings.
+    let trust_records = config.load_trust()
+    let fp = app_project_fingerprint(cwd.clone())
+    let project_trusted = config.trust_status(trust_records, cwd.clone(), fp) == config.Trust.Trusted
+    let allow_project_content = allow_missing_provider && project_trusted
+    let loaded = match try config.load(user_cfg, project_cfg, flags.clone(), allow_project_content) {
+        .Ok(v) => v,
+        .Err(bad) => return .Err(bad.message),
+    }
+    let (_agents_probe, agents_md_skipped) = load_agents_md(cwd.clone(), allow_project_content)
+    let settings = loaded.settings.clone()
+    let refused = loaded.refused.clone()
+    let (prov_opt, provider_name, model_id, warnings) = resolve_provider_entry(settings.clone(), flags.clone(), allow_missing_provider)?
+
+    let root = data_root()
+    let cache = provider.LimitCache.open(std.path.join(root, "limits.json"))
+    let store = session.Store.new(root.clone())
+    let sess_id: str = if !extra.session_id.is_empty() { extra.session_id.clone() } else { env_or("BLOODRUN_SESSION_ID") }
+    let max_steps_cfg = if extra.max_steps > 0 { extra.max_steps } else { DEFAULT_MAX_STEPS }
+
+    let model_opt: Option<core.Model> = .None
+    let price_opt: Option<core.Price> = .None
+    let resolved_opt: Option<provider.Resolved> = .None
+    if prov_opt is .Some(prov) && !model_id.is_empty() {
+        let (m, pr, res) = build_model(settings.clone(), cache.clone(), prov, provider_name.clone(), model_id.clone(), session.now_ms())
+        model_opt = .Some(m)
+        price_opt = pr
+        resolved_opt = .Some(res)
+    }
+
+    .Ok(AppSetup {
+        flags,
+        extra,
+        cwd,
+        root,
+        user_cfg,
+        project_cfg,
+        settings,
+        refused,
+        project_trusted,
+        allow_agents_md: allow_project_content,
+        agents_md_skipped,
+        warnings,
+        prov: prov_opt,
+        provider_name,
+        model_id,
+        model: model_opt,
+        model_price: price_opt,
+        resolved: resolved_opt,
+        cache,
+        store,
+        sess_id,
+        max_steps: max_steps_cfg,
+    })
+}
+
+/// Configure optional summary model on `lp` from `settings.compact.model`.
+pub fn configure_summary_model(
+    mut lp: Loop,
+    settings: config.Settings,
+    cache: provider.LimitCache,
+    prov: provider.Provider,
+    provider_name: str,
+) needs { std.sys.Clock } {
+    let compact_model_name = settings.compact.model.trim()
+    if compact_model_name.is_empty() || compact_model_name == "same" {
+        return
+    }
+    let slash = compact_model_name.find("/") ?? compact_model_name.len()
+    let sp_name = provider_name.clone()
+    let sm_id = compact_model_name.clone()
+    if slash > 0u64 && slash + 1u64 < compact_model_name.len() {
+        let pref = compact_model_name[0..slash].clone()
+        let known_provider = pref == provider_name || settings.providers.lookup(pref.clone()).is_some()
+        if known_provider {
+            sp_name = pref.clone()
+            sm_id = compact_model_name[slash + 1u64..compact_model_name.len()].clone()
+        }
+    }
+    let sp_prov_opt: Option<provider.Provider> = if sp_name == provider_name {
+        .Some(prov.clone())
+    } else {
+        match settings.providers.lookup(sp_name.clone()) {
+            .Some(sp_entry) => .Some(provider.Provider.from_config(sp_name.clone(), sp_entry.clone())),
+            .None => .None,
+        }
+    }
+    match sp_prov_opt {
+        .Some(sp) => {
+            match probe_wire_supported(sp.wire) {
+                .Ok(_) => {
+                    let (smodel, sprice, _) = build_model(settings.clone(), cache.clone(), sp.clone(), sp_name.clone(), sm_id.clone(), session.now_ms())
+                    lp.summary_provider = .Some(sp)
+                    lp.summary_model = .Some(smodel)
+                    lp.summary_price = sprice
+                },
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Construct a `Loop` with its context, toolbox, event channel, and summary model.
+pub fn build_loop(
+    settings: config.Settings,
+    cwd: str,
+    root: str,
+    prov: provider.Provider,
+    model: core.Model,
+    model_price: Option<core.Price>,
+    cache: provider.LimitCache,
+    move sess: session.Session,
+    max_steps: u64,
+    json_mode: bool,
+    chan_cap: u64,
+    allow_agents_md: bool,
+) -> Loop needs { std.sys.Fs, std.sys.Clock } {
+    let (agents_md, _skipped) = load_agents_md(cwd.clone(), allow_agents_md)
+    let wire_tools: Vec<wire.Tool> = []
+    for d in tools.definitions() {
+        wire_tools.push(wire.Tool.new(d.name.clone(), d.description.clone(), d.parameters.clone()))
+    }
+    let prefix = context.Prefix.new(SYSTEM_PROMPT.clone(), agents_md, Vec.new<context.SkillRef>(), "", wire_tools)
+    let opts = context.Options.new(sess.meta.id.clone())
+    opts.cwd = cwd.clone()
+    opts.date = today()
+    opts.compact_at = settings.compact.at.clone()
+    opts.compact_keep = settings.compact.keep
+    let ctx = context.Session.new(model.clone(), prefix, opts)
+
+    let perm_ctx = perm.Context { mode: settings.mode, project: cwd.clone() }
+    let tb = tools.Toolbox.new(settings.clone(), perm_ctx, std.path.join(root.clone(), "spill"))
+
+    let ch = std.sync.Channel.new<LoopEvent>(chan_cap)
+    let sink = ch.sink()
+    let stored_sid = sess.meta.id.clone()
+    let lp = Loop.new(
+        prov.clone(),
+        model.clone(),
+        sess,
+        move ctx,
+        tb,
+        LoopConfig { max_steps, json: json_mode, compact_auto: settings.compact.auto, compact_model: settings.compact.model.clone() },
+        Queued.new(),
+        sink,
+        .Some(ch),
+    )
+    lp.limit_cache = .Some(cache.clone())
+    lp.model_price = model_price
+    lp.history_path = std.path.join(std.path.join(root.clone(), "sessions"), "${stored_sid}.jsonl")
+    configure_summary_model(mut lp, settings, cache, prov, model.provider.clone())
+    lp
+}

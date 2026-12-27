@@ -101,7 +101,18 @@ pub fn resize_session(mut s: SessionState, cols: u16, rows: u16) {
 
 pub fn refresh_viewport_h(mut s: SessionState) {
     let cmd_rows: u16 = match s.pending_approval {
-        .Some(req) => wrapped_height(req.command, approval_cmd_width(s).to_u64()).to_u16(),
+        .Some(req) => {
+            let total = approval_visual_lines(req.command, approval_cmd_width(s).to_u64()).len()
+            let max_vis = if is_compact(s) { 4u64 } else { APPROVAL_MAX_VISIBLE_LINES }
+            let show_n = if total < max_vis { total } else { max_vis }
+            let extra_hint: u64 = if total > show_n { 1u64 } else { 0u64 }
+            let reason_rows: u64 = if !req.why.is_empty() {
+                wrapped_height(req.why, approval_cmd_width(s).to_u64()).to_u64()
+            } else {
+                0u64
+            }
+            (show_n + extra_hint + reason_rows).to_u16()
+        },
         .None => 1u16,
     }
     sync_composer_from_input(mut s)
@@ -372,7 +383,7 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
             s.stream_dirty = true
         },
         .ToolArgs { id, args } => {
-            let safe_args = clean_text(args)
+            let safe_args = clean_multiline(args)
             for i in 0u64..s.tools.len() {
                 if s.tools[i].id == id {
                     if s.tools[i].target.is_empty() {
@@ -386,14 +397,6 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
             s.stream_dirty = true
         },
         .ToolEnd { id } => {
-            for i in 0u64..s.tools.len() {
-                if s.tools[i].id == id {
-                    if s.tools[i].summary == "running" {
-                        s.tools[i].summary = "done"
-                    }
-                    break
-                }
-            }
             if s.active_tool_id == id {
                 s.active_tool_id = ""
             }
@@ -403,15 +406,14 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
             apply_usage(mut s, usage)
         },
         .Done { reason } => {
-            s.working = false
-            s.status_note = "idle"
+            // The turn is still working until app emits TurnDone (tools/approval may follow).
+            s.status_note = "running"
             s.streaming_row_ix = .None
             s.streaming_buf = ""
             s.last_stop = .Some(reason)
             s.stream_dirty = true
         },
         .Failed { message } => {
-            s.working = false
             s.status_note = "failed"
             s.streaming_row_ix = .None
             s.streaming_buf = ""
@@ -539,16 +541,21 @@ pub fn apply_decision(
             s.stream_dirty = true
         },
         .Ask { why } => {
+            let vis_cmd = visible_multiline(command)
+            let total_l = approval_visual_lines(vis_cmd, approval_cmd_width(s).to_u64()).len()
+            let max_vis = if is_compact(s) { 4u64 } else { APPROVAL_MAX_VISIBLE_LINES }
             s.pending_approval = .Some(ApprovalRequest {
                 id: id.clone(),
                 tool_name: clean_text(tool_name),
                 prompt: if tool_name == "run" || tool_name == "shell" { "Run this command?" } else { "Allow this action?" },
-                command: clean_text(command),
+                command: vis_cmd.clone(),
                 allow_rule: clean_text(allow_rule),
                 why: clean_text(why),
                 shown_at_ns: now_ns,
                 editing: false,
-                edit_buf: clean_text(command),
+                edit_buf: vis_cmd,
+                scroll_y: 0u64,
+                saw_end: total_l <= max_vis,
             })
             refresh_viewport_h(mut s)
             s.input_dirty = true
@@ -558,6 +565,7 @@ pub fn apply_decision(
 
 /// Answer the pending approval box and record it so "ask again" can restore it.
 /// Refuses to answer while a terminal pane is covering the session.
+/// Refuses to Allow until the user has scrolled to the end of the approval text.
 pub fn answer_approval(mut s: SessionState, answer: ApprovalAnswer) -> bool {
     if s.pane_visible {
         return false
@@ -565,15 +573,26 @@ pub fn answer_approval(mut s: SessionState, answer: ApprovalAnswer) -> bool {
     let .Some(req) = s.pending_approval.clone() else {
         return false
     }
-    let final_cmd = if req.editing { clean_text(req.edit_buf) } else { req.command.clone() }
+    match answer {
+        .AllowOnce | .AlwaysAllow { .. } => {
+            if !req.saw_end {
+                return false
+            }
+        },
+        .Deny => {},
+    }
+    let final_cmd = if req.editing { visible_multiline(req.edit_buf) } else { req.command.clone() }
     s.pending_approval = .None
     s.answered_approval = .Some(AnsweredApproval {
         id: req.id.clone(),
+        tool_id: req.call_id.clone(),
         tool_name: req.tool_name.clone(),
         command: final_cmd.clone(),
         allow_rule: req.allow_rule.clone(),
         why: req.why.clone(),
         answer: answer.clone(),
+        allow_always_available: req.allow_always_available,
+        saw_end: req.saw_end,
     })
     s.actions.push(.AnswerApproval { id: req.id, answer: answer.clone(), command: final_cmd })
     refresh_viewport_h(mut s)
@@ -589,6 +608,7 @@ pub fn ask_again(mut s: SessionState, now_ns: u64) -> bool {
     s.answered_approval = .None
     s.pending_approval = .Some(ApprovalRequest {
         id: ans.id.clone(),
+        call_id: ans.tool_id.clone(),
         tool_name: ans.tool_name,
         prompt: "Run this command?",
         command: ans.command.clone(),
@@ -597,6 +617,9 @@ pub fn ask_again(mut s: SessionState, now_ns: u64) -> bool {
         shown_at_ns: now_ns,
         editing: false,
         edit_buf: ans.command,
+        allow_always_available: ans.allow_always_available,
+        scroll_y: 0u64,
+        saw_end: ans.saw_end,
     })
     s.actions.push(.AskAgain { id: ans.id })
     refresh_viewport_h(mut s)
@@ -621,8 +644,27 @@ pub fn approval_keys_ready(s: SessionState, now_ns: u64) -> bool {
 }
 
 /// Cycle permission mode (ask first -> auto edit -> plan only).
+/// While a turn is running, keeps the active mode displayed and marks the new
+/// mode as applying after the turn finishes so the screen never lies about the
+/// mode currently in force.
 pub fn cycle_mode(mut s: SessionState) {
+    if s.working {
+        let cur_next = if s.pending_mode_label == PermMode.AutoEdit.label() {
+            PermMode.PlanOnly
+        } else if s.pending_mode_label == PermMode.PlanOnly.label() {
+            PermMode.AskFirst
+        } else if s.pending_mode_label == PermMode.AskFirst.label() {
+            PermMode.AutoEdit
+        } else {
+            s.mode.next()
+        }
+        s.pending_mode_label = if cur_next == s.mode { "" } else { cur_next.label() }
+        s.actions.push(.CycleMode { mode: cur_next })
+        s.input_dirty = true
+        return
+    }
     s.mode = s.mode.next()
+    s.pending_mode_label = ""
     s.actions.push(.CycleMode { mode: s.mode })
     s.input_dirty = true
 }
@@ -727,6 +769,13 @@ pub fn handle_msg(mut s: SessionState, msg: UiMsg, now_ns: u64) -> bool {
         },
         .ApproveAllow => answer_approval(mut s, .AllowOnce),
         .ApproveAlways => {
+            let allow_always = match s.pending_approval {
+                .Some(req) => req.allow_always_available,
+                .None => false,
+            }
+            if !allow_always {
+                return false
+            }
             let rule = match s.pending_approval.clone() {
                 .Some(req) => req.allow_rule,
                 .None => "",
@@ -812,6 +861,19 @@ pub fn handle_msg(mut s: SessionState, msg: UiMsg, now_ns: u64) -> bool {
     }
 }
 
+
+/// Put saved queued text (from a session resume) back into the message box.
+pub fn restore_composer_text(mut s: SessionState, text: str) {
+    composer_clear(mut s.composer)
+    if !text.is_empty() {
+        composer_paste(mut s.composer, text)
+        composer_move_to(mut s.composer, s.composer.text.len(), false)
+    }
+    sync_input_from_composer(mut s)
+    refresh_viewport_h(mut s)
+    s.input_dirty = true
+}
+
 /// Clear any pending approval key selection (returns the cleared letter if one was set).
 pub fn take_approval_selection(mut s: SessionState) -> str {
     if s.pending_approval is .Some(req) && !req.selected_key.is_empty() {
@@ -834,7 +896,7 @@ pub fn take_typed_selection(mut s: SessionState) -> str {
 /// Move the approval selection one button to the left or right, stopping at the ends.
 fn move_approval_selection(mut s: SessionState, right: bool) {
     if s.pending_approval is .Some(req) {
-        let keys = "yane"
+        let keys = if req.allow_always_available { "yane" } else { "yne" }
         let at = keys.find(req.selected_key.lower()) ?? 0u64
         let next = if right {
             if at + 1u64 < keys.len() { at + 1u64 } else { at }
@@ -939,6 +1001,10 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
             refresh_viewport_h(mut s)
             restart_approval_guard_if_emptied(mut s, had_text, now_ns)
         }
+        if s.working {
+            s.status_note = "stopping"
+            s.actions.push(.StopTurn)
+        }
         s.quit_armed_at_ns = if now_ns == 0u64 { 1u64 } else { now_ns }
         s.input_dirty = true
         return true
@@ -968,6 +1034,13 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
                 return answer_approval(mut s, .AllowOnce)
             }
             if chosen == "a" || chosen == "A" {
+                let allow_always = match s.pending_approval {
+                    .Some(r) => r.allow_always_available,
+                    .None => false,
+                }
+                if !allow_always {
+                    return false
+                }
                 return answer_approval(mut s, .AlwaysAllow { rule: sel_allow_rule })
             }
             if chosen == "n" || chosen == "N" {
@@ -979,6 +1052,15 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
             return false
         }
         if code == terminal.KEY_ESCAPE && !has_ctrl && !has_alt_or_super {
+            if s.working {
+                clear_approval_selection(mut s)
+                s.status_note = "stopping"
+                s.actions.push(.StopTurn)
+                s.last_esc_ns = 0u64
+                s.composer.pending_esc_meta = false
+                s.input_dirty = true
+                return true
+            }
             clear_approval_selection(mut s)
             s.last_esc_ns = 0u64
             s.composer.pending_esc_meta = false
@@ -1232,7 +1314,6 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
             return true
         }
         if s.working {
-            s.working = false
             s.status_note = "stopping"
             s.actions.push(.StopTurn)
             s.last_esc_ns = 0u64
@@ -1323,6 +1404,31 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
             return true
         }
         return false
+    }
+
+    // Long approval text scrolls with Up/Down/PageUp/PageDown before allowing.
+    // This must run before the transcript/composer arrows below.
+    if s.pending_approval is .Some(sc_req) && !sc_req.editing && !has_ctrl && !has_alt_or_super {
+        let total_l = approval_visual_lines(sc_req.command, approval_cmd_width(s).to_u64()).len()
+        let max_vis = if is_compact(s) { 4u64 } else { APPROVAL_MAX_VISIBLE_LINES }
+        if total_l > max_vis {
+            let max_sy = total_l - max_vis
+            if code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_DOWN {
+                let step = if code == terminal.KEY_PAGE_DOWN { max_vis } else { 1u64 }
+                let next_sy = if sc_req.scroll_y + step >= max_sy { max_sy } else { sc_req.scroll_y + step }
+                let saw = sc_req.saw_end || next_sy >= max_sy
+                s.pending_approval = .Some(ApprovalRequest { scroll_y: next_sy, saw_end: saw, ..sc_req })
+                s.input_dirty = true
+                return true
+            }
+            if code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP {
+                let step = if code == terminal.KEY_PAGE_UP { max_vis } else { 1u64 }
+                let next_sy = if sc_req.scroll_y > step { sc_req.scroll_y - step } else { 0u64 }
+                s.pending_approval = .Some(ApprovalRequest { scroll_y: next_sy, ..sc_req })
+                s.input_dirty = true
+                return true
+            }
+        }
     }
 
     // Left / Right by grapheme (collapse selection if non-shift)
@@ -1439,7 +1545,13 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
 
     // Single-key approval selection (letter selects, Enter confirms; only when box empty, session visible, >= 300ms, non-repeat).
     if !has_alt_or_super && approval_keys_ready(s, now_ns) {
-        if code == 121u32 || code == 89u32 || code == 97u32 || code == 65u32 ||
+        let (allow_always, saw_end) = match s.pending_approval {
+            .Some(r) => (r.allow_always_available, r.saw_end),
+            .None => (false, false),
+        }
+        let is_allow_key = code == 121u32 || code == 89u32
+        let is_always_key = code == 97u32 || code == 65u32
+        if (saw_end && is_allow_key) || (saw_end && allow_always && is_always_key) ||
            code == 110u32 || code == 78u32 || code == 101u32 || code == 69u32 {
             if kind == terminal.KEY_REPEAT {
                 return false

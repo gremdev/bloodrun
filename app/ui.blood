@@ -1,0 +1,2230 @@
+namespace app
+
+// Interactive terminal screen runtime for `bloodrun`.
+//
+// Threading model:
+// - The screen task alone reads keyboard/mouse/focus/resize and renders frames.
+// - A single long-lived worker task (`ui_worker_loop`) exclusively owns `Loop`.
+//   Every turn, compaction, mode change, auto-compact toggle, model switch,
+//   context query, and in-memory provider configuration arrives as a `WorkerJob`.
+// - Events flow back through a bounded `UiEvent` channel + `terminal.Waker`.
+//   No timer runs when idle (`wait_ns = -1`).
+// - Cancel uses an atomic flag (`cancel_req`) checked before starting any job
+//   plus a `CancelSource` cancelled immediately for any running turn or compact.
+// - Every approval question gets a unique local id (`q-1`, `q-2`, ...), never
+//   the provider's call id.
+
+@derive(Eq, Show)
+pub struct ApprovalReply {
+    pub id: str
+    pub allow: bool
+}
+
+pub enum UiEvent {
+    LoopEv(LoopEvent)
+    ApprovalAsk { qid: str, call_id: str, name: str, args: str, why: str }
+    ToolStatus { call_id: str, label: str }
+    TurnDone { result: TurnResult, duration_ms: u64 }
+    CompactDone { outcome: CompactOutcome }
+    ModeApplied { mode: config.Mode }
+    AutoCompactApplied { enabled: bool }
+    ModelSwitched { provider: str, model: str, limits: core.Limits, price: Option<core.Price>, ok: bool, message: str }
+    ProviderConfigured { provider: str, model: str, limits: core.Limits, price: Option<core.Price>, ok: bool, message: str }
+    ContextSynced { limits: core.Limits, last_usage: Option<core.Usage>, approx_system: u64, estimated_tokens: Option<u64> }
+}
+
+pub enum WorkerJob {
+    RunTurn { prompt: str }
+    Compact { focus: str }
+    SetMode { mode: config.Mode }
+    SetAutoCompact { enabled: bool }
+    SwitchModel { provider: str, model: str, summarize_first: bool }
+    ConfigureProvider { provider_name: str, wire: core.Wire, url: str, key: str, model_id: str }
+    SyncContext
+    Shutdown { note: str }
+}
+
+/// Interactive `Approver`: generates a unique question id, marks the tool as
+/// "waiting for you", sends the question to the screen, and waits for a reply
+/// with the matching question id. Cancel, quit, channel close, or stale id
+/// always counts as deny — never allow.
+priv fn flag_get(s: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex<bool, bool>(s, { mut b => b })
+}
+
+priv fn flag_set(s: std.sync.Shared<std.sync.Mutex<bool>>, v: bool) {
+    std.sync.Shared.with_mutex<bool, ()>(s, { mut b => b = v })
+}
+
+priv fn next_counter(s: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(s, { mut n => {
+        n += 1u64
+        n
+    } })
+}
+
+pub layer Approver.Ui(
+    ask_sink: std.sync.Sink<UiEvent>,
+    reply_ch: std.sync.Channel<ApprovalReply>,
+    waker: terminal.Waker,
+    next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
+    cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
+): Approver needs { terminal.TermWakeSys } {
+    fn decide(req: ApprovalRequest) -> bool {
+        if std.tasks.scope_cancelled() || flag_get(cancel_req) {
+            return false
+        }
+        let seq = next_counter(next_qid)
+        let qid = "q-${seq}"
+        let _ = std.sync.Sink.send(ask_sink, UiEvent.ToolStatus { call_id: req.id.clone(), label: "waiting for you" })
+        match std.sync.Sink.send(ask_sink, UiEvent.ApprovalAsk {
+            qid: qid.clone(),
+            call_id: req.id.clone(),
+            name: req.name.clone(),
+            args: req.args.clone(),
+            why: req.why.clone(),
+        }) {
+            .Ok(_) => {},
+            .Err(_) => return false,
+        }
+        let _ = waker.wake()
+        let allowed = loop {
+            if std.tasks.scope_cancelled() || flag_get(cancel_req) {
+                break false
+            }
+            match std.sync.Channel.recv_timeout(reply_ch, 50_000_000u64) {
+                .Ok(rep) => {
+                    if rep.id == qid {
+                        // A cancel that arrived with the answer always wins.
+                        if std.tasks.scope_cancelled() || flag_get(cancel_req) {
+                            break false
+                        }
+                        break rep.allow
+                    }
+                    // Stale answer for an earlier question id: ignore.
+                },
+                .Err(std.sync.RecvTimeoutError.Timeout) => {
+                    if std.tasks.scope_cancelled() || flag_get(cancel_req) {
+                        break false
+                    }
+                },
+                .Err(std.sync.RecvTimeoutError.Closed) => break false,
+            }
+        }
+        let st_lbl = if allowed { "running" } else { "denied" }
+        let _ = std.sync.Sink.send(ask_sink, UiEvent.ToolStatus { call_id: req.id.clone(), label: st_lbl })
+        let _ = waker.wake()
+        allowed
+    }
+}
+
+/// Build the palette command list with only real actions enabled.
+/// Commands without a live backend stay visible but dimmed as "not ready yet".
+pub fn build_palette_commands() -> Vec<bloodrun_tui.PaletteCommand> {
+    let cmds = bloodrun_tui.default_palette_commands()
+    let out: Vec<bloodrun_tui.PaletteCommand> = []
+    for c in cmds {
+        let ready = c.id == "model"
+            || c.id == "context"
+            || c.id == "compact"
+            || c.id == "quit"
+            || c.id == "first-run"
+        if ready {
+            out.push(bloodrun_tui.PaletteCommand {
+                id: c.id,
+                group: c.group,
+                label: c.label,
+                detail: c.detail,
+                key_hint: c.key_hint,
+                slash: c.slash,
+                enabled: true,
+                disabled_note: "",
+            })
+        } else {
+            out.push(bloodrun_tui.PaletteCommand {
+                id: c.id,
+                group: c.group,
+                label: c.label,
+                detail: c.detail,
+                key_hint: c.key_hint,
+                slash: c.slash,
+                enabled: false,
+                disabled_note: "not ready yet",
+            })
+        }
+    }
+    out
+}
+
+priv fn json_obj_field(val: std.json.Value, field: str) -> Option<std.json.Value> {
+    match val {
+        std.json.Value.Object { keys, values } => {
+            let n = keys.len()
+            for i in 0u64..n {
+                if keys[i] == field && i < values.len() {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_obj_str(val: std.json.Value, field: str) -> Option<str> {
+    match json_obj_field(val, field) {
+        .Some(std.json.Value.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn format_json_value(val: std.json.Value) -> str {
+    match val {
+        std.json.Value.Str { value } => value.clone(),
+        other => std.json.encode(other),
+    }
+}
+
+/// Format the full approval target for any tool, keeping real line breaks and
+/// showing hidden control characters visibly:
+/// - `shell`: the full command
+/// - `write`: path and new file content
+/// - `edit`: path and removed/added lines
+/// - any other tool: tool name, server (when present), and ALL arguments
+pub fn approval_target_text(name: str, args: str) -> str {
+    let trimmed = args.trim()
+    if trimmed.is_empty() {
+        return bloodrun_tui.visible_multiline(name)
+    }
+    let parsed = match try std.json.decode<std.json.Value>(trimmed) {
+        .Ok(v) => v,
+        .Err(_) => return bloodrun_tui.visible_multiline(trimmed),
+    }
+    if name == "shell" {
+        match json_obj_str(parsed, "command") {
+            .Some(cmd) => return bloodrun_tui.visible_multiline(cmd),
+            .None => return bloodrun_tui.visible_multiline(trimmed),
+        }
+    }
+    if name == "write" {
+        let out = ""
+        match json_obj_str(parsed, "path") {
+            .Some(p) => out.push(p),
+            .None => out.push(name),
+        }
+        match json_obj_str(parsed, "content") {
+            .Some(c) => {
+                out.push("\n--- new content ---\n")
+                out.push(c)
+            },
+            .None => {},
+        }
+        return bloodrun_tui.visible_multiline(out)
+    }
+    if name == "edit" {
+        let out = ""
+        match json_obj_str(parsed, "path") {
+            .Some(p) => out.push(p),
+            .None => out.push(name),
+        }
+        match json_obj_field(parsed, "edits") {
+            .Some(std.json.Value.List { items }) => {
+                for idx in 0u64..items.len() {
+                    let item = items[idx].clone()
+                    out.push("\n--- edit ---")
+                    match json_obj_str(item, "old") {
+                        .Some(o) => {
+                            for line in o.split("\n") {
+                                out.push("\n- ${line}")
+                            }
+                        },
+                        .None => {},
+                    }
+                    match json_obj_str(item, "new") {
+                        .Some(nw) => {
+                            for line in nw.split("\n") {
+                                out.push("\n+ ${line}")
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            _ => {
+                match json_obj_str(parsed, "old") {
+                    .Some(o) => {
+                        for line in o.split("\n") {
+                            out.push("\n- ${line}")
+                        }
+                    },
+                    .None => {},
+                }
+                match json_obj_str(parsed, "new") {
+                    .Some(nw) => {
+                        for line in nw.split("\n") {
+                            out.push("\n+ ${line}")
+                        }
+                    },
+                    .None => {},
+                }
+            },
+        }
+        return bloodrun_tui.visible_multiline(out)
+    }
+    // Any other tool (MCP, agent, computer, custom): show tool, server, and ALL arguments.
+    let out = "tool: ${name}"
+    match json_obj_str(parsed, "server") {
+        .Some(srv) => out.push("\nserver: ${srv}"),
+        .None => {},
+    }
+    match parsed {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if i < values.len() {
+                    if keys[i] == "server" {
+                        continue
+                    }
+                    out.push("\n${keys[i]}: ${format_json_value(values[i])}")
+                }
+            }
+        },
+        _ => {
+            out.push("\n${trimmed}")
+        },
+    }
+    bloodrun_tui.visible_multiline(out)
+}
+
+priv fn mode_to_tui(m: config.Mode) -> bloodrun_tui.PermMode {
+    match m {
+        config.Mode.Ask => .AskFirst,
+        config.Mode.AutoEdit => .AutoEdit,
+        config.Mode.PlanOnly => .PlanOnly,
+    }
+}
+
+priv fn mode_from_tui(m: bloodrun_tui.PermMode) -> config.Mode {
+    match m {
+        .AskFirst => config.Mode.Ask,
+        .AutoEdit => config.Mode.AutoEdit,
+        .PlanOnly => config.Mode.PlanOnly,
+    }
+}
+
+priv fn compact_pct_from_str(at: str) -> u64 {
+    let t = at.trim()
+    if t == "max" {
+        return 100u64
+    }
+    if t.ends_with("%") {
+        let num = t[0..t.len() - 1u64].trim()
+        let parsed: Option<u64> = try {
+            let n = std.num.parse_u64(num)?
+            .Some(n)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        match parsed {
+            .Some(n) => {
+                if n < 40u64 { 40u64 } else if n > 100u64 { 100u64 } else { n }
+            },
+            .None => 80u64,
+        }
+    } else {
+        80u64
+    }
+}
+
+/// Parse `"URL [model-id]"` from the first-run custom URL input.
+pub fn parse_url_and_model(raw: str) -> (str, str) {
+    let t = raw.trim()
+    let sp = t.find(" ") ?? t.len()
+    if sp < t.len() {
+        let url = t[0..sp].trim()
+        let model = t[sp + 1u64..t.len()].trim()
+        (url, model)
+    } else {
+        (t, "")
+    }
+}
+
+/// Build the model list from configured providers, settings overrides, and
+/// the limit cache. Unknown limits and prices stay unknown — nothing invented.
+pub fn build_model_entries(
+    settings: config.Settings,
+    cache: provider.LimitCache,
+    active_provider: str,
+    active_model: str,
+) -> Vec<bloodrun_tui.ModelEntry> needs { std.sys.Clock } {
+    let out: Vec<bloodrun_tui.ModelEntry> = []
+    let seen: Vec<str> = []
+    let now = session.now_ms()
+
+    if !active_provider.is_empty() && !active_model.is_empty() {
+        let key = "${active_provider}/${active_model}"
+        seen.push(key.clone())
+        let prov_opt = settings.providers.lookup(active_provider.clone())
+        let (limits, price, mods, age_ms, stale) = match prov_opt {
+            .Some(pe) => {
+                let p = provider.Provider.from_config(active_provider.clone(), pe.clone())
+                let res = provider.LimitCache.resolve(cache.clone(), settings.clone(), p, active_model.clone(), now)
+                let lim = if res.limits.source == core.LimitSource.Unknown {
+                    config.limits_of(settings.clone(), active_provider.clone(), active_model.clone())
+                } else {
+                    res.limits
+                }
+                let mods_opt: Option<Vec<core.Modality>> = if res.inputs.len() > 0u64 { .Some(res.inputs) } else { .None }
+                (lim, res.price, mods_opt, res.age_ms, res.stale)
+            },
+            .None => {
+                let lim = config.limits_of(settings.clone(), active_provider.clone(), active_model.clone())
+                (lim, Option<core.Price>.None, Option<Vec<core.Modality>>.None, 0u64, false)
+            },
+        }
+        out.push(bloodrun_tui.ModelEntry {
+            id: active_model.clone(),
+            name: active_model.clone(),
+            provider: active_provider.clone(),
+            limits,
+            limit_age_ms: age_ms,
+            limit_stale: stale,
+            price,
+            modalities: mods,
+            tools: .Some(true),
+            active: true,
+        })
+    }
+
+    let model_keys: Vec<str> = []
+    for mk in settings.models.keys_view() {
+        model_keys.push(mk.clone())
+    }
+    model_keys.sort()
+    for mk in model_keys {
+        let (pname, mid) = split_provider_model(mk.clone())
+        if pname.is_empty() || mid.is_empty() {
+            continue
+        }
+        if settings.providers.lookup(pname.clone()).is_none() {
+            continue
+        }
+        let full = "${pname}/${mid}"
+        let dup = for s in seen {
+            if s == full { break true }
+        } else {
+            false
+        }
+        if dup {
+            continue
+        }
+        seen.push(full)
+        let pe = settings.providers.lookup(pname.clone())
+        let (limits, price, mods, age_ms, stale) = match pe {
+            .Some(entry) => {
+                let p = provider.Provider.from_config(pname.clone(), entry.clone())
+                let res = provider.LimitCache.resolve(cache.clone(), settings.clone(), p, mid.clone(), now)
+                let lim = if res.limits.source == core.LimitSource.Unknown {
+                    config.limits_of(settings.clone(), pname.clone(), mid.clone())
+                } else {
+                    res.limits
+                }
+                let mods_opt: Option<Vec<core.Modality>> = if res.inputs.len() > 0u64 { .Some(res.inputs) } else { .None }
+                (lim, res.price, mods_opt, res.age_ms, res.stale)
+            },
+            .None => (config.limits_of(settings.clone(), pname.clone(), mid.clone()), Option<core.Price>.None, Option<Vec<core.Modality>>.None, 0u64, false),
+        }
+        out.push(bloodrun_tui.ModelEntry {
+            id: mid.clone(),
+            name: mid.clone(),
+            provider: pname.clone(),
+            limits,
+            limit_age_ms: age_ms,
+            limit_stale: stale,
+            price,
+            modalities: mods,
+            tools: .None,
+            active: pname == active_provider && mid == active_model,
+        })
+    }
+
+    let prov_keys: Vec<str> = []
+    for pk in settings.providers.keys_view() {
+        prov_keys.push(pk.clone())
+    }
+    prov_keys.sort()
+    for pk in prov_keys {
+        match settings.providers.lookup(pk.clone()) {
+            .Some(pe) => {
+                let url = pe.url.clone()
+                for ck in cache.entries.keys_view() {
+                    let prefix = "${url}|"
+                    if !ck.starts_with(prefix) {
+                        continue
+                    }
+                    let mid = ck[prefix.len()..ck.len()].clone()
+                    if mid.is_empty() {
+                        continue
+                    }
+                    let full = "${pk}/${mid}"
+                    let dup = for s in seen {
+                        if s == full { break true }
+                    } else {
+                        false
+                    }
+                    if dup {
+                        continue
+                    }
+                    seen.push(full)
+                    let p = provider.Provider.from_config(pk.clone(), pe.clone())
+                    let res = provider.LimitCache.resolve(cache.clone(), settings.clone(), p, mid.clone(), now)
+                    let lim = if res.limits.source == core.LimitSource.Unknown {
+                        config.limits_of(settings.clone(), pk.clone(), mid.clone())
+                    } else {
+                        res.limits
+                    }
+                    let mods_opt: Option<Vec<core.Modality>> = if res.inputs.len() > 0u64 { .Some(res.inputs) } else { .None }
+                    out.push(bloodrun_tui.ModelEntry {
+                        id: mid.clone(),
+                        name: mid.clone(),
+                        provider: pk.clone(),
+                        limits: lim,
+                        limit_age_ms: res.age_ms,
+                        limit_stale: res.stale,
+                        price: res.price,
+                        modalities: mods_opt,
+                        tools: .None,
+                        active: pk == active_provider && mid == active_model,
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Detect installed connectors and their real sign-in state from the `agents`
+/// library. Reports `.SignedIn` ONLY when the agent's own status command says
+/// so. Every `unasked` warning comes directly from each connector file.
+/// Returns `(agents, note)` where `note` explains when no connector files exist.
+pub fn discover_first_run_agents() -> (Vec<bloodrun_tui.FirstRunAgent>, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<bloodrun_tui.FirstRunAgent> = []
+    let cdir = match agents.connectors_dir() {
+        .Some(d) => d,
+        .None => return (out, "No connectors directory configured (XDG_CONFIG_HOME and HOME are unset)."),
+    }
+    let paths = agents.list_in(cdir.clone())
+    if paths.is_empty() {
+        return (out, "No connector files found in ${cdir}.")
+    }
+    let acct_store_opt: Option<agents.AccountStore> = match try agents.AccountStore.from_env() {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+    for path in paths {
+        let loaded = match try agents.load(path, false) {
+            .Ok(l) => l,
+            .Err(_) => continue,
+        }
+        let c = loaded.connector
+        if !c.enabled {
+            continue
+        }
+        let found_bin = std.sys.which(c.program, .BinaryOnly).is_some()
+        let status: bloodrun_tui.AgentInstallStatus = if !found_bin {
+            .NotInstalled
+        } else {
+            let signed_in = false
+            if c.account.status.len() > 0u64 {
+                match acct_store_opt.clone() {
+                    .Some(st) => {
+                        match try agents.AccountStore.status(st, c.clone(), "default") {
+                            .Ok(st_txt) => {
+                                let low = st_txt.lower()
+                                if !low.is_empty() && !low.contains("not signed") && !low.contains("not logged") && !low.contains("signed out") && !low.contains("logged out") && (low.contains("signed in") || low.contains("logged in") || low.contains("@")) {
+                                    signed_in = true
+                                }
+                            },
+                            .Err(_) => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if signed_in { .SignedIn } else { .NotSignedIn }
+        }
+        let next_lbl = match status {
+            .SignedIn => "use",
+            .NotSignedIn => "sign in",
+            .NotInstalled => "not found",
+        }
+        out.push(bloodrun_tui.FirstRunAgent {
+            id: c.id.clone(),
+            name: c.id.clone(),
+            status,
+            detail: "",
+            next_step_label: next_lbl,
+            supports_signin: c.account.login.len() > 0u64,
+            unasked: c.unasked.clone(),
+        })
+    }
+    let note = if out.is_empty() { "No enabled connector files found in ${cdir}." } else { "" }
+    (out, note)
+}
+
+/// Build the first-run trust prompt if the current project folder has project
+/// config/plugins/MCP files that are not yet trusted.
+pub fn build_trust_prompt(cwd: str) -> Option<bloodrun_tui.FirstRunTrust> needs { std.sys.Fs, std.sys.Env } {
+    let details: Vec<str> = []
+    for rel in config.project_files(cwd.clone()) {
+        let p = std.path.join(cwd.clone(), rel.clone())
+        if std.sys.Fs.exists(p) ?? false {
+            details.push(rel.clone())
+        }
+    }
+    let agents_path = std.path.join(cwd.clone(), "AGENTS.md")
+    let has_agents = std.sys.Fs.exists(agents_path) ?? false
+    if has_agents {
+        details.push("AGENTS.md".clone())
+    }
+    if details.is_empty() {
+        return .None
+    }
+    let trust_records = config.load_trust()
+    let fp = app_project_fingerprint(cwd.clone())
+    let st = config.trust_status(trust_records, cwd.clone(), fp)
+    if st == config.Trust.Trusted {
+        return .None
+    }
+    let summary = if st == config.Trust.Changed {
+        "changed since you trusted it. Project settings, plugins and servers stay off until you agree again."
+    } else {
+        "has project settings, plugins or servers. They stay off until you agree."
+    }
+    let extra_note = if has_agents { "AGENTS.md is skipped until this folder is trusted." } else { "" }
+    .Some(bloodrun_tui.FirstRunTrust {
+        folder: cwd.clone(),
+        summary,
+        details,
+        extra_note,
+    })
+}
+
+pub fn approx_system_tokens() -> u64 {
+    (SYSTEM_PROMPT.len().to_f64() / 4.0).to_u64()
+}
+
+/// Update the Context screen from one provider request's real usage. The
+/// system and conversation split is still an estimate, so both parts are marked.
+pub fn apply_context_from_usage(mut state: bloodrun_tui.SessionState, usage: core.Usage, approx_system: u64) {
+    let cur = usage.fresh + usage.cache_read + usage.cache_write + usage.output
+    state.context_screen.tools_known = false
+    state.context_screen.files_known = false
+    state.context_screen.approximate = false
+    state.context_screen.breakdown = bloodrun_tui.ContextBreakdown {
+        system_tokens: approx_system,
+        tools_tokens: 0u64,
+        files_tokens: 0u64,
+        conversation_tokens: if cur > approx_system { cur - approx_system } else { 0u64 },
+        system_approximate: true,
+        conversation_approximate: true,
+    }
+}
+
+/// Update the Context screen from an estimate (for example after a resume with
+/// no provider usage yet): the total is approximate and split is approximate.
+pub fn apply_context_from_estimate(mut state: bloodrun_tui.SessionState, total: u64, approx_system: u64) {
+    state.context_screen.tools_known = false
+    state.context_screen.files_known = false
+    state.context_screen.approximate = true
+    state.context_screen.breakdown = bloodrun_tui.ContextBreakdown {
+        system_tokens: approx_system,
+        tools_tokens: 0u64,
+        files_tokens: 0u64,
+        conversation_tokens: if total > approx_system { total - approx_system } else { 0u64 },
+        system_approximate: true,
+        conversation_approximate: true,
+    }
+}
+
+priv fn apply_context_synced(
+    mut state: bloodrun_tui.SessionState,
+    limits: core.Limits,
+    last_usage: Option<core.Usage>,
+    approx_system: u64,
+    estimated_tokens: Option<u64>,
+    settings: config.Settings,
+) {
+    state.context_screen.auto_compact = settings.compact.auto
+    state.context_screen.compact_pct = compact_pct_from_str(settings.compact.at)
+    state.context_screen.summary_model = if settings.compact.model.is_empty() { "same" } else { settings.compact.model.clone() }
+    state.context_screen.limits = limits
+    state.context_screen.limit_source_label = bloodrun_tui.limit_source_word(limits.source)
+    state.context_screen.tools_known = false
+    state.context_screen.files_known = false
+    if state.used_tokens > 0u64 {
+        apply_context_from_usage(mut state, state.usage, approx_system)
+    } else if last_usage is .Some(u) {
+        apply_context_from_usage(mut state, u, approx_system)
+    } else if estimated_tokens is .Some(t) {
+        apply_context_from_estimate(mut state, t, approx_system)
+    } else {
+        apply_context_from_estimate(mut state, 0u64, approx_system)
+    }
+}
+
+priv fn set_tool_status_label(mut state: bloodrun_tui.SessionState, call_id: str, label: str) {
+    for i in 0u64..state.tools.len() {
+        if state.tools[i].id == call_id {
+            state.tools[i].summary = label.clone()
+            state.stream_dirty = true
+            break
+        }
+    }
+}
+
+priv fn apply_loop_event_to_state(
+    mut state: bloodrun_tui.SessionState,
+    ev: LoopEvent,
+    mut turn_counter: u64,
+) {
+    match ev {
+        LoopEvent.Core(inner) => {
+            match inner {
+                core.Event.Usage { usage } => {
+                    turn_counter += 1u64
+                    let from_cache = usage.cache_read
+                    let fresh = usage.fresh + usage.cache_write
+                    let hit = from_cache > 0u64
+                    state.context_screen.history.push(bloodrun_tui.CacheHistoryRow {
+                        turn: turn_counter,
+                        from_cache,
+                        fresh,
+                        note: if hit { "" } else { "cache miss" },
+                        hit,
+                    })
+                    state.context_screen.approximate = false
+                    bloodrun_tui.apply_usage(mut state, usage)
+                    apply_context_from_usage(mut state, usage, approx_system_tokens())
+                },
+                other => bloodrun_tui.apply_event(mut state, other),
+            }
+        },
+        LoopEvent.ToolOutput { id, text, error } => {
+            let safe = bloodrun_tui.visible_multiline(text)
+            let is_denied = safe.starts_with("denied:")
+            let found = for i in 0u64..state.tools.len() {
+                if state.tools[i].id == id {
+                    let lines = safe.split("\n")
+                    for line in lines {
+                        state.tools[i].lines.push(bloodrun_tui.ToolLine {
+                            text: line.clone(),
+                            kind: if error { bloodrun_tui.KIND_ERROR } else { bloodrun_tui.KIND_TOOL_DETAIL },
+                        })
+                    }
+                    state.tools[i].summary = if is_denied { "denied" } else if error { "failed" } else { "done" }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                let kind = if error { bloodrun_tui.KIND_ERROR } else { bloodrun_tui.KIND_TOOL_DETAIL }
+                let _ = bloodrun_tui.push_inline_row(mut state, safe, kind)
+            }
+            state.stream_dirty = true
+        },
+        LoopEvent.Compacted { before_tokens, after_tokens } => {
+            let _ = bloodrun_tui.push_inline_row(mut state, "compacted: ${before_tokens} -> ${after_tokens} tokens", bloodrun_tui.KIND_NOTE)
+            state.stream_dirty = true
+        },
+        LoopEvent.Notice { text } => {
+            let _ = bloodrun_tui.push_inline_row(mut state, plain_text(text), bloodrun_tui.KIND_NOTE)
+            state.stream_dirty = true
+        },
+    }
+}
+
+priv fn loop_event_relay(
+    ch: std.sync.Channel<LoopEvent>,
+    move ui_sink: std.sync.Sink<UiEvent>,
+    waker: terminal.Waker,
+    move stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { terminal.TermWakeSys } {
+    loop {
+        let stop = std.sync.Shared.with_mutex<bool, bool>(stop_flag, { mut b => b })
+        match std.sync.Channel.recv_timeout(ch, 50_000_000u64) {
+            .Ok(ev) => {
+                match std.sync.Sink.send(ui_sink, UiEvent.LoopEv(ev.clone())) {
+                    .Ok(_) => {},
+                    .Err(_) => break,
+                }
+                let _ = waker.wake()
+            },
+            .Err(std.sync.RecvTimeoutError.Timeout) => {
+                if stop {
+                    break
+                }
+            },
+            .Err(std.sync.RecvTimeoutError.Closed) => break,
+        }
+    }
+    std.sync.Shared.release_mutex(move stop_flag)
+    std.sync.Sink.release(move ui_sink)
+}
+
+priv fn release_sink_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>>) {
+    std.sync.Shared.release_mutex_with(move slot) { move o =>
+        match move o {
+            .Some(s) => std.sync.Sink.release(move s),
+            .None => {},
+        }
+    }
+}
+
+priv fn set_sink_slot(slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>>, move s: Option<std.sync.Sink<ApprovalReply>>) {
+    let old = std.sync.Shared.with_mutex<Option<std.sync.Sink<ApprovalReply>>, Option<std.sync.Sink<ApprovalReply>>>(slot, { mut o =>
+        std.mem.replace(mut o, move s)
+    })
+    match move old {
+        .Some(prev) => std.sync.Sink.release(move prev),
+        .None => {},
+    }
+}
+
+priv fn send_reply_slot(slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>>, rep: ApprovalReply) {
+    std.sync.Shared.with_mutex<Option<std.sync.Sink<ApprovalReply>>, ()>(slot, { mut o =>
+        if o is .Some(s) {
+            let _ = s.try_send(rep.clone())
+        }
+    })
+}
+
+priv fn release_csrc_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>) {
+    std.sync.Shared.release_mutex_with(move slot) { move o =>
+        match move o {
+            .Some(cs) => std.tasks.CancelSource.close(move cs),
+            .None => {},
+        }
+    }
+}
+
+priv fn set_csrc_slot(slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>, move cs: Option<std.tasks.CancelSource>) {
+    let old = std.sync.Shared.with_mutex<Option<std.tasks.CancelSource>, Option<std.tasks.CancelSource>>(slot, { mut o =>
+        std.mem.replace(mut o, move cs)
+    })
+    match move old {
+        .Some(prev) => std.tasks.CancelSource.close(move prev),
+        .None => {},
+    }
+}
+
+priv fn cancel_csrc_slot(slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>) {
+    std.sync.Shared.with_mutex<Option<std.tasks.CancelSource>, ()>(slot, { mut o =>
+        if o is .Some(cs) {
+            cs.cancel()
+        }
+    })
+}
+
+/// Run `Loop.run_turn` with `Approver.Ui` and a cancel watcher.
+priv fn exec_turn(
+    mut lp: Loop,
+    prompt: str,
+    ui_sink: std.sync.Sink<UiEvent>,
+    move reply_ch: std.sync.Channel<ApprovalReply>,
+    move cancel_src: std.tasks.CancelSource,
+    next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
+    cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
+    waker: terminal.Waker,
+) -> (TurnResult, u64) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    let start_ms = session.now_ms()
+    let ch = lp.evt_ch_take()
+    let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+    let result: TurnResult = TurnResult { outcome: .Done, text: "", final_reason: .None, usage: .None, steps: 0 }
+    let approve_sink = ui_sink.share()
+    let waker_relay = waker
+    let waker_approve = waker
+    scope {
+        let relay = fork {
+            let relay_sink = ui_sink.share()
+            let stop_w = stop_flag.share()
+            loop_event_relay(ch, move relay_sink, waker_relay, move stop_w)
+        }
+        scope {
+            let turn_tok = std.tasks.scope_token()
+            let cwatch = fork {
+                let csrc_w = cancel_src.share()
+                let ctok = csrc_w.token()
+                let _ = std.tasks.CancelToken.wait(ctok)
+                std.tasks.CancelToken.cancel(turn_tok)
+                std.tasks.CancelSource.close(move csrc_w)
+            }
+            if flag_get(cancel_req) {
+                cancel_src.cancel()
+            }
+            provide { Approver.Ui(approve_sink, reply_ch, waker_approve, next_qid, cancel_req) } {
+                result = Loop.run_turn(mut lp, prompt)
+            }
+            cancel_src.cancel()
+            match std.tasks.Task.join(move cwatch) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        lp.flush_unsent()
+        std.sync.Shared.with_mutex<bool, ()>(stop_flag, { mut b => b = true })
+        match std.tasks.Task.join(move relay) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    std.sync.Sink.release(move approve_sink)
+    std.sync.Channel.release(move reply_ch)
+    match move std.mem.replace(mut lp.evt_ch, .Some(ch)) {
+        .Some(old_ch) => std.sync.Channel.release(move old_ch),
+        .None => {},
+    }
+    std.sync.Shared.release_mutex(move stop_flag)
+    std.tasks.CancelSource.close(move cancel_src)
+    let dur = if session.now_ms() >= start_ms { session.now_ms() - start_ms } else { 0u64 }
+    (result, dur)
+}
+
+/// Run `Loop.compact` with a cancel watcher so Esc and Quit interrupt compaction promptly.
+priv fn exec_compact(
+    mut lp: Loop,
+    focus: str,
+    move cancel_src: std.tasks.CancelSource,
+    cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
+) -> CompactOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+    std.tasks.Tasks,
+} {
+    let outcome = CompactOutcome { ok: false, message: "cancelled", before_tokens: 0, after_tokens: 0, usage: .None, cost: .None }
+    scope {
+        let comp_tok = std.tasks.scope_token()
+        let cwatch = fork {
+            let csrc_w = cancel_src.share()
+            let ctok = csrc_w.token()
+            let _ = std.tasks.CancelToken.wait(ctok)
+            std.tasks.CancelToken.cancel(comp_tok)
+            std.tasks.CancelSource.close(move csrc_w)
+        }
+        if flag_get(cancel_req) {
+            cancel_src.cancel()
+        }
+        outcome = Loop.compact(mut lp, focus)
+        cancel_src.cancel()
+        match std.tasks.Task.join(move cwatch) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+    outcome
+}
+
+priv fn put_lp_opt(mut slot: Option<Loop>, move lp: Loop) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move std.mem.replace(mut slot, .Some(move lp)) {
+        .Some(old) => close_loop_session(move old),
+        .None => {},
+    }
+}
+
+/// Single-owner worker task: exclusively owns `lp_opt` and handles every job in order.
+priv fn ui_worker_loop(
+    job_ch: std.sync.Channel<WorkerJob>,
+    move lp_init_slot: std.sync.Shared<std.sync.Mutex<Option<Loop>>>,
+    move ui_sink: std.sync.Sink<UiEvent>,
+    move rep_sink_slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>>,
+    move csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
+    move cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
+    move next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
+    settings_init: config.Settings,
+    cwd: str,
+    root: str,
+    cache: provider.LimitCache,
+    store: session.Store,
+    sess_id_arg: str,
+    max_steps: u64,
+    allow_agents_md: bool,
+    waker: terminal.Waker,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    let lp_opt: Option<Loop> = std.sync.Shared.with_mutex<Option<Loop>, Option<Loop>>(lp_init_slot, { mut o =>
+        std.mem.replace(mut o, .None)
+    })
+    std.sync.Shared.release_mutex_with(move lp_init_slot) { move o =>
+        match move o { .Some(prev) => close_loop_session(move prev), .None => {} }
+    }
+    let settings = settings_init.clone()
+    let last_usage: Option<core.Usage> = .None
+    let approx_sys: u64 = (SYSTEM_PROMPT.len().to_f64() / 4.0).to_u64()
+
+    loop {
+        let job = match try std.sync.Channel.recv(job_ch) {
+            .Ok(j) => j,
+            .Err(_) => break,
+        }
+        match job {
+            WorkerJob.Shutdown { note } => {
+                match move std.mem.replace(mut lp_opt, .None) {
+                    .Some(lp) => {
+                        if !note.is_empty() {
+                            match try session.Session.add(mut lp.store_session, core.EntryKind.Note { text: note.clone() }) {
+                                .Ok(_) => {},
+                                .Err(_) => {},
+                            }
+                        }
+                        put_lp_opt(mut lp_opt, move lp)
+                    },
+                    .None => {},
+                }
+                break
+            },
+            WorkerJob.RunTurn { prompt } => {
+                if flag_get(cancel_req) {
+                    flag_set(cancel_req, false)
+                    let _ = std.sync.Sink.send(ui_sink, UiEvent.TurnDone {
+                        result: TurnResult { outcome: .Cancelled, text: "", final_reason: .None, usage: .None, steps: 0 },
+                        duration_ms: 0u64,
+                    })
+                    let _ = waker.wake()
+                    continue
+                }
+                match move std.mem.replace(mut lp_opt, .None) {
+                    .Some(lp) => {
+                        let csrc = std.tasks.CancelSource.new()
+                        let csrc_task = csrc.share()
+                        set_csrc_slot(csrc_slot, .Some(move csrc))
+                        let rep_ch = std.sync.Channel.new<ApprovalReply>(4u64)
+                        set_sink_slot(rep_sink_slot, .Some(rep_ch.sink()))
+                        let (result, dur) = exec_turn(mut lp, prompt, ui_sink, move rep_ch, move csrc_task, next_qid, cancel_req, waker)
+                        set_sink_slot(rep_sink_slot, .None)
+                        set_csrc_slot(csrc_slot, .None)
+                        flag_set(cancel_req, false)
+                        if result.usage is .Some(u) {
+                            last_usage = .Some(u)
+                        }
+                        put_lp_opt(mut lp_opt, move lp)
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.TurnDone { result, duration_ms: dur })
+                        let _ = waker.wake()
+                    },
+                    .None => {
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.TurnDone {
+                            result: TurnResult { outcome: .Failed { message: "no active session" }, text: "", final_reason: .None, usage: .None, steps: 0 },
+                            duration_ms: 0u64,
+                        })
+                        let _ = waker.wake()
+                    },
+                }
+            },
+            WorkerJob.Compact { focus } => {
+                if flag_get(cancel_req) {
+                    flag_set(cancel_req, false)
+                    let _ = std.sync.Sink.send(ui_sink, UiEvent.CompactDone {
+                        outcome: CompactOutcome { ok: false, message: "cancelled", before_tokens: 0, after_tokens: 0, usage: .None, cost: .None },
+                    })
+                    let _ = waker.wake()
+                    continue
+                }
+                match move std.mem.replace(mut lp_opt, .None) {
+                    .Some(lp) => {
+                        let csrc = std.tasks.CancelSource.new()
+                        let csrc_task = csrc.share()
+                        set_csrc_slot(csrc_slot, .Some(move csrc))
+                        let outcome = exec_compact(mut lp, focus, move csrc_task, cancel_req)
+                        set_csrc_slot(csrc_slot, .None)
+                        flag_set(cancel_req, false)
+                        put_lp_opt(mut lp_opt, move lp)
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.CompactDone { outcome })
+                        let _ = waker.wake()
+                    },
+                    .None => {
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.CompactDone {
+                            outcome: CompactOutcome { ok: false, message: "no active session", before_tokens: 0, after_tokens: 0, usage: .None, cost: .None },
+                        })
+                        let _ = waker.wake()
+                    },
+                }
+            },
+            WorkerJob.SetMode { mode } => {
+                settings.mode = mode
+                match move std.mem.replace(mut lp_opt, .None) {
+                    .Some(lp) => {
+                        lp.toolbox.context.mode = mode
+                        put_lp_opt(mut lp_opt, move lp)
+                    },
+                    .None => {},
+                }
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.ModeApplied { mode })
+                let _ = waker.wake()
+            },
+            WorkerJob.SetAutoCompact { enabled } => {
+                settings.compact.auto = enabled
+                match move std.mem.replace(mut lp_opt, .None) {
+                    .Some(lp) => {
+                        lp.cfg.compact_auto = enabled
+                        put_lp_opt(mut lp_opt, move lp)
+                    },
+                    .None => {},
+                }
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.AutoCompactApplied { enabled })
+                let _ = waker.wake()
+            },
+            WorkerJob.SwitchModel { provider: sp, model: sm, summarize_first } => {
+                match move std.mem.replace(mut lp_opt, .None) {
+                    .Some(lp) => {
+                        let entry_opt = settings.providers.lookup(sp.clone())
+                        match entry_opt {
+                            .Some(entry) => {
+                                let prov = provider.Provider.from_config(sp.clone(), entry.clone())
+                                match probe_wire_supported(prov.wire) {
+                                    .Ok(_) => {
+                                        let summary_ok = true
+                                        let summary_msg = ""
+                                        if summarize_first {
+                                            let csrc = std.tasks.CancelSource.new()
+                                            let csrc_task = csrc.share()
+                                            set_csrc_slot(csrc_slot, .Some(move csrc))
+                                            let out = exec_compact(mut lp, "", move csrc_task, cancel_req)
+                                            set_csrc_slot(csrc_slot, .None)
+                                            flag_set(cancel_req, false)
+                                            if !out.ok {
+                                                summary_ok = false
+                                                summary_msg = if out.message.is_empty() { "cancelled" } else { out.message.clone() }
+                                            }
+                                        }
+                                        if !summary_ok {
+                                            put_lp_opt(mut lp_opt, move lp)
+                                            let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelSwitched {
+                                                provider: sp.clone(),
+                                                model: sm.clone(),
+                                                limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                                                price: .None,
+                                                ok: false,
+                                                message: "model not switched: summary failed: ${summary_msg}",
+                                            })
+                                        } else {
+                                            let (new_model, new_price, _) = build_model(settings, cache, prov.clone(), sp.clone(), sm.clone(), session.now_ms())
+                                            let save_err = ""
+                                            match try session.Session.set_model(mut lp.store_session, "${sp}/${sm}") {
+                                                .Ok(_) => {
+                                                    match try session.Session.add(mut lp.store_session, core.EntryKind.Model { provider: sp.clone(), model: sm.clone() }) {
+                                                        .Ok(_) => {},
+                                                        .Err(se) => { save_err = session.Error.message(se) },
+                                                    }
+                                                },
+                                                .Err(se) => { save_err = session.Error.message(se) },
+                                            }
+                                            if !save_err.is_empty() {
+                                                put_lp_opt(mut lp_opt, move lp)
+                                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelSwitched {
+                                                    provider: sp.clone(),
+                                                    model: sm.clone(),
+                                                    limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                                                    price: .None,
+                                                    ok: false,
+                                                    message: "could not record model switch: ${save_err}",
+                                                })
+                                            } else {
+                                                lp.prov = prov
+                                                lp.model = new_model.clone()
+                                                lp.model_price = new_price
+                                                lp.ctx.set_model(new_model.clone())
+                                                let lims = new_model.limits
+                                                put_lp_opt(mut lp_opt, move lp)
+                                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelSwitched {
+                                                    provider: sp.clone(),
+                                                    model: sm.clone(),
+                                                    limits: lims,
+                                                    price: new_price,
+                                                    ok: true,
+                                                    message: "switched model to ${sp}/${sm}",
+                                                })
+                                            }
+                                        }
+                                    },
+                                    .Err(msg) => {
+                                        put_lp_opt(mut lp_opt, move lp)
+                                        let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelSwitched {
+                                            provider: sp,
+                                            model: sm,
+                                            limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                                            price: .None,
+                                            ok: false,
+                                            message: msg,
+                                        })
+                                    },
+                                }
+                            },
+                            .None => {
+                                put_lp_opt(mut lp_opt, move lp)
+                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelSwitched {
+                                    provider: sp.clone(),
+                                    model: sm,
+                                    limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                                    price: .None,
+                                    ok: false,
+                                    message: "unknown provider \"${sp}\"",
+                                })
+                            },
+                        }
+                    },
+                    .None => {
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelSwitched {
+                            provider: sp,
+                            model: sm,
+                            limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                            price: .None,
+                            ok: false,
+                            message: "no active session",
+                        })
+                    },
+                }
+                let _ = waker.wake()
+            },
+            WorkerJob.ConfigureProvider { provider_name, wire, url, key, model_id } => {
+                let entry = config.Provider { wire, url: url.clone(), key }
+                let prov = provider.Provider.from_config(provider_name.clone(), entry.clone())
+                let (model, price, _) = build_model(settings, cache, prov.clone(), provider_name.clone(), model_id.clone(), session.now_ms())
+                match try open_or_create(store, sess_id_arg, cwd, model_id.clone()) {
+                    .Ok(sess) => {
+                        match try session.Session.set_model(mut sess, "${provider_name}/${model_id}") {
+                            .Ok(_) => {
+                                settings.providers.insert(provider_name.clone(), entry.clone())
+                                let new_lp = build_loop(settings, cwd, root, prov, model.clone(), price, cache, move sess, max_steps, false, 64u64, allow_agents_md)
+                                match move std.mem.replace(mut lp_opt, .Some(move new_lp)) {
+                                    .Some(old_lp) => close_loop_session(move old_lp),
+                                    .None => {},
+                                }
+                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
+                                    provider: provider_name.clone(),
+                                    model: model_id.clone(),
+                                    limits: model.limits,
+                                    price,
+                                    ok: true,
+                                    message: "configured ${provider_name}/${model_id} in memory for this run only",
+                                })
+                            },
+                            .Err(se) => {
+                                session.Session.close(move sess)
+                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
+                                    provider: provider_name,
+                                    model: model_id,
+                                    limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                                    price: .None,
+                                    ok: false,
+                                    message: "could not record the provider model: ${session.Error.message(se)}",
+                                })
+                            },
+                        }
+                    },
+                    .Err(se) => {
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
+                            provider: provider_name,
+                            model: model_id,
+                            limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                            price: .None,
+                            ok: false,
+                            message: "could not open session: ${session.Error.message(se)}",
+                        })
+                    },
+                }
+                let _ = waker.wake()
+            },
+            WorkerJob.SyncContext => {
+                let est_opt: Option<u64> = .None
+                let lims: core.Limits = match move std.mem.replace(mut lp_opt, .None) {
+                    .Some(lp) => {
+                        let l = lp.model.limits
+                        match try session.Session.entries(lp.store_session) {
+                            .Ok(entries) => {
+                                match try lp.ctx.preview(entries.view_of(), session.now_ms()) {
+                                    .Ok(built) => { est_opt = .Some(built.estimated_input_tokens) },
+                                    .Err(_) => {},
+                                }
+                            },
+                            .Err(_) => {},
+                        }
+                        put_lp_opt(mut lp_opt, move lp)
+                        l
+                    },
+                    .None => core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                }
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.ContextSynced {
+                    limits: lims,
+                    last_usage,
+                    approx_system: approx_sys,
+                    estimated_tokens: est_opt,
+                })
+                let _ = waker.wake()
+            },
+        }
+    }
+    set_sink_slot(rep_sink_slot, .None)
+    set_csrc_slot(csrc_slot, .None)
+    release_sink_slot(move rep_sink_slot)
+    release_csrc_slot(move csrc_slot)
+    std.sync.Shared.release_mutex(move cancel_req)
+    std.sync.Shared.release_mutex(move next_qid)
+    match move lp_opt {
+        .Some(lp) => close_loop_session(move lp),
+        .None => {},
+    }
+    std.sync.Sink.release(move ui_sink)
+}
+
+priv fn render_ui_focused(
+    mut rt: tui.Runtime<bloodrun_tui.UiMsg>,
+    mut h: terminal.Host,
+    state: bloodrun_tui.SessionState,
+    vr: tui.VisibleRange,
+    now: u64,
+) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let _ = rt.render(now) { mut v => bloodrun_tui.draw_active_screen(state, vr, mut v) }
+    if state.active_screen == .Session && bloodrun_tui.focus_composer_in_runtime(mut rt) {
+        let _ = rt.flush(mut h)
+        let _ = rt.render(now) { mut v => bloodrun_tui.draw_active_screen(state, vr, mut v) }
+    }
+}
+
+/// True unless `BLOODRUN_NOTIFY=off` disables desktop notifications, sound, and bell.
+pub fn notifications_enabled_for(val: str) -> bool {
+    val.trim().lower() != "off"
+}
+
+/// Notifications stay quiet while focus is unknown unless the terminal is
+/// known not to report focus events (Apple Terminal). Only what app passes in
+/// to notify is changed.
+pub fn notification_settings_for(target: notify.Target) -> notify.Settings {
+    let cfg = notify.Settings.defaults()
+    cfg.focus_unknown_notify = target.term == notify.TermKind.AppleTerminal
+    cfg
+}
+
+/// One place that clears both the typed key buffer and the pending key.
+priv fn clear_first_run_secrets(
+    mut state: bloodrun_tui.SessionState,
+    mut secret_buf: str,
+    mut pending_key: str,
+    mut pending_provider: str,
+) {
+    bloodrun_tui.first_run_secret_clear(mut state, mut secret_buf)
+    pending_key = ""
+    pending_provider = ""
+    state.first_run_screen.api_key_mask_len = 0u64
+    state.first_run_screen.key_error = ""
+}
+
+priv fn send_ui_notification(
+    mut h: terminal.Host,
+    enabled: bool,
+    kind: notify.EventKind,
+    agent_name: str,
+    task_name: str,
+    reason: str,
+    duration_ms: u64,
+    focus: notify.FocusState,
+    mut last_notify: Option<(notify.EventKind, u64)>,
+    target: notify.Target,
+) needs { std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if !enabled {
+        return
+    }
+    let ncfg = notification_settings_for(target.clone())
+    let ev = notify.Event {
+        kind,
+        agent: agent_name.clone(),
+        task: task_name.clone(),
+        reason: reason.clone(),
+        duration_ms,
+    }
+    let del = notify.deliver(ev, ncfg, focus, last_notify, target)
+    if !del.seq.is_empty() {
+        let _ = h.write(std.bytes.of_str(del.seq).view_of())
+        last_notify = .Some((kind, duration_ms))
+    }
+}
+
+priv fn queued_text_from_entry(entry: core.Entry) -> Option<str> {
+    match entry.kind {
+        core.EntryKind.Note { text } => {
+            if text.starts_with(QUEUED_NOTE_PREFIX) {
+                .Some(text[QUEUED_NOTE_PREFIX.len()..text.len()].clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Interactive terminal screen entrypoint. Always restores the terminal before returning.
+pub fn run_ui(args: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Signals,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    std.tasks.Tasks,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let setup = match load_app_setup(args, true) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            err_line("bloodrun: ${msg}")
+            return 1u8
+        },
+    }
+    let settings = setup.settings.clone()
+    let cwd = setup.cwd.clone()
+    let root = setup.root.clone()
+    let cache = setup.cache.clone()
+    let store = setup.store.clone()
+
+    let caps = terminal.caps_from_env()
+    let no_color = !env_or("NO_COLOR").is_empty()
+    let rcfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: settings.mouse,
+        kitty: true,
+        probes: true,
+        tick_ms: 0u64,
+        title: "bloodrun",
+        init_cap: 512u64,
+    }
+    let h = tui.open_host(rcfg)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        err_line(usage_text())
+        return 2u8
+    }
+    defer {
+        let _ = terminal.Host.close(move h)
+    }
+
+    let ws = h.size()
+    let cols = if ws.ws_col > 0u16 { ws.ws_col } else { 120u16 }
+    let rows = if ws.ws_row > 0u16 { ws.ws_row } else { 40u16 }
+    let cfg = bloodrun_tui.SessionConfig {
+        mouse: settings.mouse,
+        dark: true,
+        no_color,
+        depth: caps.color,
+    }
+    let state = bloodrun_tui.SessionState.new(cols, rows, cfg)
+    state.panel_open = false
+    state.mode = mode_to_tui(settings.mode)
+    state.cwd_label = bloodrun_tui.clean_text(cwd)
+    state.model_label = if !setup.model_id.is_empty() { bloodrun_tui.clean_text(setup.model_id) } else { "" }
+    state.cost_text = ""
+    state.palette_screen = bloodrun_tui.PaletteState.new(build_palette_commands())
+
+    let lp_init_slot: std.sync.Shared<std.sync.Mutex<Option<Loop>>> = std.sync.Shared.new_mutex<Option<Loop>>(.None)
+    let active_tab_title = if !setup.model_id.is_empty() { setup.model_id.clone() } else { "setup" }
+    let has_loop = false
+    let restored_queue = ""
+
+    if setup.prov is .Some(prov) && setup.model is .Some(model) {
+        match try open_or_create(store.clone(), setup.sess_id.clone(), cwd.clone(), setup.model_id.clone()) {
+            .Ok(sess) => {
+                let _ = try session.Session.set_model(mut sess, "${setup.provider_name}/${setup.model_id}")
+                match try session.Session.entries(sess) {
+                    .Ok(existing) => {
+                        for e in existing {
+                            match queued_text_from_entry(e) {
+                                .Some(q) => {
+                                    if !restored_queue.is_empty() {
+                                        restored_queue.push("\n")
+                                    }
+                                    restored_queue.push(q)
+                                },
+                                .None => {},
+                            }
+                            bloodrun_tui.apply_entry(mut state, e)
+                        }
+                    },
+                    .Err(_) => {},
+                }
+                active_tab_title = if !sess.meta.title.is_empty() { sess.meta.title.clone() } else { setup.model_id.clone() }
+                let lp = build_loop(
+                    settings.clone(),
+                    cwd.clone(),
+                    root.clone(),
+                    prov,
+                    model.clone(),
+                    setup.model_price,
+                    cache.clone(),
+                    move sess,
+                    setup.max_steps,
+                    false,
+                    64u64,
+                    setup.allow_agents_md,
+                )
+                match repair_pending(mut lp) {
+                    .Ok(n) => {
+                        if n > 0u64 {
+                            let _ = bloodrun_tui.push_inline_row(mut state, "repaired ${n} interrupted tool call(s)", bloodrun_tui.KIND_NOTE)
+                        }
+                    },
+                    .Err(se) => {
+                        let _ = bloodrun_tui.push_inline_row(mut state, "could not repair session: ${session.Error.message(se)}", bloodrun_tui.KIND_ERROR)
+                    },
+                }
+                bloodrun_tui.set_limits(mut state, model.limits)
+                let old_init = std.sync.Shared.with_mutex<Option<Loop>, Option<Loop>>(lp_init_slot, { mut o =>
+                    std.mem.replace(mut o, .Some(move lp))
+                })
+                match move old_init { .Some(p) => close_loop_session(move p), .None => {} }
+                has_loop = true
+            },
+            .Err(se) => {
+                let _ = bloodrun_tui.push_inline_row(mut state, "could not open session: ${session.Error.message(se)}", bloodrun_tui.KIND_ERROR)
+            },
+        }
+    }
+
+    state.tabs = [bloodrun_tui.SessionTab { id: "main", title: active_tab_title.clone(), active: true }]
+    for rmsg in setup.refused {
+        let _ = bloodrun_tui.push_inline_row(mut state, plain_text(rmsg), bloodrun_tui.KIND_NOTE)
+    }
+    for wmsg in setup.warnings {
+        let _ = bloodrun_tui.push_inline_row(mut state, "warning: ${plain_text(wmsg)}", bloodrun_tui.KIND_NOTE)
+    }
+
+    // Check folder trust even when a provider IS already configured.
+    let trust_opt = build_trust_prompt(cwd.clone())
+    if trust_opt.is_some() && has_loop {
+        state.untrusted_folder_notice = true
+        let _ = bloodrun_tui.push_inline_row(mut state, "This folder has untrusted settings, plugins or servers (off). Open ^k -> First run setup to review.", bloodrun_tui.KIND_NOTE)
+    }
+    if setup.agents_md_skipped {
+        let _ = bloodrun_tui.push_inline_row(mut state, "AGENTS.md skipped: this folder is not trusted. Open ^k -> First run setup to review.", bloodrun_tui.KIND_NOTE)
+    }
+
+    let model_entries = build_model_entries(settings.clone(), cache.clone(), setup.provider_name.clone(), setup.model_id.clone())
+    let ms = bloodrun_tui.ModelSwitchState.new(model_entries)
+    ms.current_provider = setup.provider_name.clone()
+    ms.current_model = setup.model_id.clone()
+    ms.current_price = setup.model_price
+    state.model_screen = ms
+
+    let (fr_agents, fr_agents_note) = discover_first_run_agents()
+    let fr = bloodrun_tui.FirstRunState.new()
+    fr.agents = fr_agents
+    fr.agents_dir_note = fr_agents_note
+    fr.trust = trust_opt
+    state.first_run_screen = fr
+    if !has_loop && setup.prov.is_none() {
+        bloodrun_tui.open_first_run(mut state)
+    }
+
+    state.context_screen.auto_compact = settings.compact.auto
+    state.context_screen.compact_pct = compact_pct_from_str(settings.compact.at)
+    state.context_screen.summary_model = if settings.compact.model.is_empty() { "same" } else { settings.compact.model.clone() }
+    state.context_screen.limits = state.limits
+    state.context_screen.limit_source_label = bloodrun_tui.limit_source_word(state.limits.source)
+    state.context_screen.tools_known = false
+    state.context_screen.files_known = false
+    apply_context_from_estimate(mut state, 0u64, approx_system_tokens())
+    if !restored_queue.is_empty() {
+        bloodrun_tui.restore_composer_text(mut state, restored_queue)
+    }
+
+    bloodrun_tui.refresh_viewport_h(mut state)
+    state.vlist.set_follow_tail(true, state.viewport_h.to_i64())
+
+    let rt = tui.Runtime.new<bloodrun_tui.UiMsg>(cols, rows, ui.tokens.Theme.Dark, caps, rcfg)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let waker = wch.waker()
+
+    let ui_ch = std.sync.Channel.new<UiEvent>(64u64)
+    let ui_sink = ui_ch.sink()
+    let job_ch = std.sync.Channel.new<WorkerJob>(16u64)
+    let job_sink = job_ch.sink()
+    let rep_sink_slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<ApprovalReply>>>(.None)
+    let csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
+    let cancel_req: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    let next_qid: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let queued = Queued.new()
+
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64u64)
+    let exit_code = 0u8
+    let secret_key_buf = ""
+    let pending_api_key = ""
+    let pending_api_provider = ""
+    let focus_state: notify.FocusState = .Unknown
+    let notify_enabled = notifications_enabled_for(env_or("BLOODRUN_NOTIFY"))
+    let notify_target = notify.detect_target(notify.env_from_host())
+    let last_notify: Option<(notify.EventKind, u64)> = .None
+    let turn_counter: u64 = 0u64
+    let active_turn_running = false
+    let pending_mode: Option<config.Mode> = .None
+    let pending_auto_compact: Option<bool> = .None
+    let pending_model_switch: Option<(str, str, bool)> = .None
+    let model_switch_running = false
+
+    let settings_w = settings.clone()
+    let cwd_w = cwd.clone()
+    let root_w = root.clone()
+    let cache_w = cache.clone()
+    let store_w = store.clone()
+    let sid_w = setup.sess_id.clone()
+    scope {
+        let worker = fork {
+            let w_lp = lp_init_slot.share()
+            let w_ui = ui_sink.share()
+            let w_rep = rep_sink_slot.share()
+            let w_cs = csrc_slot.share()
+            let w_cr = cancel_req.share()
+            let w_qid = next_qid.share()
+            ui_worker_loop(
+                job_ch,
+                move w_lp,
+                move w_ui,
+                move w_rep,
+                move w_cs,
+                move w_cr,
+                move w_qid,
+                settings_w,
+                cwd_w,
+                root_w,
+                cache_w,
+                store_w,
+                sid_w,
+                setup.max_steps,
+                setup.allow_agents_md,
+                waker,
+            )
+        }
+        while !state.quit && h.is_tty() {
+            let got_stream = false
+            loop {
+                match ui_ch.try_recv() {
+                    .Ok(ev) => {
+                        got_stream = true
+                        match ev {
+                            UiEvent.LoopEv(lev) => {
+                                apply_loop_event_to_state(mut state, lev, mut turn_counter)
+                            },
+                            UiEvent.ToolStatus { call_id, label } => {
+                                set_tool_status_label(mut state, call_id, label)
+                            },
+                            UiEvent.ApprovalAsk { qid, call_id, name, args, why } => {
+                                let target_txt = approval_target_text(name.clone(), args.clone())
+                                let cmd_w = bloodrun_tui.approval_cmd_width(state).to_u64()
+                                let total_l = bloodrun_tui.approval_visual_lines(target_txt, cmd_w).len()
+                                let max_vis = if bloodrun_tui.is_compact(state) { 4u64 } else { bloodrun_tui.APPROVAL_MAX_VISIBLE_LINES }
+                                state.pending_approval = .Some(bloodrun_tui.ApprovalRequest {
+                                    id: qid.clone(),
+                                    call_id: call_id.clone(),
+                                    tool_name: bloodrun_tui.visible_multiline(name),
+                                    prompt: if name == "shell" { "Run this command?" } else { "Allow this action?" },
+                                    command: target_txt.clone(),
+                                    allow_rule: "",
+                                    why: bloodrun_tui.visible_multiline(why),
+                                    shown_at_ns: std.perf.now_ns(),
+                                    editing: false,
+                                    edit_buf: target_txt,
+                                    allow_always_available: false,
+                                    scroll_y: 0u64,
+                                    saw_end: total_l <= max_vis,
+                                })
+                                bloodrun_tui.refresh_viewport_h(mut state)
+                                state.input_dirty = true
+                                send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", name, why, 0u64, focus_state, mut last_notify, notify_target)
+                            },
+                            UiEvent.TurnDone { result, duration_ms } => {
+                                active_turn_running = false
+                                state.working = false
+                                state.status_note = "idle"
+                                if state.pending_approval.is_some() {
+                                    state.pending_approval = .None
+                                    bloodrun_tui.refresh_viewport_h(mut state)
+                                }
+                                match result.outcome {
+                                    TurnOutcome.Done => {
+                                        send_ui_notification(mut h, notify_enabled, .Finished, "bloodrun", active_tab_title.clone(), "", duration_ms, focus_state, mut last_notify, notify_target)
+                                    },
+                                    TurnOutcome.Cancelled => {
+                                        let _ = bloodrun_tui.push_inline_row(mut state, "cancelled", bloodrun_tui.KIND_NOTE)
+                                    },
+                                    TurnOutcome.StepLimit => {
+                                        let _ = bloodrun_tui.push_inline_row(mut state, "step limit reached", bloodrun_tui.KIND_ERROR)
+                                        send_ui_notification(mut h, notify_enabled, .Failed, "bloodrun", active_tab_title.clone(), "step limit reached", duration_ms, focus_state, mut last_notify, notify_target)
+                                    },
+                                    TurnOutcome.Failed { message } => {
+                                        let safe = plain_text(message)
+                                        let _ = bloodrun_tui.push_inline_row(mut state, "error: ${safe}", bloodrun_tui.KIND_ERROR)
+                                        send_ui_notification(mut h, notify_enabled, .Failed, "bloodrun", active_tab_title.clone(), safe, duration_ms, focus_state, mut last_notify, notify_target)
+                                    },
+                                }
+                                // Flush pending mode / auto-compact changes between turns.
+                                if pending_mode is .Some(pm) {
+                                    pending_mode = .None
+                                    let _ = job_sink.try_send(WorkerJob.SetMode { mode: pm })
+                                }
+                                if pending_auto_compact is .Some(pa) {
+                                    pending_auto_compact = .None
+                                    let _ = job_sink.try_send(WorkerJob.SetAutoCompact { enabled: pa })
+                                }
+                                match std.mem.replace(mut pending_model_switch, .None) {
+                                    .Some((sp, sm, sum_first)) => {
+                                        model_switch_running = true
+                                        if sum_first {
+                                            state.working = true
+                                            state.status_note = "compacting"
+                                        }
+                                        let _ = job_sink.try_send(WorkerJob.SwitchModel { provider: sp, model: sm, summarize_first: sum_first })
+                                    },
+                                    .None => {},
+                                }
+                                if !state.quit && queued.len() > 0u64 && !model_switch_running {
+                                    let drained = queued.drain()
+                                    if drained.len() > 0u64 {
+                                        let next_txt = drained[0].text.clone()
+                                        for qi in 1u64..drained.len() {
+                                            queued.enqueue(drained[qi].text.clone())
+                                        }
+                                        state.queued_count = queued.len().to_u32()
+                                        let _ = bloodrun_tui.push_inline_row(mut state, next_txt.clone(), bloodrun_tui.KIND_USER)
+                                        state.working = true
+                                        state.status_note = "streaming"
+                                        active_turn_running = true
+                                        let _ = job_sink.try_send(WorkerJob.RunTurn { prompt: next_txt })
+                                    }
+                                } else {
+                                    state.queued_count = queued.len().to_u32()
+                                }
+                                state.input_dirty = true
+                            },
+                            UiEvent.CompactDone { outcome } => {
+                                active_turn_running = false
+                                state.working = false
+                                state.status_note = "idle"
+                                if outcome.ok {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, plain_text(outcome.message), bloodrun_tui.KIND_NOTE)
+                                } else {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "compact failed: ${plain_text(outcome.message)}", bloodrun_tui.KIND_ERROR)
+                                }
+                                state.input_dirty = true
+                            },
+                            UiEvent.ModeApplied { mode } => {
+                                settings.mode = mode
+                                state.mode = mode_to_tui(mode)
+                                state.pending_mode_label = ""
+                                state.input_dirty = true
+                            },
+                            UiEvent.AutoCompactApplied { enabled } => {
+                                settings.compact.auto = enabled
+                                state.context_screen.auto_compact = enabled
+                                state.input_dirty = true
+                            },
+                            UiEvent.ModelSwitched { provider: sp, model: sm, limits, price, ok, message } => {
+                                model_switch_running = false
+                                if !active_turn_running {
+                                    state.working = false
+                                    state.status_note = "idle"
+                                }
+                                if ok {
+                                    bloodrun_tui.set_limits(mut state, limits)
+                                    state.model_label = bloodrun_tui.clean_text(sm)
+                                    state.model_screen.current_provider = sp.clone()
+                                    state.model_screen.current_model = sm.clone()
+                                    state.model_screen.current_price = price
+                                    let _ = bloodrun_tui.push_inline_row(mut state, plain_text(message), bloodrun_tui.KIND_NOTE)
+                                } else {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "model switch failed: ${plain_text(message)}", bloodrun_tui.KIND_ERROR)
+                                }
+                                if !state.quit && queued.len() > 0u64 && !active_turn_running {
+                                    let drained = queued.drain()
+                                    if drained.len() > 0u64 {
+                                        let next_txt = drained[0].text.clone()
+                                        for qi in 1u64..drained.len() {
+                                            queued.enqueue(drained[qi].text.clone())
+                                        }
+                                        state.queued_count = queued.len().to_u32()
+                                        let _ = bloodrun_tui.push_inline_row(mut state, next_txt.clone(), bloodrun_tui.KIND_USER)
+                                        state.working = true
+                                        state.status_note = "streaming"
+                                        active_turn_running = true
+                                        let _ = job_sink.try_send(WorkerJob.RunTurn { prompt: next_txt })
+                                    }
+                                }
+                                state.input_dirty = true
+                            },
+                            UiEvent.ProviderConfigured { provider: sp, model: sm, limits, price, ok, message } => {
+                                model_switch_running = false
+                                active_turn_running = false
+                                state.working = false
+                                state.status_note = "idle"
+                                if ok {
+                                    has_loop = true
+                                    bloodrun_tui.set_limits(mut state, limits)
+                                    state.model_label = bloodrun_tui.clean_text(sm)
+                                    state.model_screen.current_provider = sp.clone()
+                                    state.model_screen.current_model = sm.clone()
+                                    state.model_screen.current_price = price
+                                    let _ = bloodrun_tui.push_inline_row(mut state, plain_text(message), bloodrun_tui.KIND_NOTE)
+                                } else {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, plain_text(message), bloodrun_tui.KIND_ERROR)
+                                }
+                                state.input_dirty = true
+                            },
+                            UiEvent.ContextSynced { limits, last_usage, approx_system, estimated_tokens } => {
+                                apply_context_synced(mut state, limits, last_usage, approx_system, estimated_tokens, settings)
+                                state.input_dirty = true
+                            },
+                        }
+                    },
+                    .Err(.Empty) => break,
+                    .Err(.Closed) => break,
+                }
+            }
+            if got_stream {
+                state.stream_dirty = true
+            }
+
+            let now = std.perf.now_ns()
+            let _ = bloodrun_tui.expire_quit_hint(mut state, now)
+            let _ = bloodrun_tui.expire_copy_status(mut state, now)
+            let do_key_paint = state.input_dirty
+            let do_stream_paint = bloodrun_tui.should_stream_paint(state.stream_dirty, state.paints, now, state.next_stream_paint_ns)
+
+            if do_key_paint || do_stream_paint {
+                let vr = state.vlist.visible_range(state.viewport_h.to_i64(), bloodrun_tui.OVERSCAN_ROWS)
+                bloodrun_tui.load_visible_rows_inline(mut state, vr)
+                render_ui_focused(mut rt, mut h, state, vr, now)
+                if !rt.flush(mut h) {
+                    exit_code = 1u8
+                    break
+                }
+                bloodrun_tui.record_paint(mut state, std.perf.now_ns(), do_key_paint, do_stream_paint)
+            }
+
+            let wait_ns = bloodrun_tui.compute_wait_ns_full(state.stream_dirty, state.quit_armed_at_ns, rt.keys.deadline, std.perf.now_ns(), state.next_stream_paint_ns)
+            if state.copy_status_until_ns > 0u64 {
+                let cnow = std.perf.now_ns()
+                let cwait: i64 = if cnow >= state.copy_status_until_ns { 0i64 } else { (state.copy_status_until_ns - cnow).to_i64() }
+                if wait_ns < 0i64 || cwait < wait_ns {
+                    wait_ns = cwait
+                }
+            }
+            let ready = wch.wait_host(mut h, -1i32, wait_ns)
+            if ready == -std.os.EINTR { continue }
+            if ready < 0i32 {
+                exit_code = 1u8
+                break
+            }
+            if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0i32 {
+                let nws = h.size()
+                if nws.ws_col > 0u16 && nws.ws_row > 0u16 {
+                    rt.resize(nws.ws_col, nws.ws_row)
+                    bloodrun_tui.resize_session(mut state, nws.ws_col, nws.ws_row)
+                }
+            }
+            let ev_t0 = std.perf.now_ns()
+            let got: i64 = 0i64
+            let is_rep = false
+            if (ready & terminal.WAIT_INPUT) != 0i32 {
+                let dl = if ev_t0 == 0u64 { 1u64 } else { ev_t0 }
+                got = h.read(dl, mut scratch)
+                if got < 0i64 {
+                    exit_code = 1u8
+                    break
+                }
+                is_rep = h.last_read_was_report()
+            }
+            let esc_expired = bloodrun_tui.input_deadline_expired(rt.keys.deadline, ev_t0)
+            if got > 0i64 || esc_expired {
+                events.clear()
+                if got > 0i64 {
+                    rt.step_host_bytes(scratch[0u64..got.to_u64()], is_rep, ev_t0, mut events)
+                } else {
+                    rt.step_bytes([], ev_t0, mut events)
+                }
+                let changed = false
+                // Process each event AND drain its actions immediately so batched
+                // sequences like "/context\r" execute in exact key order.
+                for ev in events {
+                    match ev {
+                        terminal.Event.Focus { gained } => {
+                            focus_state = if gained { .Focused } else { .Unfocused }
+                        },
+                        terminal.Event.Paste { span } => {
+                            let ptxt = bloodrun_tui.paste_text_from_runtime(rt, span)
+                            if state.active_screen == .FirstRun && state.first_run_screen.step == .ApiKeyInput {
+                                bloodrun_tui.first_run_secret_push(mut state, mut secret_key_buf, ptxt)
+                                changed = true
+                            } else if bloodrun_tui.handle_paste(mut state, ptxt) {
+                                changed = true
+                            }
+                        },
+                        terminal.Event.Mouse { kind, col, row, .. } => {
+                            if state.config.mouse && kind == terminal.MOUSE_PRESS {
+                                match rt.route_event(ev) {
+                                    .Some(msg_ix) => {
+                                        match rt.msg_at(msg_ix) {
+                                            .Some(msg) => {
+                                                if bloodrun_tui.handle_msg(mut state, msg, ev_t0) {
+                                                    changed = true
+                                                }
+                                            },
+                                            .None => (),
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            }
+                            if bloodrun_tui.handle_mouse_event_at(mut state, kind, col.to_u16(), row.to_u16(), ev_t0) {
+                                changed = true
+                            }
+                        },
+                        _ => {
+                            if state.active_screen == .FirstRun && state.first_run_screen.step == .ApiKeyInput {
+                                match ev {
+                                    terminal.Event.Key { code, mods, kind, .. } => {
+                                        if kind != terminal.KEY_RELEASE {
+                                            let hc = (mods & terminal.MOD_CTRL) != 0u8
+                                            let ha = (mods & terminal.MOD_ALT) != 0u8
+                                            let hs = (mods & terminal.MOD_SUPER) != 0u8
+                                            if code == terminal.KEY_ESCAPE {
+                                                clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+                                                state.first_run_screen.step = .Menu
+                                                changed = true
+                                            } else if code == terminal.KEY_ENTER {
+                                                let _ = bloodrun_tui.first_run_secret_submit(mut state, mut secret_key_buf, ev_t0)
+                                                changed = true
+                                            } else if code == terminal.KEY_BACKSPACE {
+                                                bloodrun_tui.first_run_secret_backspace(mut state, mut secret_key_buf)
+                                                changed = true
+                                            } else if bloodrun_tui.is_text_code(code) && !hc && !ha && !hs {
+                                                bloodrun_tui.first_run_secret_push(mut state, mut secret_key_buf, std.text.from_scalar(code))
+                                                changed = true
+                                            }
+                                        }
+                                    },
+                                    _ => (),
+                                }
+                            } else if bloodrun_tui.handle_event(mut state, ev, ev_t0) {
+                                changed = true
+                            }
+                        },
+                    }
+                    let acts = bloodrun_tui.drain_actions(mut state)
+                    for a in acts {
+                        match a {
+                            .SendPrompt { text } => {
+                                if active_turn_running {
+                                    queued.enqueue(text.clone())
+                                    state.queued_count = queued.len().to_u32()
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "queued: ${plain_text(text)}", bloodrun_tui.KIND_NOTE)
+                                } else if has_loop {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, text.clone(), bloodrun_tui.KIND_USER)
+                                    state.working = true
+                                    state.status_note = "streaming"
+                                    active_turn_running = true
+                                    let _ = job_sink.try_send(WorkerJob.RunTurn { prompt: text.clone() })
+                                } else {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "no provider configured yet; open Setup from the command palette (^k)", bloodrun_tui.KIND_ERROR)
+                                }
+                                changed = true
+                            },
+                            .QueuePrompt { text } => {
+                                queued.enqueue(text.clone())
+                                state.queued_count = queued.len().to_u32()
+                                let _ = bloodrun_tui.push_inline_row(mut state, "queued: ${plain_text(text)}", bloodrun_tui.KIND_NOTE)
+                                changed = true
+                            },
+                            .StopTurn => {
+                                flag_set(cancel_req, true)
+                                if state.pending_approval is .Some(req) {
+                                    send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
+                                    state.pending_approval = .None
+                                    bloodrun_tui.refresh_viewport_h(mut state)
+                                }
+                                cancel_csrc_slot(csrc_slot)
+                                changed = true
+                            },
+                            .AnswerApproval { id, answer, command: _ } => {
+                                let allow = match answer {
+                                    .AllowOnce => true,
+                                    .AlwaysAllow { .. } => false,
+                                    .Deny => false,
+                                }
+                                send_reply_slot(rep_sink_slot, ApprovalReply { id: id.clone(), allow })
+                                changed = true
+                            },
+                            .CycleMode { mode } => {
+                                let m = mode_from_tui(mode)
+                                if active_turn_running {
+                                    pending_mode = .Some(m)
+                                } else {
+                                    let _ = job_sink.try_send(WorkerJob.SetMode { mode: m })
+                                }
+                                changed = true
+                            },
+                            .OpenPalette => {
+                                bloodrun_tui.open_palette(mut state, false)
+                                changed = true
+                            },
+                            .SwitchModel => {
+                                let entries = build_model_entries(settings.clone(), cache.clone(), state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
+                                let ms_new = bloodrun_tui.ModelSwitchState.new(entries)
+                                ms_new.current_provider = state.model_screen.current_provider.clone()
+                                ms_new.current_model = state.model_screen.current_model.clone()
+                                ms_new.current_price = state.model_screen.current_price
+                                ms_new.cached_tokens = state.usage.cache_read
+                                ms_new.used_tokens = state.used_tokens
+                                state.model_screen = ms_new
+                                bloodrun_tui.open_model_switch(mut state)
+                                changed = true
+                            },
+                            .OpenContext => {
+                                if state.used_tokens > 0u64 {
+                                    apply_context_from_usage(mut state, state.usage, approx_system_tokens())
+                                }
+                                let _ = job_sink.try_send(WorkerJob.SyncContext)
+                                bloodrun_tui.open_context_screen(mut state)
+                                changed = true
+                            },
+                            .CompactNow { focus } => {
+                                if active_turn_running || model_switch_running {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "cannot compact while a turn is running", bloodrun_tui.KIND_NOTE)
+                                } else if has_loop {
+                                    state.working = true
+                                    state.status_note = "compacting"
+                                    active_turn_running = true
+                                    let _ = job_sink.try_send(WorkerJob.Compact { focus: focus.clone() })
+                                }
+                                changed = true
+                            },
+                            .SetAutoCompact { enabled } => {
+                                if active_turn_running {
+                                    pending_auto_compact = .Some(enabled)
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "auto compact change applies after this turn", bloodrun_tui.KIND_NOTE)
+                                } else {
+                                    let _ = job_sink.try_send(WorkerJob.SetAutoCompact { enabled })
+                                }
+                                changed = true
+                            },
+                            .SelectModel { provider: sp, model: sm, summarize_first } => {
+                                if has_loop {
+                                    if active_turn_running || model_switch_running {
+                                        pending_model_switch = .Some((sp.clone(), sm.clone(), summarize_first))
+                                        let _ = bloodrun_tui.push_inline_row(mut state, "model switch to ${plain_text(sp)}/${plain_text(sm)} will apply after this turn", bloodrun_tui.KIND_NOTE)
+                                    } else {
+                                        model_switch_running = true
+                                        if summarize_first {
+                                            state.working = true
+                                            state.status_note = "compacting"
+                                        }
+                                        let _ = job_sink.try_send(WorkerJob.SwitchModel { provider: sp.clone(), model: sm.clone(), summarize_first })
+                                    }
+                                }
+                                changed = true
+                            },
+                            .FirstRunBack => {
+                                clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+                                changed = true
+                            },
+                            .SkipFirstRun => {
+                                clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+                                changed = true
+                            },
+                            .FirstRunAgentAction { id: _, status: _ } => {
+                                clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+                                changed = true
+                            },
+                            .FirstRunTrustDecision { folder, trusted } => {
+                                clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+                                if trusted {
+                                    let records = config.load_trust()
+                                    let fp = app_project_fingerprint(folder.clone())
+                                    let updated = config.record_trust(records, folder.clone(), fp, config.TrustScopes { settings: true, plugins: true, mcp: true })
+                                    match try config.save_trust(updated) {
+                                        .Ok(_) => {
+                                            state.untrusted_folder_notice = false
+                                            let _ = bloodrun_tui.push_inline_row(mut state, "Trusted ${plain_text(folder)}. Project settings, plugins and MCP servers apply the next time Bloodrun starts.", bloodrun_tui.KIND_NOTE)
+                                        },
+                                        .Err(e) => {
+                                            let _ = bloodrun_tui.push_inline_row(mut state, "could not save trust: ${plain_text(e.path)}", bloodrun_tui.KIND_ERROR)
+                                        },
+                                    }
+                                } else {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "project settings, plugins and servers remain off", bloodrun_tui.KIND_NOTE)
+                                }
+                                changed = true
+                            },
+                            .FirstRunApiKey { provider: pname, key } => {
+                                // Keep key in memory for this run only; move to URL + model step.
+                                pending_api_key = key.clone()
+                                pending_api_provider = pname.clone()
+                                bloodrun_tui.open_first_run(mut state)
+                                state.first_run_screen.step = .CustomUrlInput
+                                state.first_run_screen.key_error = "Key held in memory for this run only. Enter URL and model ID."
+                                changed = true
+                            },
+                            .FirstRunLocal => {
+                                clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+                                bloodrun_tui.open_first_run(mut state)
+                                state.first_run_screen.step = .CustomUrlInput
+                                state.first_run_screen.custom_url = "http://127.0.0.1:11434/v1 "
+                                state.first_run_screen.custom_openai_format = true
+                                state.first_run_screen.key_error = "Add the local model ID after the URL."
+                                changed = true
+                            },
+                            .FirstRunCustomUrl { url, openai_format } => {
+                                let (parsed_url, parsed_model) = parse_url_and_model(url)
+                                if parsed_url.is_empty() || parsed_model.is_empty() {
+                                    clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+                                    bloodrun_tui.open_first_run(mut state)
+                                    state.first_run_screen.step = .CustomUrlInput
+                                    state.first_run_screen.custom_url = url.clone()
+                                    state.first_run_screen.custom_openai_format = openai_format
+                                    state.first_run_screen.key_error = "Enter both URL and model ID separated by a space."
+                                } else {
+                                    let w = if openai_format { core.Wire.OpenAiChat } else { core.Wire.AnthropicMessages }
+                                    let pname = if !pending_api_provider.is_empty() { pending_api_provider.clone() } else { "custom" }
+                                    let k = pending_api_key.clone()
+                                    clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+                                    let _ = job_sink.try_send(WorkerJob.ConfigureProvider {
+                                        provider_name: pname,
+                                        wire: w,
+                                        url: parsed_url,
+                                        key: k,
+                                        model_id: parsed_model,
+                                    })
+                                }
+                                changed = true
+                            },
+                            .PrefixShortcut { ch } => {
+                                if ch == "/" {
+                                    bloodrun_tui.open_palette(mut state, true)
+                                    changed = true
+                                }
+                            },
+                            .Quit => {
+                                state.quit = true
+                                changed = true
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+
+                if changed {
+                    let vr = state.vlist.visible_range(state.viewport_h.to_i64(), bloodrun_tui.OVERSCAN_ROWS)
+                    bloodrun_tui.load_visible_rows_inline(mut state, vr)
+                    render_ui_focused(mut rt, mut h, state, vr, ev_t0)
+                    if !rt.flush(mut h) {
+                        exit_code = 1u8
+                        break
+                    }
+                    bloodrun_tui.record_paint(mut state, std.perf.now_ns(), true, false)
+                }
+            }
+        }
+
+        // Shutdown: clear secrets, set cancel flag, deny pending approval, cancel active
+        // turn/compact, queue Shutdown, and deny ANY new ApprovalAsk arriving during drain.
+        clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+        flag_set(cancel_req, true)
+        if state.pending_approval is .Some(req) {
+            send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
+            state.pending_approval = .None
+        }
+        cancel_csrc_slot(csrc_slot)
+        let shut_q = queued.drain()
+        let shut_note = ""
+        if shut_q.len() > 0u64 {
+            let q_parts: Vec<str> = []
+            for qm in shut_q {
+                q_parts.push(qm.text.clone())
+            }
+            shut_note = "${QUEUED_NOTE_PREFIX}${std.text.join(q_parts, "\n")}"
+            state.queued_count = 0u32
+        }
+        let _ = job_sink.try_send(WorkerJob.Shutdown { note: shut_note })
+        while active_turn_running || model_switch_running {
+            match std.sync.Channel.recv_timeout(ui_ch, 50_000_000u64) {
+                .Ok(UiEvent.ApprovalAsk { qid, .. }) => {
+                    send_reply_slot(rep_sink_slot, ApprovalReply { id: qid, allow: false })
+                },
+                .Ok(UiEvent.TurnDone { .. }) | .Ok(UiEvent.CompactDone { .. }) => {
+                    active_turn_running = false
+                },
+                .Ok(UiEvent.ModelSwitched { .. }) => {
+                    model_switch_running = false
+                },
+                .Ok(UiEvent.ProviderConfigured { .. }) => {
+                    model_switch_running = false
+                },
+                .Ok(_) => {},
+                .Err(std.sync.RecvTimeoutError.Timeout) => {
+                    cancel_csrc_slot(csrc_slot)
+                },
+                .Err(std.sync.RecvTimeoutError.Closed) => {
+                    active_turn_running = false
+                    model_switch_running = false
+                },
+            }
+        }
+        std.sync.Sink.release(move job_sink)
+        match std.tasks.Task.join(move worker) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+
+    release_sink_slot(move rep_sink_slot)
+    release_csrc_slot(move csrc_slot)
+    std.sync.Shared.release_mutex(move cancel_req)
+    std.sync.Shared.release_mutex(move next_qid)
+    std.sync.Shared.release_mutex_with(move lp_init_slot) { move o =>
+        match move o { .Some(lp) => close_loop_session(move lp), .None => {} }
+    }
+    let _drained_q = queued.drain()
+    std.sync.Shared.release_mutex(move queued.inner)
+    std.sync.Sink.release(move ui_sink)
+    std.sync.Channel.release(move ui_ch)
+    std.sync.Channel.release(move job_ch)
+    exit_code
+}
