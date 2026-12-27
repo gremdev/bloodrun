@@ -1,0 +1,285 @@
+namespace app
+
+/// Queue of finished `!` command transcripts waiting to be saved at the next safe point.
+pub struct BangQueue {
+    priv inner: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+}
+
+pub fn BangQueue.new() -> BangQueue {
+    BangQueue { inner: std.sync.Shared.new_mutex<Vec<str>>(Vec.new()) }
+}
+
+pub fn BangQueue.share(q: BangQueue) -> BangQueue {
+    BangQueue { inner: q.inner.share() }
+}
+
+pub fn BangQueue.release(move q: BangQueue) {
+    let BangQueue { inner } = move q
+    std.sync.Shared.release_mutex_with(move inner) { move v =>
+        let _ = v.len()
+    }
+}
+
+pub fn BangQueue.push(q: BangQueue, text: str) {
+    let shared = q.inner.share()
+    std.sync.Shared.with_mutex<Vec<str>, ()>(shared, { mut v =>
+        v.push(text.clone())
+    })
+    std.sync.Shared.release_mutex(move shared)
+}
+
+pub fn BangQueue.drain(q: BangQueue) -> Vec<str> {
+    let shared = q.inner.share()
+    let out = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(shared, { mut v =>
+        std.mem.take(mut v)
+    })
+    std.sync.Shared.release_mutex(move shared)
+    out
+}
+
+pub fn BangQueue.len(q: BangQueue) -> u64 {
+    let shared = q.inner.share()
+    let n = std.sync.Shared.with_mutex<Vec<str>, u64>(shared, { mut v =>
+        v.len()
+    })
+    std.sync.Shared.release_mutex(move shared)
+    n
+}
+
+/// Work for the background system task (shell commands and clipboard images).
+@derive(Eq, Show)
+pub enum SysJob {
+    Command { id: str, command: str, hidden: bool }
+    ClipboardImage
+    Shutdown
+}
+
+/// Cancel slot helpers shared by the screen and the system task.
+pub fn set_bang_cancel(slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>, move cs: Option<std.tasks.CancelSource>) {
+    let old = std.sync.Shared.with_mutex<Option<std.tasks.CancelSource>, Option<std.tasks.CancelSource>>(slot, { mut o =>
+        std.mem.replace(mut o, move cs)
+    })
+    match move old {
+        .Some(prev) => std.tasks.CancelSource.close(move prev),
+        .None => {},
+    }
+}
+
+pub fn cancel_bang_slot(slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>) {
+    std.sync.Shared.with_mutex<Option<std.tasks.CancelSource>, ()>(slot, { mut o =>
+        if o is .Some(cs) {
+            cs.cancel()
+        }
+    })
+}
+
+pub fn release_bang_cancel(move slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>) {
+    set_bang_cancel(slot, .None)
+    std.sync.Shared.release_mutex_with(move slot) { move o =>
+        match move o {
+            .Some(cs) => std.tasks.CancelSource.close(move cs),
+            .None => {},
+        }
+    }
+}
+
+/// Clipboard image size cap (10 MiB).
+pub const CLIPBOARD_MAX_BYTES: u64 = 10u64 * 1024u64 * 1024u64
+
+priv fn run_shell_quiet(script: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script.clone()]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 2_000_000_000u64
+    // 10 ms extra budget inside the command; timeout_ns kills it if it hangs.
+    let res = try std.sys.Process.run_status(cmd)
+    match move res {
+        .Ok(out) => match out.status {
+            std.sys.Exit.Code { code } => code == 0,
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn shell_single_quote(path: str) -> str {
+    // Temp paths have no single quotes; keep them plain.
+    "'${path}'"
+}
+
+/// Read an image from the system clipboard into the session store.
+/// Returns `(ok, blob_hash, mime, size, message)`.
+pub fn read_clipboard_image(root: str) -> (bool, str, str, u64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let tmpdir = std.sys.temp_dir()
+    let now = std.time.wall_ns()
+    let out_path = std.path.join(tmpdir, "bloodrun-clip-${now}.png")
+    let got = false
+    if std.os.target() is .MacOs {
+        let p1 = "/opt/homebrew/bin/pngpaste"
+        let p2 = "/usr/local/bin/pngpaste"
+        let p3 = "/usr/bin/pngpaste"
+        let pp = if std.sys.Fs.exists(p1.clone()) ?? false { p1.clone() }
+            else if std.sys.Fs.exists(p2.clone()) ?? false { p2.clone() }
+            else if std.sys.Fs.exists(p3.clone()) ?? false { p3.clone() }
+            else {
+                let cmd = std.sys.command("/bin/sh")
+                cmd.args = ["-c", "command -v pngpaste"]
+                cmd.stderr = std.sys.Stream.Null
+                cmd.timeout_ns = 1_000_000_000u64
+                match try std.sys.Process.run_status(cmd) {
+                    .Ok(out) => out.stdout.trim().clone(),
+                    .Err(_) => "",
+                }
+            }
+        if !pp.is_empty() {
+            let script = "${shell_single_quote(pp.clone())} - > ${shell_single_quote(out_path.clone())} 2>/dev/null"
+            if run_shell_quiet(script) {
+                got = (std.sys.Fs.stat(out_path.clone()) catch { std.sys.IoError { .. } => return (false, "", "", 0u64, "clipboard image unavailable") }).len > 0u64
+            }
+        }
+        if !got {
+            // Ask osascript for the PNG representation. Create the target first so POSIX file resolves.
+            let _ = std.sys.Fs.write(out_path.clone(), std.bytes.of_str("")) catch { std.sys.IoError { .. } => () }
+            let script = "set png_data to the clipboard as «class PNGf»\nset theFile to POSIX file \"${out_path}\"\nset fileRef to open for access theFile with write permission\nwrite png_data to fileRef\nclose access fileRef\n"
+            let cmd = std.sys.command("/usr/bin/osascript")
+            cmd.args = ["-e", script]
+            cmd.stdout = std.sys.Stream.Null
+            cmd.stderr = std.sys.Stream.Null
+            cmd.timeout_ns = 2_000_000_000u64
+            let res = try std.sys.Process.run_status(cmd)
+            match move res {
+                .Ok(out) => match out.status {
+                    std.sys.Exit.Code { code } => if code == 0 { got = true },
+                    _ => {},
+                },
+                .Err(_) => {},
+            }
+        }
+    } else {
+        let s1 = "wl-paste --no-newline --type image/png > ${shell_single_quote(out_path.clone())} 2>/dev/null"
+        if run_shell_quiet(s1) {
+            got = true
+        }
+        if !got {
+            let s2 = "xclip -selection clipboard -t image/png -o > ${shell_single_quote(out_path.clone())} 2>/dev/null"
+            if run_shell_quiet(s2) {
+                got = true
+            }
+        }
+    }
+    if !got {
+        return (false, "", "", 0u64, "No image on the clipboard. Copy an image or paste a file path instead.")
+    }
+    let bytes_res = try std.sys.Fs.read_regular_bounded_nofollow(out_path.clone(), CLIPBOARD_MAX_BYTES + 1u64)
+    let _ = std.sys.Fs.remove(out_path.clone()) catch { std.sys.IoError { .. } => () }
+    let bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(_) => return (false, "", "", 0u64, "Could not read the clipboard image file."),
+    }
+    let n = bytes.len()
+    if n == 0u64 {
+        return (false, "", "", 0u64, "No image on the clipboard. Copy an image or paste a file path instead.")
+    }
+    if n > CLIPBOARD_MAX_BYTES {
+        return (false, "", "", 0u64, "Clipboard image is too large (limit 10 MB).")
+    }
+    let mime = bloodrun_tui.image_mime_for_bytes(bytes.view_of())
+    if mime.is_empty() {
+        return (false, "", "", 0u64, "Clipboard data is not a PNG, JPEG, GIF or WebP image.")
+    }
+    let store = session.Store.new(root.clone())
+    let hash = match app.store_image_blob(store, bytes.view_of()) {
+        .Some(h) => h,
+        .None => return (false, "", "", 0u64, "Could not store the clipboard image."),
+    }
+    (true, hash, mime, n, "")
+}
+
+priv fn run_bang_cancellable(mut tb: tools.Toolbox, command: str, move cancel_src: std.tasks.CancelSource) -> tools.ToolResult needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.tasks.Tasks,
+} {
+    let result: tools.ToolResult = tools.ToolResult { ok: false, status: tools.Status.Error, text: "command cancelled" }
+    scope {
+        let turn_tok = std.tasks.scope_token()
+        let cwatch = fork {
+            let csrc_w = cancel_src.share()
+            let ctok = csrc_w.token()
+            let _ = std.tasks.CancelToken.wait(ctok)
+            std.tasks.CancelToken.cancel(turn_tok)
+            std.tasks.CancelSource.close(move csrc_w)
+        }
+        result = tools.run_shell_user(mut tb, command.clone(), tools.DEFAULT_TIMEOUT_MS, { move _ => () })
+        cancel_src.cancel()
+        match std.tasks.Task.join(move cwatch) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+    result
+}
+
+/// Background task: runs `!` commands beside model turns and reads clipboard images.
+pub fn system_worker_loop(
+    job_ch: std.sync.Channel<SysJob>,
+    move ui_sink: std.sync.Sink<UiEvent>,
+    waker: terminal.Waker,
+    settings: config.Settings,
+    cwd: str,
+    root: str,
+    cancel_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    loop {
+        let job = match try std.sync.Channel.recv(job_ch) {
+            .Ok(j) => j,
+            .Err(_) => break,
+        }
+        match job {
+            SysJob.Shutdown => break,
+            SysJob.ClipboardImage => {
+                let (ok, blob, mime, size, msg) = read_clipboard_image(root.clone())
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.ClipboardImage {
+                    ok,
+                    blob: blob.clone(),
+                    mime: mime.clone(),
+                    size,
+                    message: msg.clone(),
+                })
+                let _ = waker.wake()
+            },
+            SysJob.Command { id, command, hidden } => {
+                let started = std.perf.now_ns()
+                let res: tools.ToolResult = tools.ToolResult { ok: false, status: tools.Status.Error, text: "command cancelled" }
+                let csrc = std.tasks.CancelSource.new()
+                set_bang_cancel(cancel_slot, .Some(csrc.share()))
+                let mut_tb = tools.Toolbox.new(settings.clone(), perm.Context { mode: config.Mode.FullAuto, project: cwd.clone() }, std.path.join(root.clone(), "spill"))
+                res = run_bang_cancellable(mut mut_tb, command.clone(), move csrc)
+                set_bang_cancel(cancel_slot, .None)
+                let dur_ms = if std.perf.now_ns() >= started { (std.perf.now_ns() - started) / 1_000_000u64 } else { 0u64 }
+                let cancelled = res.status == tools.Status.Cancelled
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.BangDone {
+                    id: id.clone(),
+                    command: command.clone(),
+                    hidden,
+                    ok: res.ok,
+                    cancelled,
+                    text: res.text.clone(),
+                    duration_ms: dur_ms,
+                })
+                let _ = waker.wake()
+            },
+        }
+    }
+    std.sync.Sink.release(move ui_sink)
+}

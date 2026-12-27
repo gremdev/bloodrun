@@ -4119,6 +4119,207 @@ def test_chat_history_edges(srv):
         p120.close()
 
 
+def test_at_bang_paste_and_attachments(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        os.makedirs(os.path.join(proj, "src"), exist_ok=True)
+        open(os.path.join(proj, "src", "widget.txt"), "w").write("WIDGET_CONTENT_42\nsecond line\n")
+        open(os.path.join(proj, "notes.md"), "w").write("NOTES_CONTENT_42\n")
+        open(os.path.join(proj, "src", "other.py"), "w").write("OTHER_CONTENT_42\n")
+        open(os.path.join(proj, "pic.png"), "wb").write(bytes([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]))
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=100, rows=30)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        # Let the background file list arrive.
+        time.sleep(0.4)
+        p.drain(0.1)
+
+        # 1. ! command runs immediately, shows output, sends no model request.
+        seen0 = len(srv.seen)
+        p.send("!echo BANG_42\r")
+        assert p.wait_screen("BANG_42", 5.0), f"bang output missing:\n{p.screen_text()}"
+        time.sleep(0.2)
+        assert len(srv.seen) == seen0, "bang started a model request"
+        srv.set_script([("fast", reply("REPLY_BANG"))])
+        m = p.mark()
+        p.send("after bang\r")
+        assert p.read_until("REPLY_BANG", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "BANG_42" in body, f"bang output not in the next conversation:\n{body}"
+        print("PASS 50-bang-runs-and-enters-conversation")
+
+        # 2. !! command runs but stays out of the conversation.
+        p.send("!!echo HIDDEN_42\r")
+        assert p.wait_screen("HIDDEN_42", 5.0), f"hidden bang output missing:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_HIDDEN"))])
+        m = p.mark()
+        p.send("after hidden\r")
+        assert p.read_until("REPLY_HIDDEN", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "HIDDEN_42" not in body, f"hidden bang leaked into the conversation:\n{body}"
+        print("PASS 51-hidden-bang-kept-out-of-conversation")
+
+        # 3. Esc stops a running ! command.
+        p.send("!sleep 10\r")
+        p.drain(0.35)
+        t0 = time.monotonic()
+        p.send("\x1b")
+        end = time.monotonic() + 4.0
+        while time.monotonic() < end:
+            if "cancelled" in p.screen_text():
+                break
+            p.drain(0.05)
+        assert "cancelled" in p.screen_text(), f"Esc did not stop the command:\n{p.screen_text()}"
+        assert time.monotonic() - t0 < 4.0
+        print("PASS 52-esc-stops-bang")
+
+        # 4. @ opens the file list, fuzzy filters, Enter writes @path; sending gives the file content.
+        p.send("@")
+        assert p.wait_screen("Files", 4.0), f"picker did not open:\n{p.screen_text()}"
+        assert p.wait_screen("widget.txt", 4.0), f"file list not shown:\n{p.screen_text()}"
+        p.send("wid")
+        p.drain(0.15)
+        p.send("\r")
+        assert p.wait_screen("@src/widget.txt", 4.0), f"picked path not in box:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_AT"))])
+        m = p.mark()
+        p.send(" explain\r")
+        assert p.read_until("REPLY_AT", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "WIDGET_CONTENT_42" in body, f"@file content not sent:\n{body}"
+        assert "@src/widget.txt" in body, f"typed text missing:\n{body}"
+        print("PASS 53-at-picker-and-file-content")
+
+        # 4b. @path:10-40 gives only those lines.
+        srv.set_script([("fast", reply("REPLY_RANGE"))])
+        m = p.mark()
+        p.send("@src/widget.txt:2-2 range\r")
+        assert p.read_until("REPLY_RANGE", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        tail = body.split("@src/widget.txt:2-2 range")[-1]
+        assert "second line" in tail and "WIDGET_CONTENT_42" not in tail, f"@range not limited:\n{tail}"
+        print("PASS 54-at-line-range")
+
+        # 5. Long pasted text becomes a marker and expands in the request.
+        long_text = "\n".join(f"pasted line {i} with enough text to be long" for i in range(1, 15))
+        p.send("\x1b[200~" + long_text + "\x1b[201~")
+        assert p.wait_screen("[pasted 14 lines]", 4.0), f"paste marker missing:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_PASTE"))])
+        m = p.mark()
+        p.send(" hold\r")
+        assert p.read_until("REPLY_PASTE", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "pasted line 14 with enough text to be long" in body, f"pasted text missing from request:\n{body}"
+        print("PASS 55-long-paste-marker")
+
+        # 6. Pasted file path becomes an attachment marker; Backspace removes both; sending gives content.
+        p.send("\x1b[200~src/widget.txt\x1b[201~")
+        assert p.wait_screen("[1] widget.txt", 4.0), f"attachment strip missing:\n{p.screen_text()}"
+        assert p.wait_screen("[attachment 1]", 4.0), f"attachment marker missing:\n{p.screen_text()}"
+        p.send("\x7f")
+        assert p.wait_gone_screen("[attachment 1]", 4.0), f"backspace did not remove the marker:\n{p.screen_text()}"
+        assert p.wait_gone_screen("[1] widget.txt", 4.0), f"backspace did not remove the strip entry:\n{p.screen_text()}"
+        p.send("\x1b[200~src/widget.txt\x1b[201~")
+        assert p.wait_screen("[2] widget.txt", 4.0), f"second attachment missing:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_ATTACH"))])
+        m = p.mark()
+        p.send(" look\r")
+        assert p.read_until("REPLY_ATTACH", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "[attachment 2: widget.txt]" in body, f"attachment label missing:\n{body}"
+        assert "WIDGET_CONTENT_42" in body, f"attachment content missing:\n{body}"
+        print("PASS 56-path-paste-attachment-and-backspace")
+
+        # 7. An image on a text-only model says so on the strip and is never dropped silently.
+        p.send("\x1b[200~pic.png\x1b[201~")
+        assert p.wait_screen("model cannot see images", 4.0), f"unsupported image not explained on strip:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_IMG"))])
+        m = p.mark()
+        p.send(" image\r")
+        assert p.read_until("REPLY_IMG", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "image not sent" in body and "pic.png" in body, f"unsupported image silently dropped:\n{body}"
+        print("PASS 57-unsupported-image-explained")
+
+        # 7b. A message queued while a turn runs keeps its attachment for the next request.
+        gate = threading.Event()
+        srv.set_script([
+            ("hold", (gate, reply("HELD_DONE"))),
+            ("fast", reply("QUEUED_DONE")),
+        ])
+        before = len(srv.seen)
+        p.send("hold this turn\r")
+        assert wait_seen(srv, before + 1, 6.0, p), "held request did not arrive"
+        p.send("\x1b[200~notes.md\x1b[201~")
+        assert p.wait_screen("notes.md", 4.0), f"queued attachment missing from strip:\n{p.screen_text()}"
+        p.send(" queued note\r")
+        assert p.wait_screen("queued note", 4.0), f"queued note not shown:\n{p.screen_text()}"
+        gate.set()
+        assert p.wait_screen("HELD_DONE", 8.0), p.screen_text()
+        assert p.wait_screen("QUEUED_DONE", 8.0), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "NOTES_CONTENT_42" in body, f"queued attachment lost:\n{body}"
+        assert "notes.md" in body
+        print("PASS 57b-queued-message-keeps-attachment")
+
+        # 7c. Undo puts back what was typed, not the content of the file.
+        p.drain(0.2)
+        p.send("/undo\r")
+        assert p.wait_screen("Took back 1 message", 6.0), p.screen_text()
+        p.drain(0.2)
+        now = p.screen_text()
+        assert "queued note" in now and "NOTES_CONTENT_42" not in now, f"Undo put file content in the box:\n{now}"
+        p.send("\r")
+        assert wait_seen(srv, len(srv.seen) + 1, 6.0, p), "resent message did not go out"
+        assert "NOTES_CONTENT_42" in srv.seen[-1][1], "The file was lost when sending again after undo"
+        p.drain(0.4)
+        print("PASS 57c-undo-returns-typed-text")
+
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        # 8. Reopening the chat shows the attachment markers, not the labels.
+        files = sorted(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl")))
+        assert files
+        sid = os.path.basename(files[0])[:-6]
+        p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        assert p2.wait_screen("[attachment 2] look", 5.0), f"marker missing after reopen:\n{p2.screen_text()}"
+        assert "[attachment 2: widget.txt]" not in p2.screen_text()
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
+        print("PASS 58-reopen-shows-markers")
+
+
+def test_clipboard_image_paste(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        bindir = os.path.join(td, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        png = os.path.join(td, "clip.png")
+        open(png, "wb").write(bytes([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]))
+        pp = os.path.join(bindir, "pngpaste")
+        open(pp, "w").write("#!/bin/sh\ncat '" + png + "'\n")
+        os.chmod(pp, 0o755)
+        env["PATH"] = bindir + ":" + env.get("PATH", "")
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("\x16")
+        assert p.wait_screen("clipboard.png", 5.0), f"clipboard image attachment missing:\n{p.screen_text()}"
+        assert p.wait_screen("model cannot see images", 4.0), f"image support warning missing:\n{p.screen_text()}"
+        assert p.wait_screen("[attachment 1]", 4.0), f"marker missing:\n{p.screen_text()}"
+        p.send("\x7f")
+        assert p.wait_gone_screen("[attachment 1]", 4.0), p.screen_text()
+        assert p.wait_gone_screen("clipboard.png", 4.0), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 59-clipboard-image-paste")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -4167,6 +4368,8 @@ def main():
         ("test_chat_history_sessions", test_chat_history_sessions),
         ("test_chat_history_keeps_undo_and_todo", test_chat_history_keeps_undo_and_todo),
         ("test_chat_history_edges", test_chat_history_edges),
+        ("test_at_bang_paste_and_attachments", test_at_bang_paste_and_attachments),
+        ("test_clipboard_image_paste", test_clipboard_image_paste),
     ]
     try:
         for name, fn in tests:

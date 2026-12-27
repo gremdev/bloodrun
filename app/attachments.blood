@@ -1,0 +1,498 @@
+namespace app
+
+/// What the UI knows about one attachment marker while the app is running.
+@derive(Eq, Show)
+pub struct AttachmentRecord {
+    pub number: u32
+    pub name: str
+    pub path: str
+    pub blob: str
+    pub kind: str
+    pub mime: str
+    pub text: str
+    pub unsupported: bool
+    pub unsupported_reason: str
+}
+
+/// Shared map from marker text to its metadata (attachments and long pastes).
+pub struct AttachRegistry {
+    pub root: str,
+    priv inner: std.sync.Shared<std.sync.Mutex<Map<str, AttachmentRecord>>>,
+}
+
+pub fn AttachRegistry.new() -> AttachRegistry {
+    AttachRegistry { root: "", inner: std.sync.Shared.new_mutex<Map<str, AttachmentRecord>>(Map.new()) }
+}
+
+pub fn AttachRegistry.share(r: AttachRegistry) -> AttachRegistry {
+    AttachRegistry { root: r.root.clone(), inner: r.inner.share() }
+}
+
+pub fn AttachRegistry.release(move r: AttachRegistry) {
+    let AttachRegistry { inner } = move r
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn AttachRegistry.put(r: AttachRegistry, key: str, move rec: AttachmentRecord) {
+    let shared = r.inner.share()
+    let _ = std.sync.Shared.with_mutex<Map<str, AttachmentRecord>, ()>(shared, { mut m =>
+        m.insert(key.clone(), move rec)
+    })
+    std.sync.Shared.release_mutex(move shared)
+}
+
+pub fn AttachRegistry.lookup(r: AttachRegistry, key: str) -> Option<AttachmentRecord> {
+    let shared = r.inner.share()
+    let out = std.sync.Shared.with_mutex<Map<str, AttachmentRecord>, Option<AttachmentRecord>>(shared, { mut m =>
+        match m.lookup(key.clone()) {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        }
+    })
+    std.sync.Shared.release_mutex(move shared)
+    out
+}
+
+/// Media source backed by the session store's content-addressed blobs.
+pub layer StoreMedia(root: str): wire.MediaSource needs { std.sys.Fs } {
+    fn bytes(blob: str) -> Option<Vec<u8>> {
+        let store = session.Store.new(root.clone())
+        match try session.Store.get_blob(store, blob) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ReadReq {
+    path: str,
+    offset: u64,
+    limit: u64,
+}
+
+priv fn read_args(path: str, offset: u64, limit: u64) -> str {
+    std.json.encode(ReadReq { path: path.clone(), offset, limit })
+}
+
+priv fn flush_text(mut blocks: Vec<core.Block>, mut buf: std.bytes.Bytes) {
+    if buf.is_empty() {
+        return
+    }
+    let txt = buf.to_str() catch { std.Malformed { .. } => "" }
+    if !txt.is_empty() {
+        blocks.push(core.Block.Text { text: txt })
+    }
+    buf.clear()
+}
+
+priv fn run_read_checked(
+    mut tb: tools.Toolbox,
+    path: str,
+    offset: u64,
+    limit: u64,
+    id_seed: str,
+) -> tools.ToolResult needs { std.sys.Fs, std.sys.Env, tools.VirtualFiles, Approver } {
+    let args_json = read_args(path.clone(), offset, limit)
+    let dec: core.Decision = tb.decide("read", args_json.clone())
+    match dec {
+        core.Decision.Deny { why } => {
+            return tools.result_error("denied: ${why}")
+        },
+        core.Decision.Allow => {
+            return tools.run_read_ov(mut tb, args_json, .None)
+        },
+        core.Decision.Ask { why } => {
+            let req = ApprovalRequest {
+                id: "attachment-${id_seed}",
+                name: "read",
+                args: args_json.clone(),
+                why: why.clone(),
+                free_modes: [],
+            }
+            match Approver.ask(req) {
+                .Allow | .AllowAlways => tools.run_read_ov(mut tb, args_json, .Some(why.clone())),
+                .ModeChanged => {
+                    if Approver.mode() is .Some(m) {
+                        tb.context.mode = m
+                    }
+                    run_read_checked(mut tb, path, offset, limit, "${id_seed}-again")
+                },
+                .Deny | .AllowChanged { .. } => tools.result_error("permission required: ${why}"),
+            }
+        },
+    }
+}
+
+priv fn append_read_result(
+    mut blocks: Vec<core.Block>,
+    res: tools.ToolResult,
+    label: str,
+    path: str,
+    offset: u64,
+    limit: u64,
+    accepts_images: bool,
+    store_root: str,
+    project_root: str,
+) needs { std.sys.Fs } {
+    let has_media = false
+    for b in res.blocks {
+        if b is core.Block.Media { kind: _, mime: _, blob: _ } {
+            has_media = true
+            break
+        }
+    }
+    blocks.push(core.Block.Text { text: label.clone() })
+    if has_media {
+        if !accepts_images {
+            let note = "This model cannot see images; the image was not sent. File: ${path}"
+            blocks.push(core.Block.Text { text: note })
+            return
+        }
+        // Store the file's image bytes once by content hash so the wire media source can find them.
+        let stored_hash = ""
+        if !store_root.is_empty() && !path.is_empty() {
+            let full = if path.starts_with("/") || project_root.is_empty() { path.clone() } else { std.path.join(project_root.clone(), path.clone()) }
+            let got = try std.sys.Fs.read_regular_bounded_nofollow(full, tools.MEDIA_MAX_BYTES)
+            match move got {
+                .Ok(bytes) => {
+                    let store = session.Store.new(store_root.clone())
+                    match app.store_image_blob(store, bytes.view_of()) {
+                        .Some(h) => stored_hash = h,
+                        .None => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        for b in res.blocks {
+            match b {
+                core.Block.Media { kind, mime, blob } => {
+                    let use_blob = if stored_hash.is_empty() { blob.clone() } else { stored_hash.clone() }
+                    blocks.push(core.Block.Media { kind, mime: mime.clone(), blob: use_blob })
+                },
+                _ => blocks.push(b.clone()),
+            }
+        }
+        return
+    }
+    blocks.push(core.Block.Text { text: res.text.clone() })
+    let _ = offset
+    let _ = limit
+}
+
+priv fn append_attachment(
+    mut tb: tools.Toolbox,
+    mut blocks: Vec<core.Block>,
+    rec: AttachmentRecord,
+    accepts_images: bool,
+    store_root: str,
+    project_root: str,
+) needs { std.sys.Fs, std.sys.Env, tools.VirtualFiles, Approver } {
+    let label = "[attachment ${rec.number}: ${rec.name}]"
+    if rec.kind == "image" && !rec.unsupported {
+        if !rec.blob.is_empty() {
+            blocks.push(core.Block.Text { text: label })
+            blocks.push(core.Block.Media { kind: core.Modality.Image, mime: rec.mime.clone(), blob: rec.blob.clone() })
+            return
+        }
+        if !rec.path.is_empty() {
+            let res = run_read_checked(mut tb, rec.path.clone(), 1u64, 2000u64, "${rec.number}")
+            append_read_result(mut blocks, res, label, rec.path.clone(), 1u64, 2000u64, accepts_images, store_root.clone(), project_root.clone())
+            return
+        }
+        blocks.push(core.Block.Text { text: label })
+        blocks.push(core.Block.Text { text: "This image has no stored data." })
+        return
+    }
+    if rec.kind == "image" && rec.unsupported {
+        let reason = if rec.unsupported_reason.is_empty() { "this model cannot see images" } else { rec.unsupported_reason.clone() }
+        let where = if rec.path.is_empty() { rec.name.clone() } else { rec.path.clone() }
+        blocks.push(core.Block.Text { text: label })
+        blocks.push(core.Block.Text { text: "${reason}; image not sent; file: ${where}" })
+        return
+    }
+    if rec.kind == "folder" || rec.kind == "file" || rec.kind == "text" {
+        if rec.path.is_empty() {
+            blocks.push(core.Block.Text { text: label })
+            blocks.push(core.Block.Text { text: "missing path" })
+            return
+        }
+        if rec.kind == "file" {
+            blocks.push(core.Block.Text { text: label })
+            blocks.push(core.Block.Text { text: "The model gets only the name and path for this file: ${rec.path}" })
+            return
+        }
+        let res = run_read_checked(mut tb, rec.path.clone(), 1u64, 2000u64, "${rec.number}")
+        append_read_result(mut blocks, res, label, rec.path.clone(), 1u64, 2000u64, accepts_images, store_root.clone(), project_root.clone())
+        return
+    }
+    blocks.push(core.Block.Text { text: label })
+}
+
+priv fn parse_mention_range(raw: str) -> (str, u64, u64) {
+    // `path:10-40` gives lines 10 through 40. Only a trailing digits-digits suffix counts.
+    let n = raw.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if raw.byte(i) == 58u8 {
+            let tail = raw[i + 1u64..n].clone()
+            let dash = tail.find("-") ?? tail.len()
+            if dash > 0u64 && dash + 1u64 < tail.len() {
+                let a = std.num.parse_u64(tail[0u64..dash].clone()) ?? 0u64
+                let b = std.num.parse_u64(tail[dash + 1u64..tail.len()].clone()) ?? 0u64
+                if a >= 1u64 && b >= a {
+                    let limit = if b - a + 1u64 > 2000u64 { 2000u64 } else { b - a + 1u64 }
+                    return (raw[0u64..i].clone(), a, limit)
+                }
+            }
+            // Only inspect the last colon; earlier colons belong to the path.
+            break
+        }
+        if raw.byte(i) == 47u8 {
+            break
+        }
+    }
+    (raw.clone(), 1u64, 2000u64)
+}
+
+priv fn mention_tokens(text: str) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == 64u8 && bloodrun_tui.at_word_start(text, i) {
+            let start = i
+            let j = i + 1u64
+            let tok = ""
+            if j < n && text.byte(j) == 34u8 {
+                j += 1u64
+                while j < n && text.byte(j) != 34u8 {
+                    tok.push_byte(text.byte(j))
+                    j += 1u64
+                }
+                if j < n { j += 1u64 }
+            } else {
+                while j < n {
+                    let c = text.byte(j)
+                    if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 34u8 || c == 40u8 || c == 41u8 || c == 44u8 || c == 59u8 {
+                        break
+                    }
+                    if c == 92u8 && j + 1u64 < n {
+                        j += 1u64
+                        tok.push_byte(text.byte(j))
+                        j += 1u64
+                        continue
+                    }
+                    tok.push_byte(c)
+                    j += 1u64
+                }
+            }
+            if !tok.is_empty() {
+                out.push((start, j, tok))
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Turn the message text written by the user into blocks for the model and the session:
+/// long pastes expand in place, attachment markers become label + media/content in order,
+/// and `@path` mentions add the file content after the text.
+pub fn build_user_blocks(
+    mut tb: tools.Toolbox,
+    registry: AttachRegistry,
+    text: str,
+    accepts_images: bool,
+) -> Vec<core.Block> needs { std.sys.Fs, std.sys.Env, tools.VirtualFiles, Approver } {
+    let blocks: Vec<core.Block> = []
+    let store_root = registry.root.clone()
+    let project_root = tb.context.project.clone()
+    let buf = std.bytes.Bytes.with_capacity(text.len() + 32u64)
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == 91u8 {
+            match bloodrun_tui.marker_end_at(text, i) {
+                .Some(end) => {
+                    let marker = text[i..end].clone()
+                    match registry.lookup(marker.clone()) {
+                        .Some(rec) => {
+                            flush_text(mut blocks, mut buf)
+                            if rec.kind == "pasted" {
+                                let pasted = rec.text.clone()
+                                blocks.push(core.Block.Text { text: marker.clone() })
+                                blocks.push(core.Block.Text { text: pasted })
+                            } else if bloodrun_tui.attachment_number(marker.clone()) > 0u32 {
+                                append_attachment(mut tb, mut blocks, rec, accepts_images, store_root.clone(), project_root.clone())
+                            } else {
+                                let verb = rec.text.clone()
+                                blocks.push(core.Block.Text { text: verb })
+                            }
+                            i = end
+                            continue
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        buf.push_byte(text.byte(i))
+        i += 1u64
+    }
+    flush_text(mut blocks, mut buf)
+
+    // `@path` and `@path:10-40` mentions add their content after the typed text.
+    for (start, end, raw) in mention_tokens(text.clone()) {
+        let _ = start
+        let _ = end
+        let (path, offset, limit) = parse_mention_range(raw.clone())
+        if path.is_empty() {
+            continue
+        }
+        let label = "[file: ${path}]"
+        let res = run_read_checked(mut tb, path.clone(), offset, limit, "mention-${path}")
+        append_read_result(mut blocks, res, label, path.clone(), offset, limit, accepts_images, store_root.clone(), project_root.clone())
+    }
+    blocks
+}
+
+/// Store clipboard image bytes once by content hash in the session store.
+pub fn store_image_blob(store: session.Store, bytes: [u8]) -> Option<str> needs { std.sys.Fs } {
+    match try session.Store.put_blob(store, bytes) {
+        .Ok(h) => .Some(h),
+        .Err(_) => .None,
+    }
+}
+
+/// True when the model lists image input.
+pub fn model_takes_images(m: core.Model) -> bool {
+    for x in m.r#in {
+        if x is core.Modality.Image {
+            return true
+        }
+    }
+    false
+}
+
+/// Point a fresh Loop at the screen's shared queues and attachment registry.
+pub fn configure_loop(mut lp: Loop, bang_q: BangQueue, reg: AttachRegistry) {
+    let oldq = std.mem.replace(mut lp.bang_notes, BangQueue.share(bang_q))
+    BangQueue.release(move oldq)
+    let oldr = std.mem.replace(mut lp.attach_registry, .Some(AttachRegistry.share(reg)))
+    match oldr {
+        .Some(old) => AttachRegistry.release(old),
+        .None => {},
+    }
+}
+
+/// Copy the current strip and long pastes into the registry before sending/queueing.
+pub fn register_from_state(state: bloodrun_tui.SessionState, reg: AttachRegistry) {
+    for a in state.attachments {
+        let key = "[attachment ${a.number}]"
+        reg.put(key, AttachmentRecord {
+            number: a.number,
+            name: a.name.clone(),
+            path: a.path.clone(),
+            blob: a.blob.clone(),
+            kind: if a.kind.is_empty() { "file".clone() } else { a.kind.clone() },
+            mime: a.mime.clone(),
+            text: "",
+            unsupported: a.unsupported,
+            unsupported_reason: a.unsupported_reason.clone(),
+        })
+    }
+    for p in state.pastes {
+        reg.put(p.marker.clone(), AttachmentRecord {
+            number: 0u32,
+            name: "",
+            path: "",
+            blob: "",
+            kind: "pasted",
+            mime: "",
+            text: p.text.clone(),
+            unsupported: false,
+            unsupported_reason: "",
+        })
+    }
+}
+
+/// Register attachments for a send/queue and clear the strip and paste blocks.
+pub fn consume_state_attachments(mut state: bloodrun_tui.SessionState, reg: AttachRegistry) {
+    if state.attachments.is_empty() && state.pastes.is_empty() {
+        return
+    }
+    register_from_state(state, reg)
+    state.attachments = []
+    state.pastes = []
+    bloodrun_tui.refresh_viewport_h(mut state)
+}
+
+/// Turn pasted plain file paths into attachments before the normal paste path runs.
+/// Returns true when every token named an existing file or folder.
+pub fn paste_paths_only(mut state: bloodrun_tui.SessionState, raw: str) -> bool needs { std.sys.Fs } {
+    let normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let cleaned = bloodrun_tui.clean_multiline(normalized)
+    if cleaned.is_empty() {
+        return false
+    }
+    let tokens = bloodrun_tui.parse_path_tokens(cleaned)
+    if tokens.is_empty() || tokens.len() > 32u64 {
+        return false
+    }
+    for t in tokens {
+        match bloodrun_tui.existing_project_path(state, t) {
+            .Some(_) => {},
+            .None => return false,
+        }
+    }
+    let markers: Vec<str> = []
+    for t in tokens {
+        match bloodrun_tui.add_path_attachment(mut state, t) {
+            .Some(m) => markers.push(m),
+            .None => {},
+        }
+    }
+    if markers.len() == 0u64 {
+        return false
+    }
+    bloodrun_tui.insert_marker(mut state, std.text.join(markers, " "))
+    true
+}
+
+/// The message as it was typed, for putting it back in the box after an undo.
+/// Files stay as their markers. A marker this run does not know any more is
+/// replaced: a long paste by its text, an attachment by its file name.
+pub fn typed_text(blocks: [core.Block], registry: Option<AttachRegistry>) -> str {
+    let out = bloodrun_tui.display_user_blocks(blocks)
+    for i in 0u64..blocks.len() {
+        if blocks[i] is core.Block.Text { text: label } {
+            let marker = label.trim().clone()
+            let name = ""
+            if marker.starts_with("[attachment ") && marker.contains(": ") && marker.ends_with("]") {
+                let colon = marker.find(": ") ?? 0u64
+                name = marker[colon + 2u64..marker.len() - 1u64].clone()
+                marker = "${marker[0u64..colon]}]"
+            } else if marker.starts_with("[pasted ") && marker.ends_with("]") {
+                if i + 1u64 < blocks.len() && blocks[i + 1u64] is core.Block.Text { text: pasted } {
+                    name = pasted.clone()
+                }
+            } else {
+                continue
+            }
+            let known = match registry {
+                .Some(r) => r.lookup(marker.clone()) is .Some(_),
+                .None => false,
+            }
+            if !known && !name.is_empty() {
+                out = out.replace(marker, name)
+            }
+        }
+    }
+    out
+}

@@ -220,6 +220,14 @@ pub fn refresh_viewport_h(mut s: SessionState) {
     let top_gap: u16 = if compact { 0u16 } else { 1u16 }
     let approval_gap: u16 = if compact || !s.pending_approval.is_some() { 0u16 } else { 1u16 }
     s.viewport_h = compute_viewport_h(s.rows, s.pending_approval.is_some(), s.attachments.len(), cmd_rows, comp_rows, show_live_line(s), top_gap, approval_gap, queue_rows(s) + todo_rows(s))
+    if s.picker.open {
+        let pr = picker_rows(s)
+        if s.viewport_h > pr {
+            s.viewport_h = s.viewport_h - pr
+        } else {
+            s.viewport_h = 1u16
+        }
+    }
     // Keep the chat pinned to the bottom when the composer or approval box grows.
     if s.vlist.is_following_tail() {
         s.vlist.set_follow_tail(true, s.viewport_h.to_i64())
@@ -1939,16 +1947,10 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
 pub fn apply_entry(mut s: SessionState, entry: core.Entry) {
     match entry.kind {
         .User { blocks } => {
-            for b in blocks {
-                match b {
-                    .Text { text } => {
-                        let lines = clean_multiline(text).split("\n")
-                        for line in lines {
-                            let _ = push_inline_row(mut s, line, KIND_USER)
-                        }
-                    },
-                    _ => (),
-                }
+            let shown = display_user_blocks(blocks.view_of())
+            let lines = clean_multiline(shown).split("\n")
+            for line in lines {
+                let _ = push_inline_row(mut s, line, KIND_USER)
             }
         },
         .Assistant { blocks } => {
@@ -2430,12 +2432,20 @@ pub fn handle_msg(mut s: SessionState, msg: UiMsg, now_ns: u64) -> bool {
                 }
             }
             if removed {
+                remove_attachment_both(mut s, number)
                 s.attachments = kept
                 s.actions.push(.RemoveAttachment { number })
                 refresh_viewport_h(mut s)
                 s.input_dirty = true
             }
             removed
+        },
+        .PickFile { idx } => {
+            if !s.picker.open {
+                return false
+            }
+            pick_file_at(mut s, idx.to_u64())
+            true
         },
         .ComposerFocus => true,
         .OpenSignInPane => {
@@ -2577,6 +2587,19 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
     let has_alt_or_super = has_alt || has_super
     let tw = composer_text_width(s).to_u64()
 
+    if s.picker.open && handle_picker_key(mut s, code, mods, kind) {
+        return true
+    }
+
+    // Ctrl+V with an empty message box asks the clipboard for an image.
+    if has_ctrl && !has_alt && !has_super && (code == 118u32 || code == 86u32) {
+        if s.composer.text.is_empty() && s.composer.sel_anchor.is_none() {
+            s.actions.push(.PasteImage)
+            s.input_dirty = true
+            return true
+        }
+    }
+
     // Ctrl+X / Cmd+X: cut active composer selection (undo restores it).
     if (has_ctrl || has_super) && (code == 120u32 || code == 88u32) {
         let _ = disarm_quit(mut s)
@@ -2585,6 +2608,7 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
             composer_push_undo(mut s.composer)
             composer_splice(mut s.composer, sa, sb, "")
             sync_input_from_composer(mut s)
+            prune_removed_attachments(mut s)
             refresh_viewport_h(mut s)
             restart_approval_guard_if_emptied(mut s, had_text, now_ns)
             composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
@@ -2948,6 +2972,18 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
         if s.working {
             s.status_note = "stopping"
             s.actions.push(.StopTurn)
+            if s.bang_running {
+                s.actions.push(.StopBang)
+                s.bang_running = false
+            }
+            s.last_esc_ns = 0u64
+            s.input_dirty = true
+            return true
+        }
+        if s.bang_running {
+            s.status_note = "stopping"
+            s.actions.push(.StopBang)
+            s.bang_running = false
             s.last_esc_ns = 0u64
             s.input_dirty = true
             return true
@@ -3014,6 +3050,19 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
         }
         if !s.composer.text.is_empty() {
             let trimmed = s.composer.text.trim()
+            if trimmed.starts_with("!") && trimmed.len() > 1u64 {
+                let hidden = trimmed.starts_with("!!")
+                let command = if hidden { trimmed[2u64..trimmed.len()].clone() } else { trimmed[1u64..trimmed.len()].clone() }
+                composer_clear(mut s.composer)
+                sync_input_from_composer(mut s)
+                s.attachments = []
+                s.pastes = []
+                refresh_viewport_h(mut s)
+                restart_approval_guard_if_emptied(mut s, had_text, now_ns)
+                s.actions.push(.RunBang { command: command.trim().clone(), hidden })
+                s.input_dirty = true
+                return true
+            }
             if try_chat_slash_command(mut s, trimmed.clone()) {
                 return true
             }
@@ -3078,6 +3127,7 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
         let from = prev_grapheme(s.composer.text, s.composer.cursor)
         if composer_delete_or_sel(mut s.composer, from, s.composer.cursor) {
             sync_input_from_composer(mut s)
+            prune_removed_attachments(mut s)
             refresh_viewport_h(mut s)
             restart_approval_guard_if_emptied(mut s, had_text, now_ns)
             composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
@@ -3092,6 +3142,7 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
         let to = next_grapheme(s.composer.text, s.composer.cursor)
         if composer_delete_or_sel(mut s.composer, s.composer.cursor, to) {
             sync_input_from_composer(mut s)
+            prune_removed_attachments(mut s)
             refresh_viewport_h(mut s)
             restart_approval_guard_if_emptied(mut s, had_text, now_ns)
             composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
@@ -3274,8 +3325,13 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
         if s.composer.text.is_empty() && (ch == "/" || ch == "@" || ch == "!") {
             s.actions.push(.PrefixShortcut { ch: ch.clone() })
         }
+        let at = s.composer.cursor
+        let word_start = at_word_start(s.composer.text, at)
         composer_insert(mut s.composer, ch)
         sync_input_from_composer(mut s)
+        if ch == "@" && word_start {
+            open_file_picker(mut s, at)
+        }
         refresh_viewport_h(mut s)
         composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
         s.input_dirty = true
@@ -3299,13 +3355,16 @@ pub fn handle_paste(mut s: SessionState, raw: str) -> bool {
     }
     let prefix = take_typed_selection(mut s)
     sync_composer_from_input(mut s)
+    if s.picker.open {
+        s.picker.open = false
+    }
     let before = s.composer.text.clone()
     let combined = if prefix.is_empty() { raw.clone() } else {
         let tmp = prefix.clone()
         tmp.push(raw)
         tmp
     }
-    composer_paste(mut s.composer, combined)
+    paste_smart(mut s, combined)
     if s.composer.text == before && composer_selection(s.composer).is_none() {
         return false
     }
