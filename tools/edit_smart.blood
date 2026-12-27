@@ -1,0 +1,801 @@
+namespace tools
+
+// Forgiving edit matching. Exact text is tried first; when it finds nothing,
+// ordered fallbacks try trailing-space differences, typographic punctuation,
+// a constant block indentation difference, double-escaped \n/\t and line
+// number prefixes copied from `read`. Each fallback must match exactly one
+// place; several matches are refused with their line numbers. Everything
+// outside the matched span stays byte-identical.
+
+@derive(Eq, Show)
+pub struct SmartEdit {
+    pub start_line: u64
+    pub end_line: u64
+    pub how: str,
+}
+
+@derive(Copy)
+priv struct CLine {
+    start: u64
+    text_end: u64
+    full_end: u64,
+}
+
+priv fn es_split_lines(s: str) -> Vec<CLine> {
+    let out: Vec<CLine> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 10u8 {
+            let te: u64 = if i > start && s.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            out.push(CLine { start, text_end: te, full_end: i + 1u64 })
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < s.len() {
+        out.push(CLine { start, text_end: s.len(), full_end: s.len() })
+    }
+    out
+}
+
+priv fn es_strip_cr(line: str) -> str {
+    if line.ends_with("\r") {
+        return line[0..line.len() - 1u64].clone()
+    }
+    line.clone()
+}
+
+priv fn es_split_old(old_c: str) -> (Vec<str>, bool) {
+    let parts = old_c.split("\n")
+    let has_nl = old_c.ends_with("\n")
+    let out: Vec<str> = []
+    let n = parts.len()
+    let limit: u64 = if has_nl && n > 0u64 { n - 1u64 } else { n }
+    for i in 0..limit {
+        out.push(es_strip_cr(parts[i].clone()))
+    }
+    (out, has_nl)
+}
+
+priv fn es_line_no_at(s: str, byte_pos: u64) -> u64 {
+    let n: u64 = 1u64
+    let limit = if byte_pos < s.len() { byte_pos } else { s.len() }
+    for i in 0..limit {
+        if s.byte(i) == 10u8 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn es_line_list(nums: Vec<u64>) -> str {
+    let out = ""
+    let shown: u64 = if nums.len() > 12u64 { 12u64 } else { nums.len() }
+    for i in 0..shown {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        std.text.push_u64(mut out, nums[i])
+    }
+    if nums.len() > shown {
+        out.push(", ...")
+    }
+    out
+}
+
+priv fn es_multi_result(s: str, starts: Vec<u64>) -> str {
+    let nums: Vec<u64> = []
+    for p in starts {
+        nums.push(es_line_no_at(s, p))
+    }
+    "edit: old text matches ${nums.len()} times (lines ${es_line_list(nums)}). Include more surrounding lines so it matches exactly once."
+}
+
+priv fn es_find_all_str(hay: str, needle: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if needle.is_empty() || needle.len() > hay.len() {
+        return out
+    }
+    let pos: u64 = 0u64
+    while pos + needle.len() <= hay.len() {
+        match try hay.find_from(needle, pos) {
+            .Ok(p) => {
+                out.push(p)
+                if p + 0u64 >= hay.len() {
+                    break
+                }
+                pos = p + 1u64
+            },
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+priv fn es_find_all_bytes(hay: [u8], needle: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let nl = needle.len()
+    let hl = hay.len()
+    if nl == 0u64 || nl > hl {
+        return out
+    }
+    let i: u64 = 0u64
+    while i + nl <= hl {
+        let same = true
+        let j: u64 = 0u64
+        while j < nl {
+            if hay[i + j] != needle[j] {
+                same = false
+                break
+            }
+            j += 1u64
+        }
+        if same {
+            out.push(i)
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn es_replace_bytes(content: [u8], pos: u64, old_len: u64, new_bytes: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(content.len() - old_len + new_bytes.len())
+    out.push_bytes(content[0..pos])
+    out.push_bytes(new_bytes)
+    out.push_bytes(content[pos + old_len..content.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- trailing-space normalization ------------------------------------------
+
+priv fn es_norm_trailing(s: str) -> str {
+    let out = ""
+    let at: u64 = 0u64
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        if cp == 32u32 || cp == 9u32 {
+            let j = at + d.len
+            while j < s.len() {
+                let b = s.byte(j)
+                if b == 32u8 || b == 9u8 {
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            if j >= s.len() || s.byte(j) == 10u8 || s.byte(j) == 13u8 {
+                at = j
+                continue
+            }
+            out.push(s[at..j].clone())
+            at = j
+            continue
+        }
+        out.push(s[at..at + d.len].clone())
+        at += d.len
+    }
+    out
+}
+
+/// Is there nothing but blanks between this place and the end of its line?
+priv fn es_line_ends_at(s: str, at: u64) -> bool {
+    let i: u64 = at
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 {
+            return true
+        }
+        if b != 32u8 && b != 9u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn es_map_trailing(orig: str, target: u64, is_end: bool) -> u64 {
+    let acc: u64 = 0u64
+    let at: u64 = 0u64
+    while at < orig.len() {
+        let d = std.text.decode_char(orig, at)
+        let cp: u32 = d.c
+        let olen: u64 = d.len
+        let adv: u64 = d.len
+        if cp == 32u32 || cp == 9u32 {
+            let j = at + d.len
+            while j < orig.len() {
+                let b = orig.byte(j)
+                if b == 32u8 || b == 9u8 {
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            if j >= orig.len() || orig.byte(j) == 10u8 || orig.byte(j) == 13u8 {
+                olen = 0u64
+                adv = j - at
+            } else {
+                olen = j - at
+                adv = j - at
+            }
+        }
+        if !is_end && olen > 0u64 && target >= acc && target < acc + olen {
+            return at
+        }
+        if is_end {
+            if target <= acc {
+                return at
+            }
+            if olen > 0u64 && target <= acc + olen {
+                return at + adv
+            }
+        }
+        if olen > 0u64 {
+            acc += olen
+        }
+        at += adv
+    }
+    orig.len()
+}
+
+// --- typographic normalization ---------------------------------------------
+
+priv fn es_typographic_cp(cp: u32) -> u32 {
+    if cp == 0x2018u32 || cp == 0x2019u32 || cp == 0x201Au32 || cp == 0x201Bu32 || cp == 0x2032u32 {
+        39u32
+    } else if cp == 0x201Cu32 || cp == 0x201Du32 || cp == 0x201Eu32 || cp == 0x201Fu32 || cp == 0x2033u32 {
+        34u32
+    } else if (cp >= 0x2010u32 && cp <= 0x2015u32) || cp == 0x2212u32 {
+        45u32
+    } else if cp == 0xA0u32 || (cp >= 0x2000u32 && cp <= 0x200Au32) || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32 {
+        32u32
+    } else {
+        cp
+    }
+}
+
+priv fn es_norm_typographic(s: str) -> (str, bool) {
+    let out = ""
+    let changed = false
+    let at: u64 = 0u64
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        let m = es_typographic_cp(cp)
+        if m != cp {
+            if m == 32u32 {
+                out.push(" ")
+            } else if m == 34u32 {
+                out.push("\"")
+            } else if m == 39u32 {
+                out.push("'")
+            } else {
+                out.push("-")
+            }
+            changed = true
+        } else {
+            out.push(s[at..at + d.len].clone())
+        }
+        at += d.len
+    }
+    (out, changed)
+}
+
+priv fn es_map_typographic(orig: str, target: u64, is_end: bool) -> u64 {
+    let acc: u64 = 0u64
+    let at: u64 = 0u64
+    while at < orig.len() {
+        let d = std.text.decode_char(orig, at)
+        let cp: u32 = d.c
+        let m = es_typographic_cp(cp)
+        let olen: u64 = if m != cp { 1u64 } else { d.len }
+        if !is_end && target >= acc && target < acc + olen {
+            return at
+        }
+        if is_end {
+            if target <= acc {
+                return at
+            }
+            if target <= acc + olen {
+                return at + d.len
+            }
+        }
+        acc += olen
+        at += d.len
+    }
+    orig.len()
+}
+
+// --- line block helpers -----------------------------------------------------
+
+priv fn es_line_text(content: str, lines: [CLine], i: u64) -> str {
+    content[lines[i].start..lines[i].text_end].clone()
+}
+
+priv fn es_leading_ws(s: str) -> u64 {
+    let n: u64 = 0u64
+    while n < s.len() {
+        let b = s.byte(n)
+        if b == 32u8 || b == 9u8 {
+            n += 1u64
+        } else {
+            break
+        }
+    }
+    n
+}
+
+priv fn es_line_block_range(content: str, lines: [CLine], start_idx: u64, nlines: u64, has_nl: bool) -> (u64, u64) {
+    let a = lines[start_idx].start
+    let last = start_idx + nlines - 1u64
+    let b = if has_nl { lines[last].full_end } else { lines[last].text_end }
+    (a, b)
+}
+
+priv fn es_apply_span(content: str, a: u64, b: u64, new_c: str) -> Vec<u8> {
+    let cb = std.bytes.of_str(content)
+    let nb = std.bytes.of_str(new_c)
+    es_replace_bytes(cb.view_of(), a, b - a, nb.view_of())
+}
+
+priv fn es_strip_read_prefix(line: str) -> (str, bool) {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if i == 0u64 || i >= n || line.byte(i) != 58u8 {
+        return (line.clone(), false)
+    }
+    i += 1u64
+    if i < n && line.byte(i) == 32u8 {
+        i += 1u64
+    }
+    (line[i..n].clone(), true)
+}
+
+priv fn es_strip_prefixes(old_lines: Vec<str>) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    // Every line must carry one: `80: http` alone among others is the file's own text.
+    let all = true
+    let any = false
+    for l in old_lines {
+        let (s, had) = es_strip_read_prefix(l)
+        if had {
+            any = true
+        } else if !l.trim().is_empty() {
+            all = false
+        }
+        out.push(s)
+    }
+    (out, any && all)
+}
+
+priv fn es_reindent(new_c: str, delta: i64, use_tabs: bool) -> str {
+    let parts = new_c.split("\n")
+    let out = ""
+    let n = parts.len()
+    for i in 0..n {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        let line = parts[i].clone()
+        let is_last_empty = i + 1u64 == n && line.is_empty()
+        if is_last_empty || line.trim().is_empty() {
+            out.push(line)
+            continue
+        }
+        if delta > 0i64 {
+            let k: u64 = delta.to_u64()
+            let ch: str = if use_tabs { "\t" } else { " " }
+            for _ in 0..k {
+                out.push(ch.clone())
+            }
+            out.push(line)
+        } else if delta < 0i64 {
+            let cut: u64 = (-delta).to_u64()
+            let j: u64 = 0u64
+            while j < line.len() && cut > 0u64 {
+                let b = line.byte(j)
+                if b == 32u8 || b == 9u8 {
+                    j += 1u64
+                    cut -= 1u64
+                } else {
+                    break
+                }
+            }
+            out.push(line[j..line.len()].clone())
+        } else {
+            out.push(line)
+        }
+    }
+    out
+}
+
+// Closest place shown when nothing matched: bounded lines around the best
+// probe line, line numbers included, for a fast scan even on a large file.
+
+priv fn es_longest_probe(old_lines: Vec<str>) -> str {
+    let best = ""
+    for l in old_lines {
+        let t = l.trim()
+        if t.len() > best.len() {
+            best = t.clone()
+            if best.len() > 80u64 {
+                best = best[0..best.floor_char_boundary(80u64)].clone()
+            }
+        }
+    }
+    best
+}
+
+fn common_prefix_len(a: str, b: str) -> u64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if a.byte(i) != b.byte(i) {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn es_closest_lines(content: str, old_lines: Vec<str>) -> str {
+    let probe = es_longest_probe(old_lines)
+    let lines = es_split_lines(content)
+    if lines.is_empty() {
+        return ""
+    }
+    let short: str = if probe.len() > 32u64 { probe[0..probe.floor_char_boundary(32u64)].clone() } else { probe.clone() }
+    let best_idx: u64 = 0u64
+    let best_score: u64 = 0u64
+    for i in 0..lines.len() {
+        let lt = content[lines[i].start..lines[i].text_end].trim()
+        let score = common_prefix_len(short.clone(), lt.clone()) * 4u64
+        if lt == probe {
+            score += 1000u64
+        } else if !probe.is_empty() && lt.contains(short.clone()) {
+            score += 60u64
+        }
+        let diff = if lt.len() > probe.len() { lt.len() - probe.len() } else { probe.len() - lt.len() }
+        if diff < 20u64 {
+            score += 20u64 - diff
+        }
+        if score > best_score {
+            best_score = score
+            best_idx = i
+        }
+    }
+    let lo: u64 = if best_idx > 3u64 { best_idx - 3u64 } else { 0u64 }
+    let hi_raw = best_idx + 5u64
+    let hi: u64 = if hi_raw > lines.len() { lines.len() } else { hi_raw }
+    let out = "Closest place (lines ${lo + 1u64}-${hi}):\n"
+    for i in lo..hi {
+        let rstart = lines[i].start
+        let rlen = lines[i].text_end - rstart
+        let raw = content[rstart..lines[i].text_end]
+        let cut_ok = raw.floor_char_boundary(if raw.len() > 120u64 { 120u64 } else { raw.len() })
+        let shown: str = content[rstart..rstart + cut_ok].clone()
+        let _ = rlen
+        std.text.push_u64(mut out, i + 1u64)
+        out.push(": ")
+        out.push(shown)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn es_not_found_error(content: str, old_c: str, old_lines: Vec<str>) -> str {
+    let closest = es_closest_lines(content, old_lines)
+    let out = "edit: old text was not found in the file.\n"
+    out.push(closest)
+    out.push("Read those lines with the read tool and retry with the exact text (or a shorter unique old text).")
+    out
+}
+
+// --- double-escaped \n and \t ----------------------------------------------
+
+priv fn es_unescape(old_text: str) -> (str, bool) {
+    let out = ""
+    let changed = false
+    let i: u64 = 0u64
+    while i < old_text.len() {
+        let b = old_text.byte(i)
+        if b == 92u8 && i + 1u64 < old_text.len() {
+            let n = old_text.byte(i + 1u64)
+            if n == 110u8 {
+                out.push("\n")
+                changed = true
+                i += 2u64
+                continue
+            }
+            if n == 116u8 {
+                out.push("\t")
+                changed = true
+                i += 2u64
+                continue
+            }
+        }
+        let d = std.text.decode_char(old_text, i)
+        out.push(old_text[i..i + d.len].clone())
+        i += d.len
+    }
+    (out, changed)
+}
+
+// --- the ordered matcher ----------------------------------------------------
+
+/// Apply one edit with ordered fallbacks. Returns the new content and which
+/// lines matched, or a clear error with multiple lines or the closest place.
+pub fn smart_edit_once(content_b: [u8], old_text: str, new_text: str, style: Eol) -> Result<(Vec<u8>, SmartEdit), str> {
+    let crlf = style == Eol.Crlf
+    let old_c: str = if style == Eol.Crlf || style == Eol.Lf { convert_eol(old_text.clone(), crlf) } else { old_text.clone() }
+    let new_c: str = if style == Eol.Crlf || style == Eol.Lf { convert_eol(new_text.clone(), crlf) } else { new_text.clone() }
+    let content_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(content_b)
+    let content: str = match move content_res {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let have_text = !content.is_empty() || content_b.len() == 0u64
+    let old_b: Vec<u8> = std.bytes.of_str(old_c.clone())
+    let new_b: Vec<u8> = std.bytes.of_str(new_c.clone())
+
+    // 0. Exact bytes (also tries the original EOL text when converted differs).
+    let exact_pos = es_find_all_bytes(content_b, old_b.view_of())
+    if exact_pos.len() == 1u64 {
+        let pos = exact_pos[0]
+        let nb = es_replace_bytes(content_b, pos, old_b.len(), new_b.view_of())
+        let l1 = es_line_no_at(content, pos)
+        let l2 = es_line_no_at(content, pos + old_b.len() - 1u64)
+        return .Ok((nb, SmartEdit { start_line: l1, end_line: l2, how: "exact".clone() }))
+    }
+    if exact_pos.len() > 1u64 {
+        return .Err(es_multi_result(content, exact_pos))
+    }
+    if old_c != old_text {
+        let ob = std.bytes.of_str(old_text.clone())
+        let p2 = es_find_all_bytes(content_b, ob.view_of())
+        if p2.len() == 1u64 {
+            let pos = p2[0]
+            let nb = es_replace_bytes(content_b, pos, ob.len(), new_b.view_of())
+            let l1 = es_line_no_at(content, pos)
+            let l2 = es_line_no_at(content, pos + ob.len() - 1u64)
+            return .Ok((nb, SmartEdit { start_line: l1, end_line: l2, how: "exact".clone() }))
+        }
+        if p2.len() > 1u64 {
+            return .Err(es_multi_result(content, p2))
+        }
+    }
+    if !have_text || content.is_empty() {
+        return .Err("edit: old text was not found in the file. Read the file with the read tool and copy the exact text.")
+    }
+
+    // 1. Trailing spaces and tabs ignored.
+    let nt_old = es_norm_trailing(old_c.clone())
+    let nt_content = es_norm_trailing(content.clone())
+    if !nt_old.is_empty() {
+        let hits = es_find_all_str(nt_content.clone(), nt_old.clone())
+        if hits.len() > 1u64 {
+            let orig: Vec<u64> = []
+            for h in hits {
+                orig.push(es_map_trailing(content.clone(), h, false))
+            }
+            return .Err(es_multi_result(content, orig))
+        }
+        if hits.len() == 1u64 {
+            let h = hits[0]
+            let a = es_map_trailing(content.clone(), h, false)
+            let b = es_map_trailing(content.clone(), h + nt_old.len(), true)
+            // Spaces at the end of the old text only count as trailing where the
+            // line ends: `return ` must not match the start of `returning`.
+            let cut_mid_line = (old_c.ends_with(" ") || old_c.ends_with("\t")) && !es_line_ends_at(content, b)
+            if cut_mid_line {
+                return .Err(es_not_found_error(content, old_c, es_split_old(old_c).0))
+            }
+            let z = es_apply_span(content, a, b, new_c.clone())
+            let l1 = es_line_no_at(content, a)
+            let l2 = es_line_no_at(content, if b > 0u64 { b - 1u64 } else { 0u64 })
+            return .Ok((z, SmartEdit { start_line: l1, end_line: l2, how: "ignoring trailing spaces".clone() }))
+        }
+    }
+
+    // 2. Typographic quotes, dashes and no-break spaces treated as plain.
+    let (ntyp_old, changed_old) = es_norm_typographic(old_c.clone())
+    let (ntyp_content, changed_content) = es_norm_typographic(content.clone())
+    if changed_old || changed_content {
+        let hits = es_find_all_str(ntyp_content.clone(), ntyp_old.clone())
+        if hits.len() > 1u64 {
+            let orig: Vec<u64> = []
+            for h in hits {
+                orig.push(es_map_typographic(content.clone(), h, false))
+            }
+            return .Err(es_multi_result(content, orig))
+        }
+        if hits.len() == 1u64 {
+            let h = hits[0]
+            let a = es_map_typographic(content.clone(), h, false)
+            let b = es_map_typographic(content.clone(), h + ntyp_old.len(), true)
+            let z = es_apply_span(content, a, b, new_c.clone())
+            let l1 = es_line_no_at(content, a)
+            let l2 = es_line_no_at(content, if b > 0u64 { b - 1u64 } else { 0u64 })
+            return .Ok((z, SmartEdit { start_line: l1, end_line: l2, how: "treating typographic punctuation as plain".clone() }))
+        }
+    }
+
+    // 3. Whole-block indentation differs by a constant amount.
+    let (old_lines, has_nl) = es_split_old(old_c.clone())
+    let clines = es_split_lines(content.clone())
+    if old_lines.len() > 0u64 && old_lines.len() <= clines.len() {
+        let n = old_lines.len()
+        let matches: Vec<u64> = []
+        let deltas: Vec<i64> = []
+        let styles: Vec<bool> = []
+        let i: u64 = 0u64
+        while i + n <= clines.len() {
+            let ok = true
+            let delta: i64 = 0i64
+            let have_delta = false
+            let use_tabs = false
+            for j in 0..n {
+                let ol = old_lines[j].clone()
+                let cl = es_line_text(content.clone(), clines.view_of(), i + j)
+                if ol.trim().is_empty() {
+                    if !cl.trim().is_empty() {
+                        ok = false
+                        break
+                    }
+                    continue
+                }
+                let oi = es_leading_ws(ol.clone())
+                let ci = es_leading_ws(cl.clone())
+                let ob = ol[oi..ol.len()].clone()
+                let cb = cl[ci..cl.len()].clone()
+                if ob != cb {
+                    ok = false
+                    break
+                }
+                let o_ind = ol[0..oi].clone()
+                let c_ind = cl[0..ci].clone()
+                let d: i64 = if ci >= oi { (ci - oi).to_i64() } else { -((oi - ci).to_i64()) }
+                if d >= 0i64 {
+                    if !c_ind.starts_with(o_ind.clone()) {
+                        ok = false
+                        break
+                    }
+                } else {
+                    if !o_ind.starts_with(c_ind.clone()) {
+                        ok = false
+                        break
+                    }
+                }
+                if !have_delta {
+                    have_delta = true
+                    delta = d
+                    if ci > 0u64 && cl.byte(0u64) == 9u8 {
+                        use_tabs = true
+                    } else if d > 0i64 && c_ind.len() > o_ind.len() {
+                        let extra = c_ind[o_ind.len()..c_ind.len()].clone()
+                        use_tabs = extra.byte(0u64) == 9u8
+                    }
+                } else if d != delta {
+                    ok = false
+                    break
+                }
+            }
+            if ok && have_delta {
+                matches.push(i)
+                deltas.push(delta)
+                styles.push(use_tabs)
+            }
+            i += 1u64
+        }
+        if matches.len() > 1u64 {
+            let nums: Vec<u64> = []
+            for m in matches {
+                nums.push(m + 1u64)
+            }
+            return .Err("edit: old text matches ${nums.len()} times with changed indentation (lines ${es_line_list(nums)}). Include more surrounding lines so it matches exactly once.")
+        }
+        if matches.len() == 1u64 {
+            let idx = matches[0]
+            let (a, b) = es_line_block_range(content.clone(), clines.view_of(), idx, n, has_nl)
+            let reindented = es_reindent(new_c.clone(), deltas[0], styles[0])
+            let z = es_apply_span(content, a, b, reindented)
+            let l2 = idx + n
+            return .Ok((z, SmartEdit { start_line: idx + 1u64, end_line: l2, how: "matching a constant indentation difference".clone() }))
+        }
+    }
+
+    // 4. Literal \n and \t escapes the model double-escaped.
+    let (un_old, un_changed) = es_unescape(old_text.clone())
+    let (un_new, _) = es_unescape(new_text.clone())
+    if un_changed {
+        let un_c: str = if style == Eol.Crlf || style == Eol.Lf { convert_eol(un_old.clone(), crlf) } else { un_old.clone() }
+        let un_nc: str = if style == Eol.Crlf || style == Eol.Lf { convert_eol(un_new.clone(), crlf) } else { un_new.clone() }
+        let ub = std.bytes.of_str(un_c.clone())
+        let unb = std.bytes.of_str(un_nc.clone())
+        let hits = es_find_all_bytes(content_b, ub.view_of())
+        if hits.len() > 1u64 {
+            return .Err(es_multi_result(content, hits))
+        }
+        if hits.len() == 1u64 {
+            let pos = hits[0]
+            let z = es_replace_bytes(content_b, pos, ub.len(), unb.view_of())
+            let l1 = es_line_no_at(content, pos)
+            let l2 = es_line_no_at(content, pos + ub.len())
+            return .Ok((z, SmartEdit { start_line: l1, end_line: l2, how: "decoding literal \\\\n and \\\\t escapes".clone() }))
+        }
+    }
+
+    // 5. Line-number prefixes copied from the read tool output.
+    let (stripped_old, any_prefix) = es_strip_prefixes(old_lines.clone())
+    if any_prefix && stripped_old.len() > 0u64 && stripped_old.len() <= clines.len() {
+        let n = stripped_old.len()
+        // Strip prefixes from new text too when every non-empty line has one.
+        let new_lines = new_c.split("\n")
+        let all_prefixed = true
+        let nonempty = 0u64
+        for l in new_lines.clone() {
+            if l.trim().is_empty() {
+                continue
+            }
+            nonempty += 1u64
+            let (_, had) = es_strip_read_prefix(l.clone())
+            if !had {
+                all_prefixed = false
+            }
+        }
+        if !all_prefixed || nonempty == 0u64 {
+            new_lines = new_c.split("\n")
+        } else {
+            let cleaned: Vec<str> = []
+            for l in new_lines {
+                let (s, _) = es_strip_read_prefix(l)
+                cleaned.push(s)
+            }
+            new_lines = cleaned
+        }
+        let new_clean: str = std.text.join(new_lines, "\n")
+        let matches: Vec<u64> = []
+        let i: u64 = 0u64
+        while i + n <= clines.len() {
+            let ok = true
+            for j in 0..n {
+                let cl = es_line_text(content.clone(), clines.view_of(), i + j)
+                if cl != stripped_old[j] {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                matches.push(i)
+            }
+            i += 1u64
+        }
+        if matches.len() > 1u64 {
+            let nums: Vec<u64> = []
+            for m in matches {
+                nums.push(m + 1u64)
+            }
+            return .Err("edit: old text matches ${nums.len()} times after removing line-number prefixes (lines ${es_line_list(nums)}). Include more surrounding lines so it matches exactly once.")
+        }
+        if matches.len() == 1u64 {
+            let idx = matches[0]
+            let (a, b) = es_line_block_range(content.clone(), clines.view_of(), idx, n, has_nl)
+            let z = es_apply_span(content, a, b, new_clean.clone())
+            return .Ok((z, SmartEdit { start_line: idx + 1u64, end_line: idx + n, how: "removing line-number prefixes".clone() }))
+        }
+    }
+
+    .Err(es_not_found_error(content, old_c, old_lines))
+}
