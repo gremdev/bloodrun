@@ -5447,6 +5447,219 @@ def test_question_cancel_quit_new(srv):
         print("PASS undo-while-question-open")
 
 
+
+def test_help_manual_and_model_reads_docs(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("/help\r")
+        assert p.wait_screen("Help", 4.0), f"No help screen:\n{p.screen_text()}"
+        assert p.wait_screen("back esc", 3.0), p.screen_text()
+        assert p.wait_screen("19 of 19", 3.0), p.screen_text()
+        scr = p.screen_text()
+        print("HELP LIST 80x24:\n" + scr)
+        assert "Type to filter the manual" in scr, scr
+        assert "settings" in scr and "Every settings key" in scr, scr
+        assert "mcp" in scr and "headless" in scr, scr
+        p.send("mcp")
+        assert p.wait_screen("1 of 19", 3.0), p.screen_text()
+        scr_f = p.screen_text()
+        assert "MCP servers" in scr_f and "Keyboard shortcuts" not in scr_f, scr_f
+        p.send("\x7f\x7f\x7f")
+        assert p.wait_screen("19 of 19", 3.0), p.screen_text()
+        # Open the second page (providers-and-models) and scroll it.
+        p.send("\x1b[B")
+        p.drain(0.1)
+        p.send("\r")
+        assert p.wait_screen("Providers and models", 4.0), f"Page did not open:\n{p.screen_text()}"
+        scr_p = p.screen_text()
+        print("HELP PAGE 80x24:\n" + scr_p)
+        assert "back esc" in scr_p and "esc back to pages" in scr_p, scr_p
+        p.send("\x1b[6~")
+        p.drain(0.15)
+        p.send("\x1b[6~")
+        assert p.wait_screen("Model limits", 4.0), f"PageDown did not scroll:\n{p.screen_text()}"
+        # Esc goes back to the list, then closes to the session.
+        p.send("\x1b")
+        assert p.wait_screen("19 of 19", 3.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("19 of 19", 3.0), p.screen_text()
+        # /manual is an alias, and the palette has a Help row under Setup.
+        p.send("/manual\r")
+        assert p.wait_screen("Type to filter the manual", 4.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Type to filter the manual", 3.0), p.screen_text()
+        p.send("\x0b")
+        assert p.wait_screen("Type a command", 4.0), p.screen_text()
+        p.send("help")
+        assert p.wait_screen("Help", 3.0), f"No Help palette row:\n{p.screen_text()}"
+        assert p.wait_screen("manual pages", 3.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("manual pages", 3.0), p.screen_text()
+        assert p.wait_screen("Ask, or type", 3.0), p.screen_text()
+
+        # The model can read the same manual pages with the read tool.
+        base = len(srv.seen)
+        srv.set_script([
+            ("fast", reply(calls=[("d1", "read", {"path": "docs:mcp"})])),
+            ("fast", reply("MANUAL_READ_DONE", usage=(1000, 50))),
+        ])
+        m = p.mark()
+        p.send("how do i add an mcp server\r")
+        assert p.read_until("MANUAL_READ_DONE", 10.0, start_pos=m), f"Manual read turn failed:\n{p.screen_text()}"
+        assert wait_seen(srv, base + 2, 5.0, p), "manual read requests did not arrive"
+        first = srv.seen[base][1]
+        second = srv.seen[base + 1][1]
+        assert "built-in manual" in first and "docs tool" in first, f"system prompt lacks manual line: {first[:1200]}"
+        assert "# MCP" in second and "mcp_servers" in second, f"docs page not sent to model: {second[-1500:]}"
+        print("PASS help-list-page-filter-scroll-manual-alias-and-model-docs")
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+
+
+def test_notifications_screen_saves_config(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg = os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")
+        old = open(cfg).read()
+        open(cfg, "w").write("# keep this comment\n" + old)
+        os.chmod(cfg, 0o640)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("/notifications\r")
+        assert p.wait_screen("Notifications", 4.0), f"No notifications screen:\n{p.screen_text()}"
+        assert p.wait_screen("Needs you", 3.0), p.screen_text()
+        assert p.wait_screen("Test", 3.0), p.screen_text()
+        scr = p.screen_text()
+        print("NOTIFICATIONS 80x24:\n" + scr)
+        assert "Finished" in scr and "Failed" in scr and "Desktop" in scr and "Sound" in scr, scr
+        assert "back esc" in scr, scr
+        assert "BLOODRUN_NOTIFY=off" in scr, f"No plain off note:\n{scr}"
+        # Click the needs-you desktop switch to turn it off.
+        pos = p.screen.find("[on]")
+        assert pos is not None, scr
+        p.mouse_click(pos[1] + 1, pos[0])
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            p.drain(0.05)
+            text = open(cfg).read()
+            if "[notify.needs_you]" in text and "desktop = false" in text:
+                break
+        assert p.wait_screen("[off]", 3.0), f"Switch did not change on screen:\n{p.screen_text()}"
+        text = open(cfg).read()
+        assert text.startswith("# keep this comment\n"), f"Comment lost:\n{text[:200]}"
+        assert re.search(r"\[notify\.needs_you\][^\[]*desktop = false", text, re.S), text
+        assert (os.stat(cfg).st_mode & 0o777) == 0o640, oct(os.stat(cfg).st_mode & 0o777)
+        # Right arrow picks Sound, Space switches it on for Needs you.
+        p.send("\x1b[C")
+        p.drain(0.1)
+        p.send(" ")
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            p.drain(0.05)
+            text = open(cfg).read()
+            if re.search(r"\[notify\.needs_you\][^\[]*sound = true", text, re.S):
+                break
+        assert re.search(r"\[notify\.needs_you\][^\[]*sound = true", open(cfg).read(), re.S), open(cfg).read()
+        # Down to Finished, Left to Desktop, Enter turns its desktop off.
+        p.send("\x1b[B")
+        p.drain(0.1)
+        p.send("\x1b[D")
+        p.drain(0.1)
+        p.send("\r")
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            p.drain(0.05)
+            text = open(cfg).read()
+            if re.search(r"\[notify\.finished\][^\[]*desktop = false", text, re.S):
+                break
+        assert re.search(r"\[notify\.finished\][^\[]*desktop = false", open(cfg).read(), re.S), open(cfg).read()
+        # Test row (two downs from Finished) sends through the normal path,
+        # which is plainly reported off in this test environment.
+        p.send("\x1b[B\x1b[B")
+        p.drain(0.15)
+        p.send("\r")
+        assert p.wait_screen("Notifications are off", 3.0), p.screen_text()
+        scr2 = p.screen_text()
+        print("NOTIFICATIONS AFTER:\n" + scr2)
+        assert "Needs you" in scr2 and "Test" in scr2, scr2
+        p.send("\x1b")
+        assert p.wait_gone_screen("Needs you", 3.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+        print("PASS notifications-screen-keys-click-save-config-kept-comment-mode-test-row")
+
+
+def test_config_warnings_start_headless_and_headless_docs(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg = os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")
+        old = open(cfg).read()
+        bad = (
+            "# comment line\n"
+            'mode = "ask"\n'
+            'model = "x"\n'
+            'mouse = "maybe"\n'
+            "bad1 = 1\nbad2 = 1\nbad3 = 1\nbad4 = 1\nbad5 = 1\n\n"
+            "[provider.local]\n"
+            'wire = "anthropic-messages"\n'
+            f'url = "http://127.0.0.1:{srv.port}"\n'
+            'key = ""\n\n'
+            "[cache]\n"
+            "catalog = false\n"
+        )
+        open(cfg, "w").write(bad)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=100, rows=30)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        assert p.wait_screen("unknown setting: model", 4.0), f"No start warning:\n{p.screen_text()}"
+        scr = p.screen_text()
+        print("START WARNINGS 100x30:\n" + scr)
+        assert "config.toml line 3: unknown setting: model (did you mean provider.NAME.model?)" in scr, scr
+        assert "config.toml line 4: bad value for mouse" in scr, scr
+        assert "and 2 more" in scr, scr
+        assert "bad4" not in scr and "bad5" not in scr, scr
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+
+        # Headless -p prints the same capped lines on stderr.
+        srv.set_script([("fast", reply("HEADLESS_WARN_OK", usage=(1000, 50)))])
+        hp = subprocess.run([BIN, "-p", "hi", "--model", "local/m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        assert hp.returncode == 0, f"-p failed: rc={hp.returncode}\n{hp.stderr}"
+        assert "HEADLESS_WARN_OK" in hp.stdout, hp.stdout
+        assert "config.toml line 3: unknown setting: model (did you mean provider.NAME.model?)" in hp.stderr, hp.stderr
+        assert "config.toml line 4: bad value for mouse" in hp.stderr, hp.stderr
+        assert "and 2 more" in hp.stderr, hp.stderr
+        assert "bad4" not in hp.stderr and "bad5" not in hp.stderr, hp.stderr
+        err_lines = [ln for ln in hp.stderr.splitlines() if "config.toml line" in ln or "and " in ln]
+        assert len(err_lines) == 6, f"expected 5 lines and a count, got {err_lines}"
+        # bloodrun config check reports every problem with lines.
+        cp = subprocess.run([BIN, "config", "check"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        assert cp.returncode == 1, cp.stdout
+        assert "config.toml:3:" in cp.stdout and "unknown setting: model" in cp.stdout, cp.stdout
+        assert "bad5" in cp.stdout, cp.stdout
+
+        # Headless -p also provides the manual through the docs virtual files.
+        open(cfg, "w").write(old)
+        base = len(srv.seen)
+        srv.set_script([
+            ("fast", reply(calls=[("hd1", "read", {"path": "docs:mcp"})])),
+            ("fast", reply("HEADLESS_MANUAL_OK", usage=(1000, 50))),
+        ])
+        hp2 = subprocess.run([BIN, "-p", "how do i add an mcp server", "--model", "local/m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        assert hp2.returncode == 0, f"-p manual read failed: {hp2.stderr}"
+        assert "HEADLESS_MANUAL_OK" in hp2.stdout, hp2.stdout
+        assert wait_seen(srv, base + 2, 5.0), "headless manual requests missing"
+        first = srv.seen[base][1]
+        second = srv.seen[base + 1][1]
+        assert "built-in manual" in first and "docs tool" in first, f"headless prompt lacks manual line: {first[:1200]}"
+        assert "# MCP" in second and "mcp_servers" in second, f"headless docs page not sent: {second[-1500:]}"
+        print("PASS config-warnings-screen-and-headless-cap-lines-check-and-headless-manual-read")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -5509,6 +5722,9 @@ def main():
         ("test_question_tool_flow_and_copy", test_question_tool_flow_and_copy),
         ("test_question_wide_headless_and_old_session", test_question_wide_headless_and_old_session),
         ("test_question_cancel_quit_new", test_question_cancel_quit_new),
+        ("test_help_manual_and_model_reads_docs", test_help_manual_and_model_reads_docs),
+        ("test_notifications_screen_saves_config", test_notifications_screen_saves_config),
+        ("test_config_warnings_start_headless_and_headless_docs", test_config_warnings_start_headless_and_headless_docs),
     ]
     try:
         failed = []
