@@ -1333,6 +1333,63 @@ def test_queued_saved_and_restored(srv):
         print("PASS 9b-queued-restored-in-message-box")
 
 
+def test_queue_list_edit_remove_send(srv):
+    for cols, rows in ((110, 32), (80, 24)):
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+            gate = threading.Event()
+            srv.set_script([("hold", (gate, reply("HELD"))), ("fast", reply("QUEUE_DONE"))])
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=cols, rows=rows)
+            assert p.read_until("m1", 5.0)
+            base = len(srv.seen)
+            p.send("start\r")
+            assert wait_seen(srv, base + 1, 5.0, p)
+            for i, t in enumerate(("alpha task", "beta task", "gamma task", "delta task")):
+                p.send(t + "\r")
+                assert p.wait_screen((("next " if i == 0 else "then ") + t) if i < 3 else "and 1 more", 4.0), p.screen_text()
+            print(p.screen_text())
+            # up goes to the last one, up again to the third; delete removes it
+            p.send("\x1b[A")
+            assert p.wait_screen("> then delta task", 4.0), p.screen_text()
+            p.send("\x1b[A")
+            assert p.wait_screen("> then gamma task", 4.0), p.screen_text()
+            p.send("\x7f")
+            assert p.wait_gone_screen("gamma task", 4.0), p.screen_text()
+            # edit the second one: it leaves the list, then goes back to its place
+            p.send("\x1b[A")
+            assert p.wait_screen("> then beta task", 4.0), p.screen_text()
+            p.send("\r")
+            assert p.wait_screen("enter to save", 4.0), p.screen_text()
+            p.send(" changed\r")
+            assert p.wait_screen("then beta task changed", 4.0), p.screen_text()
+            scr = p.screen_text()
+            assert scr.index("alpha task") < scr.index("beta task changed") < scr.index("delta task"), scr
+            # give up an edit: the old text is back
+            p.send("\x1b[A")
+            assert p.wait_screen("> then delta task", 4.0), p.screen_text()
+            p.send("\r")
+            assert p.wait_screen("enter to save", 4.0), p.screen_text()
+            p.send("XYZ")
+            assert p.wait_screen("delta taskXYZ", 4.0), p.screen_text()
+            p.send("\x1b")
+            assert p.wait_screen("then delta task", 4.0) and "XYZ" not in p.screen_text(), p.screen_text()
+            # send the last one now: it goes first, the others follow
+            p.send("\x1b[A")
+            assert p.wait_screen("> then delta task", 4.0), p.screen_text()
+            print(p.screen_text())
+            p.send("s")
+            assert p.wait_screen("QUEUE_DONE", 8.0), p.screen_text()
+            body = srv.seen[base + 1][1]
+            assert "gamma" not in body, body[-600:]
+            assert body.index("delta task") < body.index("alpha task") < body.index("beta task changed"), body[-600:]
+            assert "send now" not in p.screen_text(), p.screen_text()
+            gate.set()
+            p.send("/quit\r")
+            assert p.wait_exit(4.0) == 0
+            p.close()
+    print("PASS 9c-queue-list-edit-remove-send")
+
+
 def test_denied_shown_once_in_order(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
@@ -2321,7 +2378,7 @@ def test_skill_queued_shows_slash_and_sends_full_text_after_restart(srv):
         p.send("start held\r")
         assert wait_seen(srv, base + 1, 5.0, p), "first request did not arrive"
         p.send("/deploy\r")
-        assert p.wait_screen("queued: /deploy", 4.0), p.screen_text()
+        assert p.wait_screen("next /deploy", 4.0), p.screen_text()
         gate.set()
         assert p.wait_screen("QUEUED_SKILL_DONE", 8.0), p.screen_text()
         assert wait_seen(srv, base + 2, 5.0, p), "queued skill request did not arrive"
@@ -2348,7 +2405,7 @@ def test_skill_queued_shows_slash_and_sends_full_text_after_restart(srv):
         p.send("start second\r")
         assert wait_seen(srv, base + 1, 5.0, p), "held request did not arrive"
         p.send("/deploy\r")
-        assert p.wait_screen("queued: /deploy", 4.0), p.screen_text()
+        assert p.wait_screen("next /deploy", 4.0), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         gate2.set()
@@ -3053,6 +3110,7 @@ def main():
         ("test_ask_again_keeps_flags", test_ask_again_keeps_flags),
         ("test_hidden_banner_compact", test_hidden_banner_compact),
         ("test_queued_saved_and_restored", test_queued_saved_and_restored),
+        ("test_queue_list_edit_remove_send", test_queue_list_edit_remove_send),
         ("test_denied_shown_once_in_order", test_denied_shown_once_in_order),
         ("test_cli_compat", test_cli_compat),
         ("test_skills_memory_prefix_stability", test_skills_memory_prefix_stability),
