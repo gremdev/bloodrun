@@ -1,0 +1,1086 @@
+namespace bloodrun_tui
+
+/// Compute the wait timeout (ns) for `WakeChannel.wait_host`.
+/// Returns `-1` when idle and no coalesced paint is pending (zero timer wakeups).
+pub fn compute_wait_ns(stream_dirty: bool, now_ns: u64, next_stream_paint_ns: u64) -> i64 {
+    if !stream_dirty {
+        return -1i64
+    }
+    if now_ns >= next_stream_paint_ns {
+        return 0i64
+    }
+    (next_stream_paint_ns - now_ns).to_i64()
+}
+
+/// Whether a stream-triggered paint is allowed at `now_ns` under the 60 Hz cap.
+pub fn should_stream_paint(stream_dirty: bool, paints: u64, now_ns: u64, next_stream_paint_ns: u64) -> bool {
+    stream_dirty && (paints == 0u64 || now_ns >= next_stream_paint_ns)
+}
+
+/// Record that a paint just finished at `after_ns`.
+pub fn record_paint(mut s: SessionState, after_ns: u64, was_key: bool, was_stream: bool) {
+    s.paints += 1u64
+    if was_key {
+        s.key_paints += 1u64
+        s.input_dirty = false
+    }
+    if was_stream {
+        s.stream_paints += 1u64
+        s.stream_dirty = false
+        s.next_stream_paint_ns = after_ns + FRAME_INTERVAL_NS
+    }
+}
+
+/// Update terminal dimensions, rewrap visible/inline transcript rows, and recompute viewport height.
+pub fn resize_session(mut s: SessionState, cols: u16, rows: u16) {
+    s.cols = cols
+    s.rows = rows
+    refresh_viewport_h(mut s)
+    rewrap_transcript(mut s)
+    s.input_dirty = true
+}
+
+pub fn refresh_viewport_h(mut s: SessionState) {
+    let cmd_rows: u16 = match s.pending_approval {
+        .Some(req) => wrapped_height(req.command, approval_cmd_width(s).to_u64()).to_u16(),
+        .None => 1u16,
+    }
+    s.viewport_h = compute_viewport_h(s.rows, s.pending_approval.is_some(), s.attachments.len(), cmd_rows)
+}
+
+/// Recompute wrapped heights in `VList` for all inline rows and tool blocks.
+/// Disk-backed rows are NOT read here; their heights update lazily when visible.
+pub fn rewrap_transcript(mut s: SessionState) {
+    let tw = transcript_text_width(s)
+    s.wrap_width = tw
+    let uw = user_text_width(s).to_u64()
+    let tw_u64 = tw.to_u64()
+    let n = s.index.len()
+    for r in 0u64..n {
+        let m = s.index[r]
+        if m.on_disk {
+            continue
+        }
+        let h = if m.kind == KIND_TOOL_HEAD && m.tool_ix.to_u64() < s.tools.len() {
+            tool_block_height(s, m.tool_ix)
+        } else if m.offset < s.inline_rows.len() {
+            let max_c = if m.kind == KIND_USER { uw } else { tw_u64 }
+            wrapped_height(s.inline_rows[m.offset].text, max_c)
+        } else {
+            1i64
+        }
+        if s.vlist.height(r) != h {
+            let _ = s.vlist.set_height(r, h)
+        }
+    }
+    let vh = s.viewport_h.to_i64()
+    if s.vlist.is_following_tail() {
+        s.vlist.set_follow_tail(true, vh)
+    } else {
+        s.vlist.scroll_by(0i64, vh)
+    }
+}
+
+/// Drain queued UI actions for the agent loop (`app`).
+pub fn drain_actions(mut s: SessionState) -> Vec<UiAction> {
+    let out: Vec<UiAction> = []
+    for a in s.actions {
+        out.push(a.clone())
+    }
+    s.actions.clear()
+    out
+}
+
+/// Append an inline transcript row (sanitized) and register its wrapped height in `VList`.
+pub fn push_inline_row(mut s: SessionState, raw_text: str, kind: u8, tool_ix: u32 = 4294967295u32, file_path: str = "", file_line: u32 = 0u32) -> u64 {
+    let text = clean_text(raw_text)
+    let h = if kind == KIND_TOOL_HEAD && tool_ix.to_u64() < s.tools.len() {
+        tool_block_height(s, tool_ix)
+    } else if kind == KIND_USER {
+        wrapped_height(text, user_text_width(s).to_u64())
+    } else {
+        wrapped_height(text, transcript_text_width(s).to_u64())
+    }
+    let row_ix = s.inline_rows.len()
+    s.inline_rows.push(InlineRow {
+        text,
+        kind,
+        tool_ix,
+        file_path: file_path.clone(),
+        file_line,
+    })
+    s.index.push(RowMeta {
+        offset: row_ix,
+        len: 0u32,
+        kind,
+        tool_ix,
+        on_disk: false,
+    })
+    let _ = s.vlist.push(h)
+    row_ix
+}
+
+/// Append a disk-backed row index entry (text stays on disk, not in RAM).
+pub fn push_disk_row(mut s: SessionState, offset: u64, len: u32, kind: u8, tool_ix: u32 = 4294967295u32) -> u64 {
+    let row_ix = s.index.len()
+    s.index.push(RowMeta {
+        offset,
+        len,
+        kind,
+        tool_ix,
+        on_disk: true,
+    })
+    let _ = s.vlist.push(1i64)
+    row_ix
+}
+
+/// Append a collapsible tool block and its header row.
+pub fn push_tool_block(mut s: SessionState, block: ToolBlock) -> u32 {
+    let t_ix = s.tools.len().to_u32()
+    let verb = clean_text(block.verb)
+    let target = clean_text(block.target)
+    let summary = clean_text(block.summary)
+    let cleaned_lines: Vec<ToolLine> = []
+    for l in block.lines {
+        cleaned_lines.push(ToolLine {
+            text: clean_text(l.text),
+            kind: l.kind,
+        })
+    }
+    let clean_block = ToolBlock {
+        id: block.id.clone(),
+        verb,
+        target,
+        file_path: block.file_path.clone(),
+        file_line: block.file_line,
+        summary,
+        add_count: block.add_count,
+        del_count: block.del_count,
+        is_diff: block.is_diff,
+        open: block.open,
+        lines: cleaned_lines,
+    }
+    s.tools.push(clean_block)
+    let _ = push_inline_row(mut s, "", KIND_TOOL_HEAD, t_ix, block.file_path, block.file_line)
+    t_ix
+}
+
+/// Toggle one tool block open or closed.
+pub fn toggle_tool(mut s: SessionState, tool_ix: u32) -> bool {
+    let i = tool_ix.to_u64()
+    if i >= s.tools.len() {
+        return false
+    }
+    let next = !s.tools[i].open
+    s.tools[i].open = next
+    rewrap_transcript(mut s)
+    s.input_dirty = true
+    true
+}
+
+/// Toggle all tool blocks: if any is closed, open all; otherwise close all.
+pub fn toggle_all_tools(mut s: SessionState) {
+    let any_closed = for t in s.tools {
+        if !t.open {
+            break true
+        }
+    } else {
+        false
+    }
+    for t in mut s.tools {
+        t.open = any_closed
+    }
+    rewrap_transcript(mut s)
+    s.actions.push(.ToggleAllTools)
+    s.input_dirty = true
+}
+
+/// Populate the agents panel from `core.Task` values.
+pub fn set_tasks(mut s: SessionState, tasks: Vec<core.Task>, notes: Vec<str>) {
+    s.tasks.clear()
+    s.task_notes.clear()
+    for i in 0u64..tasks.len() {
+        s.tasks.push(tasks[i].clone())
+        let note = if i < notes.len() { clean_text(notes[i]) } else { agent_state_word(tasks[i].state) }
+        s.task_notes.push(note)
+    }
+    rewrap_transcript(mut s)
+    s.stream_dirty = true
+}
+
+/// Record exact usage reported by a provider and update cache hit percentage.
+pub fn apply_usage(mut s: SessionState, u: core.Usage) {
+    s.usage = u
+    let total_in = u.fresh + u.cache_read + u.cache_write
+    s.used_tokens = total_in + u.output
+    if total_in > 0u64 {
+        let pct = ((u.cache_read * 100u64) / total_in).to_u8()
+        s.cache_hit_pct = .Some(pct)
+    }
+    s.stream_dirty = true
+}
+
+/// Update context limits (from `core.Limits`).
+pub fn set_limits(mut s: SessionState, limits: core.Limits) {
+    s.limits = limits
+    s.stream_dirty = true
+}
+
+/// Format context & cache string matching Screen 1 / Screen 6.
+/// When limit is unknown, never invent a percentage.
+pub fn format_context_label(s: SessionState, compact: bool) -> str {
+    let used_k = s.used_tokens / 1000u64
+    match s.limits.window {
+        .Some(win) if win > 0u64 => {
+            let pct = (s.used_tokens * 100u64) / win
+            match s.cache_hit_pct {
+                .Some(hit) => "${pct}% context · ${hit}% cached",
+                .None => "${pct}% context",
+            }
+        },
+        _ => {
+            if compact {
+                "${used_k}k used"
+            } else {
+                "${used_k}k used, limit unknown"
+            }
+        },
+    }
+}
+
+/// Apply one `core.Event` from the running agent turn.
+pub fn apply_event(mut s: SessionState, ev: core.Event) {
+    match ev {
+        .TextDelta { text } => {
+            s.working = true
+            s.status_note = "streaming"
+            let safe = clean_multiline(text)
+            let parts = safe.split("\n")
+            for p_ix in 0u64..parts.len() {
+                if p_ix > 0u64 {
+                    s.streaming_buf = ""
+                    s.streaming_row_ix = .None
+                }
+                let piece = parts[p_ix]
+                if s.streaming_row_ix is .Some(rix) && rix < s.inline_rows.len() {
+                    s.streaming_buf.push(piece)
+                    s.inline_rows[rix].text = s.streaming_buf.clone()
+                    let h = wrapped_height(s.streaming_buf, transcript_text_width(s).to_u64())
+                    // Update corresponding VList row height if changed.
+                    for idx_r in 0u64..s.index.len() {
+                        if !s.index[idx_r].on_disk && s.index[idx_r].offset == rix {
+                            if s.vlist.height(idx_r) != h {
+                                let _ = s.vlist.set_height(idx_r, h)
+                            }
+                            break
+                        }
+                    }
+                } else {
+                    s.streaming_buf = piece.clone()
+                    let rix = push_inline_row(mut s, piece, KIND_ASST)
+                    s.streaming_row_ix = .Some(rix)
+                }
+            }
+            s.stream_dirty = true
+        },
+        .ThinkDelta { text } => {
+            s.working = true
+            s.status_note = "thinking"
+            s.thinking_buf.push(clean_text(text))
+            s.stream_dirty = true
+        },
+        .ToolStart { id, name } => {
+            s.working = true
+            s.streaming_row_ix = .None
+            s.streaming_buf = ""
+            s.active_tool_id = id.clone()
+            let verb = clean_text(name)
+            let _ = push_tool_block(mut s, ToolBlock {
+                id: id.clone(),
+                verb,
+                target: "",
+                file_path: "",
+                file_line: 0u32,
+                summary: "running",
+                add_count: 0u32,
+                del_count: 0u32,
+                is_diff: false,
+                open: false,
+                lines: [],
+            })
+            s.stream_dirty = true
+        },
+        .ToolArgs { id, args } => {
+            let safe_args = clean_text(args)
+            for i in 0u64..s.tools.len() {
+                if s.tools[i].id == id {
+                    if s.tools[i].target.is_empty() {
+                        s.tools[i].target = safe_args.clone()
+                    } else {
+                        s.tools[i].target.push(safe_args)
+                    }
+                    break
+                }
+            }
+            s.stream_dirty = true
+        },
+        .ToolEnd { id } => {
+            for i in 0u64..s.tools.len() {
+                if s.tools[i].id == id {
+                    if s.tools[i].summary == "running" {
+                        s.tools[i].summary = "done"
+                    }
+                    break
+                }
+            }
+            if s.active_tool_id == id {
+                s.active_tool_id = ""
+            }
+            s.stream_dirty = true
+        },
+        .Usage { usage } => {
+            apply_usage(mut s, usage)
+        },
+        .Done { reason } => {
+            s.working = false
+            s.status_note = "idle"
+            s.streaming_row_ix = .None
+            s.streaming_buf = ""
+            s.last_stop = .Some(reason)
+            s.stream_dirty = true
+        },
+        .Failed { message } => {
+            s.working = false
+            s.status_note = "failed"
+            s.streaming_row_ix = .None
+            s.streaming_buf = ""
+            let safe = clean_text(message)
+            s.last_error = safe.clone()
+            let _ = push_inline_row(mut s, "error: $safe", KIND_ERROR)
+            s.stream_dirty = true
+        },
+    }
+}
+
+/// Apply a `core.Entry` from session history into the virtual transcript.
+pub fn apply_entry(mut s: SessionState, entry: core.Entry) {
+    match entry.kind {
+        .User { blocks } => {
+            for b in blocks {
+                match b {
+                    .Text { text } => {
+                        let lines = clean_multiline(text).split("\n")
+                        for line in lines {
+                            let _ = push_inline_row(mut s, line, KIND_USER)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        .Assistant { blocks } => {
+            for b in blocks {
+                match b {
+                    .Text { text } => {
+                        let lines = clean_multiline(text).split("\n")
+                        for line in lines {
+                            let _ = push_inline_row(mut s, line, KIND_ASST)
+                        }
+                    },
+                    .ToolUse { id, name, args } => {
+                        let _ = push_tool_block(mut s, ToolBlock {
+                            id: id.clone(),
+                            verb: clean_text(name),
+                            target: clean_text(args),
+                            file_path: "",
+                            file_line: 0u32,
+                            summary: "",
+                            add_count: 0u32,
+                            del_count: 0u32,
+                            is_diff: false,
+                            open: false,
+                            lines: [],
+                        })
+                    },
+                    .Thinking { text, .. } => {
+                        if !text.is_empty() {
+                            let _ = push_inline_row(mut s, clean_text(text), KIND_THINK)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        .Tool { call, blocks, error } => {
+            let found = for i in 0u64..s.tools.len() {
+                if s.tools[i].id == call {
+                    for b in blocks {
+                        match b {
+                            .Text { text } => {
+                                let lines = clean_multiline(text).split("\n")
+                                for line in lines {
+                                    s.tools[i].lines.push(ToolLine {
+                                        text: line.clone(),
+                                        kind: if error { KIND_ERROR } else { KIND_TOOL_DETAIL },
+                                    })
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                for b in blocks {
+                    match b {
+                        .Text { text } => {
+                            let _ = push_inline_row(mut s, clean_text(text), if error { KIND_ERROR } else { KIND_TOOL_DETAIL })
+                        },
+                        _ => (),
+                    }
+                }
+            }
+        },
+        .Compact { summary } => {
+            let _ = push_inline_row(mut s, "compacted: ${clean_text(summary)}", KIND_NOTE)
+        },
+        .Model { provider, model } => {
+            s.model_label = clean_text(model)
+            let _ = push_inline_row(mut s, "model: ${clean_text(provider)}/${clean_text(model)}", KIND_NOTE)
+        },
+        .Note { text } => {
+            let _ = push_inline_row(mut s, clean_text(text), KIND_NOTE)
+        },
+        .Undo { target } => {
+            let _ = push_inline_row(mut s, "undid back to ${clean_text(target)}", KIND_NOTE)
+        },
+    }
+    s.stream_dirty = true
+}
+
+/// Apply a `core.Decision` for a tool call. Only `.Ask` opens the inline approval box.
+pub fn apply_decision(
+    mut s: SessionState,
+    id: str,
+    tool_name: str,
+    command: str,
+    allow_rule: str,
+    decision: core.Decision,
+    now_ns: u64,
+) {
+    match decision {
+        .Allow => (),
+        .Deny { why } => {
+            let _ = push_inline_row(mut s, "denied ${clean_text(tool_name)}: ${clean_text(why)}", KIND_ERROR)
+            s.stream_dirty = true
+        },
+        .Ask { why } => {
+            s.pending_approval = .Some(ApprovalRequest {
+                id: id.clone(),
+                tool_name: clean_text(tool_name),
+                prompt: if tool_name == "run" || tool_name == "shell" { "Run this command?" } else { "Allow this action?" },
+                command: clean_text(command),
+                allow_rule: clean_text(allow_rule),
+                why: clean_text(why),
+                shown_at_ns: now_ns,
+                editing: false,
+                edit_buf: clean_text(command),
+            })
+            refresh_viewport_h(mut s)
+            s.input_dirty = true
+        },
+    }
+}
+
+/// Answer the pending approval box and record it so "ask again" can restore it.
+pub fn answer_approval(mut s: SessionState, answer: ApprovalAnswer) -> bool {
+    let .Some(req) = s.pending_approval.clone() else {
+        return false
+    }
+    let final_cmd = if req.editing { clean_text(req.edit_buf) } else { req.command.clone() }
+    s.pending_approval = .None
+    s.answered_approval = .Some(AnsweredApproval {
+        id: req.id.clone(),
+        tool_name: req.tool_name.clone(),
+        command: final_cmd.clone(),
+        allow_rule: req.allow_rule.clone(),
+        why: req.why.clone(),
+        answer: answer.clone(),
+    })
+    s.actions.push(.AnswerApproval { id: req.id, answer: answer.clone(), command: final_cmd })
+    refresh_viewport_h(mut s)
+    s.input_dirty = true
+    true
+}
+
+/// Restore the last answered approval box ("ask again").
+pub fn ask_again(mut s: SessionState, now_ns: u64) -> bool {
+    let .Some(ans) = s.answered_approval.clone() else {
+        return false
+    }
+    s.answered_approval = .None
+    s.pending_approval = .Some(ApprovalRequest {
+        id: ans.id.clone(),
+        tool_name: ans.tool_name,
+        prompt: "Run this command?",
+        command: ans.command.clone(),
+        allow_rule: ans.allow_rule,
+        why: ans.why,
+        shown_at_ns: now_ns,
+        editing: false,
+        edit_buf: ans.command,
+    })
+    s.actions.push(.AskAgain { id: ans.id })
+    refresh_viewport_h(mut s)
+    s.input_dirty = true
+    true
+}
+
+/// Check whether single-key approval shortcuts (y/a/n/e) are permitted right now.
+/// They work only when the message box is empty and 300 ms have passed since shown.
+pub fn approval_keys_ready(s: SessionState, now_ns: u64) -> bool {
+    if !s.input.is_empty() {
+        return false
+    }
+    let .Some(req) = s.pending_approval.clone() else {
+        return false
+    }
+    if req.editing {
+        return false
+    }
+    now_ns >= req.shown_at_ns + APPROVAL_GUARD_NS
+}
+
+/// Cycle permission mode (ask first -> auto edit -> plan only).
+pub fn cycle_mode(mut s: SessionState) {
+    s.mode = s.mode.next()
+    s.actions.push(.CycleMode { mode: s.mode })
+    s.input_dirty = true
+}
+
+/// Toggle the agents panel open/closed.
+pub fn toggle_agents_panel(mut s: SessionState) {
+    s.panel_open = !s.panel_open
+    refresh_viewport_h(mut s)
+    rewrap_transcript(mut s)
+    s.actions.push(.ToggleAgents)
+    s.input_dirty = true
+}
+
+/// Clamp and apply a new panel width (used by edge-drag resize).
+pub fn set_panel_width(mut s: SessionState, next_w: u16) {
+    let clamped = if next_w < MIN_PANEL_WIDTH {
+        MIN_PANEL_WIDTH
+    } else if next_w > MAX_PANEL_WIDTH {
+        MAX_PANEL_WIDTH
+    } else {
+        next_w
+    }
+    s.panel_width = clamped
+    refresh_viewport_h(mut s)
+    rewrap_transcript(mut s)
+    s.input_dirty = true
+}
+
+/// Route a UI click message (from `tui.View<UiMsg>`).
+pub fn handle_msg(mut s: SessionState, msg: UiMsg, now_ns: u64) -> bool {
+    match msg {
+        .Noop => false,
+        .SelectTab { idx } => {
+            let i = idx.to_u64()
+            if i < s.tabs.len() {
+                for j in 0u64..s.tabs.len() {
+                    s.tabs[j].active = j == i
+                }
+                s.session_index = idx + 1u32
+                s.actions.push(.SelectSession { id: s.tabs[i].id.clone() })
+                s.input_dirty = true
+                true
+            } else {
+                false
+            }
+        },
+        .NewSession => {
+            s.actions.push(.NewSession)
+            s.input_dirty = true
+            true
+        },
+        .ToggleTool { tool_ix } => toggle_tool(mut s, tool_ix),
+        .OpenToolFile { tool_ix } => {
+            let i = tool_ix.to_u64()
+            if i < s.tools.len() && !s.tools[i].file_path.is_empty() {
+                s.actions.push(.OpenFile { path: s.tools[i].file_path.clone(), line: s.tools[i].file_line })
+                true
+            } else {
+                false
+            }
+        },
+        .ApproveAllow => answer_approval(mut s, .AllowOnce),
+        .ApproveAlways => {
+            let rule = match s.pending_approval.clone() {
+                .Some(req) => req.allow_rule,
+                .None => "",
+            }
+            answer_approval(mut s, .AlwaysAllow { rule })
+        },
+        .ApproveDeny => answer_approval(mut s, .Deny),
+        .ApproveEdit => {
+            match s.pending_approval.clone() {
+                .Some(req) => {
+                    s.pending_approval = .Some(ApprovalRequest { editing: true, ..req })
+                    s.input_dirty = true
+                    true
+                },
+                .None => false,
+            }
+        },
+        .AskAgain => ask_again(mut s, now_ns),
+        .TogglePanel => {
+            toggle_agents_panel(mut s)
+            true
+        },
+        .OpenAgent { idx } => {
+            let i = idx.to_u64()
+            if i < s.tasks.len() {
+                s.actions.push(.OpenAgent { id: s.tasks[i].id.clone() })
+                s.input_dirty = true
+                true
+            } else {
+                false
+            }
+        },
+        .CycleMode => {
+            cycle_mode(mut s)
+            true
+        },
+        .SwitchModel => {
+            s.actions.push(.SwitchModel)
+            s.input_dirty = true
+            true
+        },
+        .OpenPalette => {
+            s.actions.push(.OpenPalette)
+            s.input_dirty = true
+            true
+        },
+        .OpenContext => {
+            s.actions.push(.OpenContext)
+            s.input_dirty = true
+            true
+        },
+        .RemoveAttachment { number } => {
+            let kept: Vec<Attachment> = []
+            let removed = false
+            for a in s.attachments {
+                if a.number == number {
+                    removed = true
+                } else {
+                    kept.push(a.clone())
+                }
+            }
+            if removed {
+                s.attachments = kept
+                s.actions.push(.RemoveAttachment { number })
+                refresh_viewport_h(mut s)
+                s.input_dirty = true
+            }
+            removed
+        },
+        .ComposerFocus => true,
+    }
+}
+
+/// Handle a keyboard event following Section 11 key bindings.
+pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_ns: u64) -> bool {
+    if kind == terminal.KEY_RELEASE {
+        return false
+    }
+    let vh = s.viewport_h.to_i64()
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let has_shift = (mods & terminal.MOD_SHIFT) != 0u8
+    let has_alt_or_super = (mods & (terminal.MOD_ALT | terminal.MOD_SUPER)) != 0u8
+
+    // Control shortcuts
+    if has_ctrl {
+        if code == 99u32 || code == 67u32 { // ^c
+            s.actions.push(.Quit)
+            s.quit = true
+            return false
+        }
+        if code == 106u32 || code == 74u32 { // ^j newline
+            s.input.push("\n")
+            s.input_dirty = true
+            return true
+        }
+        if code == 107u32 || code == 75u32 { // ^k palette
+            s.actions.push(.OpenPalette)
+            s.input_dirty = true
+            return true
+        }
+        if code == 108u32 || code == 76u32 { // ^l switch model
+            s.actions.push(.SwitchModel)
+            s.input_dirty = true
+            return true
+        }
+        if code == 103u32 || code == 71u32 { // ^g toggle agents panel
+            toggle_agents_panel(mut s)
+            return true
+        }
+        if code == 111u32 || code == 79u32 { // ^o toggle all tool details
+            toggle_all_tools(mut s)
+            return true
+        }
+        if code == 116u32 || code == 84u32 { // ^t new session
+            s.actions.push(.NewSession)
+            s.input_dirty = true
+            return true
+        }
+        return false
+    }
+
+    // If editing approval command text
+    if s.pending_approval is .Some(req) && req.editing {
+        if code == terminal.KEY_ESCAPE {
+            s.pending_approval = .Some(ApprovalRequest { editing: false, ..req })
+            s.input_dirty = true
+            return true
+        }
+        if code == terminal.KEY_ENTER {
+            s.pending_approval = .Some(ApprovalRequest { editing: false, ..req })
+            return answer_approval(mut s, .AllowOnce)
+        }
+        if code == terminal.KEY_BACKSPACE {
+            let bl = req.edit_buf.len()
+            let next = if bl > 0u64 {
+                let prev = req.edit_buf.floor_char_boundary(bl - 1u64)
+                req.edit_buf[0u64..prev].clone()
+            } else {
+                ""
+            }
+            s.pending_approval = .Some(ApprovalRequest { edit_buf: next, ..req })
+            s.input_dirty = true
+            return true
+        }
+        if code >= 32u32 && code <= 126u32 && !has_alt_or_super {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(code.to_u8())
+            let ch = b.to_str() catch { std.Malformed { .. } => "?" }
+            let next = req.edit_buf.clone()
+            next.push(ch)
+            s.pending_approval = .Some(ApprovalRequest { edit_buf: next, ..req })
+            s.input_dirty = true
+            return true
+        }
+        return false
+    }
+
+    // Escape: close narrow full-screen panel, stop turn, or double-Esc undo.
+    if code == terminal.KEY_ESCAPE {
+        if agents_full_screen(s) {
+            s.panel_open = false
+            s.input_dirty = true
+            return true
+        }
+        if s.working {
+            s.working = false
+            s.status_note = "stopping"
+            s.actions.push(.StopTurn)
+            s.last_esc_ns = 0u64
+            s.input_dirty = true
+            return true
+        }
+        if s.last_esc_ns > 0u64 && now_ns >= s.last_esc_ns && now_ns - s.last_esc_ns <= DOUBLE_ESC_NS {
+            s.actions.push(.UndoLastMessage)
+            s.last_esc_ns = 0u64
+            s.input_dirty = true
+            return true
+        }
+        s.last_esc_ns = now_ns
+        return true
+    }
+
+    // Non-Esc key resets double-Esc timer.
+    s.last_esc_ns = 0u64
+
+    // Tab cycles mode
+    if code == terminal.KEY_TAB {
+        cycle_mode(mut s)
+        return true
+    }
+
+    // Enter sends/queues; Shift+Enter inserts newline.
+    if code == terminal.KEY_ENTER {
+        if has_shift {
+            s.input.push("\n")
+            s.input_dirty = true
+            return true
+        }
+        if !s.input.is_empty() {
+            let msg = s.input.clone()
+            s.input = ""
+            if s.working {
+                s.actions.push(.QueuePrompt { text: msg })
+            } else {
+                s.actions.push(.SendPrompt { text: msg })
+            }
+            s.input_dirty = true
+            return true
+        }
+        return false
+    }
+
+    // Backspace
+    if code == terminal.KEY_BACKSPACE {
+        let il = s.input.len()
+        if il > 0u64 {
+            let prev = s.input.floor_char_boundary(il - 1u64)
+            s.input = s.input[0u64..prev].clone()
+            s.input_dirty = true
+            return true
+        }
+        return false
+    }
+
+    // Navigation keys
+    if code == terminal.KEY_UP {
+        s.vlist.set_follow_tail(false, vh)
+        s.vlist.scroll_by(-1i64, vh)
+        s.input_dirty = true
+        return true
+    }
+    if code == terminal.KEY_DOWN {
+        s.vlist.scroll_by(1i64, vh)
+        s.input_dirty = true
+        return true
+    }
+    if code == terminal.KEY_PAGE_UP {
+        s.vlist.set_follow_tail(false, vh)
+        s.vlist.scroll_by(-vh, vh)
+        s.input_dirty = true
+        return true
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        s.vlist.scroll_by(vh, vh)
+        s.input_dirty = true
+        return true
+    }
+    if code == terminal.KEY_HOME {
+        s.vlist.set_follow_tail(false, vh)
+        s.vlist.scroll_to(0i64, vh)
+        s.input_dirty = true
+        return true
+    }
+    if code == terminal.KEY_END {
+        s.vlist.set_follow_tail(true, vh)
+        s.input_dirty = true
+        return true
+    }
+
+    // Single-key approval shortcuts (only when input empty AND >= 300ms since box appeared)
+    if !has_alt_or_super && approval_keys_ready(s, now_ns) {
+        if code == 121u32 || code == 89u32 { // y
+            return answer_approval(mut s, .AllowOnce)
+        }
+        if code == 97u32 || code == 65u32 { // a
+            let rule = match s.pending_approval.clone() {
+                .Some(req) => req.allow_rule,
+                .None => "",
+            }
+            return answer_approval(mut s, .AlwaysAllow { rule })
+        }
+        if code == 110u32 || code == 78u32 { // n
+            return answer_approval(mut s, .Deny)
+        }
+        if code == 101u32 || code == 69u32 { // e
+            return handle_msg(mut s, .ApproveEdit, now_ns)
+        }
+    }
+
+    // Printable ASCII into composer
+    if code >= 32u32 && code <= 126u32 && !has_alt_or_super {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(code.to_u8())
+        let ch = b.to_str() catch { std.Malformed { .. } => "?" }
+        if s.input.is_empty() && (ch == "/" || ch == "@" || ch == "!") {
+            s.actions.push(.PrefixShortcut { ch: ch.clone() })
+        }
+        s.input.push(ch)
+        s.input_dirty = true
+        return true
+    }
+
+    false
+}
+
+/// Handle mouse wheel and panel-edge drag events.
+/// Returns `false` immediately when `config.mouse == false`.
+pub fn handle_mouse_event(mut s: SessionState, kind: u8, col: u16, row: u16) -> bool {
+    if !s.config.mouse {
+        return false
+    }
+    let _ = row
+    let vh = s.viewport_h.to_i64()
+    let edge = panel_edge_col(s)
+    if kind == terminal.MOUSE_PRESS {
+        if show_side_panel(s) && col >= edge - 1u16 && col <= edge + 1u16 {
+            s.dragging_panel_edge = true
+            return true
+        }
+        return false
+    }
+    if kind == terminal.MOUSE_DRAG {
+        if s.dragging_panel_edge && s.cols > col {
+            set_panel_width(mut s, s.cols - col)
+            return true
+        }
+        return false
+    }
+    if kind == terminal.MOUSE_RELEASE {
+        if s.dragging_panel_edge {
+            s.dragging_panel_edge = false
+            return true
+        }
+        return false
+    }
+    if kind == terminal.MOUSE_SCROLL_UP {
+        if show_side_panel(s) && col >= edge {
+            if s.agents_scroll > 0u32 {
+                s.agents_scroll -= 1u32
+            }
+        } else {
+            s.vlist.set_follow_tail(false, vh)
+            s.vlist.scroll_by(-3i64, vh)
+        }
+        s.input_dirty = true
+        return true
+    }
+    if kind == terminal.MOUSE_SCROLL_DOWN {
+        if show_side_panel(s) && col >= edge {
+            if s.agents_scroll.to_u64() + 1u64 < s.tasks.len() {
+                s.agents_scroll += 1u32
+            }
+        } else {
+            s.vlist.scroll_by(3i64, vh)
+        }
+        s.input_dirty = true
+        return true
+    }
+    false
+}
+
+/// Dispatch any `terminal.Event` into `SessionState`.
+pub fn handle_event(mut s: SessionState, ev: terminal.Event, now_ns: u64) -> bool {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => handle_key_event(mut s, code, mods, kind, now_ns),
+        terminal.Event.Mouse { kind, col, row, .. } => handle_mouse_event(mut s, kind, col.to_u16(), row.to_u16()),
+        terminal.Event.Resize { cols, rows, .. } => {
+            resize_session(mut s, cols.to_u16(), rows.to_u16())
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Load only the visible window of transcript rows into `s.visible_texts`.
+/// Disk-backed rows are fetched with a single coalesced `read_at` call.
+pub fn load_visible_rows_from_fd(fd: std.os.Fd, mut s: SessionState, vr: tui.VisibleRange) needs { std.sys.Fs } {
+    s.visible_texts.clear()
+    s.visible_start = vr.first
+    if vr.end <= vr.first || s.index.is_empty() {
+        return
+    }
+    // Check if the window contains any disk-backed rows.
+    let first_disk: Option<u64> = .None
+    let last_disk: u64 = 0u64
+    let r_end = if vr.end <= s.index.len() { vr.end } else { s.index.len() }
+    for r in vr.first..r_end {
+        if s.index[r].on_disk {
+            if first_disk.is_none() {
+                first_disk = .Some(r)
+            }
+            last_disk = r
+        }
+    }
+    let read_start = 0u64
+    let raw_len = 0u64
+    s.read_buf.clear()
+    if first_disk is .Some(fd_first) {
+        read_start = s.index[fd_first].offset
+        let last_m = s.index[last_disk]
+        let read_end = last_m.offset + last_m.len.to_u64()
+        let span = if read_end > read_start { read_end - read_start } else { 0u64 }
+        if span > 0u64 && span <= 262144u64 {
+            let got = 0u64
+            while got < span {
+                let n = std.sys.Fs.read_at(fd, read_start + got, span - got, mut s.read_buf) catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+                if n == 0u64 { break }
+                got += n
+            }
+        }
+        raw_len = s.read_buf.view_of().len()
+    }
+    let raw = s.read_buf.view_of()
+    let tw = transcript_text_width(s).to_u64()
+    let uw = user_text_width(s).to_u64()
+    let vh = s.viewport_h.to_i64()
+    let height_changed = false
+    for r in vr.first..r_end {
+        let m = s.index[r]
+        if m.on_disk {
+            if m.offset >= read_start {
+                let rel = m.offset - read_start
+                let mend = rel + m.len.to_u64()
+                if mend <= raw_len {
+                    let txt = std.text.from_utf8_slice(raw[rel..mend]) catch {
+                        std.Malformed { .. } => "<utf8 error>",
+                    }
+                    let cleaned = clean_text(txt)
+                    let max_c = if m.kind == KIND_USER { uw } else { tw }
+                    let h = wrapped_height(cleaned, max_c)
+                    if s.vlist.height(r) != h {
+                        let _ = s.vlist.set_height(r, h)
+                        height_changed = true
+                    }
+                    s.visible_texts.push(cleaned)
+                } else {
+                    s.visible_texts.push("")
+                }
+            } else {
+                s.visible_texts.push("")
+            }
+        } else {
+            let i_ix = m.offset
+            if i_ix < s.inline_rows.len() {
+                s.visible_texts.push(s.inline_rows[i_ix].text.clone())
+            } else {
+                s.visible_texts.push("")
+            }
+        }
+    }
+    if height_changed && s.vlist.is_following_tail() {
+        s.vlist.set_follow_tail(true, vh)
+    }
+}
+
+/// Populate `s.visible_texts` from in-memory rows (no filesystem needed).
+pub fn load_visible_rows_inline(mut s: SessionState, vr: tui.VisibleRange) {
+    s.visible_texts.clear()
+    s.visible_start = vr.first
+    if vr.end <= vr.first || s.index.is_empty() {
+        return
+    }
+    let r_end = if vr.end <= s.index.len() { vr.end } else { s.index.len() }
+    for r in vr.first..r_end {
+        let m = s.index[r]
+        if !m.on_disk && m.offset < s.inline_rows.len() {
+            s.visible_texts.push(s.inline_rows[m.offset].text.clone())
+        } else {
+            s.visible_texts.push("")
+        }
+    }
+}
