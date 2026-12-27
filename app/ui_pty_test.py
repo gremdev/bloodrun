@@ -528,7 +528,7 @@ def test_main_flows(srv):
         m = p.mark()
         p.send("run long\r")
         assert p.read_until("waiting for you", 10.0, start_pos=m), f"Missing waiting for you:\n{strip_ansi(p.buf[m:])}"
-        assert p.read_until("scroll to end", 5.0, start_pos=m), f"Allow should be blocked before scroll:\n{strip_ansi(p.buf[m:])}"
+        assert p.read_until("Show more", 5.0, start_pos=m), f"Allow should be blocked before scroll:\n{strip_ansi(p.buf[m:])}"
         q_screen = strip_ansi(p.buf[m:])
         assert "echo start" in q_screen and "rm -rf ./important" in q_screen
         assert "echo startrm -rf" not in q_screen, "Lines were joined together!"
@@ -547,9 +547,11 @@ def test_main_flows(srv):
         m = p.mark()
         p.send("scroll long\r")
         assert p.wait_screen("Run this command?", 8.0), f"No long question:\n{p.screen_text()}"
-        assert p.wait_screen("scroll to end", 3.0), f"Allow not gated:\n{p.screen_text()}"
+        assert p.wait_screen("Show more  y", 3.0), f"Allow not gated:\n{p.screen_text()}"
         assert "Allow  y" not in p.screen_text(), f"Allow visible before end:\n{p.screen_text()}"
-        p.send("\x1b[6~")  # PageDown
+        assert "Edit command" not in p.screen_text(), f"Edit offered but not supported:\n{p.screen_text()}"
+        time.sleep(0.31)
+        p.send("y")  # shows the next part, allows nothing
         assert p.wait_screen("THE-END", 3.0), f"End of long command never visible:\n{p.screen_text()}"
         assert p.wait_screen("Allow  y", 3.0), f"Allow not enabled after end:\n{p.screen_text()}"
         time.sleep(0.31)
@@ -570,6 +572,20 @@ def test_main_flows(srv):
         p.send("n\r")
         assert p.read_until("WRITE_DENIED", 10.0, start_pos=m)
         print("PASS 2-write-shows-content")
+
+        # a long file can be allowed at once, without scrolling through it
+        srv.set_script([
+            ("fast", reply(calls=[("call_0", "write", {"path": "long.txt", "content": "\n".join(f"row {i}" for i in range(60))})])),
+            ("fast", reply("LONG_WRITE_OK")),
+        ])
+        m = p.mark()
+        p.send("write long file\r")
+        assert p.wait_screen("more lines", 10.0), p.screen_text()
+        assert "Allow  y" in p.screen_text() and "Show more" not in p.screen_text(), p.screen_text()
+        time.sleep(0.35)
+        p.send("y\r")
+        assert p.read_until("LONG_WRITE_OK", 10.0, start_pos=m), p.screen_text()
+        print("PASS 2-long-write-allowed-at-once")
 
         # mode change while working stays pending until turn finishes
         gate = threading.Event()
