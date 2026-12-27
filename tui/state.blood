@@ -198,7 +198,8 @@ pub fn refresh_viewport_h(mut s: SessionState) {
             let max_vis = if is_compact(s) { 4u64 } else { APPROVAL_MAX_VISIBLE_LINES }
             let show_n = if total < max_vis { total } else { max_vis }
             let extra_hint: u64 = if total > show_n { 1u64 } else { 0u64 }
-            let reason_rows: u64 = if !req.why.is_empty() {
+            let why_inline = !req.why.is_empty() && !is_compact(s) && req.why.len() <= 36u64
+            let reason_rows: u64 = if !req.why.is_empty() && !why_inline {
                 wrapped_height(req.why, approval_cmd_width(s).to_u64()).to_u64()
             } else {
                 0u64
@@ -209,7 +210,10 @@ pub fn refresh_viewport_h(mut s: SessionState) {
     }
     sync_composer_from_input(mut s)
     let comp_rows = composer_visible_rows(s)
-    s.viewport_h = compute_viewport_h(s.rows, s.pending_approval.is_some(), s.attachments.len(), cmd_rows, comp_rows, show_live_line(s))
+    let compact = is_compact(s)
+    let top_gap: u16 = if compact { 0u16 } else { 1u16 }
+    let approval_gap: u16 = if compact || !s.pending_approval.is_some() { 0u16 } else { 1u16 }
+    s.viewport_h = compute_viewport_h(s.rows, s.pending_approval.is_some(), s.attachments.len(), cmd_rows, comp_rows, show_live_line(s), top_gap, approval_gap)
     // Keep the chat pinned to the bottom when the composer or approval box grows.
     if s.vlist.is_following_tail() {
         s.vlist.set_follow_tail(true, s.viewport_h.to_i64())
@@ -229,18 +233,24 @@ pub fn rewrap_transcript(mut s: SessionState) {
         if m.on_disk {
             continue
         }
-        let h = if m.kind == KIND_TOOL_HEAD && m.tool_ix.to_u64() < s.tools.len() {
-            tool_block_height(s, m.tool_ix)
-        } else if m.offset < s.inline_rows.len() {
-            let max_c = if m.kind == KIND_USER { uw } else { tw_u64 }
-            if m.kind == KIND_ASST {
-                let (fl, lg) = row_md_state(s, r)
-                md_row_height(s.inline_rows[m.offset].text, fl, lg, max_c.to_u16())
-            } else {
-                wrapped_height(s.inline_rows[m.offset].text, max_c)
-            }
+        let h = if is_redundant_spacer(s, r) {
+            0i64
         } else {
-            1i64
+            let gap = row_gap_before(s, r)
+            let body_h = if m.kind == KIND_TOOL_HEAD && m.tool_ix.to_u64() < s.tools.len() {
+                tool_block_height(s, m.tool_ix)
+            } else if m.offset < s.inline_rows.len() {
+                let max_c = if m.kind == KIND_USER { uw } else { tw_u64 }
+                if m.kind == KIND_ASST {
+                    let (fl, lg) = row_md_state(s, r)
+                    md_row_height(s.inline_rows[m.offset].text, fl, lg, max_c.to_u16())
+                } else {
+                    wrapped_height(s.inline_rows[m.offset].text, max_c)
+                }
+            } else {
+                1i64
+            }
+            gap + body_h
         }
         if s.vlist.height(r) != h {
             let _ = s.vlist.set_height(r, h)
@@ -275,7 +285,7 @@ pub fn push_inline_row(mut s: SessionState, raw_text: str, kind: u8, tool_ix: u3
     } else {
         (MD_NORMAL, LANG_NONE)
     }
-    let h = if kind == KIND_TOOL_HEAD && tool_ix.to_u64() < s.tools.len() {
+    let body_h = if kind == KIND_TOOL_HEAD && tool_ix.to_u64() < s.tools.len() {
         tool_block_height(s, tool_ix)
     } else if kind == KIND_USER {
         wrapped_height(text, user_text_width(s).to_u64())
@@ -284,7 +294,20 @@ pub fn push_inline_row(mut s: SessionState, raw_text: str, kind: u8, tool_ix: u3
     } else {
         wrapped_height(text, transcript_text_width(s).to_u64())
     }
+    // Name the active tab from the first user message when it still has the placeholder title.
+    if kind == KIND_USER && !text.is_empty() {
+        for ti in 0u64..s.tabs.len() {
+            if s.tabs[ti].active && (s.tabs[ti].title.is_empty() || s.tabs[ti].title == "setup" || s.tabs[ti].title == "new session") {
+                let next_title = tab_title_from_prompt(text, 28u64)
+                if !next_title.is_empty() {
+                    s.tabs[ti].title = next_title
+                }
+                break
+            }
+        }
+    }
     let row_ix = s.inline_rows.len()
+    let idx_pos = s.index.len()
     s.inline_rows.push(InlineRow {
         text,
         kind,
@@ -301,6 +324,11 @@ pub fn push_inline_row(mut s: SessionState, raw_text: str, kind: u8, tool_ix: u3
     })
     s.md_flags.push(md_fl)
     s.md_langs.push(md_lg)
+    let h = if is_redundant_spacer(s, idx_pos) {
+        0i64
+    } else {
+        row_gap_before(s, idx_pos) + body_h
+    }
     let _ = s.vlist.push(h)
     row_ix
 }
@@ -346,6 +374,11 @@ pub fn push_tool_block(mut s: SessionState, block: ToolBlock) -> u32 {
         is_diff: block.is_diff,
         open: block.open,
         lines: cleaned_lines,
+        started_at_ns: block.started_at_ns,
+        duration_ms: block.duration_ms,
+        status: block.status,
+        raw_args: block.raw_args.clone(),
+        full_command: clean_text(block.full_command),
     }
     s.tools.push(clean_block)
     let _ = push_inline_row(mut s, "", KIND_TOOL_HEAD, t_ix, block.file_path, block.file_line)
@@ -522,7 +555,7 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
             s.streaming_row_ix = .None
             s.streaming_buf = ""
             s.active_tool_id = id.clone()
-            let verb = clean_text(name)
+            let verb = normalize_tool_verb(name)
             s.status_note = verb.clone()
             let _ = push_tool_block(mut s, ToolBlock {
                 id: id.clone(),
@@ -539,6 +572,8 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
                 started_at_ns: s.next_motion_ns,
                 duration_ms: 0u64,
                 status: TOOL_STATUS_RUNNING,
+                raw_args: "",
+                full_command: "",
             })
             s.stream_dirty = true
         },
@@ -546,10 +581,22 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
             let safe_args = clean_multiline(args)
             for i in 0u64..s.tools.len() {
                 if s.tools[i].id == id {
-                    if s.tools[i].target.is_empty() {
-                        s.tools[i].target = safe_args.clone()
+                    if s.tools[i].raw_args.is_empty() {
+                        s.tools[i].raw_args = safe_args.clone()
                     } else {
-                        s.tools[i].target.push(safe_args)
+                        s.tools[i].raw_args.push(safe_args)
+                    }
+                    // Long arguments arrive in many pieces: read them again
+                    // only while the row can still change, and at the end.
+                    let so_far = s.tools[i].raw_args.len()
+                    if so_far > 8192u64 && !s.tools[i].target.is_empty() && !safe_args.trim().ends_with("}") {
+                        break
+                    }
+                    let disp = format_tool_call(s.tools[i].verb, s.tools[i].raw_args, s.project_dir, s.home_dir)
+                    s.tools[i].verb = disp.verb
+                    s.tools[i].target = disp.target
+                    if !disp.file_path.is_empty() {
+                        s.tools[i].file_path = disp.file_path
                     }
                     break
                 }
@@ -613,11 +660,12 @@ pub fn apply_entry(mut s: SessionState, entry: core.Entry) {
                         }
                     },
                     .ToolUse { id, name, args } => {
+                        let disp = format_tool_call(name, args, s.project_dir, s.home_dir)
                         let _ = push_tool_block(mut s, ToolBlock {
                             id: id.clone(),
-                            verb: clean_text(name),
-                            target: clean_text(args),
-                            file_path: "",
+                            verb: disp.verb,
+                            target: disp.target,
+                            file_path: disp.file_path,
                             file_line: 0u32,
                             summary: "",
                             add_count: 0u32,
@@ -625,6 +673,8 @@ pub fn apply_entry(mut s: SessionState, entry: core.Entry) {
                             is_diff: false,
                             open: false,
                             lines: [],
+                            raw_args: clean_multiline(args),
+                            full_command: "",
                         })
                     },
                     .Thinking { text, .. } => {
@@ -639,20 +689,19 @@ pub fn apply_entry(mut s: SessionState, entry: core.Entry) {
         .Tool { call, blocks, error } => {
             let found = for i in 0u64..s.tools.len() {
                 if s.tools[i].id == call {
+                    let joined = ""
                     for b in blocks {
                         match b {
                             .Text { text } => {
-                                let lines = clean_multiline(text).split("\n")
-                                for line in lines {
-                                    s.tools[i].lines.push(ToolLine {
-                                        text: line.clone(),
-                                        kind: if error { KIND_ERROR } else { KIND_TOOL_DETAIL },
-                                    })
+                                if !joined.is_empty() {
+                                    joined.push("\n")
                                 }
+                                joined.push(text)
                             },
                             _ => (),
                         }
                     }
+                    settle_tool_block(mut s, i, clean_multiline(joined), error, joined.starts_with("denied:"))
                     break true
                 }
             } else {
@@ -1622,6 +1671,9 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
             }
             s.input_dirty = true
             return true
+        }
+        if s.focused_tool is .Some(ti) {
+            return toggle_tool(mut s, ti)
         }
         return false
     }
