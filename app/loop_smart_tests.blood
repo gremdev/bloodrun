@@ -1,0 +1,315 @@
+namespace app
+
+// Integration tests over the fake transport for the to-do tool, check
+// reminder, stuck handling, empty replies, unknown tools and the step-limit
+// summary. No paid model is called.
+
+priv fn ls_count(hay: str, needle: str) -> u64 {
+    hay.split(needle).len() - 1u64
+}
+
+test "todo tool updates the list, saves it with the session and emits an event" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-todo-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)", "edit(*)", "write(*)"], 10)?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("call_todo", "todo", "{\"items\":[{\"text\":\"Inspect the bug\",\"status\":\"done\"},{\"text\":\"Write the fix\",\"status\":\"active\"},{\"text\":\"Run tests\",\"status\":\"pending\"}]}", "msg_todo")))
+        transport.FakeControl.push(sse(200, done_sse("LISTED")))
+        let result = Loop.run_turn(mut lp, "plan the work")
+        assert result.outcome is TurnOutcome.Done
+        assert result.text == "LISTED"
+        assert lp.todos.len() == 3u64
+        assert lp.todos[1].status == "active"
+        let saved: Vec<core.TodoItem> = session.Session.load_todos(lp.store_session) ?? Vec.new<core.TodoItem>()
+        assert saved.len() == 3u64 && saved[2].text == "Run tests"
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("to-do list saved: 1 of 3 done")
+        assert texts.contains("[>] Write the fix")
+        // The Todo event was emitted while the tool ran.
+        let saw_todo: bool = {
+            let found = false
+            match lp.evt_ch {
+                .Some(ch) => {
+                    loop {
+                        match std.sync.Channel.try_recv(ch) {
+                            .Ok(ev) => {
+                                match ev {
+                                    LoopEvent.Todo { items } => {
+                                        if items.len() == 3u64 {
+                                            found = true
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            },
+                            .Err(_) => break,
+                        }
+                    }
+                },
+                .None => {},
+            }
+            found
+        }
+        assert saw_todo
+        close_loop_session(move lp)
+    }
+}
+
+test "check reminder fires once when code changed and no check ran" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-remind-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let nb: Vec<u8> = std.bytes.of_str("{\"scripts\":{\"test\":\"vitest\"}}")
+        std.sys.Fs.write(std.path.join(dir.clone(), "package.json"), nb)?
+        std.sys.Fs.write(std.path.join(dir.clone(), "bun.lockb"), std.bytes.of_str(""))?
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)", "edit(*)", "write(*)"], 10)?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("call_w1", "write", "{\"path\":\"a.ts\",\"content\":\"let x = 1\\n\"}", "m1")))
+        transport.FakeControl.push(sse(200, done_sse("FIRST_END")))
+        transport.FakeControl.push(sse(200, done_sse("SECOND_END")))
+        let result = Loop.run_turn(mut lp, "add a file")
+        assert result.outcome is TurnOutcome.Done
+        assert result.text == "SECOND_END"
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("You changed a.ts and have not checked them")
+        assert texts.contains("bun run test")
+        assert ls_count(texts, "You changed") == 1u64
+        // The reminder was a note in the saved session, before the last answer.
+        assert texts.contains("FIRST_END") && texts.contains("SECOND_END")
+        assert transport.FakeControl.requests().len() == 3u64
+        close_loop_session(move lp)
+    }
+}
+
+test "check reminder respects the setting and a check run since the change" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-remind2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let nb: Vec<u8> = std.bytes.of_str("{\"scripts\":{\"test\":\"vitest\"}}")
+        std.sys.Fs.write(std.path.join(dir.clone(), "package.json"), nb)?
+        std.sys.Fs.write(std.path.join(dir.clone(), "bun.lockb"), std.bytes.of_str(""))?
+        // Setting off: no reminder, turn ends on the first answer.
+        let root = std.path.join(dir.clone(), "data-off")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)", "edit(*)", "write(*)"], 10)?
+        lp.cfg.check_reminder = false
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("call_w1", "write", "{\"path\":\"a.ts\",\"content\":\"x\\n\"}", "m1")))
+        transport.FakeControl.push(sse(200, done_sse("DONE_OFF")))
+        let result = Loop.run_turn(mut lp, "write")
+        assert result.outcome is TurnOutcome.Done && result.text == "DONE_OFF"
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        assert !entry_texts(entries.view_of()).contains("You changed")
+        close_loop_session(move lp)
+        // A shell command that looks like a check counts, so no reminder.
+        let root2 = std.path.join(dir.clone(), "data-run")
+        let (lp2, _store2) = make_loop(dir.clone(), root2.clone(), config.Mode.AutoEdit, ["read(*)", "edit(*)", "write(*)"], 10)?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("call_w2", "write", "{\"path\":\"a.ts\",\"content\":\"x\\n\"}", "m1")))
+        transport.FakeControl.push(sse(200, tool_sse("call_s2", "shell", "{\"command\":\"echo test\"}", "m2")))
+        transport.FakeControl.push(sse(200, done_sse("DONE_CHECKED")))
+        let result2 = {
+            provide { Approver.YesOnce } {
+                Loop.run_turn(mut lp2, "write and check")
+            }
+        }
+        assert result2.outcome is TurnOutcome.Done && result2.text == "DONE_CHECKED"
+        let entries2 = session.Session.entries(lp2.store_session) ?? Vec.new()
+        assert !entry_texts(entries2.view_of()).contains("You changed")
+        close_loop_session(move lp2)
+    }
+}
+
+test "stuck loop gets one note then recovers, and repeated loops stop plainly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-stuck-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let root = std.path.join(dir.clone(), "data1")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 10)?
+        transport.FakeControl.reset()
+        for i in 0..3u64 {
+            transport.FakeControl.push(sse(200, tool_sse("call_r${i}", "read", "{\"path\":\"missing.txt\"}", "mr${i}")))
+        }
+        transport.FakeControl.push(sse(200, done_sse("RECOVERED")))
+        let result = Loop.run_turn(mut lp, "read it")
+        assert result.outcome is TurnOutcome.Done
+        assert result.text == "RECOVERED"
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("Loop check")
+        assert ls_count(texts, "Loop check") == 1u64
+        close_loop_session(move lp)
+        // Five identical failures in a row: warns at 3, then stops at 5.
+        let root2 = std.path.join(dir.clone(), "data2")
+        let (lp2, _store2) = make_loop(dir.clone(), root2.clone(), config.Mode.AutoEdit, ["read(*)"], 10)?
+        transport.FakeControl.reset()
+        for i in 0..5u64 {
+            transport.FakeControl.push(sse(200, tool_sse("call_q${i}", "read", "{\"path\":\"missing.txt\"}", "mq${i}")))
+        }
+        let result2 = Loop.run_turn(mut lp2, "read it forever")
+        match result2.outcome {
+            TurnOutcome.Failed { message } => {
+                assert message.contains("Stuck")
+                assert message.contains("read")
+                assert message.contains("continue")
+            },
+            _ => assert false,
+        }
+        close_loop_session(move lp2)
+    }
+}
+
+test "unknown tool gets closest names instead of a permission question" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-unknown-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 10)?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("call_u", "reed", "{\"path\":\"x\"}", "mu")))
+        transport.FakeControl.push(sse(200, done_sse("FIXED_TOOL_NAME")))
+        let result = Loop.run_turn(mut lp, "look")
+        assert result.outcome is TurnOutcome.Done
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("Did you mean \"read\"")
+        assert !texts.contains("permission required")
+        close_loop_session(move lp)
+    }
+}
+
+test "empty reply gets one automatic nudge and the step limit ends with a tool-free summary" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-empty-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let root = std.path.join(dir.clone(), "data1")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 10)?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, done_sse("")))
+        transport.FakeControl.push(sse(200, done_sse("ANSWER_AFTER_NUDGE")))
+        let result = Loop.run_turn(mut lp, "answer")
+        assert result.outcome is TurnOutcome.Done
+        assert result.text == "ANSWER_AFTER_NUDGE"
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("Your reply was empty")
+        assert transport.FakeControl.requests().len() == 2u64
+        close_loop_session(move lp)
+        // Step limit: one extra request with no tools asks for a summary.
+        let root2 = std.path.join(dir.clone(), "data2")
+        let (lp2, _store2) = make_loop(dir.clone(), root2.clone(), config.Mode.AutoEdit, ["read(*)"], 1)?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("call_lim", "read", "{\"path\":\"nope.txt\"}", "ml")))
+        transport.FakeControl.push(sse(200, done_sse("SUMMARY_STATE")))
+        let result2 = Loop.run_turn(mut lp2, "go on")
+        assert result2.outcome is TurnOutcome.StepLimit
+        assert result2.text == "SUMMARY_STATE"
+        let entries2 = session.Session.entries(lp2.store_session) ?? Vec.new()
+        let texts2 = entry_texts(entries2.view_of())
+        assert texts2.contains("SUMMARY_STATE")
+        assert texts2.contains("step limit")
+        let reqs = transport.FakeControl.requests()
+        assert reqs.len() == 2u64
+        let second_body = std.text.from_utf8_lossy(reqs[1].body.view_of())
+        assert second_body.contains("Do not call any tools")
+        // The tools stay defined, since the conversation has tool calls in it.
+        assert second_body.contains("\"tool_choice\":{\"type\":\"none\"}")
+        close_loop_session(move lp2)
+    }
+}
+
+test "todo list is given to the model again after a compaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-compact-todo-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path().clone())?
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = big_history_loop(dir.clone(), root.clone(), "40%", 500, true, core.Wire.AnthropicMessages, 20_000, 0)?
+        seed_big_history(mut lp, dir.clone())
+        lp.todos = [
+            core.TodoItem { text: "Keep this item", status: "active" },
+            core.TodoItem { text: "Second item", status: "pending" },
+        ]
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, json_text_sse(good_summary(), "end_turn")))
+        transport.FakeControl.push(sse(200, done_sse("AFTER_COMPACT")))
+        let result = Loop.run_turn(mut lp, "go")
+        assert result.outcome is TurnOutcome.Done
+        let seen = transport.FakeControl.requests()
+        assert seen.len() == 2u64
+        let main_body = std.text.from_utf8_lossy(seen[1].body.view_of())
+        assert main_body.contains("Current to-do list")
+        assert main_body.contains("[>] Keep this item")
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("Current to-do list")
+        close_loop_session(move lp)
+    }
+}
+
+priv fn two_reads_sse(n: u64) -> str {
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"mm${n}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-1\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n"
+    let out = start
+    for i in 0..2u64 {
+        out.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":${i},\"content_block\":{\"type\":\"tool_use\",\"id\":\"two_${n}_${i}\",\"name\":\"read\",\"input\":{}}}\n\n")
+        out.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":${i},\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"gone.txt\\\"}\"}}\n\n")
+        out.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":${i}}\n\n")
+    }
+    out.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    out
+}
+
+test "a loop note never stands between the results of one step" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-note-order-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let (lp, _store) = make_loop(dir.clone(), std.path.join(dir.clone(), "data"), config.Mode.AutoEdit, ["read(*)"], 10)?
+        transport.FakeControl.reset()
+        // The third identical failure is the first of two calls in step two.
+        transport.FakeControl.push(sse(200, two_reads_sse(1u64)))
+        transport.FakeControl.push(sse(200, two_reads_sse(2u64)))
+        transport.FakeControl.push(sse(200, done_sse("OUT_OF_IT")))
+        let result = Loop.run_turn(mut lp, "read it")
+        assert result.outcome is TurnOutcome.Done
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        let order = ""
+        for e in entries {
+            match e.kind {
+                core.EntryKind.Tool { .. } => order.push("T"),
+                core.EntryKind.Assistant { .. } => order.push("A"),
+                core.EntryKind.Note { .. } => order.push("N"),
+                _ => {},
+            }
+        }
+        std.r#test.assert_eq_str("order", order, "ATTATTNA")
+        close_loop_session(move lp)
+    }
+}
+
+test "finished work that ends without a word is done, not failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-silent-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let (lp, _store) = make_loop(dir.clone(), std.path.join(dir.clone(), "data"), config.Mode.AutoEdit, ["read(*)"], 10)?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("call_s", "read", "{\"path\":\"gone.txt\"}", "ms")))
+        transport.FakeControl.push(sse(200, done_sse("")))
+        transport.FakeControl.push(sse(200, done_sse("")))
+        let result = Loop.run_turn(mut lp, "do it")
+        assert result.outcome is TurnOutcome.Done
+        assert transport.FakeControl.requests().len() == 3u64
+        close_loop_session(move lp)
+    }
+}

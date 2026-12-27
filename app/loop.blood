@@ -39,6 +39,8 @@ pub enum LoopEvent {
     Notice { text: str }
     /// A message typed during the turn reached the agent.
     Steered { text: str }
+    /// The agent's to-do list changed.
+    Todo { items: Vec<core.TodoItem> }
 }
 
 /// One approval question for a tool call: the toolbox's decision and reason,
@@ -98,7 +100,8 @@ pub struct LoopConfig {
     pub max_steps: u64 = DEFAULT_MAX_STEPS
     pub json: bool = false
     pub compact_auto: bool = true
-    pub compact_model: str = "same",
+    pub compact_model: str = "same"
+    pub check_reminder: bool = true,
 }
 
 /// The result of a compaction request (`Loop.compact` / auto compaction).
@@ -266,6 +269,14 @@ pub struct Loop {
     pub memory_snapshot: Option<context.Memory>
     pub resource_warnings: Vec<str>
     pub orch_tool: Option<OrchToolBridge>
+    pub todos: Vec<core.TodoItem>
+    priv stuck: StuckTracker
+    priv stuck_note: str
+    priv changed_code: Vec<str>
+    priv tool_seq: u64
+    priv change_seq: u64
+    priv check_seq: u64
+    priv check_reminded: bool
     priv last_reason: Option<core.StopReason>
     priv last_usage: Option<core.Usage>
     priv answer_text: str
@@ -312,6 +323,14 @@ pub fn Loop.new(
         memory_snapshot: .None,
         resource_warnings: [],
         orch_tool: .None,
+        todos: [],
+        stuck: StuckTracker.new(),
+        stuck_note: "",
+        changed_code: [],
+        tool_seq: 0u64,
+        change_seq: 0u64,
+        check_seq: 0u64,
+        check_reminded: false,
         last_reason: .None,
         last_usage: .None,
         answer_text: "",
@@ -887,6 +906,12 @@ priv fn run_compaction(
     if !use_other {
         lp.ctx = work_ctx
     }
+    if !lp.todos.is_empty() {
+        match save_note(mut lp, todo_compaction_note(lp.todos.view_of())) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
     lp.ctx.note_compacted()
     credit_summary_usage(mut lp, att.usage, att.cost)
     emit_summary_usage(mut lp, att.usage)
@@ -1083,7 +1108,8 @@ priv fn normalize_blocks(blocks: [core.Block], used_before: [str]) -> (Vec<core.
             core.Block.ToolUse { id: given, name, args } => {
                 let id = unique_call_id(used.view_of(), given)
                 used.push(id.clone())
-                if args_are_object(args.clone()) {
+                let array_ok = name == "todo" && args.trim().starts_with("[")
+                if args_are_object(args.clone()) || array_ok {
                     out.push(core.Block.ToolUse { id: id.clone(), name: name.clone(), args: args.clone() })
                 } else {
                     bad.push(id.clone())
@@ -1163,6 +1189,20 @@ pub fn repair_pending(mut lp: Loop) -> Result<u64, session.Error> needs { std.sy
     settle_pending(mut lp, blocks.view_of(), "tool call interrupted before it finished; it may have run, so check its effect before repeating it")
 }
 
+priv fn block_plain_text(block: core.Block) -> str {
+    match block {
+        core.Block.Text { text } => text.clone(),
+        core.Block.ToolResult { id: _, blocks, error: _ } => {
+            let out = ""
+            for inner in blocks {
+                out.push(block_plain_text(inner.clone()))
+            }
+            out
+        },
+        _ => "",
+    }
+}
+
 priv fn tool_outcome(id: str, r: tools.ToolResult) -> (core.Block, bool) {
     if r.status == tools.Status.Ask || r.status == tools.Status.Deny {
         return (tool_result_block(id, "denied: ${r.text}", true), true)
@@ -1215,6 +1255,47 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
     // A mode the user just chose counts from this call on, not from the next turn.
     if Approver.mode() is .Some(m) {
         lp.toolbox.context.mode = m
+    }
+    // What is asked about, shown and run is the same, repaired form.
+    let args: str = tools.repair_args(name, args)
+    if name == "todo" {
+        let parsed = tools.parse_todo_args(args.clone())
+        match move parsed {
+            .Err(msg) => {
+                emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: msg.clone(), error: true })
+                return (tool_result_block(id, msg, true), true)
+            },
+            .Ok(items) => {
+                match try session.Session.save_todos(lp.store_session, items.clone()) {
+                    .Ok(_) => {},
+                    .Err(se) => {
+                        let msg = "todo: could not save the list: ${session.Error.message(se)}"
+                        emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: msg.clone(), error: true })
+                        return (tool_result_block(id, msg, true), true)
+                    },
+                }
+                lp.todos = items.clone()
+                emit(mut lp, LoopEvent.Todo { items: items.clone() })
+                let done = core.todo_done_count(items.view_of())
+                let summary = "to-do list saved: ${done} of ${items.len()} done\n${tools.todo_text(items.view_of())}\n"
+                emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: summary.clone(), error: false })
+                return (tool_result_block(id, summary, false), false)
+            },
+        }
+    }
+    let unknown_tool = false
+    match tools.definition(name.clone()) {
+        .Some(_) => {},
+        .None => {
+            if name != orch_tool_name() {
+                unknown_tool = true
+            }
+        },
+    }
+    if unknown_tool {
+        let text = tools.unknown_tool_message(name.clone())
+        emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: text.clone(), error: true })
+        return (tool_result_block(id, text, true), true)
     }
     if name == orch_tool_name() {
         let subject = "agents" // rule candidate is `other(agents)`
@@ -1336,17 +1417,66 @@ priv fn run_tools_phase(mut lp: Loop, reply_blocks: [core.Block], calls: Vec<(st
             }
         }
         let (blk, err) = run_one_tool(mut lp, cid.clone(), name.clone(), args.clone())
+        let result_text = block_plain_text(blk.clone())
         match save_one_result(mut lp, blk, err) {
             .Ok(_) => {},
             .Err(se) => {
                 return .Some(TurnOutcome.Failed { message: "could not save the result of ${name}: ${session.Error.message(se)}" })
             },
         }
+        lp.tool_seq += 1u64
+        let action = lp.stuck.record(name.clone(), args.clone(), err, result_text.clone())
+        match action {
+            StuckAction.None => {},
+            // Saved after all results of this step: nothing may stand between
+            // a call and its result.
+            StuckAction.Remind { text } => lp.stuck_note = text,
+            StuckAction.Stop { message } => {
+                match settle_pending(mut lp, reply_blocks, "not run: stopped because the agent was stuck") {
+                    .Ok(_) => {},
+                    .Err(se) => {
+                        return .Some(TurnOutcome.Failed { message: "could not save a stopped result: ${session.Error.message(se)}" })
+                    },
+                }
+                return .Some(TurnOutcome.Failed { message: message.clone() })
+            },
+        }
+        if !err && (name == "edit" || name == "write") {
+            let fixed = tools.repair_args(name.clone(), args.clone())
+            match tools.arg_text(fixed, "path".clone()) {
+                .Some(path) => {
+                    if is_code_file(path.clone()) {
+                        lp.changed_code.push(path.clone())
+                        lp.change_seq = lp.tool_seq
+                    }
+                },
+                .None => {},
+            }
+        }
+        if name == "shell" && !result_text.starts_with("denied:") && !result_text.starts_with("cancelled") {
+            let fixed = tools.repair_args("shell", args.clone())
+            match tools.arg_text(fixed, "command".clone()) {
+                .Some(cmd) => {
+                    if looks_like_check_command(cmd) {
+                        lp.check_seq = lp.tool_seq
+                    }
+                },
+                .None => {},
+            }
+        }
         if std.tasks.scope_cancelled() {
             match settle_pending(mut lp, reply_blocks, "cancelled after this tool call; remaining calls did not run") {
                 .Ok(_) => return .Some(TurnOutcome.Cancelled),
                 .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a cancelled result: ${session.Error.message(se)}" }),
             }
+        }
+    }
+    if !lp.stuck_note.is_empty() {
+        let note = lp.stuck_note.clone()
+        lp.stuck_note = ""
+        match save_note(mut lp, note) {
+            .Ok(_) => emit_notice(mut lp, "the agent was repeating itself; asked it to try another way"),
+            .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a loop note: ${session.Error.message(se)}" }),
         }
     }
     .None
@@ -1635,6 +1765,74 @@ priv fn report_session_drift(mut lp: Loop) needs { std.sys.Fs, std.sys.Clock } {
     }
 }
 
+priv fn step_limit_summary(mut lp: Loop, max_steps: u64) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+} {
+    if std.tasks.scope_cancelled() {
+        return
+    }
+    let entries = match fresh_entries(lp) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let temp: Vec<core.Entry> = []
+    for e in entries {
+        temp.push(e.clone())
+    }
+    let prompt = "The step limit (${max_steps} steps in this turn) was reached. Do not call any tools. Summarize briefly: what is done, what is left, and the next step. The user can say \"continue\" to resume."
+    temp.push(core.Entry {
+        id: "__step_limit_prompt_${lp.tool_seq}__",
+        parent: .None,
+        time: 0,
+        kind: core.EntryKind.Note { text: prompt },
+    })
+    let tmp_ctx = lp.ctx.clone()
+    let built: Option<context.Built> = match try tmp_ctx.build_no_tools(temp.view_of(), now_ms()) {
+        .Ok(b) => .Some(b),
+        .Err(_) => .None,
+    }
+    match built {
+        .None => {},
+        .Some(b) => {
+            let stream_sink = lp.sink.share()
+            let got: Result<provider.Reply, provider.Error> = try provider.stream(lp.prov.clone(), b.request.clone(), lp.model_price, { move raw => {
+                let _ = std.sync.Sink.send(stream_sink, LoopEvent.Core(raw))
+            } })
+            std.sync.Sink.release(move stream_sink)
+            match got {
+                .Ok(reply) => {
+                    let text = collect_text(reply.blocks.view_of())
+                    if !text.trim().is_empty() {
+                        let blocks = mark_reasoning([core.Block.Text { text: text.clone() }], lp.model.clone())
+                        match add_entry(mut lp, core.EntryKind.Assistant { blocks }) {
+                            .Ok(_) => {},
+                            .Err(_) => {},
+                        }
+                        lp.answer_text = text.clone()
+                        match reply.usage {
+                            .Some(u) => {
+                                lp.last_usage = .Some(u)
+                                lp.ctx.note_usage(u)
+                                lp.session_usage = add_usage(lp.session_usage, u)
+                                add_session_cost(mut lp, reply.cost)
+                                emit_core(mut lp, core.Event.Usage { usage: u })
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .Err(_) => {},
+            }
+        },
+    }
+    emit_notice(mut lp, "step limit reached (${max_steps} steps). Say \"continue\" to keep going.")
+}
+
 /// Run one user turn to completion. Queued messages already waiting are
 /// saved first, in order; messages queued during the turn are saved at the
 /// next safe point (after all results of a step, before the next request).
@@ -1655,6 +1853,15 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
     lp.last_usage = .None
     lp.step_count = 0
     lp.compact_blocked = .None
+    lp.stuck = StuckTracker.new()
+    lp.stuck_note = ""
+    lp.changed_code = []
+    lp.tool_seq = 0u64
+    lp.change_seq = 0u64
+    lp.check_seq = 0u64
+    lp.check_reminded = false
+    let empty_nudged = false
+    let cutoff_nudges: u64 = 0u64
     let cancelled = std.tasks.scope_cancelled()
 
     // Edits made to memory or skills since the previous turn become a note at
@@ -1786,6 +1993,33 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
             add_session_cost(mut lp, reply_cost)
         }
 
+        let calls_now = tool_calls_of(norm_blocks.view_of())
+        let reply_text_now = collect_text(norm_blocks.view_of())
+        if calls_now.is_empty() && reply_text_now.trim().is_empty() {
+            if !empty_nudged {
+                empty_nudged = true
+                let nudge = "Your reply was empty. Continue the task, or answer the user plainly.".clone()
+                match save_note(mut lp, nudge.clone()) {
+                    .Ok(_) => {
+                        emit_notice(mut lp, "the model sent an empty reply; asked it to go on")
+                    },
+                    .Err(se) => {
+                        failed_message = "could not save the empty-reply note: ${session.Error.message(se)}"
+                        outcome = .Failed { message: failed_message.clone() }
+                        break
+                    },
+                }
+                continue
+            }
+            if lp.tool_seq > 0u64 {
+                // Some models end finished work without a word.
+                outcome = .Done
+                break
+            }
+            failed_message = "the model sent an empty reply twice; try again or switch the model".clone()
+            outcome = .Failed { message: failed_message.clone() }
+            break
+        }
         // Save the assistant entry before running any tool, so a kill here
         // still resumes with the calls recorded (repair settles them as
         // may-have-run). A failed save stops the turn: no tool runs whose
@@ -1802,12 +2036,27 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
 
         let calls = tool_calls_of(norm_blocks.view_of())
         if calls.is_empty() {
+            if lp.cfg.check_reminder && !lp.check_reminded && !lp.changed_code.is_empty() && lp.change_seq > lp.check_seq {
+                let rem = reminder_text(lp.changed_code.view_of(), lp.toolbox.context.project.clone())
+                match save_note(mut lp, rem.clone()) {
+                    .Ok(_) => {
+                        lp.check_reminded = true
+                        emit_notice(mut lp, "asked the agent to check its changes")
+                        continue
+                    },
+                    .Err(se) => {
+                        failed_message = "could not save the check reminder: ${session.Error.message(se)}"
+                        outcome = .Failed { message: failed_message.clone() }
+                        break
+                    },
+                }
+            }
             outcome = .Done
             break
         }
 
         if lp.last_reason is .Some(core.StopReason.MaxTokens) {
-            match settle_pending(mut lp, norm_blocks.view_of(), "the reply stopped at the output limit; this tool call was cut off and did not run") {
+            match settle_pending(mut lp, norm_blocks.view_of(), "the reply was cut off at the output limit in the middle of a tool call; this call did not run") {
                 .Ok(_) => {},
                 .Err(se) => {
                     failed_message = "could not save a tool result: ${session.Error.message(se)}"
@@ -1815,7 +2064,22 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
                     break
                 },
             }
-            failed_message = "the reply stopped at the output limit before its tool calls could run"
+            let note = "Your reply was cut off at the output limit in the middle of a tool call. Use smaller steps: split large writes or edits into smaller pieces, or keep the reply shorter.".clone()
+            match save_note(mut lp, note.clone()) {
+                .Ok(_) => {
+                    emit_notice(mut lp, "the reply was too long and was cut off; asked for smaller steps")
+                },
+                .Err(se) => {
+                    failed_message = "could not save the cut-off note: ${session.Error.message(se)}"
+                    outcome = .Failed { message: failed_message.clone() }
+                    break
+                },
+            }
+            cutoff_nudges += 1u64
+            if cutoff_nudges <= 2u64 {
+                continue
+            }
+            failed_message = "the reply was cut off at the output limit twice in a row; use smaller steps".clone()
             outcome = .Failed { message: failed_message.clone() }
             break
         }
@@ -1845,13 +2109,16 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
         }
     }
 
+    if outcome is TurnOutcome.StepLimit {
+        step_limit_summary(mut lp, max_steps)
+    }
     match outcome {
         TurnOutcome.Done => {},
         TurnOutcome.Cancelled => {
             emit_core(mut lp, core.Event.Failed { message: "cancelled".clone() })
         },
         TurnOutcome.StepLimit => {
-            emit_core(mut lp, core.Event.Failed { message: "step limit reached (${max_steps} steps per turn)".clone() })
+            emit_core(mut lp, core.Event.Failed { message: "step limit reached (${max_steps} steps per turn); say \"continue\" to keep going".clone() })
         },
         TurnOutcome.Failed { message } => {
             emit_core(mut lp, core.Event.Failed { message: message.clone() })

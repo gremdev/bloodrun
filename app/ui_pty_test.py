@@ -3096,6 +3096,103 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
     print("PASS 41-wire-quit-keys-on-agents-and-accounts")
 
 
+def test_todo_strip_and_env_prefix(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        # A detected project check appears in the environment block.
+        with open(os.path.join(proj, "package.json"), "w") as f:
+            f.write('{"scripts":{"test":"vitest","lint":"eslint ."}}')
+        open(os.path.join(proj, "bun.lockb"), "w").write("")
+        items1 = [
+            {"text": "Read the code", "status": "done"},
+            {"text": "Write the fix", "status": "active"},
+            {"text": "Run the tests", "status": "pending"},
+        ]
+        items_done = [
+            {"text": "Read the code", "status": "done"},
+            {"text": "Write the fix", "status": "done"},
+            {"text": "Run the tests", "status": "done"},
+        ]
+        srv.set_script([
+            ("fast", reply(calls=[("call_todo1", "todo", {"items": items1})])),
+            ("fast", reply("PLANNED_OK", usage=(1000, 50))),
+            ("fast", reply("REOPENED_OK", usage=(1000, 50))),
+            ("fast", reply(calls=[("call_todo2", "todo", {"items": items_done})])),
+            ("fast", reply("ALL_DONE", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("plan it\r")
+        assert p.read_until("PLANNED_OK", 10.0, start_pos=m), f"No planned reply:\n{p.screen_text()}"
+        assert wait_seen(srv, base + 2, 5.0, p), "missing plan requests"
+        assert p.wait_screen("To-do 1 of 3", 4.0), f"Todo strip missing:\n{p.screen_text()}"
+        scr = p.screen_text()
+        assert "Write the fix" in scr and "^b all" in scr, f"Todo strip not compact:\n{scr}"
+        assert "Run the tests" not in scr, f"All items shown while folded:\n{scr}"
+        # Key opens all items.
+        p.send("\x02")
+        assert p.wait_screen("^b hide", 4.0), f"Todo list did not open:\n{p.screen_text()}"
+        scr2 = p.screen_text()
+        for text in ("Read the code", "Write the fix", "Run the tests"):
+            assert text in scr2, f"Item missing from open todo list:\n{scr2}"
+        # Clicking the header folds it again, and clicking the strip opens it.
+        pos = p.screen.find("To-do 1 of 3")
+        assert pos is not None, p.screen_text()
+        p.mouse_click(pos[1] + 2, pos[0])
+        assert p.wait_gone_screen("^b hide", 4.0), f"Click did not fold todo list:\n{p.screen_text()}"
+        assert p.wait_screen("^b all", 3.0), p.screen_text()
+        pos2 = p.screen.find("To-do 1 of 3")
+        assert pos2 is not None, p.screen_text()
+        p.mouse_click(pos2[1] + 2, pos2[0])
+        assert p.wait_screen("^b hide", 4.0), f"Click did not open todo list:\n{p.screen_text()}"
+        p.send("\x02")
+        assert p.wait_gone_screen("^b hide", 4.0), p.screen_text()
+        # The frozen system prefix carries the environment block and project checks.
+        first_raw = srv.seen[base][1]
+        sys_text = json.loads(first_raw).get("system", "")
+        assert "Environment" in sys_text and "Folder: " in sys_text, sys_text[-800:]
+        assert "Git: main" in sys_text, sys_text[-800:]
+        assert "Project: node (bun run test, bun run lint)" in sys_text, sys_text[-800:]
+        assert "Date: " in sys_text
+        tools_first = _tool_names(first_raw)
+        assert "todo" in tools_first, tools_first
+        prefix1 = _prefix_bytes(first_raw)
+        print("PASS 42-todo-strip-and-env-prefix")
+
+        # Reopen the same session with a changed project file: the todo list
+        # comes back and the frozen prefix stays byte-identical.
+        sid = os.path.basename(sorted(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl")))[0])[:-6]
+        p.send("/quit\r")
+        rc = p.wait_exit(5.0)
+        p.close()
+        assert rc == 0
+        with open(os.path.join(proj, "package.json"), "w") as f:
+            f.write('{"scripts":{"test":"changed"}}')
+        p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        m2 = p2.mark()
+        p2.send("continue\r")
+        assert p2.read_until("REOPENED_OK", 10.0, start_pos=m2), p2.screen_text()
+        assert wait_seen(srv, base + 3, 5.0, p2), "missing reopened request"
+        assert p2.wait_screen("To-do 1 of 3", 4.0), f"Todo strip not restored:\n{p2.screen_text()}"
+        assert "Write the fix" in p2.screen_text(), p2.screen_text()
+        prefix2 = _prefix_bytes(srv.seen[base + 2][1])
+        assert prefix2 == prefix1, "Reopen changed the frozen system/tools prefix"
+        assert _tool_names(srv.seen[base + 2][1]) == tools_first
+        # Finishing every item folds the strip away.
+        m3 = p2.mark()
+        p2.send("finish\r")
+        assert p2.read_until("ALL_DONE", 10.0, start_pos=m3), p2.screen_text()
+        assert p2.wait_gone_screen("To-do ", 4.0), f"Todo strip stayed when all done:\n{p2.screen_text()}"
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(5.0)
+        p2.close()
+        assert rc2 == 0
+        print("PASS 43-todo-restored-and-folded-and-prefix-stable")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -3135,6 +3232,7 @@ def main():
         ("test_wire_remove_account_off_ui_thread_and_quit", test_wire_remove_account_off_ui_thread_and_quit),
         ("test_wire_second_window_no_agents_tool_and_reopen_notice", test_wire_second_window_no_agents_tool_and_reopen_notice),
         ("test_wire_quit_keys_on_agents_and_accounts_screens", test_wire_quit_keys_on_agents_and_accounts_screens),
+        ("test_todo_strip_and_env_prefix", test_todo_strip_and_env_prefix),
     ]
     try:
         for name, fn in tests:
