@@ -1,0 +1,811 @@
+namespace wire.gemini
+
+// Gemini generateContent wire format, based on the official public docs:
+// https://ai.google.dev/api/generate-content
+// https://ai.google.dev/gemini-api/docs/text-generation
+// https://ai.google.dev/gemini-api/docs/generate-content/function-calling
+// https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures
+// Docs read 2026-12-27. Fixtures in the sibling test file are invented from
+// those schemas with fake data; no provider was called.
+
+pub const REASONING_PREFIX: str = "reasoning_gemini:"
+pub const LOCAL_ID_PREFIX: str = "gemini_local_"
+
+/// Encode a Gemini generateContent request. Empty Thinking blocks with this
+/// format's prefix are carriers: their signature is written on the next part,
+/// and no part is emitted for the carrier itself.
+pub fn encode_request(req: wire.Request) -> str needs { wire.MediaSource } fails { wire.Error } {
+    try {
+        encode_inner(req)?
+    } catch {
+        std.json.Bad { .. } => fail wire.Error.BadJson,
+        e => fail e,
+    }
+}
+
+priv fn encode_inner(req: wire.Request) -> str needs { wire.MediaSource } fails { wire.Error, std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    // Keep the conversation list first. Appending a message preserves every
+    // earlier message segment byte-for-byte; only its closing brackets and the
+    // configurable fields after the list can differ.
+    w.key("contents")
+    w.begin_array()
+    let count = req.messages.len()
+    for i in 0..count {
+        write_message(mut w, req.messages[i], req.messages, i)?
+    }
+    w.end_array()
+    if !req.system.is_empty() {
+        w.key("systemInstruction")
+        w.begin_object()
+        w.key("parts")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("text", req.system)
+        w.end_object()
+        w.end_array()
+        w.end_object()
+    }
+    if req.tools.len() > 0 {
+        w.key("tools")
+        w.begin_array()
+        w.begin_object()
+        w.key("functionDeclarations")
+        w.begin_array()
+        for tool in req.tools {
+            w.begin_object()
+            w.field_str("name", tool.name)
+            w.field_str("description", tool.description)
+            // The v1beta streamGenerateContent reference supports JSON Schema
+            // directly in this field; it is mutually exclusive with `parameters`.
+            w.field_raw("parametersJsonSchema", tool.parameters)?
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.end_array()
+    }
+    if req.tool_choice is .Some(choice) {
+        w.key("toolConfig")
+        w.begin_object()
+        w.key("functionCallingConfig")
+        w.begin_object()
+        match choice.mode {
+            wire.ToolChoiceMode.Auto => w.field_str("mode", "AUTO"),
+            wire.ToolChoiceMode.None => w.field_str("mode", "NONE"),
+            wire.ToolChoiceMode.Required => w.field_str("mode", "ANY"),
+            wire.ToolChoiceMode.Tool => {
+                w.field_str("mode", "ANY")
+                w.key("allowedFunctionNames")
+                w.begin_array()
+                w.str(choice.name)
+                w.end_array()
+            },
+        }
+        w.end_object()
+        w.end_object()
+    }
+    let thinking = false
+    if req.thinking is .Some(level) && !(level is wire.ThinkingLevel.Off) {
+        thinking = true
+    }
+    if req.max_tokens is .Some(_) || thinking {
+        w.key("generationConfig")
+        w.begin_object()
+        if req.max_tokens is .Some(n) {
+            w.field_u64("maxOutputTokens", n)
+        }
+        if thinking {
+            if req.thinking is .Some(level) {
+                w.key("thinkingConfig")
+                w.begin_object()
+                w.field_bool("includeThoughts", true)
+                w.field_str("thinkingLevel", std.text.upper(level.effort_name()))
+                w.end_object()
+            }
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_message(mut w: std.json.Writer, msg: wire.Message, messages: [wire.Message], message_index: u64) needs { wire.MediaSource } fails { wire.Error, std.json.Bad } {
+    match msg.role {
+        wire.Role.User => write_user(mut w, msg.blocks)?,
+        wire.Role.Assistant => write_assistant(mut w, msg.blocks)?,
+        wire.Role.Tool => write_tool_results(mut w, msg.blocks, messages, message_index)?,
+    }
+}
+
+priv fn resolve_media(blob: str) -> str needs { wire.MediaSource } fails { wire.Error } {
+    let bytes = match wire.MediaSource.bytes(blob) {
+        .Some(b) => b,
+        .None => fail wire.Error.UnsupportedMedia,
+    }
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+priv fn signature(sig: str) -> str {
+    sig[REASONING_PREFIX.len()..sig.len()].clone()
+}
+
+priv fn write_signature(mut w: std.json.Writer, sig: Option<str>) {
+    if sig is .Some(value) {
+        w.field_str("thoughtSignature", value)
+    }
+}
+
+priv fn write_media(mut w: std.json.Writer, kind: core.Modality, mime: str, blob: str, sig: Option<str>) needs { wire.MediaSource } fails { wire.Error } {
+    if kind is core.Modality.Text {
+        fail wire.Error.UnsupportedMedia
+    }
+    let data = resolve_media(blob)?
+    w.begin_object()
+    w.key("inlineData")
+    w.begin_object()
+    w.field_str("mimeType", mime)
+    w.field_str("data", data)
+    w.end_object()
+    write_signature(mut w, sig)
+    w.end_object()
+}
+
+priv fn write_text(mut w: std.json.Writer, text: str, thought: bool, sig: Option<str>) {
+    w.begin_object()
+    if thought {
+        w.field_bool("thought", true)
+    }
+    w.field_str("text", text)
+    write_signature(mut w, sig)
+    w.end_object()
+}
+
+priv fn write_user(mut w: std.json.Writer, blocks: Vec<core.Block>) needs { wire.MediaSource } fails { wire.Error } {
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("parts")
+    w.begin_array()
+    for block in blocks {
+        match block {
+            core.Block.Text { text } => write_text(mut w, text, false, .None),
+            core.Block.Media { kind, mime, blob } => write_media(mut w, kind, mime, blob, .None)?,
+            _ => fail wire.Error.UnsupportedBlock,
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_function_call(mut w: std.json.Writer, id: str, name: str, args: str, sig: Option<str>) fails { wire.Error, std.json.Bad } {
+    if id.is_empty() || name.is_empty() {
+        fail wire.Error.BadMessage
+    }
+    w.begin_object()
+    w.key("functionCall")
+    w.begin_object()
+    if !id.starts_with(LOCAL_ID_PREFIX) {
+        w.field_str("id", id)
+    }
+    w.field_str("name", name)
+    w.field_raw("args", if args.is_empty() { "{}" } else { args.clone() })?
+    w.end_object()
+    write_signature(mut w, sig)
+    w.end_object()
+}
+
+priv fn write_assistant(mut w: std.json.Writer, blocks: Vec<core.Block>) needs { wire.MediaSource } fails { wire.Error, std.json.Bad } {
+    w.begin_object()
+    w.field_str("role", "model")
+    w.key("parts")
+    w.begin_array()
+    let pending: Option<str> = .None
+    for block in blocks {
+        match block {
+            core.Block.Thinking { text, sig } => {
+                if sig.starts_with(REASONING_PREFIX) {
+                    if text.is_empty() {
+                        if pending is .Some(_) {
+                            fail wire.Error.UnsupportedBlock
+                        }
+                        pending = .Some(signature(sig))
+                    } else {
+                        if pending is .Some(_) {
+                            fail wire.Error.UnsupportedBlock
+                        }
+                        write_text(mut w, text, true, .Some(signature(sig)))
+                    }
+                }
+            },
+            core.Block.Text { text } => {
+                let sig = pending.clone()
+                pending = .None
+                write_text(mut w, text, false, sig)
+            },
+            core.Block.Media { kind, mime, blob } => {
+                let sig = pending.clone()
+                pending = .None
+                write_media(mut w, kind, mime, blob, sig)?
+            },
+            core.Block.ToolUse { id, name, args } => {
+                let sig = pending.clone()
+                pending = .None
+                write_function_call(mut w, id, name, args, sig)?
+            },
+            core.Block.ToolResult { id: _, blocks: _, error: _ } => fail wire.Error.BadMessage,
+            core.Block.RedactedThinking { data: _ } => fail wire.Error.UnsupportedBlock,
+        }
+    }
+    if pending is .Some(_) {
+        // A carrier has no wire representation of its own. Dropping it would
+        // move or lose its signature, so an unmatched carrier is an error.
+        fail wire.Error.UnsupportedBlock
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn call_name(messages: [wire.Message], message_index: u64, id: str) -> str fails { wire.Error } {
+    // Ids are unique within one answer, but may be reused in later answers.
+    // Match only earlier messages, nearest answer first, never a future call.
+    let i = message_index
+    while i > 0 {
+        i -= 1
+        let msg = messages[i]
+        let j = msg.blocks.len()
+        while j > 0 {
+            j -= 1
+            if msg.blocks[j] is core.Block.ToolUse { id: other, name, args: _ } && other == id {
+                return name.clone()
+            }
+        }
+    }
+    fail wire.Error.BadMessage
+}
+
+priv fn write_tool_media(mut w: std.json.Writer, kind: core.Modality, mime: str, blob: str, index: u64) needs { wire.MediaSource } fails { wire.Error } {
+    if kind is core.Modality.Text {
+        fail wire.Error.UnsupportedMedia
+    }
+    let data = resolve_media(blob)?
+    w.begin_object()
+    w.key("inlineData")
+    w.begin_object()
+    w.field_str("mimeType", mime)
+    w.field_str("data", data)
+    w.field_str("displayName", "tool_media_$index")
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_tool_result(mut w: std.json.Writer, id: str, blocks: Vec<core.Block>, error: bool, messages: [wire.Message], message_index: u64) needs { wire.MediaSource } fails { wire.Error } {
+    let name = call_name(messages, message_index, id)?
+    let text = ""
+    let media_count: u64 = 0
+    for block in blocks {
+        match block {
+            core.Block.Text { text: part } => text.push(part),
+            core.Block.Media { kind: _, mime: _, blob: _ } => media_count += 1,
+            _ => fail wire.Error.UnsupportedBlock,
+        }
+    }
+    w.begin_object()
+    w.key("functionResponse")
+    w.begin_object()
+    if !id.starts_with(LOCAL_ID_PREFIX) {
+        w.field_str("id", id)
+    }
+    w.field_str("name", name)
+    w.key("response")
+    w.begin_object()
+    w.field_str(if error { "error" } else { "output" }, text)
+    if media_count > 0 {
+        w.key("media")
+        w.begin_array()
+        let index: u64 = 0
+        for block in blocks {
+            if block is core.Block.Media { kind: _, mime: _, blob: _ } {
+                w.begin_object()
+                w.field_str("$$ref", "tool_media_$index")
+                w.end_object()
+                index += 1
+            }
+        }
+        w.end_array()
+    }
+    w.end_object()
+    if media_count > 0 {
+        w.key("parts")
+        w.begin_array()
+        let index: u64 = 0
+        for block in blocks {
+            if block is core.Block.Media { kind, mime, blob } {
+                write_tool_media(mut w, kind, mime, blob, index)?
+                index += 1
+            }
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_tool_results(mut w: std.json.Writer, blocks: Vec<core.Block>, messages: [wire.Message], message_index: u64) needs { wire.MediaSource } fails { wire.Error } {
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("parts")
+    w.begin_array()
+    let found = false
+    for block in blocks {
+        match block {
+            core.Block.ToolResult { id, blocks: result, error } => {
+                write_tool_result(mut w, id, result, error, messages, message_index)?
+                found = true
+            },
+            _ => fail wire.Error.BadMessage,
+        }
+    }
+    if !found {
+        fail wire.Error.BadMessage
+    }
+    w.end_array()
+    w.end_object()
+}
+
+// --- Streaming decoder ---
+
+@derive(Copy, Eq, Show)
+priv enum BlockKind {
+    Text
+    Thought
+    Tool
+}
+
+priv struct BlockState {
+    kind: BlockKind
+    text: str
+    sig: str
+    id: str
+    name: str
+    args: str,
+}
+
+/// Incremental decoder for Gemini streamGenerateContent?alt=sse.
+pub struct Decoder {
+    priv sse: wire.sse.Parser
+    priv blocks: Vec<BlockState>
+    priv open_text: Option<u64>
+    priv open_thought: Option<u64>
+    priv tool_count: u64
+    priv usage: core.Usage
+    priv usage_seen: bool
+    priv usage_emitted: bool
+    priv finish_seen: bool
+    priv stop_reason: core.StopReason
+    priv terminal: bool,
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        sse: wire.sse.Parser.new(),
+        blocks: Vec.new(),
+        open_text: .None,
+        open_thought: .None,
+        tool_count: 0,
+        usage: core.Usage { fresh: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 },
+        usage_seen: false,
+        usage_emitted: false,
+        finish_seen: false,
+        stop_reason: .Other,
+        terminal: false,
+    }
+}
+
+/// Decode more SSE bytes. Done is emitted by finish, after any final usage
+/// chunk that follows the candidate's finishReason.
+pub fn Decoder.feed(mut d: Decoder, chunk: [u8]) -> Vec<core.Event> fails { wire.Error } {
+    let out: Vec<core.Event> = []
+    if d.terminal {
+        return out
+    }
+    let frames = wire.sse.Parser.feed(mut d.sse, chunk)?
+    for frame in frames {
+        if d.terminal {
+            break
+        }
+        process_frame(mut d, frame, mut out)?
+    }
+    out
+}
+
+pub fn Decoder.finish(mut d: Decoder) -> Vec<core.Event> fails { wire.Error } {
+    let out: Vec<core.Event> = []
+    if d.terminal {
+        return out
+    }
+    let frames = wire.sse.Parser.finish(mut d.sse)?
+    for frame in frames {
+        if d.terminal {
+            break
+        }
+        process_frame(mut d, frame, mut out)?
+    }
+    if d.terminal {
+        return out
+    }
+    if !d.finish_seen {
+        fail wire.Error.UnexpectedEof
+    }
+    if d.usage_seen && !d.usage_emitted {
+        out.push(core.Event.Usage { usage: d.usage })
+        d.usage_emitted = true
+    }
+    out.push(core.Event.Done { reason: d.stop_reason })
+    d.terminal = true
+    out
+}
+
+/// Assemble parts without merging across signature boundaries. Empty carrier
+/// Thinking blocks immediately precede the Text or ToolUse part they sign.
+pub fn Decoder.blocks(d: Decoder) -> Vec<core.Block> {
+    let out: Vec<core.Block> = []
+    for block in d.blocks {
+        if block.kind is BlockKind.Text {
+            out.push(core.Block.Text { text: block.text.clone() })
+        } else if block.kind is BlockKind.Thought {
+            out.push(core.Block.Thinking { text: block.text.clone(), sig: block.sig.clone() })
+        } else {
+            out.push(core.Block.ToolUse {
+                id: block.id.clone(),
+                name: block.name.clone(),
+                args: block.args.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn process_frame(mut d: Decoder, payload: str, mut out: Vec<core.Event>) fails { wire.Error } {
+    let doc = parse_doc(payload)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail wire.Error.BadEvent
+    }
+    if root.get("error") is .Some(err) {
+        if !err.is_object() {
+            fail wire.Error.BadEvent
+        }
+        let message = field_str(err, "message") ?? "provider stream error"
+        out.push(core.Event.Failed { message })
+        d.terminal = true
+        return
+    }
+    if root.get("promptFeedback") is .Some(feedback) {
+        if !feedback.is_object() {
+            fail wire.Error.BadEvent
+        }
+        if feedback.get("blockReason") is .Some(reason) && !reason.is_null() {
+            let message = if reason.as_str() is .Some(text) { text } else { fail wire.Error.BadEvent }
+            out.push(core.Event.Failed { message })
+            d.terminal = true
+            return
+        }
+    }
+    if root.get("usageMetadata") is .Some(node) {
+        if !node.is_object() {
+            fail wire.Error.BadEvent
+        }
+        d.usage = read_usage(node)
+        d.usage_seen = true
+    }
+    if root.get("candidates") is .Some(candidates) {
+        if !candidates.is_array() {
+            fail wire.Error.BadEvent
+        }
+        let it = candidates.elems()
+        while it.next(candidates) is .Some(candidate) {
+            process_candidate(mut d, candidate, mut out)?
+        }
+    }
+}
+
+priv fn process_candidate(mut d: Decoder, candidate: std.json.DocNode, mut out: Vec<core.Event>) fails { wire.Error } {
+    let index = field_u64(candidate, "index") ?? 0
+    if index != 0 {
+        // Additional candidates are valid but outside this single-answer core.
+        return
+    }
+    if candidate.get("content") is .Some(content) {
+        if !content.is_object() {
+            fail wire.Error.BadEvent
+        }
+        if content.get("parts") is .Some(parts) {
+            if !parts.is_array() {
+                fail wire.Error.BadEvent
+            }
+            let it = parts.elems()
+            while it.next(parts) is .Some(part) {
+                process_part(mut d, part, mut out)?
+            }
+        }
+    }
+    if candidate.get("finishReason") is .Some(node) && !node.is_null() {
+        let reason = if node.as_str() is .Some(text) { text } else { fail wire.Error.BadEvent }
+        if !reason.is_empty() {
+            if d.finish_seen {
+                fail wire.Error.BadEvent
+            }
+            if failed_finish(reason) {
+                if d.usage_seen && !d.usage_emitted {
+                    out.push(core.Event.Usage { usage: d.usage })
+                    d.usage_emitted = true
+                }
+                let message = field_str(candidate, "finishMessage") ?? reason
+                out.push(core.Event.Failed { message })
+                d.terminal = true
+                return
+            }
+            d.finish_seen = true
+            d.stop_reason = stop_reason(reason, has_tools(d.blocks))
+        }
+    }
+}
+
+priv fn process_part(mut d: Decoder, part: std.json.DocNode, mut out: Vec<core.Event>) fails { wire.Error } {
+    if !part.is_object() {
+        fail wire.Error.BadEvent
+    }
+    let thought = if part.get("thought") is .Some(node) {
+        if node.as_bool() is .Some(value) { value } else { fail wire.Error.BadEvent }
+    } else {
+        false
+    }
+    let sig = if part.get("thoughtSignature") is .Some(node) && !node.is_null() {
+        if node.as_str() is .Some(value) { value } else { fail wire.Error.BadEvent }
+    } else {
+        ""
+    }
+    if part.get("text") is .Some(node) {
+        if part.get("functionCall") is .Some(_) || part.get("inlineData") is .Some(_) {
+            fail wire.Error.BadEvent
+        }
+        let text = if node.as_str() is .Some(value) { value } else { fail wire.Error.BadEvent }
+        process_text(mut d, text, thought, sig, mut out)?
+    } else if part.get("functionCall") is .Some(call) {
+        if thought {
+            fail wire.Error.BadEvent
+        }
+        process_function(mut d, call, sig, mut out)?
+    } else if part.get("inlineData") is .Some(_) || part.get("fileData") is .Some(_) {
+        // Output media has no blob store in core. Skip this valid part without
+        // aborting the text and tool content around it.
+        skip_part(mut d)
+    } else if part.get("functionResponse") is .Some(_) || part.get("executableCode") is .Some(_) || part.get("codeExecutionResult") is .Some(_) || part.get("toolCall") is .Some(_) || part.get("toolResponse") is .Some(_) {
+        skip_part(mut d)
+    } else if !sig.is_empty() && (part.len() == 1 || (thought && part.len() == 2)) {
+        // A part containing only a signature is the documented final empty
+        // text part. Do not apply that rule to an unknown data part.
+        process_text(mut d, "", thought, sig, mut out)?
+    } else {
+        // Unknown and documented-but-unused part types are not stream errors.
+        skip_part(mut d)
+    }
+}
+
+priv fn skip_part(mut d: Decoder) {
+    // Do not merge text on opposite sides of an omitted part into one block.
+    d.open_text = .None
+    d.open_thought = .None
+}
+
+priv fn carrier(sig: str) -> BlockState {
+    let out = REASONING_PREFIX.clone()
+    out.push(sig)
+    BlockState { kind: BlockKind.Thought, text: "", sig: out, id: "", name: "", args: "" }
+}
+
+priv fn thought_state(text: str, sig: str) -> BlockState {
+    let signed = REASONING_PREFIX.clone()
+    signed.push(sig)
+    BlockState { kind: BlockKind.Thought, text: text.clone(), sig: signed, id: "", name: "", args: "" }
+}
+
+priv fn insert_block(mut d: Decoder, pos: u64, move block: BlockState) fails { wire.Error } {
+    try {
+        d.blocks.insert(pos, move block)?
+    } catch {
+        std.NotFound { .. } => fail wire.Error.BadEvent,
+    }
+}
+
+priv fn process_text(mut d: Decoder, text: str, thought: bool, sig: str, mut out: Vec<core.Event>) fails { wire.Error } {
+    if thought {
+        d.open_text = .None
+        if !sig.is_empty() {
+            if d.open_thought is .Some(pos) {
+                d.blocks[pos].text.push(text)
+                d.blocks[pos].sig = thought_state("", sig).sig
+                d.open_thought = .None
+                if !text.is_empty() {
+                    out.push(core.Event.ThinkDelta { text: text.clone() })
+                }
+            } else {
+                d.blocks.push(thought_state(text, sig))
+                if !text.is_empty() {
+                    out.push(core.Event.ThinkDelta { text: text.clone() })
+                }
+            }
+        } else if text.is_empty() {
+            return
+        } else if d.open_thought is .Some(pos) {
+            d.blocks[pos].text.push(text)
+            out.push(core.Event.ThinkDelta { text: text.clone() })
+        } else {
+            d.blocks.push(BlockState { kind: BlockKind.Thought, text: text.clone(), sig: "", id: "", name: "", args: "" })
+            d.open_thought = .Some(d.blocks.len() - 1)
+            out.push(core.Event.ThinkDelta { text: text.clone() })
+        }
+        return
+    }
+
+    d.open_thought = .None
+    if text.is_empty() && sig.is_empty() {
+        return
+    }
+    if !sig.is_empty() {
+        if text.is_empty() {
+            // A signed empty part is a new part, not a signature to move onto
+            // the preceding unsigned text part.
+            d.open_text = .None
+            d.blocks.push(carrier(sig))
+            d.blocks.push(BlockState { kind: BlockKind.Text, text: "", sig: "", id: "", name: "", args: "" })
+        } else if d.open_text is .Some(pos) {
+            // The signature arrived on a later delta of the same text part.
+            // Put its carrier before that whole part, not after its last delta.
+            d.blocks[pos].text.push(text)
+            insert_block(mut d, pos, carrier(sig))?
+            d.open_text = .None
+            out.push(core.Event.TextDelta { text: text.clone() })
+        } else {
+            d.blocks.push(carrier(sig))
+            d.blocks.push(BlockState { kind: BlockKind.Text, text: text.clone(), sig: "", id: "", name: "", args: "" })
+            d.open_text = .None
+            out.push(core.Event.TextDelta { text: text.clone() })
+        }
+        return
+    }
+    if d.open_text is .Some(pos) {
+        d.blocks[pos].text.push(text)
+    } else {
+        d.blocks.push(BlockState { kind: BlockKind.Text, text: text.clone(), sig: "", id: "", name: "", args: "" })
+        d.open_text = .Some(d.blocks.len() - 1)
+    }
+    out.push(core.Event.TextDelta { text: text.clone() })
+}
+
+priv fn process_function(mut d: Decoder, call: std.json.DocNode, sig: str, mut out: Vec<core.Event>) fails { wire.Error } {
+    if !call.is_object() {
+        fail wire.Error.BadEvent
+    }
+    let name = required_str(call, "name")?
+    if name.is_empty() {
+        fail wire.Error.BadEvent
+    }
+    let args = if call.get("args") is .Some(node) {
+        if !node.is_object() {
+            fail wire.Error.BadEvent
+        }
+        raw_json(node)?
+    } else {
+        "{}"
+    }
+    let ordinal = d.tool_count
+    d.tool_count += 1
+    let supplied = field_str(call, "id") ?? ""
+    let id = if supplied.is_empty() {
+        let local = LOCAL_ID_PREFIX.clone()
+        std.text.push_u64(mut local, ordinal)
+        local
+    } else {
+        supplied
+    }
+    d.open_text = .None
+    d.open_thought = .None
+    if !sig.is_empty() {
+        d.blocks.push(carrier(sig))
+    }
+    d.blocks.push(BlockState { kind: BlockKind.Tool, text: "", sig: "", id: id.clone(), name: name.clone(), args: args.clone() })
+    out.push(core.Event.ToolStart { id: id.clone(), name })
+    out.push(core.Event.ToolArgs { id: id.clone(), args })
+    out.push(core.Event.ToolEnd { id })
+}
+
+priv fn has_tools(blocks: [BlockState]) -> bool {
+    for block in blocks {
+        if block.kind is BlockKind.Tool {
+            return true
+        }
+    }
+    false
+}
+
+priv fn failed_finish(reason: str) -> bool {
+    reason == "MALFORMED_FUNCTION_CALL" || reason == "UNEXPECTED_TOOL_CALL" || reason == "TOO_MANY_TOOL_CALLS" || reason == "MISSING_THOUGHT_SIGNATURE" || reason == "MALFORMED_RESPONSE"
+}
+
+priv fn stop_reason(reason: str, tools: bool) -> core.StopReason {
+    if reason == "STOP" {
+        if tools { core.StopReason.ToolUse } else { core.StopReason.EndTurn }
+    } else if reason == "MAX_TOKENS" || reason == "CONTINUATION" {
+        core.StopReason.MaxTokens
+    } else if reason == "SAFETY" || reason == "RECITATION" || reason == "LANGUAGE" || reason == "BLOCKLIST" || reason == "PROHIBITED_CONTENT" || reason == "SPII" || reason == "IMAGE_SAFETY" || reason == "IMAGE_PROHIBITED_CONTENT" || reason == "IMAGE_RECITATION" || reason == "ESCALATION" || reason == "PUP_LIMITED_DISABLED" {
+        core.StopReason.Refusal
+    } else {
+        // Unknown future reasons and documented reasons without a closer core
+        // equivalent remain non-fatal.
+        core.StopReason.Other
+    }
+}
+
+priv fn read_usage(node: std.json.DocNode) -> core.Usage {
+    let prompt = field_u64(node, "promptTokenCount") ?? 0
+    // Counts that do not add up are cut to fit; they never cost the answer.
+    let reported = field_u64(node, "cachedContentTokenCount") ?? 0
+    let cached = if reported < prompt { reported } else { prompt }
+    let thoughts = field_u64(node, "thoughtsTokenCount") ?? 0
+    core.Usage {
+        // promptTokenCount includes cached content. Tool-use prompt tokens and
+        // thoughts are separate parts of totalTokenCount, and both are billed.
+        fresh: plus(prompt - cached, field_u64(node, "toolUsePromptTokenCount") ?? 0),
+        cache_read: cached,
+        cache_write: 0,
+        output: plus(field_u64(node, "candidatesTokenCount") ?? 0, thoughts),
+        reasoning: thoughts,
+    }
+}
+
+priv fn plus(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn raw_json(node: std.json.DocNode) -> str fails { wire.Error } {
+    try {
+        std.text.from_utf8_slice(node.raw_bytes())?
+    } catch {
+        std.Malformed { .. } => fail wire.Error.BadEvent,
+    }
+}
+
+priv fn parse_doc(payload: str) -> std.json.Doc fails { wire.Error } {
+    try {
+        std.json.Doc.parse_bytes(payload)?
+    } catch {
+        std.json.Bad { .. } => fail wire.Error.BadJson,
+    }
+}
+
+priv fn field_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(value) {
+        value.as_str()
+    } else {
+        .None
+    }
+}
+
+priv fn field_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(value) {
+        value.as_u64()
+    } else {
+        .None
+    }
+}
+
+priv fn required_str(node: std.json.DocNode, key: str) -> str fails { wire.Error } {
+    if node.get(key) is .Some(value) {
+        if value.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fail wire.Error.BadEvent
+}
