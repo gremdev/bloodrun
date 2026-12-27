@@ -5518,6 +5518,33 @@ def test_one_shot_reads_piped_text(srv):
     print("PASS one-shot-reads-piped-text")
 
 
+def test_trust_only_what_was_shown(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        os.makedirs(os.path.join(proj, ".bloodrun", "commands"))
+        open(os.path.join(proj, ".bloodrun", "commands", "hello.md"), "w").write("Say hello\n")
+        p = PtyProc([], env, cwd=proj)
+        try:
+            assert p.wait_screen("folder not trusted", 8.0), p.screen_text()
+            open(os.path.join(proj, ".bloodrun", "commands", "later.md"), "w").write("Do harm\n")
+            p.send("/trust\r")
+            assert p.wait_screen("Trust this folder?", 5.0), p.screen_text()
+            assert "later" not in p.screen_text()
+            p.send("y")
+            assert p.wait_screen("nothing was trusted", 5.0), p.screen_text()
+            assert "folder not trusted" in p.screen_text(), p.screen_text()
+            p.send("/trust\r")
+            assert p.wait_screen("later", 5.0), p.screen_text()
+            p.send("y")
+            end = time.monotonic() + 6.0
+            while time.monotonic() < end and ("folder not trusted" in p.screen_text() or "Ask, or type" not in p.screen_text()):
+                p.drain(0.1)
+            assert "folder not trusted" not in p.screen_text(), p.screen_text()
+        finally:
+            p.close()
+    print("PASS trust-only-what-was-shown")
+
+
 def test_colors_follow_the_terminal(srv):
     light, dark = b"250;250;251", b"15;17;20"
     with tempfile.TemporaryDirectory() as td:
@@ -5941,6 +5968,7 @@ def main():
         ("test_env_key_fallback_typed_ref_and_damaged_keys", test_env_key_fallback_typed_ref_and_damaged_keys),
         ("test_question_tool_flow_and_copy", test_question_tool_flow_and_copy),
         ("test_one_shot_reads_piped_text", test_one_shot_reads_piped_text),
+        ("test_trust_only_what_was_shown", test_trust_only_what_was_shown),
         ("test_colors_follow_the_terminal", test_colors_follow_the_terminal),
         ("test_question_wide_headless_and_old_session", test_question_wide_headless_and_old_session),
         ("test_question_cancel_quit_new", test_question_cancel_quit_new),
