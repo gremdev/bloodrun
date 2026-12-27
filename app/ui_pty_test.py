@@ -575,8 +575,11 @@ def test_main_flows(srv):
         # quit immediately during a held turn exits promptly
         gate2 = threading.Event()
         srv.set_script([("hold", (gate2, reply("LATE")))])
+        before = len(srv.seen)
         p.send("hold me\r")
-        p.drain(0.1)
+        # Quit only once the message is with the server: sent a moment too early
+        # it is queued, and a queued message comes back in the box on resume.
+        assert wait_seen(srv, before + 1, 5.0, p), p.screen_text()
         p.send("/quit\r")
         t0 = time.monotonic()
         rc = p.wait_exit(5.0)
@@ -666,8 +669,9 @@ def test_cancel_during_tool_and_approval(srv):
         marker = os.path.join(proj, "late_cancel.txt")
         marker2 = os.path.join(proj, "ran_after_esc.txt")
         marker3 = os.path.join(proj, "ran_after_ctrlc.txt")
-        tag = f"br_ui_cancel_tag_{os.getpid()}"
-        cmd = f"sh -c 'exec -a {tag} sleep 2'; echo LATE > {marker}"
+        # A length nobody else uses, so the process can be found by its command.
+        tag = f"sleep 2.{os.getpid():07d}"
+        cmd = f"{tag}; echo LATE > {marker}"
         srv.set_script([
             ("fast", reply(calls=[("call_0", "shell", {"command": cmd})])),
             ("fast", reply(calls=[("call_1", "shell", {"command": f"echo RAN > {marker2}"})])),
