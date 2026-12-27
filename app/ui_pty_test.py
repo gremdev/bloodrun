@@ -22,6 +22,7 @@ import tempfile
 import termios
 import threading
 import time
+import traceback
 import unicodedata
 
 if len(sys.argv) < 2:
@@ -521,6 +522,13 @@ def make_env(td, port, with_provider=True, with_project_cfg=False):
     for k in ("BLOODRUN_PROVIDER", "BLOODRUN_MODEL", "BLOODRUN_PROVIDER_URL", "BLOODRUN_PROVIDER_KEY"):
         env.pop(k, None)
     return env, proj, data_dir
+
+
+def allow_commands(env, *rules):
+    """Only macOS has the read-only sandbox, so elsewhere reading commands ask too."""
+    path = os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "config.toml")
+    with open(path, "a") as f:
+        f.write("\n[permissions]\nallow = %s\n" % json.dumps([f"shell({r})" for r in rules]))
 
 
 def wait_seen(srv, count, timeout=6.0, proc=None):
@@ -1160,7 +1168,7 @@ def test_reading_needs_no_question(srv):
         base = len(srv.seen)
         srv.set_script([
             ("fast", reply(calls=[("r1", "shell", {"command": f"cd {proj} && ls -R src | head -200 && grep -rn 'LOOK_[A-Z]*' ."})])),
-            ("fast", reply(calls=[("r2", "shell", {"command": "true; echo NOW_IT_ASKS"})])),
+            ("fast", reply(calls=[("r2", "shell", {"command": "touch made.txt; echo NOW_IT_ASKS"})])),
             ("fast", reply("READ_DONE")),
         ])
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
@@ -1315,7 +1323,7 @@ def test_hidden_banner_compact(srv):
 
         # Long question in the banner offers no Allow and says to close overlay.
         gate2 = threading.Event()
-        long_cmd = "true; echo start\n" + "\n".join(f"echo L{i}" for i in range(10)) + "\necho END"
+        long_cmd = "touch made.txt; echo start\n" + "\n".join(f"echo L{i}" for i in range(10)) + "\necho END"
         srv.set_script([
             ("hold", (gate2, reply(calls=[("call_1", "shell", {"command": long_cmd})]))),
             ("fast", reply("LONG_BANNER_DONE")),
@@ -1445,7 +1453,7 @@ def test_denied_shown_once_in_order(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
-            ("fast", reply(calls=[("call_0", "shell", {"command": "true; echo DUP_MARK_777"})])),
+            ("fast", reply(calls=[("call_0", "shell", {"command": "touch DUP_MARK_777; echo ok"})])),
             ("fast", reply("AFTER_DENY")),
             ("fast", reply("AFTER_LATER")),
         ])
@@ -1837,7 +1845,7 @@ def test_approval_click_guard(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
-            ("fast", reply(calls=[("call_0", "shell", {"command": "true; echo CLICK_ALLOWED"})])),
+            ("fast", reply(calls=[("call_0", "shell", {"command": "touch made.txt; echo CLICK_ALLOWED"})])),
             ("fast", reply("CLICK_DONE", usage=(1000, 50))),
         ])
         base = len(srv.seen)
@@ -1947,7 +1955,7 @@ def test_markdown_composer_scrollbar_motion(srv):
         odd_body += sse("message_stop")
         srv.set_script([
             ("fast", odd_body),
-            ("fast", reply(calls=[("ap1", "shell", {"command": "true; echo KEEP_APPROVAL_VISIBLE"})])),
+            ("fast", reply(calls=[("ap1", "shell", {"command": "touch made.txt; echo KEEP_APPROVAL_VISIBLE"})])),
             ("fast", reply("AFTER_APPROVAL", usage=(100, 50))),
         ])
         p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
@@ -2705,7 +2713,7 @@ def test_ctrl_g_during_stream_and_approval_isolation(srv):
         gate = threading.Event()
         srv.set_script([
             ("hold", (gate, reply("STREAMED_AFTER_CTRL_G"))),
-            ("fast", reply(calls=[("iso1", "shell", {"command": "true; echo ISOLATION_CHECK"})])),
+            ("fast", reply(calls=[("iso1", "shell", {"command": "touch made.txt; echo ISOLATION_CHECK"})])),
             ("fast", reply("ISOLATION_DONE")),
         ])
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
@@ -2779,6 +2787,7 @@ def test_account_signin_in_term_pane(srv):
 def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        allow_commands(env, "ls*", "echo *", "cat *", "pwd", "head *", "sleep *")
         with open(os.path.join(proj, "notes.txt"), "w") as f:
             f.write("alpha\nbeta\ngamma\n")
         cmds = [
@@ -3047,8 +3056,8 @@ def test_wire_second_window_no_agents_tool_and_reopen_notice(srv):
         time.sleep(0.4)
         p2 = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p2.read_until("m1", 5.0), p2.screen_text()
-        assert p2.wait_screen("Another Bloodrun", 5.0), f"main screen has no second-window notice:\n{p2.screen_text()}"
-        assert "reopen" in p2.screen_text().lower(), p2.screen_text()
+        # Only the agents screen says so: the chat itself works the same in both windows.
+        assert "other Bloodrun window" not in p2.screen_text(), p2.screen_text()
         p2.send("hello two\r")
         assert p2.wait_screen("P2_OK", 8.0), p2.screen_text()
         assert wait_seen(srv, base + 2, 5.0, p2)
@@ -3058,7 +3067,7 @@ def test_wire_second_window_no_agents_tool_and_reopen_notice(srv):
         p2.send("\x07")
         assert p2.wait_screen("Your agents", 4.0), p2.screen_text()
         scr2 = p2.screen_text()
-        assert "another bloodrun" in scr2.lower() and "reopen" in scr2.lower(), f"agents screen lacks notice:\n{scr2}"
+        assert "other Bloodrun window" in scr2, f"agents screen lacks notice:\n{scr2}"
         p1.send("/quit\r")
         rc1 = p1.wait_exit(6.0)
         p1.close()
@@ -3075,7 +3084,7 @@ def test_wire_second_window_no_agents_tool_and_reopen_notice(srv):
         rc2 = p2.wait_exit(5.0)
         p2.close()
         assert rc2 == 0, f"second window quit returned {rc2}"
-        print("PASS 40-wire-second-window-no-agents-tool-reopen-notice")
+        print("PASS 40-wire-second-window-no-agents-tool-notice")
 
 
 def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
@@ -3479,8 +3488,7 @@ def test_empty_state_connect_and_slash_commands(srv):
         p = PtyProc([], env, cwd=proj, cols=80, rows=24)
         assert p.wait_screen("No model connected yet", 5.0), p.screen_text()
         assert p.wait_screen("Type /connect to connect a provider.", 3.0), p.screen_text()
-        scr = p.screen_text()
-        assert "no model" in scr, scr
+        assert p.wait_screen("no model", 3.0), p.screen_text()
         # Palette lists the new slash commands and keys.
         p.send("\x0b")
         assert p.wait_screen("Type a command", 3.0), p.screen_text()
@@ -4850,6 +4858,7 @@ def test_plugin_changed_toggle_remove(srv):
 def test_plugin_hostile_hook_does_not_freeze(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        allow_commands(env, "echo *")
         home = env["HOME"]
         _write(os.path.join(proj, "keep.txt"), "HOSTILE_KEEP\n")
         lua = """
@@ -5142,10 +5151,19 @@ def main():
         ("test_plugins_screen_empty_broken_mouse_and_untrusted", test_plugins_screen_empty_broken_mouse_and_untrusted),
     ]
     try:
+        failed = []
         for name, fn in tests:
             if only and only not in name:
                 continue
-            fn(srv)
+            try:
+                fn(srv)
+            except Exception:
+                # Run the rest too, so one run shows everything that is wrong.
+                failed.append(name)
+                print(f"FAIL {name}\n{traceback.format_exc()}", flush=True)
+        if failed:
+            print("FAILED: " + ", ".join(failed))
+            sys.exit(1)
     finally:
         srv.close()
     print("ALL APP UI PTY TESTS PASSED")
