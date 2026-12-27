@@ -1578,6 +1578,8 @@ def test_skills_memory_prefix_stability(srv):
         print("PASS 17c-model-switch-and-back-prefix-identical")
 
         sid = os.path.basename(sorted(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl")))[0])[:-6]
+        p.send("\x15")
+        p.drain(0.1)
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         p.close()
@@ -3193,6 +3195,183 @@ def test_todo_strip_and_env_prefix(srv):
         print("PASS 43-todo-restored-and-folded-and-prefix-stable")
 
 
+def test_undo_redo(srv):
+    """Undo and redo restore the conversation, files and message box, ask before overwriting a user edit, and reopen in the undone state."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg = _cfg_path(env)
+        txt = open(cfg).read().replace('mode = "ask"', 'mode = "auto-edit"')
+        txt += '\n[permissions]\nallow = ["read(*)", "write(*)", "edit(*)"]\n'
+        open(cfg, "w").write(txt)
+        note = os.path.join(proj, "note.txt")
+        made = os.path.join(proj, "new.txt")
+        _write(note, "one\n")
+        srv.set_script([
+            ("fast", reply(calls=[
+                ("r1", "read", {"path": "note.txt"}),
+                ("e1", "edit", {"path": "note.txt", "edits": [{"old": "one", "new": "two"}]}),
+                ("w1", "write", {"path": "new.txt", "content": "created\n"}),
+            ])),
+            ("fast", reply("EDITED_ONE")),
+            ("fast", reply("SECOND_REPLY")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("edit files\r")
+        assert p.read_until("EDITED_ONE", 10.0, start_pos=m), p.screen_text()
+        assert open(note).read() == "two\n"
+        assert open(made).read() == "created\n"
+        print("PASS undo-setup-edit-create")
+
+        # /undo from an empty box: files come back, message returns to the box.
+        m = p.mark()
+        p.send("/undo\r")
+        assert p.read_until("Took back 1 message and 2 files: note.txt, new.txt", 8.0, start_pos=m), p.screen_text()
+        assert open(note).read() == "one\n"
+        assert not os.path.exists(made)
+        assert "edit files" in p.screen_text(), f"Message text not restored to the box:\n{p.screen_text()}"
+        assert "EDITED_ONE" not in p.screen_text(), f"Undone answer still on screen:\n{p.screen_text()}"
+        print("PASS undo-restores-files-and-message-box")
+        p.drain(0.2)
+        print(p.screen_text())
+
+        # /redo through the palette: conversation and files come back.
+        p.send("\x0b")
+        assert p.wait_screen("Type a command", 4.0), p.screen_text()
+        p.send("redo")
+        assert p.wait_screen("Redo last undo", 3.0), p.screen_text()
+        m = p.mark()
+        p.send("\r")
+        assert p.read_until("Brought back 1 message and 2 files: note.txt, new.txt", 8.0, start_pos=m), p.screen_text()
+        assert open(note).read() == "two\n"
+        assert open(made).read() == "created\n"
+        assert p.wait_screen("EDITED_ONE", 5.0), f"Redone reply not shown:\n{p.screen_text()}"
+        assert "Ask, or type" in p.screen_text(), f"Composer not cleared after redo:\n{p.screen_text()}"
+        print("PASS redo-restores-files-and-conversation")
+
+        # Esc Esc on an empty box while idle offers undo of the last message.
+        m = p.mark()
+        p.send("second task\r")
+        assert p.read_until("SECOND_REPLY", 8.0, start_pos=m), p.screen_text()
+        assert p.wait_gone_screen("esc to stop", 5.0), p.screen_text()
+        p.send("\x1b")
+        p.drain(0.18)
+        m = p.mark()
+        p.send("\x1b")
+        assert p.read_until("Took back 1 message", 8.0, start_pos=m), p.screen_text()
+        assert "edit files" in p.screen_text() or "EDITED_ONE" in p.screen_text(), p.screen_text()
+        assert "second task" in p.screen_text(), f"Undone text not in box:\n{p.screen_text()}"
+        assert "SECOND_REPLY" not in p.screen_text(), f"Undone reply still shown:\n{p.screen_text()}"
+        print("PASS esc-esc-undo-idle-empty-box")
+
+        # Clear the box and make a third edit; then the user edits the file.
+        p.send("\x15")
+        p.drain(0.1)
+        srv.set_script([
+            ("fast", reply(calls=[
+                ("r3", "read", {"path": "note.txt"}),
+                ("e3", "edit", {"path": "note.txt", "edits": [{"old": "two", "new": "three"}]}),
+            ])),
+            ("fast", reply("THIRD_DONE")),
+        ])
+        m = p.mark()
+        p.send("third edit\r")
+        assert p.read_until("THIRD_DONE", 10.0, start_pos=m), p.screen_text()
+        assert open(note).read() == "three\n"
+        _write(note, "user text\n")
+        m = p.mark()
+        p.send("/undo\r")
+        assert p.read_until("Files changed since the assistant edited them", 8.0, start_pos=m), p.screen_text()
+        scr = p.screen_text()
+        assert "Restore anyway" in scr and "Keep files" in scr and "note.txt" in scr, f"Conflict ask unclear:\n{scr}"
+        print("PASS undo-conflict-asks-with-both-choices")
+        p.drain(0.2)
+        print(scr)
+        assert click_until_gone(p, "Keep files", 3.0), f"Keep files click failed:\n{p.screen_text()}"
+        assert p.wait_screen("Took back 1 message; kept 1 changed file", 5.0), p.screen_text()
+        assert open(note).read() == "user text\n", "Keep files overwrote the user's edit"
+        assert p.wait_screen("third edit", 4.0), f"Undone text not restored:\n{p.screen_text()}"
+        print("PASS undo-keep-files-only-conversation")
+
+        sid = os.path.basename(sorted(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl")))[0])[:-6]
+        p.send("\x15")
+        p.drain(0.1)
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+
+        # Reopen: the conversation is in its undone state; redo still works.
+        p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        p2.drain(0.3)
+        scr2 = p2.screen_text()
+        assert "THIRD_DONE" not in scr2, f"Reopened chat showed the undone turn:\n{scr2}"
+        assert "EDITED_ONE" in scr2, f"Reopened chat lost the earlier turn:\n{scr2}"
+        m = p2.mark()
+        p2.send("/redo\r")
+        assert p2.read_until("Brought back 1 message", 8.0, start_pos=m), p2.screen_text()
+        assert open(note).read() == "user text\n", "Redo after keep-files touched the file"
+        assert p2.wait_screen("THIRD_DONE", 5.0), f"Redo did not bring the turn back:\n{p2.screen_text()}"
+        print("PASS reopen-after-undo-and-redo")
+
+        # Restore anyway on a fresh conflict brings the earlier file content back.
+        srv.set_script([
+            ("fast", reply(calls=[
+                ("r4", "read", {"path": "note.txt"}),
+                ("e4", "edit", {"path": "note.txt", "edits": [{"old": "user text", "new": "fourth"}]}),
+            ])),
+            ("fast", reply("FOURTH_DONE")),
+        ])
+        m = p2.mark()
+        p2.send("fourth edit\r")
+        assert p2.read_until("FOURTH_DONE", 10.0, start_pos=m), p2.screen_text()
+        assert open(note).read() == "fourth\n"
+        _write(note, "again\n")
+        m = p2.mark()
+        p2.send("/undo\r")
+        assert p2.read_until("Restore anyway", 8.0, start_pos=m), p2.screen_text()
+        assert click_until_gone(p2, "Restore anyway  y", 3.0), f"Restore anyway click failed:\n{p2.screen_text()}"
+        assert p2.wait_screen("Took back 1 message and 1 file: note.txt", 5.0), p2.screen_text()
+        assert open(note).read() == "user text\n", "Restore anyway did not restore the original"
+        print("PASS undo-restore-anyway-overwrites-user-edit")
+        p2.send("\x15")
+        p2.drain(0.1)
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
+
+
+def test_undo_during_running_turn(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg = _cfg_path(env)
+        txt = open(cfg).read().replace('mode = "ask"', 'mode = "auto-edit"')
+        open(cfg, "w").write(txt)
+        gate = threading.Event()
+        srv.set_script([("hold", (gate, reply("LATE_REPLY")))])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        before = len(srv.seen)
+        p.send("stop and undo me\r")
+        assert wait_seen(srv, before + 1, 5.0, p), "turn request did not arrive"
+        p.send("/undo\r")
+        assert p.wait_screen("Took back 1 message", 8.0), f"Undo during turn did not finish:\n{p.screen_text()}"
+        assert "stop and undo me" in p.screen_text(), f"Stopped turn text not returned to box:\n{p.screen_text()}"
+        assert "LATE_REPLY" not in p.screen_text(), p.screen_text()
+        gate.set()
+        p.drain(0.2)
+        p.send("\x15")
+        p.drain(0.1)
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS undo-stops-running-turn-first")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -3233,6 +3412,8 @@ def main():
         ("test_wire_second_window_no_agents_tool_and_reopen_notice", test_wire_second_window_no_agents_tool_and_reopen_notice),
         ("test_wire_quit_keys_on_agents_and_accounts_screens", test_wire_quit_keys_on_agents_and_accounts_screens),
         ("test_todo_strip_and_env_prefix", test_todo_strip_and_env_prefix),
+        ("test_undo_redo", test_undo_redo),
+        ("test_undo_during_running_turn", test_undo_during_running_turn),
     ]
     try:
         for name, fn in tests:

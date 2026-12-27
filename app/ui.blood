@@ -34,6 +34,7 @@ pub enum UiEvent {
     ModelsFetched { fetch_id: u64, provider_name: str, url: str, ok: bool, models: Vec<provider.ModelInfo>, error_line: str, allow_typed_model: bool }
     ModelsSaved { provider: str, model: str, ok: bool, message: str, switch_to: str }
     ContextSynced { limits: core.Limits, last_usage: Option<core.Usage>, approx_system: u64, estimated_tokens: Option<u64> }
+    UndoDone { outcome: UndoOutcome }
 }
 
 pub enum WorkerJob {
@@ -46,6 +47,8 @@ pub enum WorkerJob {
     StartSavedProvider { provider_name: str, key: str }
     SaveModels { provider_id: str, provider_name: str, wire: core.Wire, url: str, key_ref: str, models: Vec<str>, all_models: bool, model: str, switch_active: bool }
     SyncContext
+    Undo { action: str }
+    ResolveUndo { restore: bool }
     Shutdown { note: str }
 }
 
@@ -170,7 +173,24 @@ priv fn show_queue(mut state: bloodrun_tui.SessionState, queued: Queued) {
 pub fn build_palette_commands() -> Vec<bloodrun_tui.PaletteCommand> {
     let out: Vec<bloodrun_tui.PaletteCommand> = []
     for c in bloodrun_tui.default_palette_commands() {
-        if c.id == "model" || c.id == "models" || c.id == "context" || c.id == "compact" || c.id == "agents" || c.id == "quit" || c.id == "first-run" {
+        if c.id == "undo" {
+            out.push(bloodrun_tui.PaletteCommand {
+                id: "undo",
+                group: "Session",
+                label: "Undo last message",
+                detail: "message and files",
+                key_hint: "/undo",
+                slash: "/undo",
+            })
+            out.push(bloodrun_tui.PaletteCommand {
+                id: "redo",
+                group: "Session",
+                label: "Redo last undo",
+                detail: "message and files",
+                key_hint: "/redo",
+                slash: "/redo",
+            })
+        } else if c.id == "model" || c.id == "models" || c.id == "context" || c.id == "compact" || c.id == "agents" || c.id == "quit" || c.id == "first-run" {
             out.push(c.clone())
         }
     }
@@ -1215,6 +1235,7 @@ priv fn ui_worker_loop(
     let last_usage: Option<core.Usage> = .None
     let approx_sys: u64 = (SYSTEM_PROMPT.len().to_f64() / 4.0).to_u64()
     let resources_init = setup_resources
+    let pending_conflict: Option<PendingConflict> = .None
 
     loop {
         let job = match try std.sync.Channel.recv(job_ch) {
@@ -1222,6 +1243,50 @@ priv fn ui_worker_loop(
             .Err(_) => break,
         }
         match job {
+            WorkerJob.Undo { action } => {
+                match move std.mem.replace(mut lp_opt, .None) {
+                    .Some(lp) => {
+                        let outcome = undo_run(mut lp, action.clone(), UndoChoice.Auto, "", "")
+                        pending_conflict = pending_of(outcome.clone())
+                        put_lp_opt(mut lp_opt, move lp)
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.UndoDone { outcome })
+                    },
+                    .None => {
+                        pending_conflict = .None
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.UndoDone {
+                            outcome: UndoOutcome.Failed { message: "no active session" },
+                        })
+                    },
+                }
+                let _ = waker.wake()
+            },
+            WorkerJob.ResolveUndo { restore } => {
+                let req = pending_conflict.clone()
+                pending_conflict = .None
+                match req {
+                    .Some(p) => {
+                        match move std.mem.replace(mut lp_opt, .None) {
+                            .Some(lp) => {
+                                let choice = if restore { UndoChoice.Restore } else { UndoChoice.Keep }
+                                let outcome = undo_run(mut lp, p.action.clone(), choice, p.target.clone(), p.undo_id.clone())
+                                put_lp_opt(mut lp_opt, move lp)
+                                let _ = std.sync.Sink.send(ui_sink, UiEvent.UndoDone { outcome })
+                            },
+                            .None => {
+                                let _ = std.sync.Sink.send(ui_sink, UiEvent.UndoDone {
+                                    outcome: UndoOutcome.Failed { message: "no active session" },
+                                })
+                            },
+                        }
+                    },
+                    .None => {
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.UndoDone {
+                            outcome: UndoOutcome.Failed { message: "no undo question is open" },
+                        })
+                    },
+                }
+                let _ = waker.wake()
+            },
             WorkerJob.Shutdown { note } => {
                 match move std.mem.replace(mut lp_opt, .None) {
                     .Some(lp) => {
@@ -1670,7 +1735,8 @@ priv fn ui_worker_loop(
                         let l = lp.model.limits
                         match try session.Session.entries(lp.store_session) {
                             .Ok(entries) => {
-                                match try lp.ctx.preview(entries.view_of(), session.now_ms()) {
+                                let visible = effective_entries(entries.view_of())
+                                match try lp.ctx.preview(visible.view_of(), session.now_ms()) {
                                     .Ok(built) => { est_opt = .Some(built.estimated_input_tokens) },
                                     .Err(_) => {},
                                 }
@@ -2097,8 +2163,9 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                 let _ = try session.Session.set_model(mut sess, "${setup.provider_name}/${setup.model_id}")
                 match try session.Session.entries(sess) {
                     .Ok(existing) => {
-                        for e in existing {
-                            match queued_text_from_entry(e) {
+                        let visible = effective_entries(existing.view_of())
+                        for e in visible {
+                            match queued_text_from_entry(e.clone()) {
                                 .Some(q) => {
                                     if !restored_queue.is_empty() {
                                         restored_queue.push("\n")
@@ -2268,6 +2335,8 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     let pending_auto_compact: Option<bool> = .None
     let pending_model_switch: Option<(str, str, bool)> = .None
     let model_switch_running = false
+    let pending_after_stop: Option<str> = .None
+    let last_undo_text = ""
 
     let settings_w = settings.clone()
     let cwd_w = cwd.clone()
@@ -2473,7 +2542,14 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                     },
                                     .None => {},
                                 }
-                                if !state.quit && queued.len() > 0u64 && !model_switch_running {
+                                let after_stop = std.mem.replace(mut pending_after_stop, .None)
+                                if after_stop is .Some(act) {
+                                    state.working = true
+                                    state.status_note = if act == "undo" { "undoing" } else { "redoing" }
+                                    let _ = job_sink.try_send(WorkerJob.Undo { action: act.clone() })
+                                    state.queued_count = queued.len().to_u32()
+                                    state.input_dirty = true
+                                } else if !state.quit && queued.len() > 0u64 && !model_switch_running {
                                     let drained = queued.drain()
                                     if drained.len() > 0u64 {
                                         // Everything still waiting goes in together, in order.
@@ -2511,6 +2587,12 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                     let _ = bloodrun_tui.push_inline_row(mut state, plain_text(outcome.message), bloodrun_tui.KIND_NOTE)
                                 } else {
                                     let _ = bloodrun_tui.push_inline_row(mut state, "compact failed: ${plain_text(outcome.message)}", bloodrun_tui.KIND_ERROR)
+                                }
+                                let after_stop = std.mem.replace(mut pending_after_stop, .None)
+                                if after_stop is .Some(act) {
+                                    state.working = true
+                                    state.status_note = if act == "undo" { "undoing" } else { "redoing" }
+                                    let _ = job_sink.try_send(WorkerJob.Undo { action: act.clone() })
                                 }
                                 state.input_dirty = true
                             },
@@ -2645,6 +2727,69 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                         let _ = bloodrun_tui.push_inline_row(mut state, safe, bloodrun_tui.KIND_ERROR)
                                     }
                                 }
+                                state.input_dirty = true
+                            },
+                            UiEvent.UndoDone { outcome } => {
+                                state.working = false
+                                state.turn_started_ns = 0u64
+                                state.status_note = "idle"
+                                match outcome {
+                                    UndoOutcome.Nothing { message } => {
+                                        let _ = bloodrun_tui.push_inline_row(mut state, message, bloodrun_tui.KIND_NOTE)
+                                    },
+                                    UndoOutcome.Failed { message } => {
+                                        let _ = bloodrun_tui.push_inline_row(mut state, "undo failed: ${plain_text(message)}", bloodrun_tui.KIND_ERROR)
+                                    },
+                                    UndoOutcome.Conflict { action, target: _, undo_id: _, files } => {
+                                        let cmd_text = std.text.join(files.clone(), "
+")
+                                        let prompt = if action == "redo" { "Files changed since the undo" } else { "Files changed since the assistant edited them" }
+                                        let why = "Restore anyway, or keep them and undo only the conversation."
+                                        state.pending_approval = .Some(bloodrun_tui.ApprovalRequest {
+                                            id: "undo-conflict-1".clone(),
+                                            call_id: "",
+                                            tool_name: "undo-conflict",
+                                            prompt: prompt.clone(),
+                                            command: cmd_text.clone(),
+                                            allow_rule: "",
+                                            why: why.clone(),
+                                            shown_at_ns: std.perf.now_ns(),
+                                            editing: false,
+                                            edit_buf: cmd_text,
+                                            allow_always_available: false,
+                                            allow_edit: false,
+                                            scroll_y: 0u64,
+                                            saw_end: true,
+                                        })
+                                        bloodrun_tui.refresh_viewport_h(mut state)
+                                    },
+                                    UndoOutcome.Done { action, message, shell_note, restored_text, files: _, entries } => {
+                                        if state.pending_approval is .Some(req) && req.tool_name == "undo-conflict" {
+                                            state.pending_approval = .None
+                                        }
+                                        bloodrun_tui.reset_transcript(mut state)
+                                        for e in entries {
+                                            bloodrun_tui.apply_entry(mut state, e)
+                                        }
+                                        bloodrun_tui.refresh_viewport_h(mut state)
+                                        state.vlist.set_follow_tail(true, state.viewport_h.to_i64())
+                                        if action == "undo" {
+                                            bloodrun_tui.restore_composer_text(mut state, restored_text.clone())
+                                            last_undo_text = restored_text.clone()
+                                        } else {
+                                            if !last_undo_text.is_empty() && state.composer.text == last_undo_text {
+                                                bloodrun_tui.restore_composer_text(mut state, "")
+                                            }
+                                            last_undo_text = ""
+                                        }
+                                        let _ = bloodrun_tui.push_inline_row(mut state, message, bloodrun_tui.KIND_NOTE)
+                                        if !shell_note.is_empty() {
+                                            let _ = bloodrun_tui.push_inline_row(mut state, shell_note, bloodrun_tui.KIND_NOTE)
+                                        }
+                                        state.stream_dirty = true
+                                    },
+                                }
+                                bloodrun_tui.refresh_viewport_h(mut state)
                                 state.input_dirty = true
                             },
                             UiEvent.ContextSynced { limits, last_usage, approx_system, estimated_tokens } => {
@@ -3108,6 +3253,27 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                 changed = true
                             },
                             .RunCommand { id, slash } => {
+                                if id == "undo" || id == "redo" {
+                                    let action = id.clone()
+                                    if active_turn_running || model_switch_running {
+                                        pending_after_stop = .Some(action.clone())
+                                        state.status_note = "stopping"
+                                        flag_set(cancel_req, true)
+                                        if state.pending_approval is .Some(req) {
+                                            send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
+                                            state.pending_approval = .None
+                                            bloodrun_tui.refresh_viewport_h(mut state)
+                                        }
+                                        cancel_csrc_slot(csrc_slot)
+                                    } else if has_loop {
+                                        state.working = true
+                                        state.status_note = if action == "undo" { "undoing" } else { "redoing" }
+                                        let _ = job_sink.try_send(WorkerJob.Undo { action: action.clone() })
+                                    } else {
+                                        let _ = bloodrun_tui.push_inline_row(mut state, "no session to undo", bloodrun_tui.KIND_ERROR)
+                                    }
+                                    changed = true
+                                }
                                 if id == "first-run" {
                                     fill_first_run_agents(mut state)
                                 }
@@ -3206,6 +3372,26 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                     changed = true
                                 }
                             },
+                            .UndoLastMessage => {
+                                if active_turn_running || model_switch_running {
+                                    pending_after_stop = .Some("undo".clone())
+                                    state.status_note = "stopping"
+                                    flag_set(cancel_req, true)
+                                    if state.pending_approval is .Some(req) {
+                                        send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
+                                        state.pending_approval = .None
+                                        bloodrun_tui.refresh_viewport_h(mut state)
+                                    }
+                                    cancel_csrc_slot(csrc_slot)
+                                } else if has_loop {
+                                    state.working = true
+                                    state.status_note = "undoing"
+                                    let _ = job_sink.try_send(WorkerJob.Undo { action: "undo".clone() })
+                                } else {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "no session to undo", bloodrun_tui.KIND_ERROR)
+                                }
+                                changed = true
+                            },
                             .StopTurn => {
                                 flag_set(cancel_req, true)
                                 if state.pending_approval is .Some(req) {
@@ -3222,7 +3408,14 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                     .AlwaysAllow { .. } => false,
                                     .Deny => false,
                                 }
-                                send_reply_slot(rep_sink_slot, ApprovalReply { id: id.clone(), allow })
+                                if id.starts_with("undo-conflict") {
+                                    state.answered_approval = .None
+                                    state.working = true
+                                    state.status_note = if allow { "restoring" } else { "undoing" }
+                                    let _ = job_sink.try_send(WorkerJob.ResolveUndo { restore: allow })
+                                } else {
+                                    send_reply_slot(rep_sink_slot, ApprovalReply { id: id.clone(), allow })
+                                }
                                 changed = true
                             },
                             .CycleMode { mode } => {

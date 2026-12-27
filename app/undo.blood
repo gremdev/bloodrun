@@ -1,0 +1,783 @@
+namespace app
+
+// Undo and redo for user messages and the files the assistant changed in
+// them. Conversation history is folded from the append-only session log:
+// `Undo { target: <user entry id> }` takes back that message and everything
+// after it, and `Undo { target: "@redo" }` brings back what the last undo
+// took away. File originals are saved per user message by the write/edit
+// tools; redo keeps the pre-undo state in a snapshot keyed `redo-<undo id>`.
+// A new user message clears the redo chain.
+
+pub const REDO_TARGET: str = "@redo"
+
+@derive(Eq, Show)
+pub struct RedoFrame {
+    pub entries: Vec<core.Entry>
+    pub undo_id: str
+    pub target: str,
+}
+
+@derive(Eq, Show)
+pub struct History {
+    pub active: Vec<core.Entry>
+    pub redo: Vec<RedoFrame>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UndoChoice {
+    Auto
+    Restore
+    Keep,
+}
+
+@derive(Eq, Show)
+pub struct PendingConflict {
+    pub action: str
+    pub target: str
+    pub undo_id: str,
+}
+
+@derive(Eq, Show)
+pub enum UndoOutcome {
+    Nothing { message: str }
+    Failed { message: str }
+    Conflict { action: str, target: str, undo_id: str, files: Vec<str> }
+    Done {
+        action: str,
+        message: str,
+        shell_note: str,
+        restored_text: str,
+        files: Vec<str>,
+        entries: Vec<core.Entry>,
+    },
+}
+
+priv fn find_active_index(active: [core.Entry], id: str) -> Option<u64> {
+    for i in 0..active.len() {
+        if active[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn effective_history(entries: [core.Entry]) -> History {
+    let active: Vec<core.Entry> = []
+    let redo: Vec<RedoFrame> = []
+    for e in entries {
+        match e.kind {
+            core.EntryKind.Undo { target } => {
+                if target == REDO_TARGET {
+                    let n = redo.len()
+                    if n > 0u64 {
+                        let frame = redo[n - 1u64].clone()
+                        let kept: Vec<RedoFrame> = []
+                        for i in 0..(n - 1u64) {
+                            kept.push(redo[i].clone())
+                        }
+                        redo = kept
+                        for r in frame.entries {
+                            active.push(r.clone())
+                        }
+                    }
+                } else {
+                    match find_active_index(active.view_of(), target.clone()) {
+                        .Some(pos) => {
+                            let removed: Vec<core.Entry> = []
+                            for i in pos..active.len() {
+                                removed.push(active[i].clone())
+                            }
+                            let kept: Vec<core.Entry> = []
+                            for i in 0..pos {
+                                kept.push(active[i].clone())
+                            }
+                            active = kept
+                            redo.push(RedoFrame {
+                                entries: removed,
+                                undo_id: e.id.clone(),
+                                target: target.clone(),
+                            })
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            core.EntryKind.User { .. } => {
+                redo.clear()
+                active.push(e.clone())
+            },
+            _ => {
+                active.push(e.clone())
+            },
+        }
+    }
+    History { active, redo }
+}
+
+pub fn effective_entries(entries: [core.Entry]) -> Vec<core.Entry> {
+    effective_history(entries).active
+}
+
+pub fn pending_of(outcome: UndoOutcome) -> Option<PendingConflict> {
+    match outcome {
+        UndoOutcome.Conflict { action, target, undo_id, files: _ } => .Some(PendingConflict {
+            action: action.clone(),
+            target: target.clone(),
+            undo_id: undo_id.clone(),
+        }),
+        _ => .None,
+    }
+}
+
+/// The to-do list as the conversation left it: the last one the agent sent.
+pub fn todos_of(entries: [core.Entry]) -> Vec<core.TodoItem> {
+    let items: Vec<core.TodoItem> = []
+    for e in entries {
+        if e.kind is core.EntryKind.Assistant { blocks } {
+            for b in blocks {
+                if b is core.Block.ToolUse { id: _, name, args } && name == "todo" {
+                    match tools.parse_todo_args(tools.repair_args("todo", args.clone())) {
+                        .Ok(list) => items = list,
+                        .Err(_) => {},
+                    }
+                }
+            }
+        }
+    }
+    items
+}
+
+/// Undo and redo move the to-do list along with the conversation.
+priv fn follow_todos(mut lp: Loop, entries: [core.Entry]) needs { std.sys.Fs } {
+    let items = todos_of(entries)
+    if items == lp.todos {
+        return
+    }
+    let _ = try session.Session.save_todos(lp.store_session, items.clone())
+    lp.todos = items.clone()
+    emit(mut lp, LoopEvent.Todo { items })
+}
+
+pub fn begin_turn_files(mut lp: Loop, turn: str) needs { std.sys.Fs } {
+    let root = session.Session.store_root(lp.store_session)
+    let project = tools.resolved_project(lp.toolbox)
+    tools.Toolbox.begin_originals(mut lp.toolbox, project, root, lp.store_session.meta.id.clone(), turn)
+}
+
+priv fn io_text(e: std.sys.IoError) -> str {
+    if e.path.is_empty() {
+        std.sys.IoKind.message(e.kind)
+    } else {
+        "${e.path}: ${std.sys.IoKind.message(e.kind)}"
+    }
+}
+
+priv fn session_text(e: session.Error) -> str {
+    session.Error.message(e)
+}
+
+priv fn load_snapshot(store: session.Store, sid: str, key: str) -> Result<Option<session.UndoSnapshot>, str> needs { std.sys.Fs } {
+    match try session.Store.load_originals(store, sid, key) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(session_text(e)),
+    }
+}
+
+priv fn user_text_of(e: core.Entry) -> str {
+    let out = ""
+    match e.kind {
+        core.EntryKind.User { blocks } => {
+            for b in blocks {
+                match b {
+                    core.Block.Text { text } => {
+                        if !out.is_empty() {
+                            out.push("\n")
+                        }
+                        out.push(text.clone())
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn count_users(entries: [core.Entry]) -> u64 {
+    let n = 0u64
+    for e in entries {
+        if e.kind is core.EntryKind.User { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn has_shell_call(entries: [core.Entry]) -> bool {
+    for e in entries {
+        match e.kind {
+            core.EntryKind.Assistant { blocks } => {
+                for b in blocks {
+                    match b {
+                        core.Block.ToolUse { id: _, name, args: _ } => {
+                            if name == "shell" {
+                                return true
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn plural(n: u64, word: str) -> str {
+    if n == 1u64 {
+        "1 ${word}"
+    } else {
+        "${n} ${word}s"
+    }
+}
+
+priv fn display_path(path: str, project: str) -> str {
+    if !project.is_empty() && tools.path_in_project(path.clone(), project) {
+        if path == project {
+            return "."
+        }
+        let start = if project.ends_with("/") { project.len() } else { project.len() + 1u64 }
+        if start <= path.len() {
+            return path[start..path.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn file_name_list(files: [str], project: str) -> str {
+    let out = ""
+    for f in files {
+        if !out.is_empty() {
+            out.push(", ")
+        }
+        out.push(display_path(f.clone(), project.clone()))
+    }
+    out
+}
+
+priv fn file_segment(files: Vec<str>, project: str) -> str {
+    let n = files.len()
+    if n == 0u64 {
+        return ""
+    }
+    let base = " and ${plural(n, "file")}"
+    if n <= 4u64 {
+        let names: Vec<str> = []
+        for f in files {
+            names.push(display_path(f.clone(), project.clone()))
+        }
+        return "${base}: ${std.text.join(names, ", ")}"
+    }
+    base
+}
+
+priv fn read_bytes_bounded(path: str, limit: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let bound = if limit >= std.u64.MAX - 1u64 { std.u64.MAX } else { limit + 1u64 }
+    let got: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded_nofollow(path, bound)
+    let bytes = match move got {
+        .Ok(b) => b,
+        .Err(e) => return .Err(io_text(e)),
+    }
+    if bytes.len() > limit {
+        return .Err("file is too large to copy (${bytes.len()} bytes; limit ${limit} bytes)")
+    }
+    .Ok(bytes.view_of().to_vec())
+}
+
+priv fn lstat_opt(path: str) -> Result<Option<std.sys.Stat>, str> needs { std.sys.Fs } {
+    let got: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match move got {
+        .Ok(st) => .Ok(.Some(st)),
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                .Ok(.None)
+            } else {
+                .Err(io_text(e))
+            }
+        },
+    }
+}
+
+priv fn hash_regular(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let st_opt = match lstat_opt(path.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    match st_opt {
+        .Some(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Ok(.None)
+            }
+            match tools.hash_file(path) {
+                .Ok(h) => .Ok(.Some(h)),
+                .Err(_) => .Err("cannot read ${path}"),
+            }
+        },
+        .None => .Ok(.None),
+    }
+}
+
+/// True when the file on disk differs from what the agent left behind.
+priv fn original_conflict(path: str, f: session.UndoFile) -> Result<bool, str> needs { std.sys.Fs } {
+    let current = match lstat_opt(path.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    match current {
+        .None => {
+            // A file the assistant created and someone later removed needs no
+            // file action; a file that existed before and went missing does.
+            if !f.existed {
+                .Ok(false)
+            } else {
+                .Ok(true)
+            }
+        },
+        .Some(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Ok(true)
+            }
+            let exp_existed = if f.has_after { f.after_existed } else { f.existed }
+            let exp_hash = if f.has_after { f.after_hash.clone() } else { f.blob.clone() }
+            if !exp_existed {
+                return .Ok(true)
+            }
+            let h = match hash_regular(path.clone()) {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(msg),
+            }
+            match h {
+                .Some(actual) => .Ok(actual != exp_hash),
+                .None => .Ok(true),
+            }
+        },
+    }
+}
+
+/// True when the file differs from the state undo restored (before redo).
+priv fn redo_conflict(path: str, orig: session.UndoFile) -> Result<bool, str> needs { std.sys.Fs } {
+    let current = match lstat_opt(path.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    match current {
+        .None => .Ok(orig.existed),
+        .Some(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Ok(true)
+            }
+            if !orig.existed {
+                return .Ok(true)
+            }
+            let h = match hash_regular(path.clone()) {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(msg),
+            }
+            match h {
+                .Some(actual) => .Ok(actual != orig.blob),
+                .None => .Ok(true),
+            }
+        },
+    }
+}
+
+pub fn path_in_project(path: str, project: str) -> bool {
+    tools.path_in_project(path, project)
+}
+
+/// Refuses a path with any symbolic link component under the project root.
+priv fn check_no_symlink(project: str, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if project.is_empty() || !tools.path_in_project(path.clone(), project.clone()) {
+        return .Err("refuses to touch a file outside the project: ${path}")
+    }
+    if path == project {
+        return .Err("refuses to touch the project folder itself")
+    }
+    let start = if project.ends_with("/") { project.len() } else { project.len() + 1u64 }
+    if start > path.len() {
+        return .Err("refuses to touch a path outside the project: ${path}")
+    }
+    let rel = path[start..path.len()].clone()
+    let cur = project.clone()
+    let parts = rel.split("/")
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        cur = std.path.join(cur.clone(), part.clone())
+        let st_opt = match lstat_opt(cur.clone()) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        match st_opt {
+            .Some(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    return .Err("refuses to follow symbolic link: ${cur}")
+                }
+            },
+            .None => break,
+        }
+    }
+    .Ok(())
+}
+
+priv fn restore_one(project: str, path: str, existed: bool, bytes: Option<Vec<u8>>, mode: u32) -> Result<(), str> needs { std.sys.Fs } {
+    match check_no_symlink(project, path.clone()) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    if existed {
+        let data = match bytes {
+            .Some(b) => b,
+            .None => return .Err("missing saved bytes for ${path}"),
+        }
+        match tools.ensure_parent(path.clone()) {
+            .Ok(_) => {},
+            .Err(msg) => return .Err(msg),
+        }
+        let m = if mode > 0u32 { mode & 4095u32 } else { 420u32 }
+        match tools.atomic_replace(path.clone(), data.view_of(), m) {
+            .Ok(_) => .Ok(()),
+            .Err(msg) => .Err(msg),
+        }
+    } else {
+        let st_opt = match lstat_opt(path.clone()) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        match st_opt {
+            .None => .Ok(()),
+            .Some(st) => {
+                if st.kind != std.sys.FileKind.File {
+                    return .Err("will not remove ${path}: it is not a regular file")
+                }
+                match try std.sys.Fs.remove(path.clone()) {
+                    .Ok(_) => .Ok(()),
+                    .Err(e) => .Err(io_text(e)),
+                }
+            },
+        }
+    }
+}
+
+priv fn capture_for_redo(project: str, path: str) -> Result<(Option<Vec<u8>>, u32), str> needs { std.sys.Fs } {
+    match check_no_symlink(project, path.clone()) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    let st_opt = match lstat_opt(path.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    match st_opt {
+        .None => .Ok((.None, 0u32)),
+        .Some(st) => {
+            if st.kind != std.sys.FileKind.File {
+                return .Err("cannot copy ${path}: it is not a regular file")
+            }
+            let bytes = match read_bytes_bounded(path.clone(), session.MAX_BLOB_BYTES) {
+                .Ok(v) => v,
+                .Err(msg) => return .Err(msg),
+            }
+            let mode = if st.mode != 0u16 { st.mode.to_u32() & 4095u32 } else { 420u32 }
+            .Ok((.Some(bytes), mode))
+        },
+    }
+}
+
+priv fn append_command(mut lp: Loop, target: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    match try session.Session.add(mut lp.store_session, core.EntryKind.Undo { target: target.clone() }) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(session_text(e)),
+    }
+}
+
+priv fn read_active(mut lp: Loop) -> Result<Vec<core.Entry>, str> needs { std.sys.Fs } {
+    match try session.Session.entries(lp.store_session) {
+        .Ok(raw) => .Ok(effective_entries(raw.view_of())),
+        .Err(e) => .Err(session_text(e)),
+    }
+}
+
+/// Runs undo or redo. `Auto` restores files when safe and returns a Conflict
+/// otherwise; `Restore` overwrites after the user said so; `Keep` changes
+/// only the conversation. `want_target` / `want_undo_id` pin a conflict the
+/// UI is asking about so a changed history cannot undo the wrong step.
+pub fn undo_run(mut lp: Loop, action: str, choice: UndoChoice, want_target: str, want_undo_id: str) -> UndoOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let raw = match try session.Session.entries(lp.store_session) {
+        .Ok(v) => v,
+        .Err(e) => return .Failed { message: "could not read the session: ${session_text(e)}" },
+    }
+    let hist = effective_history(raw.view_of())
+    let project = tools.resolved_project(lp.toolbox)
+    let store = session.Store.new(session.Session.store_root(lp.store_session))
+    let sid = lp.store_session.meta.id.clone()
+    if action == "redo" {
+        return redo_step(mut lp, hist, choice, want_target, want_undo_id, project, store, sid)
+    }
+    undo_step(mut lp, hist, choice, want_target, want_undo_id, project, store, sid)
+}
+
+priv fn undo_step(
+    mut lp: Loop,
+    hist: History,
+    choice: UndoChoice,
+    want_target: str,
+    want_undo_id: str,
+    project: str,
+    store: session.Store,
+    sid: str,
+) -> UndoOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let active = hist.active
+    let target_ix = find_active_index(active.view_of(), if want_target.is_empty() { "" } else { want_target.clone() })
+    let ix: u64 = if !want_target.is_empty() {
+        match target_ix {
+            .Some(i) => i,
+            .None => return .Failed { message: "the conversation changed; nothing was undone" },
+        }
+    } else {
+        let found: Option<u64> = .None
+        for i in 0..active.len() {
+            if active[i].kind is core.EntryKind.User { .. } {
+                found = .Some(i)
+            }
+        }
+        match found {
+            .Some(i) => i,
+            .None => return .Nothing { message: "nothing to undo" },
+        }
+    }
+    let target = active[ix].id.clone()
+    let removed: Vec<core.Entry> = []
+    for i in ix..active.len() {
+        removed.push(active[i].clone())
+    }
+    let next_id = session.Session.next_id(lp.store_session)
+    let undo_id = if !want_undo_id.is_empty() {
+        if want_undo_id != next_id {
+            return .Failed { message: "the conversation changed; nothing was undone" }
+        }
+        want_undo_id.clone()
+    } else {
+        next_id
+    }
+    let snap_opt = match load_snapshot(store.clone(), sid.clone(), target.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return .Failed { message: "could not load undo files: ${msg}" },
+    }
+    let snap = match snap_opt {
+        .Some(s) => s,
+        .None => session.UndoSnapshot { session: sid.clone(), turn: target.clone(), time: 0u64, files: Vec.new() },
+    }
+    let conflict_paths: Vec<str> = []
+    for f in snap.files.clone() {
+        match original_conflict(f.path.clone(), f.clone()) {
+            .Ok(true) => conflict_paths.push(f.path.clone()),
+            .Ok(false) => {},
+            .Err(msg) => return .Failed { message: "could not check ${f.path}: ${msg}" },
+        }
+    }
+    if conflict_paths.len() > 0u64 && choice == UndoChoice.Auto {
+        let names: Vec<str> = []
+        for p in conflict_paths.clone() {
+            names.push(display_path(p.clone(), project.clone()))
+        }
+        return .Conflict {
+            action: "undo".clone(),
+            target: target.clone(),
+            undo_id: undo_id.clone(),
+            files: names,
+        }
+    }
+    let keep_files = choice == UndoChoice.Keep || conflict_paths.len() > 0u64 && choice == UndoChoice.Keep
+    let restore_files = !keep_files && snap.files.len() > 0u64
+    if restore_files {
+        // Save the state from before this undo for redo.
+        let redo_key = "redo-${undo_id}"
+        for f in snap.files.clone() {
+            let captured = match capture_for_redo(project.clone(), f.path.clone()) {
+                .Ok(v) => v,
+                .Err(msg) => return .Failed { message: msg },
+            }
+            match try session.Store.save_original_meta(store.clone(), sid.clone(), redo_key.clone(), f.path.clone(), captured.0, captured.1) {
+                .Ok(_) => {},
+                .Err(e) => return .Failed { message: "could not save redo state: ${session_text(e)}" },
+            }
+        }
+        for f in snap.files.clone() {
+            let bytes: Option<Vec<u8>> = if f.existed {
+                match try session.Store.original_bytes(store.clone(), f.clone()) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Failed { message: "could not read saved original for ${f.path}: ${session_text(e)}" },
+                }
+            } else {
+                .None
+            }
+            match restore_one(project.clone(), f.path.clone(), f.existed, bytes, f.mode) {
+                .Ok(_) => {},
+                .Err(msg) => return .Failed { message: "could not restore ${display_path(f.path.clone(), project.clone())}: ${msg}" },
+            }
+        }
+    }
+    match append_command(mut lp, target.clone()) {
+        .Ok(_) => {},
+        .Err(msg) => return .Failed { message: "could not save the undo: ${msg}" },
+    }
+    let entries = match read_active(mut lp) {
+        .Ok(v) => v,
+        .Err(msg) => return .Failed { message: "could not read the session: ${msg}" },
+    }
+    follow_todos(mut lp, entries.view_of())
+    let messages = count_users(removed.view_of())
+    let mut_message = plural(messages, "message")
+    let names: Vec<str> = []
+    for f in snap.files.clone() {
+        names.push(display_path(f.path.clone(), project.clone()))
+    }
+    let base = if keep_files && snap.files.len() > 0u64 {
+        "Took back ${mut_message}; kept ${plural(snap.files.len(), "changed file")}"
+    } else {
+        "Took back ${mut_message}${file_segment(names.clone(), project.clone())}"
+    }
+    let shell_note = if has_shell_call(removed.view_of()) {
+        "Files changed by shell commands are not covered."
+    } else {
+        ""
+    }
+    let text = user_text_of(active[ix].clone())
+    .Done {
+        action: "undo".clone(),
+        message: base,
+        shell_note,
+        restored_text: text,
+        files: names,
+        entries,
+    }
+}
+
+priv fn redo_step(
+    mut lp: Loop,
+    hist: History,
+    choice: UndoChoice,
+    want_target: str,
+    want_undo_id: str,
+    project: str,
+    store: session.Store,
+    sid: str,
+) -> UndoOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let frames = hist.redo
+    if frames.len() == 0u64 {
+        return .Nothing { message: "nothing to redo" }
+    }
+    let frame = frames[frames.len() - 1u64].clone()
+    if !want_undo_id.is_empty() && want_undo_id != frame.undo_id {
+        return .Failed { message: "the redo history changed; nothing was redone" }
+    }
+    if !want_target.is_empty() && want_target != frame.target {
+        return .Failed { message: "the redo history changed; nothing was redone" }
+    }
+    let redo_key = "redo-${frame.undo_id}"
+    let redo_snap = match load_snapshot(store.clone(), sid.clone(), redo_key) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => session.UndoSnapshot { session: sid.clone(), turn: redo_key.clone(), time: 0u64, files: Vec.new() },
+        .Err(msg) => return .Failed { message: "could not load redo files: ${msg}" },
+    }
+    let org_snap = match load_snapshot(store.clone(), sid.clone(), frame.target.clone()) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => session.UndoSnapshot { session: sid.clone(), turn: frame.target.clone(), time: 0u64, files: Vec.new() },
+        .Err(_) => session.UndoSnapshot { session: sid.clone(), turn: frame.target.clone(), time: 0u64, files: Vec.new() },
+    }
+    let conflict_paths: Vec<str> = []
+    for rf in redo_snap.files.clone() {
+        let mut_orig: Option<session.UndoFile> = .None
+        for of in org_snap.files.clone() {
+            if of.path == rf.path {
+                mut_orig = .Some(of.clone())
+            }
+        }
+        match mut_orig {
+            .Some(of) => {
+                match redo_conflict(rf.path.clone(), of) {
+                    .Ok(true) => conflict_paths.push(rf.path.clone()),
+                    .Ok(false) => {},
+                    .Err(msg) => return .Failed { message: "could not check ${rf.path}: ${msg}" },
+                }
+            },
+            .None => {},
+        }
+    }
+    if conflict_paths.len() > 0u64 && choice == UndoChoice.Auto {
+        let names: Vec<str> = []
+        for p in conflict_paths.clone() {
+            names.push(display_path(p.clone(), project.clone()))
+        }
+        return .Conflict {
+            action: "redo".clone(),
+            target: frame.target.clone(),
+            undo_id: frame.undo_id.clone(),
+            files: names,
+        }
+    }
+    let keep_files = choice == UndoChoice.Keep
+    if !keep_files && redo_snap.files.len() > 0u64 {
+        for rf in redo_snap.files.clone() {
+            let bytes: Option<Vec<u8>> = if rf.existed {
+                match try session.Store.original_bytes(store.clone(), rf.clone()) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Failed { message: "could not read redo state for ${rf.path}: ${session_text(e)}" },
+                }
+            } else {
+                .None
+            }
+            match restore_one(project.clone(), rf.path.clone(), rf.existed, bytes, rf.mode) {
+                .Ok(_) => {},
+                .Err(msg) => return .Failed { message: "could not restore ${display_path(rf.path.clone(), project.clone())}: ${msg}" },
+            }
+        }
+    }
+    match append_command(mut lp, REDO_TARGET.clone()) {
+        .Ok(_) => {},
+        .Err(msg) => return .Failed { message: "could not save the redo: ${msg}" },
+    }
+    let entries = match read_active(mut lp) {
+        .Ok(v) => v,
+        .Err(msg) => return .Failed { message: "could not read the session: ${msg}" },
+    }
+    follow_todos(mut lp, entries.view_of())
+    let messages = count_users(frame.entries.view_of())
+    let msg_text = plural(messages, "message")
+    let names: Vec<str> = []
+    for rf in redo_snap.files.clone() {
+        names.push(display_path(rf.path.clone(), project.clone()))
+    }
+    let base = if keep_files && redo_snap.files.len() > 0u64 {
+        "Brought back ${msg_text}; kept ${plural(redo_snap.files.len(), "changed file")}"
+    } else {
+        "Brought back ${msg_text}${file_segment(names.clone(), project.clone())}"
+    }
+    let shell_note = if has_shell_call(frame.entries.view_of()) {
+        "Files changed by shell commands are not covered."
+    } else {
+        ""
+    }
+    .Done {
+        action: "redo".clone(),
+        message: base,
+        shell_note,
+        restored_text: "",
+        files: names,
+        entries,
+    }
+}
