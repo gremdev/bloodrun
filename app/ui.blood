@@ -22,6 +22,8 @@ pub struct ApprovalReply {
     pub always: bool = false
     /// The command as the user changed it, when they did.
     pub command: Option<str> = .None
+    /// The answer text for a `question` tool call.
+    pub answer: Option<str> = .None,
 }
 
 pub enum UiEvent {
@@ -29,6 +31,7 @@ pub enum UiEvent {
     /// The mode the user switched to needs no question.
     ApprovalWithdrawn { qid: str }
     ApprovalAsk { qid: str, call_id: str, name: str, args: str, why: str, can_always: bool, allow_rule: str }
+    QuestionAsk { qid: str, call_id: str, question: str, options: Vec<tools.QuestionOption>, multiple: bool }
     McpServers { rows: Vec<bloodrun_tui.McpServerRow>, settings_path: str, note: str }
     ToolStatus { call_id: str, label: str }
     TurnDone { result: TurnResult, duration_ms: u64 }
@@ -137,6 +140,18 @@ priv fn next_counter(s: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
     } })
 }
 
+priv fn wait_add(s: std.sync.Shared<std.sync.Mutex<u64>>, start_ns: u64) {
+    let now = std.perf.now_ns()
+    if now > start_ns {
+        let delta = now - start_ns
+        std.sync.Shared.with_mutex<u64, ()>(s, { mut n => n += delta })
+    }
+}
+
+priv fn wait_get(s: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex<u64, u64>(s, { mut n => n })
+}
+
 pub layer Approver.Ui(
     ask_sink: std.sync.Sink<UiEvent>,
     reply_ch: std.sync.Channel<ApprovalReply>,
@@ -144,7 +159,11 @@ pub layer Approver.Ui(
     next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
     cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
     mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>>,
+    wait_ns: std.sync.Shared<std.sync.Mutex<u64>>,
 ): Approver needs { terminal.TermWakeSys } {
+    fn has_user() -> bool {
+        true
+    }
     fn mode() -> Option<config.Mode> {
         .Some(mode_get(mode_now))
     }
@@ -153,12 +172,57 @@ pub layer Approver.Ui(
         let _ = req
         false
     }
+    fn ask_question(req: AskQuestion) -> str {
+        if std.tasks.scope_cancelled() || flag_get(cancel_req) {
+            return tools.QUESTION_FALLBACK.clone()
+        }
+        let wait_start = std.perf.now_ns()
+        let seq = next_counter(next_qid)
+        let qid = "q-${seq}"
+        let _ = std.sync.Sink.send(ask_sink, UiEvent.ToolStatus { call_id: req.call_id.clone(), label: "waiting for you" })
+        match std.sync.Sink.send(ask_sink, UiEvent.QuestionAsk {
+            qid: qid.clone(),
+            call_id: req.call_id.clone(),
+            question: req.question.clone(),
+            options: req.options.clone(),
+            multiple: req.multiple,
+        }) {
+            .Ok(_) => {},
+            .Err(_) => return tools.QUESTION_FALLBACK.clone(),
+        }
+        let _ = waker.wake()
+        let answer: str = loop {
+            if std.tasks.scope_cancelled() || flag_get(cancel_req) {
+                break tools.QUESTION_FALLBACK.clone()
+            }
+            match std.sync.Channel.recv_timeout(reply_ch, 50_000_000u64) {
+                .Ok(rep) => {
+                    if rep.id == qid {
+                        if std.tasks.scope_cancelled() || flag_get(cancel_req) {
+                            break tools.QUESTION_FALLBACK.clone()
+                        }
+                        match rep.answer {
+                            .Some(a) => break if a.trim().is_empty() { tools.QUESTION_FALLBACK.clone() } else { a.clone() },
+                            .None => break tools.QUESTION_FALLBACK.clone(),
+                        }
+                    }
+                },
+                .Err(std.sync.RecvTimeoutError.Timeout) => {},
+                .Err(std.sync.RecvTimeoutError.Closed) => break tools.QUESTION_FALLBACK.clone(),
+            }
+        }
+        wait_add(wait_ns, wait_start)
+        let _ = std.sync.Sink.send(ask_sink, UiEvent.ToolStatus { call_id: req.call_id.clone(), label: "running" })
+        let _ = waker.wake()
+        answer
+    }
     fn ask(req: ApprovalRequest) -> Verdict {
         if std.tasks.scope_cancelled() || flag_get(cancel_req) {
             return .Deny
         }
         let seq = next_counter(next_qid)
         let qid = "q-${seq}"
+        let wait_start = std.perf.now_ns()
         let _ = std.sync.Sink.send(ask_sink, UiEvent.ToolStatus { call_id: req.id.clone(), label: "waiting for you" })
         match std.sync.Sink.send(ask_sink, UiEvent.ApprovalAsk {
             qid: qid.clone(),
@@ -217,6 +281,7 @@ pub layer Approver.Ui(
         if verdict == .ModeChanged {
             let _ = std.sync.Sink.send(ask_sink, UiEvent.ApprovalWithdrawn { qid: qid.clone() })
         }
+        wait_add(wait_ns, wait_start)
         let st_lbl = if verdict == .Deny { "denied" } else { "running" }
         let _ = std.sync.Sink.send(ask_sink, UiEvent.ToolStatus { call_id: req.id.clone(), label: st_lbl })
         let _ = waker.wake()
@@ -244,6 +309,7 @@ pub fn build_palette_commands() -> Vec<bloodrun_tui.PaletteCommand> {
             out.push(bloodrun_tui.PaletteCommand { id: "new", group: "Session", label: "New chat", detail: "start fresh", key_hint: "^t /new", slash: "/new" })
             out.push(bloodrun_tui.PaletteCommand { id: "rename", group: "Session", label: "Rename this chat", detail: "", key_hint: "/rename TITLE", slash: "/rename" })
             out.push(bloodrun_tui.PaletteCommand { id: "export", group: "Session", label: "Export chat as Markdown", detail: "into this folder", key_hint: "/export", slash: "/export" })
+            out.push(bloodrun_tui.PaletteCommand { id: "copy", group: "Session", label: "Copy last answer", detail: "as Markdown", key_hint: "/copy", slash: "/copy" })
         }
         if c.id == "undo" {
             out.push(bloodrun_tui.PaletteCommand {
@@ -1159,6 +1225,22 @@ priv fn send_reply_slot(slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sin
     })
 }
 
+/// Clear and answer an open question with the safe fallback, so the turn goes on.
+priv fn cancel_pending_question(mut state: bloodrun_tui.SessionState, rep_sink_slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>>) {
+    match state.pending_question {
+        .Some(q) => {
+            if q.editing {
+                bloodrun_tui.restore_composer_text(mut state, q.draft.clone())
+            }
+            send_reply_slot(rep_sink_slot, ApprovalReply { id: q.id.clone(), allow: false, answer: .Some(tools.QUESTION_FALLBACK.clone()) })
+            state.pending_question = .None
+            bloodrun_tui.refresh_viewport_h(mut state)
+            state.input_dirty = true
+        },
+        .None => {},
+    }
+}
+
 priv fn release_csrc_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>) {
     std.sync.Shared.release_mutex_with(move slot) { move o =>
         match move o {
@@ -1211,6 +1293,7 @@ priv fn exec_turn(
     let start_ms = session.now_ms()
     let ch = lp.evt_ch_take()
     let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+    let wait_ns = std.sync.Shared.new_mutex<u64>(0u64)
     let result: TurnResult = TurnResult { outcome: .Done, text: "", final_reason: .None, usage: .None, steps: 0 }
     let approve_sink = ui_sink.share()
     let waker_relay = waker
@@ -1235,7 +1318,7 @@ priv fn exec_turn(
             }
             let skill_cat = lp.skill_catalog.clone()
             provide { SkillFiles(skill_cat) } {
-                provide { Approver.Ui(approve_sink, reply_ch, waker_approve, next_qid, cancel_req, mode_now) } {
+                provide { Approver.Ui(approve_sink, reply_ch, waker_approve, next_qid, cancel_req, mode_now, wait_ns) } {
                     result = Loop.run_turn(mut lp, prompt)
                 }
             }
@@ -1261,6 +1344,13 @@ priv fn exec_turn(
     std.sync.Shared.release_mutex(move stop_flag)
     std.tasks.CancelSource.close(move cancel_src)
     let dur = if session.now_ms() >= start_ms { session.now_ms() - start_ms } else { 0u64 }
+    let waited_ms = wait_get(wait_ns) / 1_000_000u64
+    std.sync.Shared.release_mutex(move wait_ns)
+    if dur > waited_ms {
+        dur = dur - waited_ms
+    } else {
+        dur = 0u64
+    }
     (result, dur)
 }
 
@@ -1752,7 +1842,7 @@ priv fn ui_worker_loop(
                                 match try session.Session.set_model(mut sess, "${provider_id}/${model}") {
                                     .Ok(_) => {
                                         let ot_bridge: Option<OrchToolBridge> = if orch_tools_on { .Some(OrchToolBridge { inbox: orch_inbox.share() }) } else { .None }
-                                let new_lp = build_loop(settings.clone(), cwd.clone(), root.clone(), prov, new_model.clone(), price, cache, move sess, max_steps, false, 64u64, resources_init.clone(), move ot_bridge, mcp_servers_init.clone(), .None, true, project_trusted)
+                                let new_lp = build_loop(settings.clone(), cwd.clone(), root.clone(), prov, new_model.clone(), price, cache, move sess, max_steps, false, 64u64, resources_init.clone(), move ot_bridge, mcp_servers_init.clone(), .None, true, project_trusted, true)
                                         configure_loop(mut new_lp, bang_q, att_reg)
                                         match move std.mem.replace(mut lp_opt, .Some(move new_lp)) {
                                             .Some(old_lp) => close_loop_session(move old_lp),
@@ -1834,7 +1924,7 @@ priv fn ui_worker_loop(
                                     match try session.Session.set_model(mut sess, "${provider_name}/${model_id}") {
                                         .Ok(_) => {
                                             let ot_bridge: Option<OrchToolBridge> = if orch_tools_on { .Some(OrchToolBridge { inbox: orch_inbox.share() }) } else { .None }
-                                let new_lp = build_loop(settings.clone(), cwd.clone(), root.clone(), prov, new_model.clone(), price, cache, move sess, max_steps, false, 64u64, resources_init.clone(), move ot_bridge, mcp_servers_init.clone(), .None, true, project_trusted)
+                                let new_lp = build_loop(settings.clone(), cwd.clone(), root.clone(), prov, new_model.clone(), price, cache, move sess, max_steps, false, 64u64, resources_init.clone(), move ot_bridge, mcp_servers_init.clone(), .None, true, project_trusted, true)
                                             configure_loop(mut new_lp, bang_q, att_reg)
                                             match move std.mem.replace(mut lp_opt, .Some(move new_lp)) {
                                                 .Some(old_lp) => close_loop_session(move old_lp),
@@ -2678,6 +2768,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                     .None,
                     true,
                     project_trusted,
+                    true,
                 )
                 configure_loop(mut lp, bang_q, attach_reg)
                 session_catalog = lp.skill_catalog.clone()
@@ -3019,6 +3110,17 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                 state.input_dirty = true
                                 send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", name, why, 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone())
                             },
+                            UiEvent.QuestionAsk { qid, call_id: _, question, options, multiple } => {
+                                let opts: Vec<bloodrun_tui.QuestionOption> = []
+                                for o in options {
+                                    opts.push(bloodrun_tui.QuestionOption {
+                                        label: bloodrun_tui.clean_text(o.label.clone()),
+                                        description: bloodrun_tui.clean_text(o.description.clone()),
+                                    })
+                                }
+                                bloodrun_tui.question_open(mut state, qid.clone(), question.clone(), opts, multiple, std.perf.now_ns())
+                                send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", "question", question, 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                            },
                             UiEvent.McpServers { rows, settings_path, note } => {
                                 bloodrun_tui.set_mcp_screen_data(mut state, rows, settings_path, note)
                                 state.input_dirty = true
@@ -3041,10 +3143,15 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                 if state.pending_approval.is_some() {
                                     state.pending_approval = .None
                                 }
+                                cancel_pending_question(mut state, rep_sink_slot)
                                 bloodrun_tui.refresh_viewport_h(mut state)
                                 state.cost_text = bloodrun_tui.format_cost(result.session_cost)
                                 match result.outcome {
                                     TurnOutcome.Done => {
+                                        let meta = bloodrun_tui.turn_meta_line(state.model_label.clone(), duration_ms, result.turn_cost, result.tools > 0u64)
+                                        if !meta.is_empty() {
+                                            let _ = bloodrun_tui.push_inline_row(mut state, meta, bloodrun_tui.KIND_NOTE)
+                                        }
                                         send_ui_notification(mut h, notify_enabled, .Finished, "bloodrun", active_tab_title.clone(), "", duration_ms, focus_state, mut last_notify, notify_target, notify_settings.clone())
                                     },
                                     TurnOutcome.Cancelled => {
@@ -4128,6 +4235,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                         state.pending_approval = .None
                                         bloodrun_tui.refresh_viewport_h(mut state)
                                     }
+                                    cancel_pending_question(mut state, rep_sink_slot)
                                     let _ = bloodrun_tui.push_inline_row(mut state, "stopping the current turn before starting a new chat", bloodrun_tui.KIND_NOTE)
                                 } else if model_switch_running {
                                     let _ = bloodrun_tui.push_inline_row(mut state, "wait for the model switch to finish, then start a new chat", bloodrun_tui.KIND_NOTE)
@@ -4154,6 +4262,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                         state.pending_approval = .None
                                         bloodrun_tui.refresh_viewport_h(mut state)
                                     }
+                                    cancel_pending_question(mut state, rep_sink_slot)
                                     let _ = bloodrun_tui.push_inline_row(mut state, "stopping the current turn before opening that chat", bloodrun_tui.KIND_NOTE)
                                 } else if model_switch_running {
                                     state.sessions_screen.notice = "wait for the model switch to finish, then open this chat"
@@ -4224,6 +4333,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                             state.pending_approval = .None
                                             bloodrun_tui.refresh_viewport_h(mut state)
                                         }
+                                        cancel_pending_question(mut state, rep_sink_slot)
                                         cancel_csrc_slot(csrc_slot)
                                     } else if has_loop {
                                         state.working = true
@@ -4233,6 +4343,18 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                         let _ = bloodrun_tui.push_inline_row(mut state, "no session to undo", bloodrun_tui.KIND_ERROR)
                                     }
                                     changed = true
+                                }
+                                if id == "copy" {
+                                    match bloodrun_tui.last_answer_markdown(state) {
+                                        .Some(md) => {
+                                            state.pending_copy = .Some(md)
+                                            changed = true
+                                        },
+                                        .None => {
+                                            let _ = bloodrun_tui.push_inline_row(mut state, "no answer to copy yet", bloodrun_tui.KIND_NOTE)
+                                            changed = true
+                                        },
+                                    }
                                 }
                                 if id == "model" {
                                     let entries = build_model_entries(settings.clone(), cache.clone(), model_lists.clone(), state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
@@ -4402,6 +4524,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                         state.pending_approval = .None
                                         bloodrun_tui.refresh_viewport_h(mut state)
                                     }
+                                    cancel_pending_question(mut state, rep_sink_slot)
                                     cancel_csrc_slot(csrc_slot)
                                 } else if has_loop {
                                     state.working = true
@@ -4419,7 +4542,12 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                     state.pending_approval = .None
                                     bloodrun_tui.refresh_viewport_h(mut state)
                                 }
+                                cancel_pending_question(mut state, rep_sink_slot)
                                 cancel_csrc_slot(csrc_slot)
+                                changed = true
+                            },
+                            .AnswerQuestion { id, answer } => {
+                                send_reply_slot(rep_sink_slot, ApprovalReply { id: id.clone(), allow: false, answer: .Some(answer.clone()) })
                                 changed = true
                             },
                             .AnswerApproval { id, answer, command } => {
@@ -4811,6 +4939,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
             send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
             state.pending_approval = .None
         }
+        cancel_pending_question(mut state, rep_sink_slot)
         cancel_csrc_slot(csrc_slot)
         if state.queue_edit is .Some(e) {
             queued.insert_shown(e.original, e.original, e.place)
@@ -4833,6 +4962,9 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
             match std.sync.Channel.recv_timeout(ui_ch, 50_000_000u64) {
                 .Ok(UiEvent.ApprovalAsk { qid, .. }) => {
                     send_reply_slot(rep_sink_slot, ApprovalReply { id: qid, allow: false })
+                },
+                .Ok(UiEvent.QuestionAsk { qid, .. }) => {
+                    send_reply_slot(rep_sink_slot, ApprovalReply { id: qid, allow: false, answer: .Some(tools.QUESTION_FALLBACK.clone()) })
                 },
                 .Ok(UiEvent.TurnDone { .. }) | .Ok(UiEvent.CompactDone { .. }) => {
                     active_turn_running = false

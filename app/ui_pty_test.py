@@ -5196,6 +5196,257 @@ def test_web_search_and_fetch_rows(srv):
     print("PASS 42-web-search-and-fetch-rows")
 
 
+def test_question_tool_flow_and_copy(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([
+            ("fast", reply(calls=[("q1", "question", {"question": "Which database?", "options": [
+                {"label": "SQLite", "description": "file on disk"},
+                {"label": "Postgres", "description": "server"},
+            ]})])),
+            ("fast", reply("DB_SQLITE_USED", usage=(1000, 50), cost=0.004)),
+            ("fast", reply(calls=[("q2", "question", {"question": "Pick features", "options": ["Auth", "Search", "Export"], "multiple": True})])),
+            ("fast", reply("FEATURES_DONE", usage=(1000, 50))),
+            ("fast", reply(calls=[("q3", "question", {"question": "Name it", "options": ["Alpha", "Beta"]})])),
+            ("fast", reply("OWN_DONE", usage=(1000, 50))),
+            ("fast", reply(calls=[("q4", "question", {"question": "Use Esc?", "options": ["Yes", "No"]})])),
+            ("fast", reply("ESCAPED_OK", usage=(1000, 50))),
+            ("fast", reply(calls=[("q5", "question", {"question": "Bad"})])),
+            ("fast", reply("BAD_HANDLED", usage=(1000, 50))),
+            ("fast", reply("MARKDOWN_COPY_TARGET\n\n- first **bold** item", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("ask\r")
+        assert p.wait_screen("Which database?", 8.0), p.screen_text()
+        assert p.wait_screen("Type your own answer", 3.0), p.screen_text()
+        scr = p.screen_text()
+        assert "SQLite" in scr and "file on disk" in scr and "Postgres" in scr, scr
+        assert "Run this command?" not in scr and "Allow this action?" not in scr, scr
+        assert "answer sends" not in scr and "Esc: best judgment" in scr, scr
+        print("--- 80x24 question ---")
+        print(scr)
+        time.sleep(0.35)
+        p.send("1")
+        p.send("\r")
+        assert p.wait_screen("DB_SQLITE_USED", 8.0), p.screen_text()
+        assert p.wait_screen("$0.004", 4.0), p.screen_text()
+        assert wait_seen(srv, base + 2, 5.0, p)
+        req0 = json.loads(srv.seen[base][1])
+        tools0 = json.dumps(req0.get("tools"), ensure_ascii=False, separators=(",", ":"))
+        assert "question" in [t.get("name") for t in req0.get("tools", [])], req0.get("tools")
+        req1 = json.loads(srv.seen[base + 1][1])
+        tools1 = json.dumps(req1.get("tools"), ensure_ascii=False, separators=(",", ":"))
+        assert tools0 == tools1, "tool list changed during the session"
+        assert "SQLite" in srv.seen[base + 1][1] and "Which database?" in srv.seen[base + 1][1]
+        scr_done = p.screen_text()
+        assert "asked" in scr_done and "Which database?" in scr_done and "-> SQLite" in scr_done, scr_done
+        assert "DB_SQLITE_USED" in scr_done, scr_done
+        assert "m1 · " in scr_done and "$0.004" in scr_done, f"end-of-turn line missing:\n{scr_done}"
+        print("--- after first answer ---")
+        print(scr_done)
+
+        p.send("multi\r")
+        assert p.wait_screen("Pick features", 8.0), p.screen_text()
+        scr_m = p.screen_text()
+        assert "[ ] Auth" in scr_m and "space marks" in scr_m, scr_m
+        print("--- multiple question ---")
+        print(scr_m)
+        time.sleep(0.35)
+        p.send(" ")
+        p.send("\x1b[B")
+        p.send(" ")
+        p.send("\r")
+        assert p.wait_screen("FEATURES_DONE", 8.0), p.screen_text()
+        assert wait_seen(srv, base + 4, 5.0, p)
+        assert "Auth, Search" in srv.seen[base + 3][1]
+
+        p.send("own\r")
+        assert p.wait_screen("Name it", 8.0), p.screen_text()
+        p.send("my draft")
+        time.sleep(0.35)
+        pos = p.screen.find("Type your own answer")
+        assert pos is not None, p.screen_text()
+        p.mouse_click(pos[1] + 2, pos[0])
+        assert p.wait_screen("Answer in the box below", 4.0), p.screen_text()
+        p.send("DuckDB\r")
+        assert p.wait_screen("OWN_DONE", 8.0), p.screen_text()
+        assert wait_seen(srv, base + 6, 5.0, p)
+        assert "DuckDB" in srv.seen[base + 5][1]
+        assert "my draft" in p.screen_text(), f"draft did not come back:\n{p.screen_text()}"
+        p.send("\x15")
+        p.drain(0.1)
+
+        p.send("esc\r")
+        assert p.wait_screen("Use Esc?", 8.0), p.screen_text()
+        time.sleep(0.35)
+        p.send("\x1b")
+        assert p.wait_screen("ESCAPED_OK", 8.0), p.screen_text()
+        assert wait_seen(srv, base + 8, 5.0, p)
+        assert "no answer; use your best judgment" in srv.seen[base + 7][1]
+
+        p.send("bad\r")
+        assert p.wait_screen("BAD_HANDLED", 8.0), p.screen_text()
+        assert wait_seen(srv, base + 10, 5.0, p)
+        assert "question needs" in srv.seen[base + 9][1]
+
+        p.send("copy me\r")
+        assert p.wait_screen("MARKDOWN_COPY_TARGET", 8.0), p.screen_text()
+        assert wait_seen(srv, base + 11, 5.0, p)
+        before_copy = len(srv.seen)
+        mcopy = p.mark()
+        p.send("/copy\r")
+        assert p.wait_screen("Copied", 4.0), p.screen_text()
+        raw = p.buf[mcopy:].decode("utf-8", "replace")
+        copied = [base64.b64decode(x).decode() for x in re.findall(r"\x1b\]52;c;([A-Za-z0-9+/=]+)", raw)]
+        assert copied == ["MARKDOWN_COPY_TARGET\n\n- first **bold** item"], copied
+        p.drain(0.2)
+        assert len(srv.seen) == before_copy, "/copy talked to the model"
+
+        # Reopen: the question row and its answer are shown the same way.
+        sid = os.path.basename(sorted(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl")))[0])[:-6]
+        p.send("/quit\r")
+        rc = p.wait_exit(5.0)
+        p.close()
+        assert rc == 0
+        p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj, cols=100, rows=32)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        assert p2.wait_screen("-> DuckDB", 5.0), p2.screen_text()
+        scr_re = p2.screen_text()
+        assert "asked Name it" in scr_re and "asked Use Esc?" in scr_re, scr_re
+        print("--- reopened ---")
+        print(scr_re)
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(5.0)
+        p2.close()
+        assert rc2 == 0
+    print("PASS question-tool-flow-copy-reopen")
+
+
+def test_question_wide_headless_and_old_session(srv):
+    # Wide 120x40 question box with a long description and multiple choices.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([
+            ("fast", reply(calls=[("q1", "question", {"question": "Which deployment should I set up for this project?", "multiple": True, "options": [
+                {"label": "SQLite", "description": "a small file on disk, easy to back up"},
+                {"label": "Postgres", "description": "a running server with migrations"},
+                {"label": "In memory", "description": "nothing is saved after a restart"},
+            ]})])),
+            ("fast", reply("WIDE_DONE", usage=(1000, 50))),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("wide\r")
+        assert p.wait_screen("Which deployment should I set up for this project?", 8.0), p.screen_text()
+        p.drain(0.3)
+        scr = p.screen_text()
+        assert "Type your own answer" in scr and "In memory" in scr, scr
+        print("--- 120x40 question ---")
+        print(scr)
+        time.sleep(0.35)
+        p.send("1")
+        p.send(" ")
+        p.send("\r")
+        assert p.wait_screen("WIDE_DONE", 8.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(5.0) == 0
+        p.close()
+
+    # Headless -p does not offer question; an old saved list is kept in the UI.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([("fast", reply("SEED_OK")), ("fast", reply("UI_OLD_OK"))])
+        base = len(srv.seen)
+        res = subprocess.run([BIN, "-p", "seed", "--model", "local/m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        assert res.returncode == 0, f"headless rc={res.returncode} out={res.stdout!r} err={res.stderr!r}"
+        assert wait_seen(srv, base + 1, 5.0)
+        seed_tools = _tool_names(srv.seen[base][1])
+        assert "question" not in seed_tools and "todo" in seed_tools, seed_tools
+        sid = os.path.basename(sorted(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl")))[0])[:-6]
+        p = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("continue\r")
+        assert p.wait_screen("UI_OLD_OK", 8.0), p.screen_text()
+        assert wait_seen(srv, base + 2, 5.0, p)
+        old_ui_tools = _tool_names(srv.seen[base + 1][1])
+        assert old_ui_tools == seed_tools, f"old session tool list changed: {old_ui_tools} vs {seed_tools}"
+        p.send("/quit\r")
+        assert p.wait_exit(5.0) == 0
+        p.close()
+        print("PASS headless-no-question-and-old-session-keeps-list")
+    print("PASS question-wide-layout")
+
+
+def test_question_cancel_quit_new(srv):
+    # Quit while a question is open exits cleanly and never hangs the turn.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([
+            ("fast", reply(calls=[("q1", "question", {"question": "Quit test?", "options": ["Yes", "No"]})])),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("ask\r")
+        assert p.wait_screen("Quit test?", 8.0), p.screen_text()
+        time.sleep(0.35)
+        p.send("/quit\r")
+        rc = p.wait_exit(5.0)
+        p.close()
+        assert rc == 0, f"/quit while question open rc={rc}\n{p.screen_text()}"
+        print("PASS quit-while-question-open")
+
+    # /new while a question is open cancels the turn and starts a fresh chat.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([
+            ("fast", reply(calls=[("q1", "question", {"question": "New test?", "options": ["Yes", "No"]})])),
+            ("fast", reply("AFTER_NEW", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("ask\r")
+        assert p.wait_screen("New test?", 8.0), p.screen_text()
+        time.sleep(0.35)
+        p.send("/new\r")
+        assert p.wait_screen("stopping the current turn before starting a new chat", 5.0), p.screen_text()
+        assert p.wait_gone_screen("New test?", 6.0), p.screen_text()
+        p.drain(0.4)
+        p.send("hello again\r")
+        assert p.wait_screen("AFTER_NEW", 8.0), p.screen_text()
+        assert wait_seen(srv, base + 2, 5.0, p)
+        assert "hello again" in srv.seen[base + 1][1]
+        p.send("/quit\r")
+        assert p.wait_exit(5.0) == 0
+        p.close()
+        print("PASS new-while-question-open")
+
+    # /undo while a question is open cancels the turn and undoes the message.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([
+            ("fast", reply(calls=[("q1", "question", {"question": "Undo test?", "options": ["Yes", "No"]})])),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("undo me\r")
+        assert p.wait_screen("Undo test?", 8.0), p.screen_text()
+        time.sleep(0.35)
+        p.send("/undo\r")
+        assert p.wait_gone_screen("Undo test?", 6.0), p.screen_text()
+        assert p.wait_screen("undo", 6.0), p.screen_text()
+        p.drain(0.3)
+        # Still responsive after undo; undo put the message back in the box.
+        p.send("\x15")
+        p.drain(0.1)
+        p.send("/quit\r")
+        assert p.wait_exit(5.0) == 0
+        p.close()
+        print("PASS undo-while-question-open")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -5255,6 +5506,9 @@ def main():
         ("test_own_commands_arguments_and_palette", test_own_commands_arguments_and_palette),
         ("test_plugins_screen_empty_broken_mouse_and_untrusted", test_plugins_screen_empty_broken_mouse_and_untrusted),
         ("test_web_search_and_fetch_rows", test_web_search_and_fetch_rows),
+        ("test_question_tool_flow_and_copy", test_question_tool_flow_and_copy),
+        ("test_question_wide_headless_and_old_session", test_question_wide_headless_and_old_session),
+        ("test_question_cancel_quit_new", test_question_cancel_quit_new),
     ]
     try:
         failed = []
