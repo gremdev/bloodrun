@@ -1,0 +1,572 @@
+namespace perm
+
+// Permission decisions: allow, ask or deny for tool calls and shell commands.
+// Deny rules always win. Shell commands are split on &&, ||, ;, |, &, newlines
+// and substitutions; every part must be allowed, or the whole command is not.
+// Anything that cannot be parsed with certainty is Ask, never Allow.
+//
+// This is a consent system, not a sandbox: an allowed command can still touch
+// paths through symlinks, `cd`, or the semantics of the program itself. Guards
+// (secrets, outside the project, protected dirs, variables) always ask, even
+// in auto-edit mode. Every path is normalized once and then goes through the
+// same deny, ask and guard checks, whichever tool, redirection, tee or flag
+// named it.
+
+/// What the caller is asking about.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Read
+    Write
+    Shell
+    Other
+}
+
+/// Everything a decision needs besides the rules themselves.
+@derive(Eq, Show)
+pub struct Context {
+    pub mode: config.Mode
+    pub project: str
+}
+
+/// The outcome of splitting a shell command.
+@derive(Eq, Show)
+pub struct Split {
+    /// One entry per simple command, in order. Empty when command is empty.
+    pub parts: Vec<str>
+    /// True when the command used anything we will not split with certainty:
+    /// unterminated quotes, unbalanced substitutions, process substitution,
+    /// a leading `!`, or a plain `&`/`|` form we did not recognize.
+    pub uncertain: bool
+    /// True when the command contains a pipeline (`|` outside quotes).
+    pub has_pipe: bool
+}
+
+/// The action name used in rule patterns, such as `shell(bun test *)`.
+pub fn action_name(action: Action) -> str {
+    match action {
+        Action.Read => "read",
+        Action.Write => "write",
+        Action.Shell => "shell",
+        Action.Other => "other",
+    }
+}
+
+priv fn trim(str: str) -> str {
+    str.trim()
+}
+
+priv fn push_ascii(mut s: str, b: u8) {
+    if b < 128u8 {
+        s.push_byte(b)
+    }
+}
+
+priv fn path_guard_ask(path: str, project: str) -> Option<str> {
+    if path.is_empty() {
+        return .None
+    }
+    if path.contains("$") || path.contains("`") {
+        return .Some("path uses a variable: ${path}")
+    }
+    if path.starts_with("~") {
+        return .Some("path outside the project: ${path}")
+    }
+    let norm: str = normalize_path(path.clone())
+    if norm == "/dev/null" {
+        return .None
+    }
+    if is_protected(norm.clone()) {
+        return .Some("protected path: ${path}")
+    }
+    if looks_secret(norm.clone()) {
+        return .Some("path looks like a secret: ${path}")
+    }
+    if project.is_empty() {
+        if norm.contains("/") {
+            return .Some("path: ${path} (project root unknown)")
+        }
+        return .None
+    }
+    if is_outside(project.clone(), norm.clone()) {
+        return .Some("path outside the project: ${path}")
+    }
+    .None
+}
+
+/// The core decision for one action and subject. The mode comes from the
+/// context (the caller's current mode, e.g. after a Tab switch), never from
+/// the settings snapshot. Deny wins; guards then ask.
+pub fn decide_with(settings: config.Settings, context: Context, action: Action, subject: str, path: str) -> core.Decision {
+    if action == Action.Shell {
+        return decide_shell(settings, context, subject)
+    }
+    if (action == Action.Read || action == Action.Write) && path.is_empty() {
+        return core.Decision.Ask { why: "empty path" }
+    }
+    if !path.is_empty() && (action == Action.Read || action == Action.Write) {
+        if subject == path {
+            return path_decision(settings, context, action, action_name(action), path, true)
+        }
+    }
+    let rules: Vec<config.Rule> = config.rules_of(settings)
+    let candidate: str = "${action_name(action)}(${subject})"
+    let decided: core.Decision = decide(rules, context.mode, action, candidate, subject, path.clone())
+    match decided {
+        core.Decision.Deny { why } => core.Decision.Deny { why: why.clone() },
+        _ => {
+            match path_guard_ask(path.clone(), context.project.clone()) {
+                .Some(w) => core.Decision.Ask { why: w },
+                .None => decided,
+            }
+        }
+    }
+}
+
+/// Does this path look like a secret file? Case-insensitive: macOS APFS is
+/// case-insensitive by default, so `.ENV` and `ID_RSA` are the same files.
+pub fn looks_secret(path: str) -> bool {
+    let low_raw: str = lower_ascii_str(path)
+    let low: str = normalize_path(low_raw)
+    let base: str = file_name(low.clone())
+    if is_secret_name(base) {
+        return true
+    }
+    for seg in low.split("/") {
+        if seg == ".ssh" || seg == ".gnupg" || seg == ".aws" || seg == ".env" {
+            return true
+        }
+    }
+    false
+}
+
+/// Is this path inside a `.git/` or `.bloodrun/` directory (any component,
+/// case-insensitive)? Writing there can change permissions or run code.
+pub fn is_protected(path: str) -> bool {
+    let low: str = lower_ascii_str(path)
+    let norm: str = normalize_path(low)
+    let segs: Vec<str> = norm.split("/")
+    for s in segs {
+        if s == ".git" || s == ".bloodrun" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn file_name(p: str) -> str {
+    let last: u64 = 0u64
+    let found: bool = false
+    for i in 0..p.len() {
+        if p.byte(i) == 47u8 {
+            last = i + 1u64
+            found = true
+        }
+    }
+    if found {
+        p[last..p.len()].clone()
+    } else {
+        p.clone()
+    }
+}
+
+priv fn is_secret_name(name: str) -> bool {
+    // `name` is already lowercased by the caller.
+    let n: str = name
+    if n == ".env" || n.starts_with(".env.") {
+        return true
+    }
+    if n == "id_rsa" || n == "id_dsa" || n == "id_ecdsa" || n == "id_ed25519" {
+        return true
+    }
+    if n.starts_with("id_rsa.") || n.starts_with("id_dsa.") || n.starts_with("id_ecdsa.") || n.starts_with("id_ed25519.") {
+        return true
+    }
+    if n == ".netrc" || n == ".npmrc" || n == ".pypirc" {
+        return true
+    }
+    if n.ends_with(".pem") || n.ends_with(".key") || n.ends_with(".p12") || n.ends_with(".pfx") || n.ends_with(".kdbx") {
+        return true
+    }
+    if n.contains("secret") || n.contains("credential") || n.contains("password") || n.contains("passwd") || n.contains("token") {
+        return true
+    }
+    if n == ".aws" || n == "credentials" || n == ".git-credentials" {
+        return true
+    }
+    false
+}
+
+pub fn lower_ascii_str(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 128u8 {
+            let lo: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            push_ascii(mut out, lo)
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, i)
+            out.push(std.text.from_scalar(d.c))
+            i += d.len
+        }
+    }
+    out
+}
+
+/// Is `path` outside `project`? Both are normalized. Relative paths are
+/// resolved against the project. Empty project means unknown: caller asks.
+pub fn is_outside(project: str, path: str) -> bool {
+    if project.is_empty() || path.is_empty() {
+        return true
+    }
+    let abs: str = if path.starts_with("/") {
+        normalize_path(path)
+    } else {
+        normalize_path("${project}/${path}")
+    }
+    let base: str = normalize_path(project)
+    if abs == base {
+        return false
+    }
+    let prefix: str = if base.ends_with("/") {
+        base.clone()
+    } else {
+        "${base}/"
+    }
+    !abs.starts_with(prefix)
+}
+
+pub fn normalize_path(p: str) -> str {
+    if p.is_empty() {
+        return p.clone()
+    }
+    let rooted: bool = p.starts_with("/")
+    let segs: Vec<str> = []
+    for chunk in p.split("/") {
+        if chunk.is_empty() || chunk == "." {
+            continue
+        }
+        if chunk == ".." {
+            if segs.len() > 0 && segs[segs.len() - 1u64].clone() != ".." {
+                let _ = segs.pop() ?? ""
+            } else if !rooted {
+                segs.push("..")
+            }
+            continue
+        }
+        segs.push(chunk.clone())
+    }
+    let out: str = if rooted { "/" } else { "" }
+    let first: bool = true
+    for s in segs {
+        if !first {
+            out.push("/")
+        }
+        first = false
+        out.push(s.clone())
+    }
+    if out.is_empty() {
+        if rooted { "/" } else { "." }
+    } else {
+        out
+    }
+}
+
+priv fn push_unique_path(mut out: Vec<str>, p: str) {
+    if p.is_empty() {
+        return
+    }
+    for x in out.clone() {
+        if x.clone() == p {
+            return
+        }
+    }
+    out.push(p.clone())
+}
+
+/// Project-relative spelling of an absolute path inside the project (case
+/// insensitive, as macOS APFS is by default), or None when outside. The
+/// byte length is unchanged by ASCII case folding, so slicing `abs` is safe.
+priv fn relative_inside(project: str, abs: str) -> Option<str> {
+    if project.is_empty() || abs.is_empty() {
+        return .None
+    }
+    let base: str = normalize_path(project.clone())
+    let lb: str = lower_ascii_str(base.clone())
+    let la: str = lower_ascii_str(abs.clone())
+    if la == lb {
+        return .Some(".")
+    }
+    let prefix: str = if base.ends_with("/") {
+        lb.clone()
+    } else {
+        "${lb}/"
+    }
+    if la.starts_with(prefix.clone()) {
+        let cut: u64 = prefix.len()
+        return .Some(abs[cut..abs.len()].clone())
+    }
+    .None
+}
+
+/// Canonical spellings of a path, normalized once: the project-relative form
+/// (when it is inside the project, including relative re-entry such as
+/// `../<project>/x`) and the normalized absolute form. Rules and guards see
+/// these spellings, never the raw shape from the caller.
+pub fn path_forms(project: str, raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() {
+        return out
+    }
+    let rel: str = normalize_path(raw.clone())
+    let abs: str = if raw.starts_with("/") {
+        rel.clone()
+    } else if !project.is_empty() {
+        normalize_path("${project}/${raw}")
+    } else {
+        rel.clone()
+    }
+    if !project.is_empty() {
+        match relative_inside(project.clone(), abs.clone()) {
+            .Some(r) => push_unique_path(mut out, r),
+            .None => {}
+        }
+    }
+    push_unique_path(mut out, rel)
+    push_unique_path(mut out, abs)
+    out
+}
+
+priv fn is_null_path(forms: Vec<str>) -> bool {
+    for f in forms {
+        if f == "/dev/null" {
+            return true
+        }
+    }
+    false
+}
+
+/// Glob match: `*` matches any run, `?` one character, everything else
+/// literal. Anchored at both ends, case sensitive.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p: u64 = pattern.len()
+    let t: u64 = text.len()
+    let star: i64 = -1i64
+    let mark: u64 = 0u64
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < t {
+        if j < p && pattern.byte(j) == 63u8 {
+            i += 1u64
+            j += 1u64
+            continue
+        }
+        if j < p && pattern.byte(j) == 42u8 {
+            star = j.to_i64()
+            mark = i
+            j += 1u64
+            continue
+        }
+        if j < p && pattern.byte(j) == text.byte(i) {
+            i += 1u64
+            j += 1u64
+            continue
+        }
+        if star >= 0i64 {
+            j = star.to_u64() + 1u64
+            mark += 1u64
+            i = mark
+            continue
+        }
+        return false
+    }
+    while j < p && pattern.byte(j) == 42u8 {
+        j += 1u64
+    }
+    j == p
+}
+
+priv fn matches_pattern(pattern: str, candidate: str) -> bool {
+    let p: str = pattern.trim()
+    if p.is_empty() {
+        return false
+    }
+    if glob_match(p, candidate) {
+        return true
+    }
+    // `shell(bun test *)` also covers bare `bun test`.
+    if p.ends_with(" *)") {
+        let cut: str = p[0..p.len() - 3u64].clone()
+        let cut: str = "${cut})"
+        if glob_match(cut, candidate) {
+            return true
+        }
+    }
+    if p.ends_with(" *") {
+        let cut: str = p[0..p.len() - 2u64].clone()
+        if glob_match(cut, candidate) {
+            return true
+        }
+    }
+    // A bare command pattern such as `rm *` denies `shell(rm -rf x)`.
+    if !p.contains("(") && candidate.starts_with("shell(") {
+        let inner: str = candidate.clone()
+        let body: str = inner[6u64..inner.len() - 1u64].clone()
+        if glob_match(p, body) {
+            return true
+        }
+    }
+    // A bare tool name such as `read` matches `read(...)`.
+    if !p.contains("(") && !p.contains("*") && !p.contains("?") {
+        let open: u64 = candidate.find("(") ?? candidate.len()
+        if open > 0u64 && candidate[0..open].clone() == p {
+            return true
+        }
+    }
+    false
+}
+
+/// Path rules match case-insensitively, as files do on default macOS APFS.
+priv fn matches_path_rule(pattern: str, candidate: str) -> bool {
+    if matches_pattern(pattern, candidate) {
+        return true
+    }
+    let lp: str = lower_ascii_str(pattern)
+    let lc: str = lower_ascii_str(candidate)
+    matches_pattern(lp, lc)
+}
+
+priv fn path_candidates(action: Action, tool: str, forms: Vec<str>) -> Vec<str> {
+    let name: str = action_name(action)
+    let out: Vec<str> = []
+    for form in forms {
+        let f: str = form.clone()
+        out.push("${name}(${f})")
+        out.push("${tool}(${f})")
+        out.push("${name}(${tool} ${f})")
+        out.push("${name}(${f} *)")
+    }
+    out
+}
+
+/// The single path decision: normalize once, then deny, guards, ask rules,
+/// allow rules or mode default. When `require_allow` is false (a path read by
+/// a shell command already allowed as a whole), only deny, ask and guard rules
+/// apply.
+pub fn path_decision(settings: config.Settings, context: Context, action: Action, tool: str, raw_path: str, require_allow: bool) -> core.Decision {
+    if raw_path.is_empty() {
+        return core.Decision.Ask { why: "empty path" }
+    }
+    let rules: Vec<config.Rule> = config.rules_of(settings)
+    let forms: Vec<str> = path_forms(context.project.clone(), raw_path.clone())
+    let cands: Vec<str> = path_candidates(action, tool.clone(), forms.clone())
+    // Deny always wins, over every normalized candidate form.
+    for cand in cands.clone() {
+        for r in rules {
+            if r.action == config.Kind.Deny && matches_path_rule(r.pattern, cand) {
+                return core.Decision.Deny { why: "rule: ${r.pattern}" }
+            }
+        }
+    }
+    // Look at the path as written first: resolving `~/../x` drops the `~`.
+    if raw_path.contains("$") || raw_path.contains("`") || raw_path.starts_with("~") {
+        return core.Decision.Ask { why: "path depends on the shell: ${raw_path}" }
+    }
+    let guard_path: str = if forms.len() > 0u64 { forms[0].clone() } else { raw_path.clone() }
+    match path_guard_ask(guard_path, context.project.clone()) {
+        .Some(w) => return core.Decision.Ask { why: w },
+        .None => {}
+    }
+    let ask_why: Option<str> = .None
+    for cand in cands.clone() {
+        for r in rules {
+            if r.action == config.Kind.Ask && ask_why.is_none() && matches_path_rule(r.pattern, cand) {
+                ask_why = .Some(r.pattern.clone())
+            }
+        }
+    }
+    match ask_why {
+        .Some(w) => return core.Decision.Ask { why: "rule: ${w}" },
+        .None => {}
+    }
+    if tool == "redirect" && is_null_path(forms.clone()) {
+        return core.Decision.Allow
+    }
+    let saw_allow: bool = false
+    for cand in cands.clone() {
+        for r in rules {
+            if r.action == config.Kind.Allow && matches_path_rule(r.pattern, cand) {
+                saw_allow = true
+            }
+        }
+    }
+    if saw_allow {
+        return core.Decision.Allow
+    }
+    if !require_allow {
+        return core.Decision.Allow
+    }
+    let action_text: str = action_name(action)
+    let why: str = "mode ${config.Mode.text(context.mode)}: ${action_text}(${raw_path})"
+    match action {
+        Action.Read => match context.mode {
+            config.Mode.Ask => core.Decision.Ask { why },
+            config.Mode.AutoEdit => core.Decision.Allow,
+            config.Mode.PlanOnly => core.Decision.Allow,
+        },
+        Action.Write => match context.mode {
+            config.Mode.AutoEdit => core.Decision.Allow,
+            config.Mode.Ask => core.Decision.Ask { why },
+            config.Mode.PlanOnly => core.Decision.Ask { why },
+        },
+        Action.Shell => core.Decision.Ask { why },
+        Action.Other => core.Decision.Ask { why },
+    }
+}
+
+/// The decision for one already-shaped candidate string, with no guards.
+/// Shared by the tool path and the shell path so deny-first ordering lives
+/// in exactly one place.
+priv fn decide(rules: Vec<config.Rule>, mode: config.Mode, action: Action, candidate: str, subject: str, path: str) -> core.Decision {
+    let _ = path
+    let _ = subject
+    let saw_ask: Option<str> = .None
+    let saw_allow: bool = false
+    for r in rules {
+        if matches_pattern(r.pattern, candidate) {
+            match r.action {
+                config.Kind.Deny => return core.Decision.Deny { why: "rule: ${r.pattern}" },
+                config.Kind.Ask => {
+                    if saw_ask.is_none() {
+                        saw_ask = .Some(r.pattern.clone())
+                    }
+                }
+                config.Kind.Allow => saw_allow = true,
+            }
+        }
+    }
+    match saw_ask {
+        .Some(p) => return core.Decision.Ask { why: "rule: ${p}" },
+        .None => {}
+    }
+    if saw_allow {
+        return core.Decision.Allow
+    }
+    match mode {
+        config.Mode.PlanOnly => {
+            match action {
+                Action.Read => core.Decision.Allow,
+                _ => core.Decision.Ask { why: "plan mode: ${candidate}" },
+            }
+        }
+        config.Mode.AutoEdit => {
+            match action {
+                Action.Write => core.Decision.Allow,
+                Action.Read => core.Decision.Allow,
+                _ => core.Decision.Ask { why: "mode ${config.Mode.text(mode)}: ${candidate}" },
+            }
+        }
+        config.Mode.Ask => core.Decision.Ask { why: "mode ask: ${candidate}" },
+    }
+}

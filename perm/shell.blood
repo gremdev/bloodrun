@@ -1,0 +1,2426 @@
+namespace perm
+
+// Shell tokenizing and decision. Fail closed.
+//
+// One quoting-aware tokenizer (`lex_shell`) is the only place that reads
+// shell syntax. Splitting, words, pipes, redirections (`>>`, `2>&1`, …),
+// guards, understanding and rule matching all use its tokens.
+//
+// Allow requires positive understanding of every word: quoting, escapes,
+// simple operators, redirections, and known wrapper/shell/interpreter flags
+// only. An unknown or attached-value flag on a wrapper, shell or interpreter
+// is Ask. Anything opaque (eval, alias, source, interpreter code payloads,
+// heredocs, process substitution, globs/braces/variables in command position)
+// is Ask.
+//
+// Every path, whether from a tool, a redirection, `tee`, or an attached flag,
+// goes through `path_decision` (normalized once, deny wins, then guards and
+// ask rules, then allow rules/mode). Shell allow rules still require every
+// shell part to be allowed as well.
+//
+// This is a consent system, not a sandbox: an allowed command can still touch
+// paths through symlinks, `cd`, or the semantics of the program itself.
+
+// Token kinds.
+// 0 = word, 1 = separator, 2 = redirection operator.
+@derive(Eq, Show)
+priv struct Tok {
+    pub kind: u8
+    pub text: str
+    pub raw: str
+    pub gap: bool
+    pub ansi_c: bool
+}
+
+@derive(Eq, Show)
+priv struct Lex {
+    pub tokens: Vec<Tok>
+    pub uncertain: bool
+    pub has_pipe: bool
+    pub has_subst: bool
+}
+
+@derive(Eq, Show)
+priv struct Scan {
+    pub inner: str
+    pub end: u64
+    pub closed: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct FlagScan {
+    pub ok: bool
+    pub next: u64
+}
+
+@derive(Eq, Show)
+priv struct PartPaths {
+    pub read_paths: Vec<str>
+    pub write_paths: Vec<str>
+    pub input_paths: Vec<str>
+}
+
+priv fn is_redir_char(b: u8) -> bool {
+    b == 60u8 || b == 62u8
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn scan_paren(src: str, open: u64) -> Scan {
+    let n: u64 = src.len()
+    let d: u64 = 1u64
+    let j: u64 = open + 1u64
+    let inner: str = ""
+    let iq: u8 = 0u8
+    let closed: bool = false
+    while j < n {
+        let cb: u8 = src.byte(j)
+        if cb >= 128u8 {
+            let dec: std.text.Decoded = std.text.decode_char(src, j)
+            inner.push(std.text.from_scalar(dec.c))
+            j += dec.len
+            continue
+        }
+        if iq == 39u8 {
+            if cb == 39u8 {
+                iq = 0u8
+            } else {
+                push_ascii(mut inner, cb)
+            }
+            j += 1u64
+            continue
+        }
+        if iq == 34u8 {
+            if cb == 92u8 && j + 1u64 < n {
+                let nb: u8 = src.byte(j + 1u64)
+                if nb == 10u8 {
+                    j += 2u64
+                    continue
+                }
+                if nb >= 128u8 {
+                    let dec: std.text.Decoded = std.text.decode_char(src, j + 1u64)
+                    inner.push(std.text.from_scalar(dec.c))
+                    j += 1u64 + dec.len
+                    continue
+                }
+                push_ascii(mut inner, nb)
+                j += 2u64
+                continue
+            }
+            if cb == 34u8 {
+                iq = 0u8
+            } else {
+                push_ascii(mut inner, cb)
+            }
+            j += 1u64
+            continue
+        }
+        if cb == 39u8 {
+            iq = 39u8
+            j += 1u64
+            continue
+        }
+        if cb == 34u8 {
+            iq = 34u8
+            j += 1u64
+            continue
+        }
+        if cb == 92u8 && j + 1u64 < n {
+            let nb: u8 = src.byte(j + 1u64)
+            if nb == 10u8 {
+                j += 2u64
+                continue
+            }
+            if nb >= 128u8 {
+                let dec: std.text.Decoded = std.text.decode_char(src, j + 1u64)
+                inner.push(std.text.from_scalar(dec.c))
+                j += 1u64 + dec.len
+                continue
+            }
+            push_ascii(mut inner, nb)
+            j += 2u64
+            continue
+        }
+        if cb == 40u8 {
+            d += 1u64
+            push_ascii(mut inner, cb)
+            j += 1u64
+            continue
+        }
+        if cb == 41u8 {
+            d -= 1u64
+            if d == 0u64 {
+                closed = true
+                break
+            }
+            push_ascii(mut inner, cb)
+            j += 1u64
+            continue
+        }
+        push_ascii(mut inner, cb)
+        j += 1u64
+    }
+    let end: u64 = if closed { j + 1u64 } else { n }
+    Scan { inner, end, closed }
+}
+
+priv fn scan_backtick(src: str, start: u64) -> Scan {
+    let n: u64 = src.len()
+    let j: u64 = start
+    let inner: str = ""
+    let closed: bool = false
+    while j < n {
+        let cb: u8 = src.byte(j)
+        if cb >= 128u8 {
+            let dec: std.text.Decoded = std.text.decode_char(src, j)
+            inner.push(std.text.from_scalar(dec.c))
+            j += dec.len
+            continue
+        }
+        if cb == 92u8 && j + 1u64 < n {
+            let nb: u8 = src.byte(j + 1u64)
+            if nb == 10u8 {
+                j += 2u64
+                continue
+            }
+            if nb >= 128u8 {
+                let dec: std.text.Decoded = std.text.decode_char(src, j + 1u64)
+                inner.push(std.text.from_scalar(dec.c))
+                j += 1u64 + dec.len
+                continue
+            }
+            push_ascii(mut inner, nb)
+            j += 2u64
+            continue
+        }
+        if cb == 96u8 {
+            closed = true
+            break
+        }
+        push_ascii(mut inner, cb)
+        j += 1u64
+    }
+    let end: u64 = if closed { j + 1u64 } else { n }
+    Scan { inner, end, closed }
+}
+
+// Parse one redirection operator at `start`. Handles optional fd digits,
+// > >> >| >& < << <> <&, and consumes an fd-dup target (&1, &-, &2).
+priv fn parse_redir(src: str, start: u64) -> Scan {
+    let n: u64 = src.len()
+    let i: u64 = start
+    let op: str = ""
+    while i < n && is_digit_byte(src.byte(i)) {
+        push_ascii(mut op, src.byte(i))
+        i += 1u64
+    }
+    if i >= n {
+        return Scan { inner: op, end: i, closed: false }
+    }
+    let c: u8 = src.byte(i)
+    push_ascii(mut op, c)
+    i += 1u64
+    if c == 62u8 {
+        if i < n && src.byte(i) == 62u8 {
+            push_ascii(mut op, 62u8)
+            i += 1u64
+            if i < n && src.byte(i) == 62u8 {
+                push_ascii(mut op, 62u8)
+                i += 1u64
+            }
+        } else if i < n && src.byte(i) == 124u8 {
+            push_ascii(mut op, 124u8)
+            i += 1u64
+        } else if i < n && src.byte(i) == 38u8 {
+            push_ascii(mut op, 38u8)
+            i += 1u64
+            while i < n && (is_digit_byte(src.byte(i)) || src.byte(i) == 45u8) {
+                push_ascii(mut op, src.byte(i))
+                i += 1u64
+            }
+        }
+    } else if c == 60u8 {
+        if i < n && src.byte(i) == 60u8 {
+            push_ascii(mut op, 60u8)
+            i += 1u64
+            if i < n && src.byte(i) == 60u8 {
+                push_ascii(mut op, 60u8)
+                i += 1u64
+            }
+        } else if i < n && src.byte(i) == 62u8 {
+            push_ascii(mut op, 62u8)
+            i += 1u64
+        } else if i < n && src.byte(i) == 38u8 {
+            push_ascii(mut op, 38u8)
+            i += 1u64
+            while i < n && (is_digit_byte(src.byte(i)) || src.byte(i) == 45u8) {
+                push_ascii(mut op, src.byte(i))
+                i += 1u64
+            }
+        }
+    }
+    Scan { inner: op, end: i, closed: true }
+}
+
+priv fn push_word_tok(mut tokens: Vec<Tok>, cur: str, raw: str, has: bool, gap: bool, ansi_c: bool) {
+    if has {
+        tokens.push(Tok { kind: 0u8, text: cur.clone(), raw: raw.clone(), gap: gap, ansi_c: ansi_c })
+    }
+}
+
+priv fn push_sep(mut tokens: Vec<Tok>, gap: bool) {
+    tokens.push(Tok { kind: 1u8, text: "", raw: "", gap: gap, ansi_c: false })
+}
+
+priv fn lex_shell(command: str) -> Lex {
+    let src: str = command.clone()
+    let n: u64 = src.len()
+    let tokens: Vec<Tok> = []
+    let cur: str = ""
+    let raw_cur: str = ""
+    let has: bool = false
+    let gap: bool = false
+    let quote: u8 = 0u8
+    let ansi_c: bool = false
+    let uncertain: bool = false
+    let has_pipe: bool = false
+    let has_subst: bool = false
+    let can_comment: bool = true
+    let trimmed: str = src.trim()
+    if !trimmed.is_empty() && trimmed.byte(0) == 33u8 {
+        uncertain = true
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b >= 128u8 {
+            let dec: std.text.Decoded = std.text.decode_char(src, i)
+            let txt: str = std.text.from_scalar(dec.c)
+            cur.push(txt.clone())
+            raw_cur.push(txt)
+            has = true
+            can_comment = false
+            i += dec.len
+            continue
+        }
+        if quote == 39u8 {
+            push_ascii(mut raw_cur, b)
+            if b == 39u8 {
+                quote = 0u8
+            } else {
+                push_ascii(mut cur, b)
+            }
+            has = true
+            i += 1u64
+            continue
+        }
+        if quote == 34u8 {
+            if b == 92u8 && i + 1u64 < n {
+                let nb: u8 = src.byte(i + 1u64)
+                if nb == 10u8 {
+                    i += 2u64
+                    has = true
+                    continue
+                }
+                if nb >= 128u8 {
+                    let dec: std.text.Decoded = std.text.decode_char(src, i + 1u64)
+                    let txt: str = std.text.from_scalar(dec.c)
+                    cur.push(txt)
+                    has = true
+                    i += 1u64 + dec.len
+                    continue
+                }
+                push_ascii(mut raw_cur, b)
+                push_ascii(mut raw_cur, nb)
+                if nb == 34u8 || nb == 92u8 || nb == 36u8 || nb == 96u8 {
+                    push_ascii(mut cur, nb)
+                } else {
+                    push_ascii(mut cur, b)
+                    push_ascii(mut cur, nb)
+                }
+                has = true
+                i += 2u64
+                continue
+            }
+            if b == 36u8 && i + 1u64 < n && src.byte(i + 1u64) == 40u8 {
+                // Substitution inside double quotes: carve the inner command
+                // out as its own part, as outside quotes.
+                has_subst = true
+                if cur.len() > 0u64 {
+                    push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+                }
+                cur = ""
+                raw_cur = ""
+                has = false
+                gap = false
+                ansi_c = false
+                push_sep(mut tokens, false)
+                let sc: Scan = scan_paren(src, i + 1u64)
+                if !sc.closed {
+                    uncertain = true
+                }
+                let inner_trim: str = sc.inner.trim()
+                if inner_trim.starts_with("(") {
+                    uncertain = true
+                }
+                let inner_lex: Lex = lex_shell(sc.inner.clone())
+                if inner_lex.uncertain {
+                    uncertain = true
+                }
+                if inner_lex.has_pipe {
+                    has_pipe = true
+                }
+                for t in inner_lex.tokens.clone() {
+                    tokens.push(t.clone())
+                }
+                push_sep(mut tokens, false)
+                i = sc.end
+                has = false
+                continue
+            }
+            if b == 96u8 {
+                has_subst = true
+                if cur.len() > 0u64 {
+                    push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+                }
+                cur = ""
+                raw_cur = ""
+                has = false
+                gap = false
+                ansi_c = false
+                push_sep(mut tokens, false)
+                let sc: Scan = scan_backtick(src, i + 1u64)
+                if !sc.closed {
+                    uncertain = true
+                }
+                let inner_lex: Lex = lex_shell(sc.inner.clone())
+                if inner_lex.uncertain {
+                    uncertain = true
+                }
+                if inner_lex.has_pipe {
+                    has_pipe = true
+                }
+                for t in inner_lex.tokens.clone() {
+                    tokens.push(t.clone())
+                }
+                push_sep(mut tokens, false)
+                i = sc.end
+                has = false
+                continue
+            }
+            if b == 34u8 {
+                if has {
+                    push_ascii(mut raw_cur, b)
+                }
+                quote = 0u8
+                i += 1u64
+                continue
+            }
+            push_ascii(mut raw_cur, b)
+            push_ascii(mut cur, b)
+            has = true
+            i += 1u64
+            continue
+        }
+        // Normal state: quote == 0.
+        if b == 32u8 || b == 9u8 {
+            push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+            cur = ""
+            raw_cur = ""
+            has = false
+            ansi_c = false
+            gap = true
+            can_comment = true
+            i += 1u64
+            continue
+        }
+        if b == 10u8 || b == 13u8 {
+            push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+            cur = ""
+            raw_cur = ""
+            has = false
+            ansi_c = false
+            push_sep(mut tokens, false)
+            gap = false
+            can_comment = true
+            i += 1u64
+            continue
+        }
+        if b == 35u8 && can_comment {
+            while i < n && src.byte(i) != 10u8 {
+                i += 1u64
+            }
+            continue
+        }
+        if b == 92u8 && i + 1u64 < n && src.byte(i + 1u64) == 10u8 {
+            i += 2u64
+            continue
+        }
+        if b == 92u8 {
+            if i + 1u64 < n {
+                let nb: u8 = src.byte(i + 1u64)
+                push_ascii(mut raw_cur, b)
+                if nb >= 128u8 {
+                    let dec: std.text.Decoded = std.text.decode_char(src, i + 1u64)
+                    let txt: str = std.text.from_scalar(dec.c)
+                    raw_cur.push(txt.clone())
+                    cur.push(txt)
+                    i += 1u64 + dec.len
+                } else {
+                    push_ascii(mut raw_cur, nb)
+                    push_ascii(mut cur, nb)
+                    i += 2u64
+                }
+            } else {
+                push_ascii(mut raw_cur, b)
+                push_ascii(mut cur, b)
+                i += 1u64
+            }
+            has = true
+            can_comment = false
+            continue
+        }
+        if b == 39u8 {
+            push_ascii(mut raw_cur, b)
+            quote = 39u8
+            has = true
+            can_comment = false
+            i += 1u64
+            continue
+        }
+        if b == 34u8 {
+            push_ascii(mut raw_cur, b)
+            quote = 34u8
+            has = true
+            can_comment = false
+            i += 1u64
+            continue
+        }
+        if b == 36u8 {
+            if i + 1u64 < n && src.byte(i + 1u64) == 39u8 {
+                // ANSI-C quoting: kept visible but never allowed with certainty.
+                uncertain = true
+                ansi_c = true
+                push_ascii(mut raw_cur, b)
+                push_ascii(mut raw_cur, 39u8)
+                has = true
+                can_comment = false
+                i += 2u64
+                while i < n {
+                    let cb: u8 = src.byte(i)
+                    if cb >= 128u8 {
+                        let dec: std.text.Decoded = std.text.decode_char(src, i)
+                        let txt: str = std.text.from_scalar(dec.c)
+                        cur.push(txt.clone())
+                        raw_cur.push(txt)
+                        i += dec.len
+                        continue
+                    }
+                    if cb == 92u8 && i + 1u64 < n {
+                        push_ascii(mut raw_cur, cb)
+                        let nb: u8 = src.byte(i + 1u64)
+                        push_ascii(mut raw_cur, nb)
+                        if nb == 110u8 {
+                            push_ascii(mut cur, 10u8)
+                        } else if nb == 116u8 {
+                            push_ascii(mut cur, 9u8)
+                        } else {
+                            push_ascii(mut cur, nb)
+                        }
+                        i += 2u64
+                        continue
+                    }
+                    if cb == 39u8 {
+                        push_ascii(mut raw_cur, cb)
+                        i += 1u64
+                        break
+                    }
+                    push_ascii(mut raw_cur, cb)
+                    push_ascii(mut cur, cb)
+                    i += 1u64
+                }
+                continue
+            }
+            if i + 1u64 < n && src.byte(i + 1u64) == 40u8 {
+                has_subst = true
+                push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+                cur = ""
+                raw_cur = ""
+                has = false
+                ansi_c = false
+                push_sep(mut tokens, false)
+                gap = false
+                let sc: Scan = scan_paren(src, i + 1u64)
+                if !sc.closed {
+                    uncertain = true
+                }
+                let inner_trim: str = sc.inner.trim()
+                if inner_trim.starts_with("(") {
+                    uncertain = true
+                }
+                let inner_lex: Lex = lex_shell(sc.inner.clone())
+                if inner_lex.uncertain {
+                    uncertain = true
+                }
+                if inner_lex.has_pipe {
+                    has_pipe = true
+                }
+                for t in inner_lex.tokens.clone() {
+                    tokens.push(t.clone())
+                }
+                push_sep(mut tokens, false)
+                i = sc.end
+                has = false
+                can_comment = false
+                continue
+            }
+            push_ascii(mut raw_cur, b)
+            push_ascii(mut cur, b)
+            has = true
+            can_comment = false
+            i += 1u64
+            continue
+        }
+        if b == 96u8 {
+            has_subst = true
+            push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+            cur = ""
+            raw_cur = ""
+            has = false
+            ansi_c = false
+            push_sep(mut tokens, false)
+            gap = false
+            let sc: Scan = scan_backtick(src, i + 1u64)
+            if !sc.closed {
+                uncertain = true
+            }
+            let inner_lex: Lex = lex_shell(sc.inner.clone())
+            if inner_lex.uncertain {
+                uncertain = true
+            }
+            if inner_lex.has_pipe {
+                has_pipe = true
+            }
+            for t in inner_lex.tokens.clone() {
+                tokens.push(t.clone())
+            }
+            push_sep(mut tokens, false)
+            i = sc.end
+            has = false
+            can_comment = false
+            continue
+        }
+        if (b == 60u8 || b == 62u8) && i + 1u64 < n && src.byte(i + 1u64) == 40u8 {
+            // Process substitution: exposed to deny rules as its own part,
+            // marked uncertain so it is never allowed.
+            uncertain = true
+            has_subst = true
+            push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+            cur = ""
+            raw_cur = ""
+            has = false
+            ansi_c = false
+            push_sep(mut tokens, false)
+            gap = false
+            let sc: Scan = scan_paren(src, i + 1u64)
+            if !sc.closed {
+                uncertain = true
+            }
+            let inner_lex: Lex = lex_shell(sc.inner.clone())
+            if inner_lex.uncertain {
+                uncertain = true
+            }
+            if inner_lex.has_pipe {
+                has_pipe = true
+            }
+            if inner_lex.has_subst {
+                has_subst = true
+            }
+            for t in inner_lex.tokens.clone() {
+                tokens.push(t.clone())
+            }
+            push_sep(mut tokens, false)
+            i = sc.end
+            has = false
+            can_comment = false
+            continue
+        }
+        if b == 40u8 || b == 41u8 {
+            uncertain = true
+            push_ascii(mut raw_cur, b)
+            push_ascii(mut cur, b)
+            has = true
+            can_comment = false
+            i += 1u64
+            continue
+        }
+        if b == 38u8 && i + 1u64 < n && src.byte(i + 1u64) == 62u8 {
+            uncertain = true
+            push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+            cur = ""
+            raw_cur = ""
+            has = false
+            ansi_c = false
+            push_sep(mut tokens, false)
+            gap = false
+            can_comment = true
+            i += 1u64
+            continue
+        }
+        if b == 38u8 && i + 1u64 < n && src.byte(i + 1u64) == 38u8 {
+            push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+            cur = ""
+            raw_cur = ""
+            has = false
+            ansi_c = false
+            push_sep(mut tokens, false)
+            gap = false
+            can_comment = true
+            i += 2u64
+            continue
+        }
+        if b == 124u8 && i + 1u64 < n && src.byte(i + 1u64) == 124u8 {
+            push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+            cur = ""
+            raw_cur = ""
+            has = false
+            ansi_c = false
+            push_sep(mut tokens, false)
+            gap = false
+            can_comment = true
+            i += 2u64
+            continue
+        }
+        if b == 124u8 || b == 59u8 || b == 38u8 {
+            if b == 124u8 {
+                has_pipe = true
+            }
+            push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+            cur = ""
+            raw_cur = ""
+            has = false
+            ansi_c = false
+            push_sep(mut tokens, false)
+            gap = false
+            can_comment = true
+            i += 1u64
+            continue
+        }
+        // Redirection: <, >, or (at word start) digits followed by < or >.
+        let fd_redir: bool = false
+        if !has && cur.is_empty() && is_digit_byte(b) {
+            let j: u64 = i
+            while j < n && is_digit_byte(src.byte(j)) {
+                j += 1u64
+            }
+            if j < n && is_redir_char(src.byte(j)) {
+                fd_redir = true
+            }
+        }
+        if is_redir_char(b) || fd_redir {
+            push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+            let op_token_gap: bool = gap
+            cur = ""
+            raw_cur = ""
+            has = false
+            ansi_c = false
+            gap = false
+            let rp: Scan = parse_redir(src, i)
+            if rp.inner.contains("<<") || rp.inner.contains("&>") || rp.inner.contains(">>>") {
+                uncertain = true
+            }
+            tokens.push(Tok { kind: 2u8, text: rp.inner.clone(), raw: rp.inner.clone(), gap: op_token_gap, ansi_c: false })
+            i = rp.end
+            can_comment = true
+            continue
+        }
+        push_ascii(mut raw_cur, b)
+        push_ascii(mut cur, b)
+        has = true
+        can_comment = false
+        i += 1u64
+    }
+    push_word_tok(mut tokens, cur.clone(), raw_cur.clone(), has, gap, ansi_c)
+    if quote != 0u8 {
+        uncertain = true
+    }
+    Lex { tokens, uncertain, has_pipe, has_subst }
+}
+
+priv fn build_parts(tokens: Vec<Tok>) -> Vec<str> {
+    let parts: Vec<str> = []
+    let cur: str = ""
+    let has: bool = false
+    for t in tokens {
+        if t.kind == 1u8 {
+            if has {
+                let p: str = cur.trim().clone()
+                if !p.is_empty() {
+                    parts.push(p)
+                }
+            }
+            cur = ""
+            has = false
+            continue
+        }
+        if has && t.gap {
+            cur.push(" ")
+        }
+        cur.push(t.raw.clone())
+        has = true
+    }
+    if has {
+        let p: str = cur.trim().clone()
+        if !p.is_empty() {
+            parts.push(p)
+        }
+    }
+    parts
+}
+
+/// Split a shell command into simple commands. See file header.
+pub fn split_shell(command: str) -> Split {
+    let lx: Lex = lex_shell(command.clone())
+    let parts: Vec<str> = build_parts(lx.tokens.clone())
+    Split { parts, uncertain: lx.uncertain || lx.has_subst, has_pipe: lx.has_pipe }
+}
+
+/// Words of one simple command, decoded (quotes and escapes removed), in
+/// order. Redirection operators are included as their own words.
+pub fn words_of(part: str) -> Vec<str> {
+    let lx: Lex = lex_shell(part.clone())
+    let out: Vec<str> = []
+    for t in lx.tokens {
+        if t.kind == 0u8 || t.kind == 2u8 {
+            out.push(t.text.clone())
+        }
+    }
+    out
+}
+
+priv fn redir_is_dup(op: str) -> bool {
+    let amp: Option<u64> = find_byte(op.clone(), 38u8)
+    match amp {
+        .Some(p) => {
+            let rest: str = op[p + 1u64..op.len()].clone()
+            if rest.is_empty() {
+                return false
+            }
+            for i in 0..rest.len() {
+                let c: u8 = rest.byte(i)
+                if !is_digit_byte(c) && c != 45u8 {
+                    return false
+                }
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn redir_is_output(op: str) -> bool {
+    find_byte(op, 62u8).is_some()
+}
+
+/// Redirection targets in a part's words: returns (target, "1"/"0") pairs,
+/// where "1" is an output target and "0" an input target. Uses the shared
+/// tokenizer, so `>>` and `2>&1` are handled correctly (`2>&1` has no path).
+pub fn redirection_targets(part: str) -> Vec<str> {
+    let lx: Lex = lex_shell(part.clone())
+    let tokens: Vec<Tok> = lx.tokens
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let t: Tok = tokens[i].clone()
+        if t.kind == 2u8 && !redir_is_dup(t.text.clone()) {
+            if i + 1u64 < tokens.len() && tokens[i + 1u64].kind == 0u8 {
+                let target: str = tokens[i + 1u64].text.clone()
+                let is_out: bool = redir_is_output(t.text.clone())
+                out.push(target)
+                out.push(if is_out { "1" } else { "0" })
+                i += 2u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn command_words(part: str) -> Vec<str> {
+    let lx: Lex = lex_shell(part.clone())
+    let tokens: Vec<Tok> = lx.tokens
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let t: Tok = tokens[i].clone()
+        if t.kind == 0u8 {
+            out.push(t.text.clone())
+        } else if t.kind == 2u8 && !redir_is_dup(t.text.clone()) {
+            if i + 1u64 < tokens.len() && tokens[i + 1u64].kind == 0u8 {
+                i += 1u64
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn base_name(word: str) -> str {
+    let w: str = word.clone()
+    let slash: u64 = 0u64
+    let found: bool = false
+    for i in 0..w.len() {
+        if w.byte(i) == 47u8 {
+            slash = i + 1u64
+            found = true
+        }
+    }
+    if found && slash < w.len() {
+        w[slash..w.len()].clone()
+    } else {
+        w
+    }
+}
+
+priv fn is_program(word: str, name: str) -> bool {
+    lower_ascii_str(base_name(word.clone())) == lower_ascii_str(name.clone())
+}
+
+priv fn joined_words(words: Vec<str>) -> str {
+    let out: str = ""
+    let first: bool = true
+    for w in words {
+        if !first {
+            out.push(" ")
+        }
+        first = false
+        out.push(w.clone())
+    }
+    out
+}
+
+priv fn find_byte(s: str, target: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn has_char(s: str, ch: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == ch {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_bare_number(word: str) -> bool {
+    if word.is_empty() {
+        return false
+    }
+    for i in 0..word.len() {
+        let c: u8 = word.byte(i)
+        if !is_digit_byte(c) && c != 46u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_assign_word(word: str) -> bool {
+    let eq: Option<u64> = find_byte(word.clone(), 61u8)
+    match eq {
+        .Some(p) => {
+            if p == 0u64 {
+                return false
+            }
+            for i in 0..p {
+                let c: u8 = word.byte(i)
+                if !std.text.is_ascii_alnum(c) && c != 95u8 {
+                    return false
+                }
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn is_duration_word(word: str) -> bool {
+    if word.is_empty() {
+        return false
+    }
+    let last: u8 = word.byte(word.len() - 1u64)
+    if is_digit_byte(last) {
+        if is_bare_number(word.clone()) {
+            return true
+        }
+    }
+    if last == 115u8 || last == 109u8 || last == 104u8 || last == 100u8 {
+        let body: str = word[0..word.len() - 1u64].clone()
+        return is_bare_number(body)
+    }
+    false
+}
+
+// ---------------------------------------------------------------- wrappers
+
+priv fn is_wrapper_name(w: str) -> bool {
+    let n: str = lower_ascii_str(base_name(w.clone()))
+    n == "sudo" || n == "doas" || n == "env" || n == "xargs" || n == "command" || n == "builtin" || n == "exec" || n == "nohup" || n == "nice" || n == "ionice" || n == "stdbuf" || n == "timeout" || n == "setsid"
+}
+
+priv fn wrapper_short_value_chars(w: str) -> str {
+    if w == "sudo" || w == "doas" {
+        return "ughpCTtDRrUcL"
+    }
+    if w == "env" {
+        return "uSC"
+    }
+    if w == "xargs" {
+        return "IidELPsna"
+    }
+    if w == "exec" {
+        return "a"
+    }
+    if w == "timeout" {
+        return "ks"
+    }
+    if w == "nice" {
+        return "n"
+    }
+    if w == "ionice" {
+        return "cnp"
+    }
+    if w == "stdbuf" {
+        return "ioe"
+    }
+    ""
+}
+
+priv fn wrapper_short_bool_chars(w: str) -> str {
+    if w == "sudo" || w == "doas" {
+        return "nbHSislvkEAPBN"
+    }
+    if w == "env" {
+        return "i0"
+    }
+    if w == "xargs" {
+        return "0trpxo"
+    }
+    if w == "exec" {
+        return "lc"
+    }
+    if w == "timeout" {
+        return "v"
+    }
+    if w == "nice" {
+        return ""
+    }
+    if w == "ionice" {
+        return "t"
+    }
+    if w == "stdbuf" {
+        return ""
+    }
+    if w == "setsid" {
+        return "cfw"
+    }
+    if w == "command" {
+        return "pvV"
+    }
+    ""
+}
+
+priv fn wrapper_long_takes_value(w: str, flag: str) -> bool {
+    if w == "sudo" || w == "doas" {
+        return flag == "--user" || flag == "--group" || flag == "--host" || flag == "--prompt" || flag == "--close-from" || flag == "--command-timeout" || flag == "--other-user" || flag == "--role" || flag == "--type" || flag == "--chdir" || flag == "--chroot"
+    }
+    if w == "env" {
+        return flag == "--unset" || flag == "--split-string" || flag == "--chdir"
+    }
+    if w == "xargs" {
+        return flag == "--arg-file" || flag == "--delimiter" || flag == "--max-args" || flag == "--max-lines" || flag == "--max-procs" || flag == "--max-chars" || flag == "--eof" || flag == "--replace" || flag == "--initial" || flag == "--process-slot-var"
+    }
+    if w == "timeout" {
+        return flag == "--kill-after" || flag == "--signal"
+    }
+    if w == "nice" {
+        return flag == "--adjustment"
+    }
+    if w == "ionice" {
+        return flag == "--class" || flag == "--classdata" || flag == "--pid"
+    }
+    if w == "stdbuf" {
+        return flag == "--input" || flag == "--output" || flag == "--error"
+    }
+    false
+}
+
+priv fn wrapper_long_bool(w: str, flag: str) -> bool {
+    if w == "sudo" || w == "doas" {
+        return flag == "--non-interactive" || flag == "--background" || flag == "--set-home" || flag == "--stdin" || flag == "--login" || flag == "--shell" || flag == "--list" || flag == "--validate" || flag == "--reset-timestamp" || flag == "--preserve-env" || flag == "--askpass" || flag == "--bell" || flag == "--preserve-groups" || flag == "--no-update" || flag == "--version" || flag == "--help"
+    }
+    if w == "env" {
+        return flag == "--ignore-environment" || flag == "--null" || flag == "--debug" || flag == "--help" || flag == "--version"
+    }
+    if w == "xargs" {
+        return flag == "--null" || flag == "--no-run-if-empty" || flag == "--verbose" || flag == "--interactive" || flag == "--exit" || flag == "--show-limits" || flag == "--open-tty" || flag == "--help" || flag == "--version"
+    }
+    if w == "exec" {
+        return flag == "--help" || flag == "--version"
+    }
+    if w == "timeout" {
+        return flag == "--verbose" || flag == "--foreground" || flag == "--preserve-status" || flag == "--help" || flag == "--version"
+    }
+    if w == "nice" {
+        return flag == "--help" || flag == "--version"
+    }
+    if w == "ionice" {
+        return flag == "--ignore" || flag == "--help" || flag == "--version"
+    }
+    if w == "stdbuf" {
+        return flag == "--help" || flag == "--version"
+    }
+    if w == "setsid" {
+        return flag == "--ctty" || flag == "--fork" || flag == "--wait" || flag == "--help" || flag == "--version"
+    }
+    if w == "command" || w == "builtin" || w == "nohup" {
+        return flag == "--help" || flag == "--version"
+    }
+    false
+}
+
+priv fn scan_wrapper_flags(words: Vec<str>, wrapper: str, start: u64) -> FlagScan {
+    let wname: str = lower_ascii_str(base_name(wrapper.clone()))
+    let j: u64 = start
+    while j < words.len() {
+        let w: str = words[j].clone()
+        if w == "--" {
+            return FlagScan { ok: true, next: j + 1u64 }
+        }
+        if !w.starts_with("-") || w == "-" {
+            return FlagScan { ok: true, next: j }
+        }
+        if w.contains("=") {
+            return FlagScan { ok: false, next: j }
+        }
+        if wname == "nice" && w.len() > 1u64 && is_bare_number(w[1u64..w.len()].clone()) {
+            j += 1u64
+            continue
+        }
+        if w.starts_with("--") {
+            if wrapper_long_takes_value(wname, w.clone()) {
+                if j + 1u64 >= words.len() {
+                    return FlagScan { ok: false, next: j }
+                }
+                j += 2u64
+                continue
+            }
+            if wrapper_long_bool(wname, w.clone()) {
+                j += 1u64
+                continue
+            }
+            return FlagScan { ok: false, next: j }
+        }
+        if w.len() == 2u64 {
+            let ch: u8 = w.byte(1u64)
+            if has_char(wrapper_short_value_chars(wname), ch) {
+                if j + 1u64 >= words.len() {
+                    return FlagScan { ok: false, next: j }
+                }
+                j += 2u64
+                continue
+            }
+            if has_char(wrapper_short_bool_chars(wname), ch) {
+                j += 1u64
+                continue
+            }
+            return FlagScan { ok: false, next: j }
+        }
+        // A short cluster: every letter must be a known boolean. A value
+        // flag or unknown letter (including `-S"..."`, `-I{}`, `-afoo`) is
+        // not positively understood and asks.
+        let bools: str = wrapper_short_bool_chars(wname)
+        let vals: str = wrapper_short_value_chars(wname)
+        let all_bool: bool = true
+        let k: u64 = 1u64
+        while k < w.len() {
+            let ch: u8 = w.byte(k)
+            if has_char(vals, ch) || !has_char(bools, ch) {
+                all_bool = false
+            }
+            k += 1u64
+        }
+        if all_bool {
+            j += 1u64
+            continue
+        }
+        return FlagScan { ok: false, next: j }
+    }
+    FlagScan { ok: true, next: j }
+}
+
+priv fn skip_variant_flags(words: Vec<str>, wrapper: str, start: u64) -> u64 {
+    let wname: str = lower_ascii_str(base_name(wrapper.clone()))
+    let j: u64 = start
+    while j < words.len() {
+        let w: str = words[j].clone()
+        if w == "--" {
+            return j + 1u64
+        }
+        if !w.starts_with("-") || w == "-" {
+            break
+        }
+        if !w.starts_with("--") && w.len() == 2u64 && has_char(wrapper_short_value_chars(wname), w.byte(1u64)) {
+            j += 2u64
+            continue
+        }
+        if w.starts_with("--") && wrapper_long_takes_value(wname, w.clone()) {
+            j += 2u64
+            continue
+        }
+        // Boolean, unknown, attached value: skip the flag word itself so a
+        // later command can still be seen by deny rules.
+        j += 1u64
+    }
+    j
+}
+
+priv fn strip_prefix(words: Vec<str>) -> Vec<str> {
+    let rest: Vec<str> = words.clone()
+    let changed: bool = true
+    while changed && !rest.is_empty() {
+        changed = false
+        let first: str = rest[0].clone()
+        if is_assign_word(first.clone()) && rest.len() > 1u64 {
+            rest = rest.slice(1u64, rest.len())
+            changed = true
+            continue
+        }
+        let wname: str = lower_ascii_str(base_name(first.clone()))
+        if is_wrapper_name(wname.clone()) && rest.len() > 1u64 {
+            let nxt: u64 = skip_variant_flags(rest.clone(), wname.clone(), 1u64)
+            if nxt >= rest.len() {
+                return []
+            }
+            if nxt > 0u64 {
+                rest = rest.slice(nxt, rest.len())
+                if is_program(first.clone(), "timeout") && !rest.is_empty() && is_duration_word(rest[0].clone()) {
+                    rest = rest.slice(1u64, rest.len())
+                }
+                changed = true
+                continue
+            }
+        }
+    }
+    rest
+}
+
+priv fn effective_index_words(words: Vec<str>) -> u64 {
+    let n: u64 = words.len()
+    let idx: u64 = 0u64
+    let changed: bool = true
+    while changed && idx < n {
+        changed = false
+        let first: str = words[idx].clone()
+        if is_assign_word(first.clone()) && idx + 1u64 < n {
+            idx += 1u64
+            changed = true
+            continue
+        }
+        let wname: str = lower_ascii_str(base_name(first.clone()))
+        if is_wrapper_name(wname.clone()) && idx + 1u64 < n {
+            let nxt: u64 = skip_variant_flags(words, wname.clone(), idx + 1u64)
+            if nxt < n && nxt > idx {
+                idx = nxt
+                if is_program(first.clone(), "timeout") && idx < n && is_duration_word(words[idx].clone()) {
+                    idx += 1u64
+                }
+                changed = true
+                continue
+            }
+            if nxt >= n {
+                return n
+            }
+        }
+    }
+    idx
+}
+
+// ------------------------------------------------------- shells / interpreters
+
+priv fn shell_names() -> str {
+    "sh bash zsh fish dash ksh csh tcsh ash mksh"
+}
+
+priv fn has_name_in_list(name: str, list: str) -> bool {
+    for part in list.split(" ") {
+        if part == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_shell_prog(word: str) -> bool {
+    let w: str = lower_ascii_str(base_name(word.clone()))
+    has_name_in_list(w, shell_names())
+}
+
+priv fn has_version_suffix(rest: str) -> bool {
+    if rest.is_empty() {
+        return true
+    }
+    let first: u8 = rest.byte(0u64)
+    if !is_digit_byte(first) {
+        return false
+    }
+    for i in 0..rest.len() {
+        let c: u8 = rest.byte(i)
+        if !is_digit_byte(c) && c != 46u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_name_version(base: str, name: str) -> bool {
+    if !base.starts_with(name) {
+        return false
+    }
+    let rest: str = base[name.len()..base.len()].clone()
+    has_version_suffix(rest)
+}
+
+priv fn interp_family(word: str) -> str {
+    let b: str = lower_ascii_str(base_name(word.clone()))
+    if has_name_in_list(b.clone(), shell_names()) {
+        return "shell"
+    }
+    if starts_name_version(b.clone(), "python") {
+        return "python"
+    }
+    if starts_name_version(b.clone(), "perl") {
+        return "perl"
+    }
+    if starts_name_version(b.clone(), "ruby") {
+        return "ruby"
+    }
+    if b == "nodejs" || starts_name_version(b.clone(), "node") {
+        return "node"
+    }
+    if starts_name_version(b.clone(), "lua") || starts_name_version(b.clone(), "luajit") {
+        return "lua"
+    }
+    if starts_name_version(b.clone(), "deno") {
+        return "deno"
+    }
+    if starts_name_version(b.clone(), "bun") {
+        return "bun"
+    }
+    if starts_name_version(b.clone(), "php") {
+        return "php"
+    }
+    ""
+}
+
+priv fn is_interpreter_prog(word: str) -> bool {
+    let f: str = interp_family(word.clone())
+    !f.is_empty() && f != "shell"
+}
+
+priv fn is_shell_keyword(w: str) -> bool {
+    let p: str = lower_ascii_str(w.clone())
+    p == "if" || p == "then" || p == "else" || p == "elif" || p == "fi" || p == "for" || p == "while" || p == "until" || p == "do" || p == "done" || p == "case" || p == "esac" || p == "in" || p == "function" || p == "select" || p == "time" || p == "coproc"
+}
+
+priv fn is_eval_word(prog: str) -> bool {
+    let p: str = lower_ascii_str(prog.clone())
+    p == "eval" || p == "source" || p == "alias" || p == "." || p == "trap"
+}
+
+priv fn family_code_chars(fam: str) -> str {
+    if fam == "shell" {
+        return "c"
+    }
+    if fam == "python" {
+        return "c"
+    }
+    if fam == "perl" {
+        return "eE"
+    }
+    if fam == "ruby" {
+        return "e"
+    }
+    if fam == "node" {
+        return "ep"
+    }
+    if fam == "lua" {
+        return "e"
+    }
+    if fam == "deno" {
+        return "e"
+    }
+    if fam == "bun" {
+        return "ep"
+    }
+    if fam == "php" {
+        return "r"
+    }
+    ""
+}
+
+priv fn family_value_chars(fam: str) -> str {
+    if fam == "shell" {
+        return "oO"
+    }
+    if fam == "python" {
+        return "mWX"
+    }
+    if fam == "perl" {
+        return "IMmx"
+    }
+    if fam == "ruby" {
+        return "IrCE"
+    }
+    if fam == "node" {
+        return "rC"
+    }
+    if fam == "php" {
+        return "cdz"
+    }
+    ""
+}
+
+priv fn family_bool_chars(fam: str) -> str {
+    if fam == "shell" {
+        return "abdefhiklmnprstuvwxBCFHPT"
+    }
+    if fam == "python" {
+        return "BbdehiIOqRsStuvV"
+    }
+    if fam == "perl" {
+        return "acdfFglmnpPsStTuUvVwWxXh0"
+    }
+    if fam == "ruby" {
+        return "acdFhilnpsStTuUvVwWx0"
+    }
+    if fam == "node" {
+        return "civh"
+    }
+    if fam == "lua" {
+        return "ivE"
+    }
+    if fam == "deno" {
+        return "h"
+    }
+    if fam == "bun" {
+        return "h"
+    }
+    if fam == "php" {
+        return "aefhlmnqsvw"
+    }
+    ""
+}
+
+priv fn family_long_code(fam: str, flag: str) -> bool {
+    if fam == "node" || fam == "bun" {
+        return flag == "--eval" || flag == "--print"
+    }
+    false
+}
+
+priv fn family_long_value(fam: str, flag: str) -> bool {
+    if fam == "shell" {
+        return flag == "--init-file" || flag == "--rcfile" || flag == "--startup-file"
+    }
+    if fam == "python" {
+        return flag == "--check-hash-based-pycs"
+    }
+    if fam == "node" {
+        return flag == "--require" || flag == "--loader" || flag == "--input-type" || flag == "--conditions" || flag == "--import"
+    }
+    if fam == "bun" {
+        return flag == "--cwd" || flag == "--config"
+    }
+    false
+}
+
+priv fn family_long_bool(fam: str, flag: str) -> bool {
+    if fam == "shell" {
+        return flag == "--help" || flag == "--version" || flag == "--login" || flag == "--noprofile" || flag == "--norc" || flag == "--posix" || flag == "--restricted" || flag == "--verbose" || flag == "--debugger"
+    }
+    if fam == "python" {
+        return flag == "--help" || flag == "--version" || flag == "--isolated" || flag == "--optimize" || flag == "--dont-write-bytecode" || flag == "--no-user-site"
+    }
+    if fam == "perl" || fam == "ruby" || fam == "lua" || fam == "php" {
+        return flag == "--help" || flag == "--version" || (fam == "ruby" && flag == "--disable-gems")
+    }
+    if fam == "node" {
+        return flag == "--help" || flag == "--version" || flag == "--no-warnings" || flag == "--trace-warnings"
+    }
+    if fam == "deno" {
+        return flag == "--help" || flag == "--version" || flag == "--quiet"
+    }
+    if fam == "bun" {
+        return flag == "--help" || flag == "--version"
+    }
+    false
+}
+
+priv fn scan_interp_flags(words: Vec<str>, prog_word: str, start: u64) -> FlagScan {
+    let fam: str = interp_family(prog_word.clone())
+    let code_chars: str = family_code_chars(fam.clone())
+    let val_chars: str = family_value_chars(fam.clone())
+    let bool_chars: str = family_bool_chars(fam.clone())
+    let j: u64 = start
+    while j < words.len() {
+        let w: str = words[j].clone()
+        if w == "--" {
+            return FlagScan { ok: true, next: j + 1u64 }
+        }
+        if w.starts_with("+") && w.len() > 1u64 {
+            return FlagScan { ok: false, next: j }
+        }
+        if !w.starts_with("-") || w == "-" {
+            return FlagScan { ok: true, next: j }
+        }
+        if w.contains("=") {
+            return FlagScan { ok: false, next: j }
+        }
+        if w.starts_with("--") {
+            if family_long_code(fam, w.clone()) {
+                return FlagScan { ok: false, next: j }
+            }
+            if family_long_value(fam, w.clone()) {
+                if j + 1u64 >= words.len() {
+                    return FlagScan { ok: false, next: j }
+                }
+                j += 2u64
+                continue
+            }
+            if family_long_bool(fam, w.clone()) {
+                j += 1u64
+                continue
+            }
+            return FlagScan { ok: false, next: j }
+        }
+        if w.len() == 2u64 {
+            let ch: u8 = w.byte(1u64)
+            if has_char(code_chars, ch) {
+                return FlagScan { ok: false, next: j }
+            }
+            if has_char(val_chars, ch) {
+                if j + 1u64 >= words.len() {
+                    return FlagScan { ok: false, next: j }
+                }
+                j += 2u64
+                continue
+            }
+            if has_char(bool_chars, ch) {
+                j += 1u64
+                continue
+            }
+            return FlagScan { ok: false, next: j }
+        }
+        // Short cluster. Code flag or attached value is not positively
+        // understood. A trailing value flag with a separate value is fine.
+        let k: u64 = 1u64
+        let takes_next: bool = false
+        let bad: bool = false
+        while k < w.len() {
+            let ch: u8 = w.byte(k)
+            if has_char(code_chars, ch) {
+                bad = true
+                break
+            }
+            if has_char(val_chars, ch) {
+                if k + 1u64 < w.len() {
+                    bad = true
+                } else {
+                    takes_next = true
+                }
+                break
+            }
+            if !has_char(bool_chars, ch) {
+                bad = true
+                break
+            }
+            k += 1u64
+        }
+        if bad {
+            return FlagScan { ok: false, next: j }
+        }
+        if takes_next {
+            if j + 1u64 >= words.len() {
+                return FlagScan { ok: false, next: j }
+            }
+            j += 2u64
+            continue
+        }
+        j += 1u64
+    }
+    FlagScan { ok: true, next: j }
+}
+
+// --------------------------------------------------------------- variants
+
+priv fn push_unique(mut out: Vec<str>, s: str) -> bool {
+    let t: str = s.trim().clone()
+    if t.is_empty() {
+        return false
+    }
+    for x in out.clone() {
+        if x.clone() == t {
+            return false
+        }
+    }
+    out.push(t)
+    true
+}
+
+priv fn add_word_variants(words: Vec<str>, mut out: Vec<str>) {
+    if words.is_empty() {
+        return
+    }
+    let joined: str = joined_words(words.clone())
+    let _ = push_unique(mut out, joined)
+    // Base-name form of the command (`/bin/rm x` -> `rm x`).
+    let bare: Vec<str> = []
+    bare.push(base_name(words[0].clone()))
+    let j: u64 = 1u64
+    while j < words.len() {
+        bare.push(words[j].clone())
+        j += 1u64
+    }
+    let _ = push_unique(mut out, joined_words(bare))
+    // Slices starting at every non-flag word (conservative: catches commands
+    // hidden after unknown wrapper flags).
+    let i: u64 = 0u64
+    while i < words.len() {
+        let head: str = words[i].clone()
+        if !head.starts_with("-") && head != "--" {
+            let tail: Vec<str> = words.slice(i, words.len())
+            let _ = push_unique(mut out, joined_words(tail.clone()))
+            let tb: Vec<str> = []
+            tb.push(base_name(tail[0].clone()))
+            let k: u64 = 1u64
+            while k < tail.len() {
+                tb.push(tail[k].clone())
+                k += 1u64
+            }
+            let _ = push_unique(mut out, joined_words(tb))
+        }
+        i += 1u64
+    }
+    // Wrapper/assignment-stripped form.
+    let stripped: Vec<str> = strip_prefix(words.clone())
+    if !stripped.is_empty() {
+        let _ = push_unique(mut out, joined_words(stripped.clone()))
+        let sb: Vec<str> = []
+        sb.push(base_name(stripped[0].clone()))
+        let k: u64 = 1u64
+        while k < stripped.len() {
+            sb.push(stripped[k].clone())
+            k += 1u64
+        }
+        let _ = push_unique(mut out, joined_words(sb))
+    }
+}
+
+priv fn add_payload(payload: str, mut out: Vec<str>) {
+    let _ = push_unique(mut out, payload.clone())
+    let sp: Split = split_shell(payload.clone())
+    if sp.uncertain || sp.parts.is_empty() {
+        return
+    }
+    for p in sp.parts {
+        let _ = push_unique(mut out, p.clone())
+    }
+}
+
+priv fn extract_code_into(words: Vec<str>, mut out: Vec<str>) {
+    if words.is_empty() {
+        return
+    }
+    let fam: str = interp_family(words[0].clone())
+    if fam.is_empty() || !(is_shell_prog(words[0].clone()) || is_interpreter_prog(words[0].clone())) {
+        return
+    }
+    let code_chars: str = family_code_chars(fam.clone())
+    let val_chars: str = family_value_chars(fam.clone())
+    let mut_idx: u64 = 1u64
+    let mut_dummy: u64 = 0u64
+    let _ = mut_dummy
+    while mut_idx < words.len() {
+        let w: str = words[mut_idx].clone()
+        if w == "--" {
+            break
+        }
+        if fam == "deno" && w == "eval" {
+            if mut_idx + 1u64 < words.len() {
+                add_payload(words[mut_idx + 1u64].clone(), mut out)
+            }
+            break
+        }
+        if w.starts_with("+") && w.len() > 1u64 {
+            mut_idx += 1u64
+            continue
+        }
+        if !w.starts_with("-") || w == "-" {
+            break
+        }
+        if w.starts_with("--") {
+            if w.contains("=") {
+                let eq: u64 = find_byte(w.clone(), 61u8) ?? 0u64
+                let head: str = w[0..eq].clone()
+                if family_long_code(fam, head.clone()) {
+                    let payload: str = w[eq + 1u64..w.len()].clone()
+                    add_payload(payload, mut out)
+                }
+                if family_long_value(fam, head) {
+                    mut_idx += 1u64
+                    continue
+                }
+                mut_idx += 1u64
+                continue
+            }
+            if family_long_code(fam, w.clone()) {
+                if mut_idx + 1u64 < words.len() {
+                    add_payload(words[mut_idx + 1u64].clone(), mut out)
+                    break
+                }
+            }
+            if family_long_value(fam, w.clone()) {
+                mut_idx += 2u64
+                continue
+            }
+            mut_idx += 1u64
+            continue
+        }
+        if w.len() == 2u64 && has_char(code_chars, w.byte(1u64)) {
+            if mut_idx + 1u64 < words.len() {
+                add_payload(words[mut_idx + 1u64].clone(), mut out)
+                break
+            }
+            mut_idx += 1u64
+            continue
+        }
+        if w.len() > 2u64 {
+            let k: u64 = 1u64
+            let found: bool = false
+            while k < w.len() {
+                let ch: u8 = w.byte(k)
+                if has_char(code_chars, ch) {
+                    found = true
+                    if k + 1u64 < w.len() {
+                        let payload: str = w[k + 1u64..w.len()].clone()
+                        add_payload(payload, mut out)
+                    } else if mut_idx + 1u64 < words.len() {
+                        add_payload(words[mut_idx + 1u64].clone(), mut out)
+                    }
+                    break
+                }
+                if has_char(val_chars, ch) {
+                    break
+                }
+                k += 1u64
+            }
+            if found {
+                break
+            }
+            if has_char(val_chars, w.byte(w.len() - 1u64)) {
+                mut_idx += 2u64
+                continue
+            }
+            mut_idx += 1u64
+            continue
+        }
+        if w.len() == 2u64 && has_char(val_chars, w.byte(1u64)) {
+            mut_idx += 2u64
+            continue
+        }
+        mut_idx += 1u64
+    }
+}
+
+priv fn extract_env_payloads(words: Vec<str>, mut out: Vec<str>) {
+    let idx: u64 = 1u64
+    let in_env: bool = is_program(words[0].clone(), "env")
+    if !in_env {
+        // find an env wrapper anywhere before the command
+        while idx < words.len() {
+            if is_program(words[idx].clone(), "env") {
+                in_env = true
+                idx += 1u64
+                break
+            }
+            idx += 1u64
+        }
+    }
+    if !in_env {
+        return
+    }
+    let val_chars: str = wrapper_short_value_chars("env")
+    while idx < words.len() {
+        let w: str = words[idx].clone()
+        if w == "--" {
+            break
+        }
+        if !w.starts_with("-") || w == "-" {
+            break
+        }
+        if w == "-S" || w == "--split-string" {
+            if idx + 1u64 < words.len() {
+                add_payload(words[idx + 1u64].clone(), mut out)
+                idx += 2u64
+                continue
+            }
+            break
+        }
+        if w.starts_with("--split-string=") {
+            let payload: str = w[15u64..w.len()].clone()
+            add_payload(payload, mut out)
+            idx += 1u64
+            continue
+        }
+        if w.starts_with("-S") && w.len() > 2u64 {
+            let payload: str = w[2u64..w.len()].clone()
+            add_payload(payload, mut out)
+            idx += 1u64
+            continue
+        }
+        if w.starts_with("--") {
+            if wrapper_long_takes_value("env", w.clone()) {
+                idx += 2u64
+                continue
+            }
+            idx += 1u64
+            continue
+        }
+        if w.len() == 2u64 && has_char(val_chars, w.byte(1u64)) {
+            idx += 2u64
+            continue
+        }
+        idx += 1u64
+    }
+}
+
+priv fn extract_find_payloads(words: Vec<str>, mut out: Vec<str>) {
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w: str = words[i].clone()
+        if w == "-exec" || w == "-execdir" || w == "-ok" || w == "-okdir" {
+            let tail: Vec<str> = []
+            let j: u64 = i + 1u64
+            while j < words.len() {
+                let tw: str = words[j].clone()
+                if tw == ";" || tw == "+" {
+                    break
+                }
+                tail.push(tw.clone())
+                j += 1u64
+            }
+            if !tail.is_empty() {
+                let _ = push_unique(mut out, joined_words(tail.clone()))
+                add_word_variants(tail.clone(), mut out)
+                let stripped: Vec<str> = strip_prefix(tail.clone())
+                if !stripped.is_empty() {
+                    let tmp: Vec<str> = []
+                    extract_code_into(stripped.clone(), mut tmp)
+                    for x in tmp {
+                        let _ = push_unique(mut out, x.clone())
+                    }
+                }
+                // Nested wrappers around shells inside -exec.
+                let k: u64 = 0u64
+                while k < tail.len() {
+                    let sub: Vec<str> = tail.slice(k, tail.len())
+                    sub = strip_prefix(sub)
+                    if !sub.is_empty() {
+                        let tmp2: Vec<str> = []
+                        extract_code_into(sub, mut tmp2)
+                        for x in tmp2 {
+                            let _ = push_unique(mut out, x.clone())
+                        }
+                    }
+                    k += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn extract_eval_payloads(rest: Vec<str>, mut out: Vec<str>) {
+    if rest.is_empty() {
+        return
+    }
+    let prog: str = lower_ascii_str(base_name(rest[0].clone()))
+    if prog == "eval" {
+        if rest.len() > 1u64 {
+            let payload: str = joined_words(rest.slice(1u64, rest.len()))
+            add_payload(payload, mut out)
+        }
+        return
+    }
+    if prog == "trap" {
+        if rest.len() > 1u64 {
+            let payload: str = joined_words(rest.slice(1u64, rest.len()))
+            add_payload(payload, mut out)
+        }
+        return
+    }
+    if prog == "source" || rest[0].clone() == "." {
+        if rest.len() > 1u64 {
+            let payload: str = joined_words(rest.slice(1u64, rest.len()))
+            let _ = push_unique(mut out, payload.clone())
+            let k: u64 = 1u64
+            while k < rest.len() {
+                let _ = push_unique(mut out, rest[k].clone())
+                k += 1u64
+            }
+        }
+    }
+}
+
+/// Every command variant a part may be hiding. Used for deny scanning and
+/// guards: the part itself, the decoded words, command-only forms, word
+/// slices, wrapper-stripped forms (with flag values consumed), shell and
+/// interpreter code payloads (separated or attached), env split-string
+/// payloads, find -exec/-ok payloads, eval/source arguments and substitutions.
+/// The set is expanded until it stops growing.
+pub fn variants_of(part: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let _ = push_unique(mut out, part.clone())
+    let cw: Vec<str> = command_words(part.clone())
+    add_word_variants(cw.clone(), mut out)
+    let _ = push_unique(mut out, joined_words(words_of(part.clone())))
+    let round: u64 = 0u64
+    while round < 6u64 {
+        let seen: u64 = out.len()
+        let snapshot: Vec<str> = out.clone()
+        for v in snapshot {
+            let w: Vec<str> = command_words(v.clone())
+            if !w.is_empty() {
+                add_word_variants(w.clone(), mut out)
+                extract_env_payloads(w.clone(), mut out)
+                extract_find_payloads(w.clone(), mut out)
+                let rest: Vec<str> = strip_prefix(w.clone())
+                if !rest.is_empty() {
+                    extract_code_into(rest.clone(), mut out)
+                    extract_eval_payloads(rest, mut out)
+                }
+            }
+        }
+        if out.len() == seen {
+            break
+        }
+        round += 1u64
+    }
+    out
+}
+
+// ------------------------------------------------------------ path pieces
+
+// Separators that can precede or follow a path inside one argument:
+// `=` (`--output=P`, `key=P`), `@` (`@P`, `file=@P`), `<` (`file=<P`), `>`
+// (quoted target markers) and `;` (`file=@P;type=...`, `;filename=...`).
+priv fn is_piece_sep(b: u8) -> bool {
+    b == 61u8 || b == 64u8 || b == 60u8 || b == 62u8 || b == 59u8
+}
+
+priv fn push_piece(mut out: Vec<str>, piece: str) {
+    if piece.is_empty() {
+        return
+    }
+    for x in out.clone() {
+        if x == piece {
+            return
+        }
+    }
+    out.push(piece.clone())
+}
+
+// Blunt separator split: every maximal run between separators is a piece, so
+// surrounding prefixes (`file=<`) and suffixes (`;type=...`) drop away without
+// parsing any tool's flag grammar. Never splits on `/`, `:`, `,` or space, so
+// URLs and ordinary values are not broken into fake absolute paths.
+priv fn push_split_pieces(word: str, mut out: Vec<str>) {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < word.len() {
+        if is_piece_sep(word.byte(i)) {
+            if i > start {
+                push_piece(mut out, word[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < word.len() {
+        push_piece(mut out, word[start..word.len()].clone())
+    }
+}
+
+/// Every path-ish piece carried inside a decoded word: the word itself (when
+/// not a flag), all pieces split on path-adjacent separators, and suffixes of
+/// short-flag clusters such as `-o/tmp/evil`, `-T.env`, `-C/etc`, `-a.env`.
+priv fn word_pieces(word: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if word.is_empty() {
+        return out
+    }
+    if !word.starts_with("-") {
+        push_piece(mut out, word.clone())
+    }
+    push_split_pieces(word.clone(), mut out)
+    // file:///etc/hosts and file://localhost/etc/hosts both name /etc/hosts.
+    let at: u64 = lower_ascii_str(word).find("file://") ?? word.len()
+    if at < word.len() {
+        let rest: str = word[at + 7u64..word.len()].clone()
+        let slash: u64 = rest.find("/") ?? rest.len()
+        push_piece(mut out, rest[slash..rest.len()].clone())
+    }
+    if word.starts_with("-") && !word.starts_with("--") && word.len() > 2u64 {
+        let i: u64 = 2u64
+        while i < word.len() {
+            if word.is_char_boundary(i) {
+                push_piece(mut out, word[i..word.len()].clone())
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn contains_index(indices: Vec<u64>, idx: u64) -> bool {
+    for x in indices.clone() {
+        if x == idx {
+            return true
+        }
+    }
+    false
+}
+
+priv fn part_paths(part: str) -> PartPaths {
+    let lx: Lex = lex_shell(part.clone())
+    let tokens: Vec<Tok> = lx.tokens
+    let write_paths: Vec<str> = []
+    let input_paths: Vec<str> = []
+    let consumed_tok: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let t: Tok = tokens[i].clone()
+        if t.kind == 2u8 {
+            if !redir_is_dup(t.text.clone()) {
+                if i + 1u64 < tokens.len() && tokens[i + 1u64].kind == 0u8 {
+                    let target: str = tokens[i + 1u64].text.clone()
+                    if redir_is_output(t.text.clone()) {
+                        write_paths.push(target)
+                    } else {
+                        input_paths.push(target)
+                    }
+                    consumed_tok.push(i + 1u64)
+                    i += 2u64
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    // Command words without redirection targets, with their token indices.
+    let cmd_idx: Vec<u64> = []
+    let cmd_words: Vec<str> = []
+    let k: u64 = 0u64
+    while k < tokens.len() {
+        let t: Tok = tokens[k].clone()
+        if t.kind == 0u8 && !contains_index(consumed_tok.clone(), k) {
+            cmd_idx.push(k)
+            cmd_words.push(t.text.clone())
+        }
+        k += 1u64
+    }
+    // tee writes its non-flag arguments.
+    let eff: u64 = effective_index_words(cmd_words.clone())
+    if eff < cmd_words.len() && is_program(cmd_words[eff].clone(), "tee") {
+        let j: u64 = eff + 1u64
+        let after_dd: bool = false
+        while j < cmd_words.len() {
+            let w: str = cmd_words[j].clone()
+            if !after_dd && w == "--" {
+                after_dd = true
+                j += 1u64
+                continue
+            }
+            if !after_dd && w.starts_with("-") && w != "-" {
+                j += 1u64
+                continue
+            }
+            write_paths.push(w)
+            consumed_tok.push(cmd_idx[j])
+            j += 1u64
+        }
+    }
+    // Generic path pieces of every remaining word (flags included).
+    let read_paths: Vec<str> = []
+    let r: u64 = 0u64
+    while r < tokens.len() {
+        let t: Tok = tokens[r].clone()
+        if t.kind == 0u8 && !contains_index(consumed_tok.clone(), r) {
+            for piece in word_pieces(t.text.clone()) {
+                read_paths.push(piece.clone())
+            }
+        }
+        r += 1u64
+    }
+    PartPaths { read_paths, write_paths, input_paths }
+}
+
+// --------------------------------------------------------- understanding
+
+priv fn has_dynamic_cmd_word(w: str) -> bool {
+    if w.is_empty() {
+        return true
+    }
+    for i in 0..w.len() {
+        let c: u8 = w.byte(i)
+        if c == 36u8 || c == 96u8 || c == 42u8 || c == 63u8 || c == 91u8 || c == 93u8 || c == 123u8 || c == 125u8 || c == 126u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tee_flag_ok(w: str) -> bool {
+    if w == "-a" || w == "-i" || w == "-p" || w == "--append" || w == "--ignore-interrupts" || w == "--output-error" || w == "--help" || w == "--version" {
+        return true
+    }
+    if w.starts_with("--output-error=") {
+        return true
+    }
+    false
+}
+
+/// True when this part uses only constructs we fully understand. Anything
+/// else returns false and the whole command Asks.
+pub fn understood_part(part: str, has_pipe: bool) -> bool {
+    let lx: Lex = lex_shell(part.clone())
+    if lx.uncertain || lx.has_subst {
+        return false
+    }
+    let tokens: Vec<Tok> = lx.tokens.clone()
+    let cmd_words: Vec<str> = []
+    let i: u64 = 0u64
+    while i < tokens.len() {
+        let t: Tok = tokens[i].clone()
+        if t.ansi_c {
+            return false
+        }
+        if t.kind == 1u8 {
+            // A part should not contain separators; if it does, it is not a
+            // simple command we understand.
+            return false
+        }
+        if t.kind == 0u8 {
+            cmd_words.push(t.text.clone())
+            i += 1u64
+            continue
+        }
+        // Redirection operator.
+        let op: str = t.text.clone()
+        if op.contains("<<") || op.contains("&>") || op.contains(">>>") {
+            return false
+        }
+        if redir_is_dup(op.clone()) {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= tokens.len() || tokens[i + 1u64].kind != 0u8 {
+            return false
+        }
+        if tokens[i + 1u64].ansi_c {
+            return false
+        }
+        i += 2u64
+    }
+    if cmd_words.is_empty() {
+        return false
+    }
+    let idx: u64 = 0u64
+    let changed: bool = true
+    while changed && idx < cmd_words.len() {
+        changed = false
+        let w: str = cmd_words[idx].clone()
+        if is_assign_word(w.clone()) {
+            idx += 1u64
+            changed = true
+            continue
+        }
+        let prog: str = base_name(w.clone())
+        if is_wrapper_name(prog.clone()) && idx + 1u64 < cmd_words.len() {
+            let fs: FlagScan = scan_wrapper_flags(cmd_words.clone(), prog.clone(), idx + 1u64)
+            if !fs.ok {
+                return false
+            }
+            idx = fs.next
+            if is_program(w.clone(), "timeout") {
+                if idx >= cmd_words.len() {
+                    return false
+                }
+                if !is_duration_word(cmd_words[idx].clone()) {
+                    return false
+                }
+                idx += 1u64
+            }
+            if idx >= cmd_words.len() {
+                return false
+            }
+            changed = true
+            continue
+        }
+        // Effective program.
+        if has_dynamic_cmd_word(w.clone()) {
+            return false
+        }
+        let lprog: str = lower_ascii_str(prog.clone())
+        if is_eval_word(lprog.clone()) || is_shell_keyword(lprog.clone()) {
+            return false
+        }
+        // find -exec/-ok run other commands; they are understood only when
+        // denied, never silently allowed through a rule on find alone.
+        for cw in cmd_words.clone() {
+            if cw == "-exec" || cw == "-execdir" || cw == "-ok" || cw == "-okdir" {
+                return false
+            }
+        }
+        if is_shell_prog(w.clone()) || is_interpreter_prog(w.clone()) {
+            let fam: str = interp_family(w.clone())
+            let fs: FlagScan = scan_interp_flags(cmd_words.clone(), w.clone(), idx + 1u64)
+            if !fs.ok {
+                return false
+            }
+            if fam == "deno" && fs.next < cmd_words.len() && cmd_words[fs.next].clone() == "eval" {
+                return false
+            }
+            if has_pipe {
+                return false
+            }
+        }
+        if is_program(w.clone(), "tee") {
+            let j: u64 = idx + 1u64
+            let after_dd: bool = false
+            while j < cmd_words.len() {
+                let tw: str = cmd_words[j].clone()
+                if !after_dd && tw == "--" {
+                    after_dd = true
+                    j += 1u64
+                    continue
+                }
+                if !after_dd && tw.starts_with("-") && tw != "-" {
+                    if !tee_flag_ok(tw.clone()) {
+                        return false
+                    }
+                }
+                j += 1u64
+            }
+        }
+        return true
+    }
+    false
+}
+
+// --------------------------------------------------------------- decision
+
+// Fold ASCII case of only the program word (before the first space), leaving
+// arguments untouched so case folding never widens argument matching.
+priv fn fold_program_word(text: str) -> str {
+    match find_byte(text.clone(), 32u8) {
+        .Some(p) => {
+            if p == 0u64 {
+                return text.clone()
+            }
+            let head: str = lower_ascii_str(text[0..p].clone())
+            let tail: str = text[p..text.len()].clone()
+            "${head}${tail}"
+        }
+        .None => lower_ascii_str(text.clone()),
+    }
+}
+
+priv fn fold_shell_rule_program(text: str) -> str {
+    let t: str = text.trim().clone()
+    if t.starts_with("shell(") && t.ends_with(")") && t.len() >= 7u64 {
+        let inner: str = fold_program_word(t[6u64..t.len() - 1u64].clone())
+        return "shell(${inner})"
+    }
+    if !t.contains("(") {
+        return fold_program_word(t)
+    }
+    t
+}
+
+// Single comparison point for shell rules. Deny and ask fold the program word
+// on both sides (macOS APFS runs `RM` as `rm`); allow stays case-sensitive so
+// allow rules never become broader. Also keeps base-name variants matching.
+priv fn matches_shell_rule(pattern: str, cand: str, fold_program: bool) -> bool {
+    if !fold_program {
+        return matches_pattern(pattern, cand)
+    }
+    let lp: str = fold_shell_rule_program(pattern)
+    let lc: str = fold_shell_rule_program(cand)
+    matches_pattern(lp, lc)
+}
+
+priv fn deny_hit(rules: Vec<config.Rule>, variant: str) -> bool {
+    let cand: str = "shell(${variant})"
+    for r in rules.clone() {
+        if r.action == config.Kind.Deny && matches_shell_rule(r.pattern, cand, true) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decide_part_rules(settings: config.Settings, context: Context, rules: Vec<config.Rule>, part: str) -> core.Decision {
+    let _ = settings
+    let all: Vec<str> = variants_of(part.clone())
+    let saw_allow: bool = false
+    let ask_why: Option<str> = .None
+    for v in all.clone() {
+        let cand: str = "shell(${v})"
+        for r in rules {
+            let fold_prog: bool = r.action == config.Kind.Deny || r.action == config.Kind.Ask
+            if matches_shell_rule(r.pattern, cand, fold_prog) {
+                match r.action {
+                    config.Kind.Deny => return core.Decision.Deny { why: "rule: ${r.pattern}" },
+                    config.Kind.Ask => {
+                        if ask_why.is_none() {
+                            ask_why = .Some(r.pattern.clone())
+                        }
+                    }
+                    config.Kind.Allow => saw_allow = true,
+                }
+            }
+        }
+    }
+    match ask_why {
+        .Some(w) => core.Decision.Ask { why: "rule: ${w}" },
+        .None => {
+            if saw_allow {
+                core.Decision.Allow
+            } else {
+                core.Decision.Ask { why: "mode ${config.Mode.text(context.mode)}: shell(${part})" }
+            }
+        }
+    }
+}
+
+/// The decision for a shell command string.
+pub fn decide_shell(settings: config.Settings, context: Context, command: str) -> core.Decision {
+    let rules: Vec<config.Rule> = config.rules_of(settings)
+    let lx: Lex = lex_shell(command.clone())
+    if lx.uncertain && !lx.has_subst {
+        return core.Decision.Ask { why: "cannot parse shell command with certainty: ${command.trim()}" }
+    }
+    let parts: Vec<str> = build_parts(lx.tokens.clone())
+    if parts.is_empty() {
+        return core.Decision.Ask { why: "empty shell command" }
+    }
+    // 1. Deny across every visible shell variant and every path, before any
+    // guard, ask rule, understanding check or allow can return.
+    for part in parts.clone() {
+        for v in variants_of(part.clone()) {
+            if deny_hit(rules, v.clone()) {
+                return core.Decision.Deny { why: "rule: shell(${v})" }
+            }
+        }
+        let pp: PartPaths = part_paths(part.clone())
+        for wp in pp.write_paths.clone() {
+            match path_decision(settings, context, Action.Write, "redirect", wp, true) {
+                core.Decision.Deny { why } => return core.Decision.Deny { why },
+                _ => {}
+            }
+        }
+        for rp in pp.read_paths.clone() {
+            match path_decision(settings, context, Action.Read, "read", rp.clone(), false) {
+                core.Decision.Deny { why } => return core.Decision.Deny { why },
+                _ => {}
+            }
+            match path_decision(settings, context, Action.Write, "write", rp, false) {
+                core.Decision.Deny { why } => return core.Decision.Deny { why },
+                _ => {}
+            }
+        }
+        for ip in pp.input_paths.clone() {
+            match path_decision(settings, context, Action.Read, "read", ip, false) {
+                core.Decision.Deny { why } => return core.Decision.Deny { why },
+                _ => {}
+            }
+        }
+    }
+    // Any substitution (command substitution or backtick, inside or outside
+    // quotes, or process substitution) is never Allowed; deny rules above
+    // already had their chance over every visible part and path.
+    if lx.uncertain {
+        return core.Decision.Ask { why: "cannot parse shell command with certainty: ${command.trim()}" }
+    }
+    if lx.has_subst {
+        return core.Decision.Ask { why: "shell substitution is not understood: ${command.trim()}" }
+    }
+    // 2. Guards, path ask rules, write permission, understanding, then shell
+    // rules. Every part must be allowed.
+    let first: bool = true
+    for part in parts.clone() {
+        let pp: PartPaths = part_paths(part.clone())
+        for ip in pp.input_paths.clone() {
+            match path_decision(settings, context, Action.Read, "read", ip, false) {
+                core.Decision.Ask { why } => return core.Decision.Ask { why },
+                core.Decision.Deny { why } => return core.Decision.Deny { why },
+                core.Decision.Allow => {}
+            }
+        }
+        for rp in pp.read_paths.clone() {
+            match path_decision(settings, context, Action.Read, "read", rp.clone(), false) {
+                core.Decision.Ask { why } => return core.Decision.Ask { why },
+                core.Decision.Deny { why } => return core.Decision.Deny { why },
+                core.Decision.Allow => {}
+            }
+            match path_decision(settings, context, Action.Write, "write", rp, false) {
+                core.Decision.Ask { why } => return core.Decision.Ask { why },
+                core.Decision.Deny { why } => return core.Decision.Deny { why },
+                core.Decision.Allow => {}
+            }
+        }
+        for wp in pp.write_paths.clone() {
+            match path_decision(settings, context, Action.Write, "redirect", wp, true) {
+                core.Decision.Ask { why } => return core.Decision.Ask { why },
+                core.Decision.Deny { why } => return core.Decision.Deny { why },
+                core.Decision.Allow => {}
+            }
+        }
+        // Only what follows a pipe can be fed code: `bun test | head` is fine.
+        if !understood_part(part.clone(), lx.has_pipe && !first) {
+            return core.Decision.Ask { why: "shell construct not understood: ${part}" }
+        }
+        first = false
+        match decide_part_rules(settings, context, rules, part.clone()) {
+            core.Decision.Deny { why } => return core.Decision.Deny { why },
+            core.Decision.Ask { why } => return core.Decision.Ask { why },
+            core.Decision.Allow => {}
+        }
+    }
+    // 3. Everything above only finds reasons to stop. Running without asking
+    // also takes a command plain enough to be sure about.
+    match plain_refusal(settings, context, command) {
+        .Some(why) => core.Decision.Ask { why },
+        .None => core.Decision.Allow,
+    }
+}
