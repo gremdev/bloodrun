@@ -1,0 +1,570 @@
+namespace app
+
+// Scripted-model tests over the fake transport: the loop must fix a planted
+// bug in a small sample repo made in a temp folder, save every step, settle
+// every tool call, and leave a resumable session. No paid model is called.
+
+priv fn sse(status: u64, body: str) -> transport.FakeResponse {
+    let r = transport.FakeResponse.text(status, body)
+    r.headers.push(transport.Header { name: "Content-Type", value: "text/event-stream" })
+    r
+}
+
+priv fn read_args_sse(id: str) -> str {
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_a\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-1\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"${id}\",\"name\":\"read\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"src/calc.txt\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+}
+
+priv fn edit_args_sse(id: str) -> str {
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_b\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-1\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":30,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"${id}\",\"name\":\"edit\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"src/calc.txt\\\",\\\"edits\\\":[{\\\"old\\\":\\\"2 + 2 = 5\\\",\\\"new\\\":\\\"2 + 2 = 4\\\"}]}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+}
+
+priv fn done_sse(text: str) -> str {
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_c\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-1\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":40,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"${text}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+}
+
+priv fn test_model() -> core.Model {
+    core.Model {
+        id: "fake-1",
+        provider: "fake",
+        wire: core.Wire.AnthropicMessages,
+        limits: core.Limits { window: .Some(200000), input: .Some(180000), output: .Some(8192), source: core.LimitSource.Setting, checked_at: 0 },
+        r#in: [core.Modality.Text],
+        tools: true,
+        price: core.Price { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 },
+        cache: core.Cache { mode: core.CacheMode.Explicit, min_tokens: 1, ttls: [300] },
+    }
+}
+
+priv fn test_settings() -> config.Settings {
+    let s: config.Settings = config.Settings.defaults()
+    s.mode = config.Mode.AutoEdit
+    s.allow = ["read(*)", "edit(*)", "write(*)"]
+    s
+}
+
+priv fn make_loop(project: str, root: str, mode: config.Mode, allow: Vec<str>, max_steps: u64) -> (Loop, session.Store) needs { std.sys.Fs, std.sys.Clock } fails { session.Error } {
+    let settings: config.Settings = test_settings()
+    settings.mode = mode
+    settings.allow = allow.clone()
+    let prov = provider.Provider.from_config("fake", config.Provider { wire: core.Wire.AnthropicMessages, url: "http://127.0.0.1:11434/v1", key: "" })
+    let model = test_model()
+    let store = session.Store.new(root.clone())
+    let sess = session.Store.create(store, "test", project.clone())?
+    let sid: str = sess.meta.id.clone()
+    let prefix = context.Prefix.new("You are a test assistant.", "", Vec.new<context.SkillRef>(), "", Vec.new<wire.Tool>())
+    let opts = context.Options.new(sid.clone())
+    opts.cwd = project.clone()
+    opts.date = "2026-12-27"
+    let ctx = context.Session.new(model.clone(), prefix, opts)
+    let pctx = perm.Context { mode, project: project.clone() }
+    let tb = tools.Toolbox.new(settings, pctx, std.path.join(root.clone(), "spill"))
+    let ch = std.sync.Channel.new<LoopEvent>(64u64)
+    let sink = ch.sink()
+    let sink2 = sink.share()
+    let lp = Loop.new(prov, model, sess, move ctx, tb, LoopConfig { max_steps, json: false }, Queued.new(), sink2, .Some(ch))
+    std.sync.Sink.release(move sink)
+    (lp, store)
+}
+
+priv fn entry_texts(entries: [core.Entry]) -> str {
+    let out = ""
+    for e in entries {
+        match e.kind {
+            core.EntryKind.User { blocks } | core.EntryKind.Assistant { blocks } | core.EntryKind.Tool { call: _, blocks, error: _ } => {
+                for b in blocks.clone() {
+                    match b {
+                        core.Block.Text { text } => {
+                            out.push(text.clone())
+                            out.push("\n")
+                        },
+                        core.Block.ToolResult { id: _, blocks: inner, error: _ } => {
+                            for ib in inner.clone() {
+                                match ib {
+                                    core.Block.Text { text } => {
+                                        out.push(text.clone())
+                                        out.push("\n")
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            core.EntryKind.Note { text } => {
+                out.push(text.clone())
+                out.push("\n")
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+
+priv fn tool_sse(id: str, name: str, args_json: str, msg: str) -> str {
+    let esc: str = args_json.replace("\\", "\\\\").replace("\"", "\\\"")
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"${msg}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-1\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"${id}\",\"name\":\"${name}\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"${esc}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+}
+
+priv fn shell_args_sse(id: str) -> str {
+    tool_sse(id, "shell", "{\"command\":\"printf fixed > out.txt\"}", "msg_shell")
+}
+
+priv fn write_args_sse(id: str) -> str {
+    tool_sse(id, "write", "{\"path\":\"src/new.txt\",\"content\":\"hello\"}", "msg_write")
+}
+
+layer Approver.YesOnce: Approver {
+    fn decide(req: ApprovalRequest) -> bool {
+        let _ = req
+        true
+    }
+}
+
+priv fn count_results_for(entries: [core.Entry], call: str) -> u64 {
+    let n: u64 = 0
+    for e in entries {
+        match e.kind {
+            core.EntryKind.Tool { call: c, blocks: _, error: _ } => {
+                if c == call {
+                    n += 1
+                }
+            },
+            _ => {},
+        }
+    }
+    n
+}
+
+test "loop fixes a planted bug in a temp repo and saves every step" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "src"))?
+        std.sys.write_text(std.path.join(dir.clone(), "src/calc.txt"), "2 + 2 = 5\n")?
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, read_args_sse("call-read-1")))
+        transport.FakeControl.push(sse(200, edit_args_sse("call-edit-1")))
+        transport.FakeControl.push(sse(200, done_sse("Fixed.")))
+
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)", "edit(*)"], 10)?
+        let result = Loop.run_turn(mut lp, "Fix the wrong sum in src/calc.txt")
+        assert result.outcome is TurnOutcome.Done
+        assert result.text.contains("Fixed")
+        assert result.steps == 3u64
+        let fixed: str = match try std.sys.Fs.read(std.path.join(dir.clone(), "src/calc.txt")) { .Ok(v) => std.text.from_utf8_lossy(v.view_of()), .Err(_) => "" }
+        assert fixed == "2 + 2 = 4\n"
+        let sess_id: str = lp.store_session.meta.id.clone()
+        let entries = match try session.Session.entries(lp.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        assert entries.len() >= 5u64
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("Fix the wrong sum")
+        assert texts.contains("2 + 2 = 5")
+        assert texts.contains("Fixed.")
+        // Resume: closing then reopening the same session sees the same history.
+        close_loop_session(move lp)
+        match try session.Store.resume(store, sess_id.clone()) {
+            .Ok(resumed) => {
+                assert session.Session.count(resumed) == entries.len()
+                session.Session.close(move resumed)
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "headless denial always gets a tool result and never touches the file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-deny-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "src"))?
+        std.sys.write_text(std.path.join(dir.clone(), "src/calc.txt"), "2 + 2 = 5\n")?
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, edit_args_sse("call-edit-1")))
+        transport.FakeControl.push(sse(200, done_sse("Understood.")))
+
+        let root = std.path.join(dir.clone(), "data")
+        // Ask mode with no allow rules: the headless approver must deny.
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.Ask, [], 10)?
+        let result = Loop.run_turn(mut lp, "Fix it")
+        assert result.outcome is TurnOutcome.Done
+        let after: str = match try std.sys.Fs.read(std.path.join(dir.clone(), "src/calc.txt")) { .Ok(v) => std.text.from_utf8_lossy(v.view_of()), .Err(_) => "" }
+        assert after == "2 + 2 = 5\n"
+        let entries = match try session.Session.entries(lp.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("denied: permission required")
+        close_loop_session(move lp)
+    }
+}
+
+test "step limit settles pending tool calls and says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-limit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "src"))?
+        std.sys.write_text(std.path.join(dir.clone(), "src/calc.txt"), "2 + 2 = 5\n")?
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, read_args_sse("call-read-1")))
+        transport.FakeControl.push(sse(200, read_args_sse("call-read-2")))
+
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 2)?
+        let result = Loop.run_turn(mut lp, "Read it twice")
+        assert result.outcome is TurnOutcome.StepLimit
+        let entries = match try session.Session.entries(lp.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("step limit")
+        close_loop_session(move lp)
+    }
+}
+
+test "queued messages are saved in order before the next turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-queue-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        std.sys.Fs.make_dir_all(dir.clone())?
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, done_sse("One.")))
+        transport.FakeControl.push(sse(200, done_sse("Two.")))
+
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 5)?
+        lp.queued.enqueue("queued first")
+        let r1 = Loop.run_turn(mut lp, "main message")
+        assert r1.outcome is TurnOutcome.Done
+        let entries = match try session.Session.entries(lp.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let texts = entry_texts(entries.view_of())
+        let qpos = texts.find("queued first") ?? texts.len()
+        let mpos = texts.find("main message") ?? texts.len()
+        assert qpos < mpos
+        close_loop_session(move lp)
+    }
+}
+
+test "cut off answer still settles its tool calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-cut-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "src"))?
+        std.sys.write_text(std.path.join(dir.clone(), "src/calc.txt"), "2 + 2 = 5\n")?
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, provider.fixtures.ANTHROPIC_PARTIAL_TOOL_SSE))
+
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 5)?
+        let result = Loop.run_turn(mut lp, "Look it up")
+        assert result.outcome is TurnOutcome.Failed { message: _ }
+        let entries = match try session.Session.entries(lp.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("cut off")
+        close_loop_session(move lp)
+    }
+}
+
+test "settling twice never writes a duplicate tool result" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-dup-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "src"))?
+        std.sys.write_text(std.path.join(dir.clone(), "src/calc.txt"), "2 + 2 = 5\n")?
+
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 5)?
+        // One assistant entry with the same call twice, then settle twice:
+        // context refuses duplicate results, so the loop must write one.
+        let blocks: Vec<core.Block> = [
+            core.Block.ToolUse { id: "call-dup-1", name: "read", args: "{\"path\":\"src/calc.txt\"}" },
+            core.Block.ToolUse { id: "call-dup-1", name: "read", args: "{\"path\":\"src/calc.txt\"}" },
+        ]
+        match try session.Session.add(mut lp.store_session, core.EntryKind.Assistant { blocks: blocks.clone() }) { .Ok(_) => {}, .Err(_) => {} }
+        let e1 = match try session.Session.entries(lp.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let w1 = match settle_pending(mut lp, blocks.clone(), "settled once") { .Ok(n) => n, .Err(_) => 99u64 }
+        let e2 = match try session.Session.entries(lp.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let w2 = match settle_pending(mut lp, blocks.clone(), "settled again") { .Ok(n) => n, .Err(_) => 99u64 }
+        let e3 = match try session.Session.entries(lp.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        assert w1 == 1u64
+        assert w2 == 0u64
+        let count_for_call: u64 = 0
+        for e in e3.clone() {
+            match e.kind {
+                core.EntryKind.Tool { call, blocks: _, error: _ } => {
+                    if call == "call-dup-1" {
+                        count_for_call += 1
+                    }
+                },
+                _ => {},
+            }
+        }
+        assert count_for_call == 1u64
+        close_loop_session(move lp)
+    }
+}
+
+
+test "approved write edit and shell actually run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.YesOnce } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-approve-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(dir.clone(), "src"))?
+        std.sys.write_text(std.path.join(dir.clone(), "src/calc.txt"), "2 + 2 = 5\n")?
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, read_args_sse("call-read-1")))
+        transport.FakeControl.push(sse(200, edit_args_sse("call-edit-1")))
+        transport.FakeControl.push(sse(200, write_args_sse("call-write-1")))
+        transport.FakeControl.push(sse(200, shell_args_sse("call-shell-1")))
+        transport.FakeControl.push(sse(200, done_sse("All done.")))
+
+        let root = std.path.join(dir.clone(), "data")
+        // Ask mode, no allow rules: only the approver can let these run.
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.Ask, ["read(*)"], 10)?
+        let result = Loop.run_turn(mut lp, "Fix, write and run")
+        assert result.outcome is TurnOutcome.Done
+        let fixed: str = match try std.sys.Fs.read(std.path.join(dir.clone(), "src/calc.txt")) { .Ok(v) => std.text.from_utf8_lossy(v.view_of()), .Err(_) => "" }
+        assert fixed == "2 + 2 = 4\n"
+        let made: str = match try std.sys.Fs.read(std.path.join(dir.clone(), "src/new.txt")) { .Ok(v) => std.text.from_utf8_lossy(v.view_of()), .Err(_) => "" }
+        assert made == "hello"
+        let ran: str = match try std.sys.Fs.read(std.path.join(dir.clone(), "out.txt")) { .Ok(v) => std.text.from_utf8_lossy(v.view_of()), .Err(_) => "" }
+        assert ran == "fixed"
+        close_loop_session(move lp)
+    }
+}
+
+/// A reply with several tool calls, each `(id, name, arguments)`.
+priv fn calls_sse(calls: Vec<(str, str, str)>) -> str {
+    let out: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_calls\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-1\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n"
+    let i: u64 = 0
+    for (id, name, args) in calls {
+        out.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":${i},\"content_block\":{\"type\":\"tool_use\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"input\":{}}}\n\n")
+        out.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":${i},\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(args)}}}\n\n")
+        out.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":${i}}\n\n")
+        i += 1
+    }
+    out.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    out
+}
+
+/// A text reply in `n` pieces, "0,1,2,...", that ends with `stop`.
+priv fn pieces_sse(n: u64, stop: str) -> str {
+    let out: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_pieces\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-1\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+    for i in 0..n {
+        out.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"${i},\"}}\n\n")
+    }
+    out.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"${stop}\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    out
+}
+
+priv fn cancel_when_exists(turn: std.tasks.CancelToken, path: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    for _ in 0u64..1000u64 {
+        if std.sys.Fs.exists(path) ?? false {
+            break
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    std.tasks.CancelToken.cancel(turn)
+}
+
+test "a cancel during a command stops it and leaves one result per call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.YesOnce } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.sys.Fs.resolve(tmp.path().clone())?
+        let started: str = std.path.join(dir.clone(), "started")
+
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, calls_sse([
+            ("call-a", "write", "{\"path\":\"first.txt\",\"content\":\"one\"}"),
+            ("call-b", "shell", "{\"command\":\"touch started; sleep 30; touch finished\"}"),
+            ("call-c", "write", "{\"path\":\"third.txt\",\"content\":\"three\"}"),
+        ])))
+        transport.FakeControl.push(sse(200, done_sse("Carried on.")))
+
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.Ask, ["read(*)"], 10)?
+        let begun = now_ms()
+        let result: TurnResult = TurnResult { outcome: .Done, text: "", final_reason: .None, usage: .None, steps: 0 }
+        scope {
+            let turn = std.tasks.scope_token()
+            let stopper = fork { cancel_when_exists(turn, started) }
+            result = Loop.run_turn(mut lp, "Do three things")
+            match std.tasks.Task.join(move stopper) { .Ok(_) => {}, .Err(_) => {} }
+        }
+        assert now_ms() - begun < 15_000u64
+        assert result.outcome is TurnOutcome.Cancelled
+        assert (std.sys.Fs.exists(std.path.join(dir.clone(), "first.txt")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(dir.clone(), "finished")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(dir.clone(), "third.txt")) ?? false)
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        assert count_results_for(entries.view_of(), "call-a") == 1u64
+        assert count_results_for(entries.view_of(), "call-b") == 1u64
+        assert count_results_for(entries.view_of(), "call-c") == 1u64
+        // The session still works.
+        let next = Loop.run_turn(mut lp, "Carry on")
+        assert next.outcome is TurnOutcome.Done
+        assert next.text == "Carried on."
+        close_loop_session(move lp)
+    }
+}
+
+test "repeated, reused and empty call ids each get their own result" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.YesOnce } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-ids-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.sys.Fs.resolve(tmp.path().clone())?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, calls_sse([
+            ("call_0", "write", "{\"path\":\"a.txt\",\"content\":\"a\"}"),
+            ("call_0", "write", "{\"path\":\"b.txt\",\"content\":\"b\"}"),
+        ])))
+        transport.FakeControl.push(sse(200, calls_sse([
+            ("call_0", "write", "{\"path\":\"c.txt\",\"content\":\"c\"}"),
+        ])))
+        transport.FakeControl.push(sse(200, done_sse("All written.")))
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.Ask, ["read(*)"], 10)?
+        let result = Loop.run_turn(mut lp, "Write three files")
+        assert result.outcome is TurnOutcome.Done
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            assert (std.sys.Fs.exists(std.path.join(dir.clone(), name)) ?? false)
+        }
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        assert count_results_for(entries.view_of(), "call_0") == 1u64
+        assert count_results_for(entries.view_of(), "call_0_2") == 1u64
+        assert count_results_for(entries.view_of(), "call_0_3") == 1u64
+        close_loop_session(move lp)
+    }
+    assert unique_call_id([], "") == "call_2"
+    assert unique_call_id(["call_2"], "") == "call_3"
+    assert unique_call_id(["x"], "y") == "y"
+}
+
+test "a natural stop on the last allowed step is not a step limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-last-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, pieces_sse(3, "stop_sequence")))
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 1)?
+        let result = Loop.run_turn(mut lp, "Answer")
+        assert result.outcome is TurnOutcome.Done
+        assert result.text == "0,1,2,"
+        close_loop_session(move lp)
+    }
+}
+
+test "a resumed session is repaired only where a result can still go" {
+    let call = core.Block.ToolUse { id: "c1", name: "read", args: "{}" }
+    let asked = core.Entry { id: "1", parent: .None, time: 1, kind: core.EntryKind.Assistant { blocks: [call] } }
+    let later = core.Entry { id: "2", parent: .None, time: 2, kind: core.EntryKind.User { blocks: [core.Block.Text { text: "next" }] } }
+    assert open_calls_at_end([asked.clone()]).len() == 1u64
+    let undo = core.Entry { id: "e3", parent: .None, time: 3u64, kind: core.EntryKind.Undo { target: "e0" } }
+    assert open_calls_at_end([asked.clone(), undo]).len() == 1u64
+    let answered = core.Entry { id: "e4", parent: .None, time: 4u64, kind: core.EntryKind.Tool { call: "c1", blocks: [], error: false } }
+    assert has_tool_result([asked.clone(), answered.clone()], "c1")
+    assert !has_tool_result([asked.clone(), answered, asked.clone()], "c1")
+    assert open_calls_at_end([asked, later]).len() == 0u64
+}
+
+test "every event arrives when there are far more than the channel holds" {
+    provide { std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-stream-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, pieces_sse(2000, "end_turn")))
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 5)?
+        lp.cfg.json = true
+        let (result, broken) = run_scoped(mut lp, "Count")
+        assert result.outcome is TurnOutcome.Done
+        assert !broken
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let next: u64 = 0
+        for line in out.lines() {
+            assert (try std.json.Doc.parse(line)) is .Ok(_)
+            if line.starts_with("{\"type\":\"text_delta\"") {
+                assert line == "{\"type\":\"text_delta\",\"text\":\"${next},\"}"
+                next += 1
+            }
+        }
+        assert next == 2000u64
+        close_loop_session(move lp)
+    }
+}
+
+test "streamed calls and their results carry the same new ids" {
+    provide { std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.YesOnce, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-newids-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.sys.Fs.resolve(tmp.path().clone())?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, calls_sse([
+            ("call_0", "write", "{\"path\":\"a.txt\",\"content\":\"a\"}"),
+            ("call_0", "write", "{\"path\":\"b.txt\",\"content\":\"b\"}"),
+        ])))
+        transport.FakeControl.push(sse(200, done_sse("Done.")))
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.Ask, ["read(*)"], 5)?
+        lp.cfg.json = true
+        let (result, _broken) = run_scoped(mut lp, "Write two")
+        assert result.outcome is TurnOutcome.Done
+        let out: str = std.sys.Stdio.Capture.stdout_text() ?? ""
+        for id in ["call_0", "call_0_2"] {
+            for kind in ["tool_start", "tool_args", "tool_end", "tool_output"] {
+                let n: u64 = 0
+                for line in out.lines() {
+                    if line.starts_with("{\"type\":\"${kind}\",\"id\":\"${id}\"") {
+                        n += 1
+                    }
+                }
+                assert n >= 1u64
+                assert n == 1u64 || kind == "tool_args"
+            }
+        }
+        close_loop_session(move lp)
+    }
+}
+
+test "text for the terminal carries no control codes" {
+    assert plain_text("a\u{1b}[31mb\u{7}\tc\nd\u{9b}2Je é") == "a[31mb\tc\nd2Je é"
+}
+
+test "json lines carry only JSON per line" {
+    let ev = json_line(core.Event.TextDelta { text: "hi \"there\"\nnext" })
+    let parsed = std.json.Doc.parse(ev)?
+    assert parsed.root().get("type") is .Some(_)
+    let failed = json_line(core.Event.Failed { message: "boom" })
+    assert failed.contains("\"failed\"")
+    assert failed.contains("boom")
+    assert !failed.contains("\n")
+}
+
+test "headless flags: missing prompt exits non-zero with usage on stderr" {
+    provide { std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Test } {
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("-p")
+        let code = headless_run(std.os.args())
+        assert code == 2u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("usage:")
+        let out: str = match try std.sys.Stdio.Capture.stdout_text() { .Ok(v) => v, .Err(_) => "" }
+        assert out.is_empty()
+    }
+}

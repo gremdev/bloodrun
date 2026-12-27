@@ -1,0 +1,958 @@
+namespace app
+
+// The agent loop: sends one request at a time, streams events to the caller,
+// runs tool calls through the toolbox's own permission decision, saves every
+// step to the session as it happens, and continues until the model stops.
+// Every tool call gets exactly one result, saved right after its tool
+// finishes (or a cancelled/denied result if it never ran), also after a
+// cancel, a denial, a tool failure, a cut-off answer or the step limit. A
+// failed save stops the turn with a clear error; a tool whose call was not
+// saved never runs. A partly streamed call with invalid JSON arguments is
+// kept with `{}` and a cut-off note in its result, never half JSON, and
+// adjacent text pieces are joined into one block before saving.
+//
+// Events go to a bounded channel with a consumer running beside the loop:
+// the sink blocks instead of dropping, so no event is lost when the reader
+// is slow, and a closed stdout ends the consumer cleanly (it keeps draining
+// and discarding rather than leaving the loop blocked on a full channel).
+//
+// Tool output is not sent as ToolArgs. It travels as LoopEvent.ToolOutput,
+// because core.Event has no output variant today; core needs
+// `ToolOutput { id: str, text: str, error: bool }` (exact shape proposed to
+// the coordinator) so the session screen can show output distinctly from
+// arguments. Until then LoopEvent wraps core events and carries output.
+//
+// Auto compact is not built here: each step checks context's compaction
+// signal and leaves a clear seam (see `maybe_compact`). The session screen
+// is not wired here: events go to a channel and a thread-safe queue carries
+// messages typed during a turn, so the screen can drive both.
+
+pub const DEFAULT_MAX_STEPS: u64 = 50
+
+/// One event from a running turn: a core stream event, or one tool's output.
+@derive(Eq, Show)
+pub enum LoopEvent {
+    Core(core.Event)
+    ToolOutput { id: str, text: str, error: bool }
+}
+
+/// One approval question for a tool call: the toolbox's decision and reason,
+/// with the model's raw arguments. A yes becomes a one-shot tools.Approval
+/// for exactly this call and reason; a no is a denied result.
+@derive(Eq, Show)
+pub struct ApprovalRequest {
+    pub id: str
+    pub name: str
+    pub args: str
+    pub why: str
+}
+
+/// In `-p` and `--json` mode the answer is always deny, and the output says
+/// so. When a UI is present it answers through `Approver`.
+pub service Approver {
+    fn decide(req: ApprovalRequest) -> bool;
+}
+
+/// The headless approver: always denies, so nothing is ever allowed silently.
+pub layer Approver.Headless: Approver {
+    fn decide(req: ApprovalRequest) -> bool {
+        false
+    }
+}
+
+/// The outcome of one turn.
+@derive(Eq, Show)
+pub enum TurnOutcome {
+    Done
+    Cancelled
+    StepLimit
+    Failed { message: str }
+}
+
+/// Loop settings.
+@derive(Eq, Show)
+pub struct LoopConfig {
+    pub max_steps: u64 = DEFAULT_MAX_STEPS
+    pub json: bool = false
+}
+
+/// What a finished turn reports to its caller.
+@derive(Eq, Show)
+pub struct TurnResult {
+    pub outcome: TurnOutcome
+    pub text: str
+    pub final_reason: Option<core.StopReason>
+    pub usage: Option<core.Usage>
+    pub steps: u64
+}
+
+/// One queued message, as typed by the user during a turn.
+@derive(Eq, Show)
+pub struct QueuedMessage {
+    pub text: str
+}
+
+/// A thread-safe FIFO of messages typed during a turn. Any task may enqueue
+/// while a turn runs; the loop drains it at safe points (start of a turn and
+/// after all results of a step are saved, before the next request).
+pub struct Queued {
+    priv inner: std.sync.Shared<std.sync.Mutex<Vec<QueuedMessage>>>,
+}
+
+pub fn Queued.new() -> Queued {
+    Queued { inner: std.sync.Shared.new_mutex<Vec<QueuedMessage>>(Vec.new()) }
+}
+
+pub fn Queued.enqueue(q: Queued, text: str) {
+    let shared = q.inner.share()
+    std.sync.Shared.with_mutex<Vec<QueuedMessage>, ()>(shared, |mut v: Vec<QueuedMessage>| {
+        v.push(QueuedMessage { text: text.clone() })
+    })
+    std.sync.Shared.release_mutex(move shared)
+}
+
+pub fn Queued.drain(q: Queued) -> Vec<QueuedMessage> {
+    let shared = q.inner.share()
+    let out = std.sync.Shared.with_mutex<Vec<QueuedMessage>, Vec<QueuedMessage>>(shared, |mut v: Vec<QueuedMessage>| {
+        let taken: Vec<QueuedMessage> = []
+        for m in move std.mem.take(mut v) {
+            taken.push(m)
+        }
+        taken
+    })
+    std.sync.Shared.release_mutex(move shared)
+    out
+}
+
+pub fn Queued.len(q: Queued) -> u64 {
+    let shared = q.inner.share()
+    let n = std.sync.Shared.with_mutex<Vec<QueuedMessage>, u64>(shared, { mut v =>
+        v.len()
+    })
+    std.sync.Shared.release_mutex(move shared)
+    n
+}
+
+/// The loop's working state for one turn.
+pub struct Loop {
+    pub prov: provider.Provider
+    pub model: core.Model
+    pub ctx: context.Session
+    pub store_session: session.Session
+    pub toolbox: tools.Toolbox
+    pub cfg: LoopConfig
+    pub queued: Queued
+    pub sink: std.sync.Sink<LoopEvent>
+    pub evt_ch: Option<std.sync.Channel<LoopEvent>>
+    priv last_reason: Option<core.StopReason>
+    priv last_usage: Option<core.Usage>
+    priv answer_text: str
+    priv step_count: u64
+    priv unsent: Vec<LoopEvent>
+}
+
+/// Build a loop ready to run turns against `prov`/`model` in session `sess`.
+pub fn Loop.new(
+    prov: provider.Provider,
+    model: core.Model,
+    move sess: session.Session,
+    move ctx: context.Session,
+    move cells: tools.Toolbox,
+    move cfg: LoopConfig,
+    move queued: Queued,
+    move sink: std.sync.Sink<LoopEvent>,
+    move evt_ch: Option<std.sync.Channel<LoopEvent>>,
+) -> Loop {
+    Loop {
+        prov: prov.clone(),
+        model: model.clone(),
+        ctx,
+        store_session: sess,
+        toolbox: cells,
+        cfg,
+        queued,
+        sink,
+        evt_ch,
+        last_reason: .None,
+        last_usage: .None,
+        answer_text: "",
+        step_count: 0,
+        unsent: [],
+    }
+}
+
+/// Take the event channel's receiver out for a consumer task. The loop keeps
+/// sending through its sink; the consumer owns the receiver afterwards.
+pub fn Loop.evt_ch_take(mut lp: Loop) -> std.sync.Channel<LoopEvent> {
+    match std.mem.take(mut lp.evt_ch) {
+        .Some(ch) => ch,
+        .None => std.sync.Channel.new<LoopEvent>(1u64),
+    }
+}
+
+/// Send one event, waiting for room instead of dropping. A cancelled scope
+/// refuses to wait, so those events are kept for `flush_unsent`.
+priv fn emit(mut lp: Loop, move ev: LoopEvent) {
+    if std.tasks.scope_cancelled() {
+        lp.unsent.push(ev)
+        return
+    }
+    let s = lp.sink.share()
+    match std.sync.Sink.send(s, ev.clone()) {
+        .Ok(_) => {},
+        .Err(_) => lp.unsent.push(ev),
+    }
+    std.sync.Sink.release(move s)
+}
+
+/// Send what a cancel held back. Call it outside the cancelled scope.
+pub fn Loop.flush_unsent(mut lp: Loop) {
+    let held: Vec<LoopEvent> = std.mem.take(mut lp.unsent)
+    for ev in held {
+        let s = lp.sink.share()
+        match std.sync.Sink.send(s, ev.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        std.sync.Sink.release(move s)
+    }
+}
+
+priv fn emit_core(mut lp: Loop, move ev: core.Event) {
+    emit(mut lp, LoopEvent.Core(ev))
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { 0 } else { ns.to_u64() / 1_000_000 }
+}
+
+priv fn tool_result_block(id: str, text: str, error: bool) -> core.Block {
+    core.Block.ToolResult {
+        id: id.clone(),
+        blocks: [core.Block.Text { text: text.clone() }],
+        error,
+    }
+}
+
+priv fn tool_calls_of(blocks: [core.Block]) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for b in blocks {
+        match b {
+            core.Block.ToolUse { id, name, args } => {
+                out.push((id.clone(), name.clone(), args.clone()))
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn vec_contains(list: [str], needle: str) -> bool {
+    for x in list {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the newest call with this id has its result. An id can come back in
+/// a later answer, so results saved before that answer do not count.
+priv fn has_tool_result(entries: [core.Entry], call_id: str) -> bool {
+    let found = false
+    for e in entries {
+        match e.kind {
+            core.EntryKind.Assistant { blocks } => {
+                for (id, _name, _args) in tool_calls_of(blocks) {
+                    if id == call_id {
+                        found = false
+                    }
+                }
+            },
+            core.EntryKind.Tool { call, blocks: _, error: _ } => {
+                if call == call_id {
+                    found = true
+                }
+            },
+            _ => {},
+        }
+    }
+    found
+}
+
+/// The calls of the last answer, when nothing but results follows it. After a
+/// later message a result can no longer be added; `context` closes those calls.
+priv fn open_calls_at_end(entries: [core.Entry]) -> Vec<(str, str, str)> {
+    let calls: Vec<(str, str, str)> = []
+    for e in entries {
+        match e.kind {
+            core.EntryKind.Assistant { blocks } => {
+                calls = tool_calls_of(blocks)
+            },
+            core.EntryKind.Tool { .. } => {},
+            core.EntryKind.Model { .. } | core.EntryKind.Undo { .. } => {},
+            _ => {
+                calls = []
+            },
+        }
+    }
+    calls
+}
+
+/// Every tool call id already used in this session.
+priv fn used_call_ids(entries: [core.Entry]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries {
+        match e.kind {
+            core.EntryKind.Assistant { blocks } => {
+                for (id, _name, _args) in tool_calls_of(blocks) {
+                    out.push(id.clone())
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// The id given to the newest call that arrived as `id`.
+priv fn latest_id(given: [(str, str)], id: str) -> str {
+    let out: str = id.clone()
+    for pair in given {
+        if pair.0 == id {
+            out = pair.1.clone()
+        }
+    }
+    out
+}
+
+/// An id nobody has used yet. Some models leave ids empty or start again at
+/// "call_0" every time, and a session with a repeated id cannot be sent.
+priv fn unique_call_id(used: [str], id: str) -> str {
+    let base: str = if id.is_empty() { "call" } else { id.clone() }
+    if !id.is_empty() && !vec_contains(used, id) {
+        return base
+    }
+    let n: u64 = 2
+    while vec_contains(used, "${base}_${n}") {
+        n += 1
+    }
+    "${base}_${n}"
+}
+
+priv fn fresh_entries(lp: Loop) -> Result<Vec<core.Entry>, session.Error> needs { std.sys.Fs } {
+    try session.Session.entries(lp.store_session)
+}
+
+priv fn add_entry(mut lp: Loop, move kind: core.EntryKind) -> Result<core.Entry, session.Error> needs { std.sys.Fs, std.sys.Clock } {
+    match try session.Session.add(mut lp.store_session, move kind) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn save_note(mut lp: Loop, text: str) -> Result<core.Entry, session.Error> needs { std.sys.Fs, std.sys.Clock } {
+    add_entry(mut lp, core.EntryKind.Note { text: text.clone() })
+}
+
+/// Append one tool result for `call_id` unless the session already has one.
+/// Err means the save failed and the turn must stop with that error.
+priv fn ensure_result(mut lp: Loop, call_id: str, text: str, error: bool) -> Result<bool, session.Error> needs { std.sys.Fs, std.sys.Clock } {
+    let fresh = fresh_entries(lp)?
+    if has_tool_result(fresh.view_of(), call_id) {
+        return .Ok(false)
+    }
+    let kind = core.EntryKind.Tool {
+        call: call_id.clone(),
+        blocks: [tool_result_block(call_id, text, error)],
+        error,
+    }
+    match add_entry(mut lp, kind) {
+        .Ok(_) => .Ok(true),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// Save a result for every pending tool call in `blocks` that has none yet,
+/// each distinct id once. `what` explains why the results exist (cancel,
+/// cut-off, failure, limit). Err stops the turn.
+priv fn settle_pending(mut lp: Loop, blocks: [core.Block], what: str) -> Result<u64, session.Error> needs { std.sys.Fs, std.sys.Clock } {
+    let written: u64 = 0
+    let seen: Vec<str> = []
+    for (id, _name, _args) in tool_calls_of(blocks) {
+        if vec_contains(seen.view_of(), id.clone()) {
+            continue
+        }
+        seen.push(id.clone())
+        match ensure_result(mut lp, id.clone(), what.clone(), true) {
+            .Ok(true) => {
+                written += 1
+            },
+            .Ok(false) => {},
+            .Err(e) => return .Err(e.clone()),
+        }
+    }
+    .Ok(written)
+}
+
+/// Seam for auto compact: when context says compaction is due, a later step
+/// will append a summary turn and a Compact entry here and retry once.
+/// Today this only records the signal as a note and lets the loop continue,
+/// so nothing is built here and the history is never rewritten mid-turn.
+priv fn maybe_compact(mut lp: Loop, built: context.Built) -> Result<(), session.Error> needs { std.sys.Fs, std.sys.Clock } {
+    if built.needs_compact {
+        let plan = lp.ctx.compact_plan(built.estimated_input_tokens)
+        if plan.due {
+            let _ = save_note(mut lp, "auto compact is due; it runs between turns, not mid-turn")?
+        }
+    }
+    .Ok(())
+}
+
+priv fn save_queued(mut lp: Loop, queued: [QueuedMessage]) -> Result<(), session.Error> needs { std.sys.Fs, std.sys.Clock } {
+    for m in queued {
+        let _ = add_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: m.text.clone() }] })?
+    }
+    .Ok(())
+}
+
+/// True when `args` is a JSON object (the only shape any tool accepts).
+priv fn args_are_object(args: str) -> bool {
+    match try std.json.Doc.parse(args) {
+        .Ok(doc) => doc.root().is_object(),
+        .Err(_) => false,
+    }
+}
+
+/// Normalize streamed/reply blocks for saving: adjacent text pieces join
+/// into one block; thinking and redacted-thinking blocks pass through as the
+/// decoders produced them (Anthropic needs the signature kept, OpenAI chat
+/// ignores thinking in assistant history); a tool call whose arguments are
+/// not a JSON object is kept with `{}` and listed in `bad`, so its result
+/// can say it was cut off instead of saving half JSON that would break
+/// every later request. Call ids are made unique across the session.
+priv fn normalize_blocks(blocks: [core.Block], used_before: [str]) -> (Vec<core.Block>, Vec<str>) {
+    let used: Vec<str> = used_before.to_vec()
+    let out: Vec<core.Block> = []
+    let bad: Vec<str> = []
+    for b in blocks {
+        match b {
+            core.Block.Text { text } => {
+                let merged = false
+                let n = out.len()
+                if n > 0u64 {
+                    match out[n - 1u64] {
+                        core.Block.Text { text: prev } => {
+                            let joined: str = prev.clone()
+                            joined.push(text.clone())
+                            out[n - 1u64] = core.Block.Text { text: joined }
+                            merged = true
+                        },
+                        _ => {},
+                    }
+                }
+                if !merged {
+                    out.push(core.Block.Text { text: text.clone() })
+                }
+            },
+            core.Block.ToolUse { id: given, name, args } => {
+                let id = unique_call_id(used.view_of(), given)
+                used.push(id.clone())
+                if args_are_object(args.clone()) {
+                    out.push(core.Block.ToolUse { id: id.clone(), name: name.clone(), args: args.clone() })
+                } else {
+                    bad.push(id.clone())
+                    out.push(core.Block.ToolUse { id: id.clone(), name: name.clone(), args: "{}" })
+                }
+            },
+            other => out.push(other.clone()),
+        }
+    }
+    (out, bad)
+}
+
+priv fn collect_text(blocks: [core.Block]) -> str {
+    let out = ""
+    for b in blocks {
+        match b {
+            core.Block.Text { text } => out.push(text.clone()),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn save_one_result(mut lp: Loop, blk: core.Block, err: bool) -> Result<(), session.Error> needs { std.sys.Fs, std.sys.Clock } {
+    let (cid, blocks) = match blk {
+        core.Block.ToolResult { id, blocks, error: _ } => (id.clone(), blocks.clone()),
+        _ => return .Ok(()),
+    }
+    let fresh = fresh_entries(lp)?
+    if has_tool_result(fresh.view_of(), cid.clone()) {
+        return .Ok(())
+    }
+    match add_entry(mut lp, core.EntryKind.Tool { call: cid.clone(), blocks, error: err }) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Repair a resumed session after a killed or cancelled turn: any tool use
+/// in the last assistant entry that never got a result gets an error result
+/// saying it may have run, so the next request is well formed.
+pub fn repair_pending(mut lp: Loop) -> Result<u64, session.Error> needs { std.sys.Fs, std.sys.Clock } {
+    let entries = fresh_entries(lp)?
+    let calls = open_calls_at_end(entries.view_of())
+    let blocks: Vec<core.Block> = []
+    for (id, name, args) in calls {
+        blocks.push(core.Block.ToolUse { id: id.clone(), name: name.clone(), args: args.clone() })
+    }
+    settle_pending(mut lp, blocks.view_of(), "tool call interrupted before it finished; it may have run, so check its effect before repeating it")
+}
+
+priv fn tool_outcome(id: str, r: tools.ToolResult) -> (core.Block, bool) {
+    if r.status == tools.Status.Ask || r.status == tools.Status.Deny {
+        return (tool_result_block(id, "denied: ${r.text}", true), true)
+    }
+    if r.status == tools.Status.Cancelled {
+        let text = if r.text.is_empty() { "cancelled" } else { r.text.clone() }
+        return (tool_result_block(id, text, true), true)
+    }
+    if r.ok {
+        if r.blocks.len() > 0 {
+            return (core.Block.ToolResult { id: id.clone(), blocks: r.blocks.clone(), error: false }, false)
+        }
+        return (tool_result_block(id, r.text.clone(), false), false)
+    }
+    (tool_result_block(id, r.text.clone(), true), true)
+}
+
+/// Run one tool call through the toolbox's own decision. Deny and an
+/// unapproved Ask never reach the toolbox; an approved Ask runs under a
+/// one-shot approval for exactly this call and reason, and if the toolbox
+/// then asks for a different reason the call does not run. The result text
+/// is emitted once as ToolOutput so `--json` shows each tool's result;
+/// output is never sent as ToolArgs. The caller saves the result at once.
+priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, tools.VirtualFiles, Approver } {
+    let decision: core.Decision = lp.toolbox.decide(name, args)
+    match decision {
+        core.Decision.Deny { why } => {
+            emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: "denied: ${why}", error: true })
+            return (tool_result_block(id, "denied: ${why}", true), true)
+        },
+        core.Decision.Ask { why } => {
+            let req = ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why.clone() }
+            if !Approver.decide(req) {
+                let text = "denied: permission required (${why}); no one approved this ${name} call"
+                emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: text.clone(), error: true })
+                return (tool_result_block(id, text, true), true)
+            }
+            let approval = tools.Approval.new(name.clone(), args.clone(), why.clone())
+            let r = lp.toolbox.execute_with_approval(name, args, move approval)
+            if r.status == tools.Status.Ask {
+                let text = "denied: permission changed (${r.text}); not run"
+                emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: text.clone(), error: true })
+                return (tool_result_block(id, text, true), true)
+            }
+            emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: r.text.clone(), error: !r.ok })
+            return tool_outcome(id, r)
+        },
+        core.Decision.Allow => {},
+    }
+    let r = lp.toolbox.execute(name, args)
+    emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: r.text.clone(), error: !r.ok })
+    tool_outcome(id, r)
+}
+
+/// Save the assistant entry has already happened in the caller. Run each
+/// tool call, saving its result immediately after it finishes and before
+/// the next one starts. A cancel settles only the calls that did not run
+/// (settle re-reads the session, so results just saved are never doubled).
+/// Some(outcome) means the turn must stop now.
+priv fn run_tools_phase(mut lp: Loop, reply_blocks: [core.Block], calls: Vec<(str, str, str)>, bad_args: [str], max_steps: u64, step: u64) -> Option<TurnOutcome> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    tools.VirtualFiles,
+    Approver,
+} {
+    if std.tasks.scope_cancelled() {
+        match settle_pending(mut lp, reply_blocks, "cancelled before this tool call ran") {
+            .Ok(_) => return .Some(TurnOutcome.Cancelled),
+            .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a cancelled result: ${session.Error.message(se)}" }),
+        }
+    }
+    if step >= max_steps {
+        match settle_pending(mut lp, reply_blocks, "step limit (${max_steps} steps per turn) reached; this tool call did not run") {
+            .Ok(_) => {
+                match save_note(mut lp, "step limit reached: ${max_steps} steps in this turn") {
+                    .Ok(_) => return .Some(TurnOutcome.StepLimit),
+                    .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save the step limit note: ${session.Error.message(se)}" }),
+                }
+            },
+            .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a step-limit result: ${session.Error.message(se)}" }),
+        }
+    }
+    for (cid, name, args) in calls {
+        if vec_contains(bad_args, cid.clone()) {
+            let text = "tool call cut off: its arguments were not complete JSON, so it did not run"
+            emit(mut lp, LoopEvent.ToolOutput { id: cid.clone(), text: text.clone(), error: true })
+            match save_one_result(mut lp, tool_result_block(cid.clone(), text, true), true) {
+                .Ok(_) => continue,
+                .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a tool result: ${session.Error.message(se)}" }),
+            }
+        }
+        if std.tasks.scope_cancelled() {
+            match settle_pending(mut lp, reply_blocks, "cancelled before this tool call ran") {
+                .Ok(_) => return .Some(TurnOutcome.Cancelled),
+                .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a cancelled result: ${session.Error.message(se)}" }),
+            }
+        }
+        let (blk, err) = run_one_tool(mut lp, cid.clone(), name.clone(), args.clone())
+        match save_one_result(mut lp, blk, err) {
+            .Ok(_) => {},
+            .Err(se) => {
+                return .Some(TurnOutcome.Failed { message: "could not save the result of ${name}: ${session.Error.message(se)}" })
+            },
+        }
+        if std.tasks.scope_cancelled() {
+            match settle_pending(mut lp, reply_blocks, "cancelled after this tool call; remaining calls did not run") {
+                .Ok(_) => return .Some(TurnOutcome.Cancelled),
+                .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a cancelled result: ${session.Error.message(se)}" }),
+            }
+        }
+    }
+    .None
+}
+
+priv fn settle_text(pe: provider.Error) -> str {
+    match pe {
+        provider.Error.Cancelled => "cancelled while the model was answering; this tool call did not finish",
+        other => "the answer was cut off (${provider.Error.message(other)}); this tool call did not finish",
+    }
+}
+
+/// Run one user turn to completion. Queued messages already waiting are
+/// saved first, in order; messages queued during the turn are saved at the
+/// next safe point (after all results of a step, before the next request).
+/// Every save failure stops the turn with a clear error.
+pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    Approver,
+    std.tasks.Tasks,
+} {
+    lp.answer_text = ""
+    lp.last_reason = .None
+    lp.last_usage = .None
+    lp.step_count = 0
+    let cancelled = std.tasks.scope_cancelled()
+
+    let queued_now = lp.queued.drain()
+    match save_queued(mut lp, queued_now.view_of()) {
+        .Ok(_) => {},
+        .Err(se) => {
+            let msg = "could not save queued messages: ${session.Error.message(se)}"
+            emit_core(mut lp, core.Event.Failed { message: msg.clone() })
+            return TurnResult { outcome: .Failed { message: msg }, text: "", final_reason: .None, usage: .None, steps: 0 }
+        },
+    }
+    match add_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: text.clone() }] }) {
+        .Ok(_) => {},
+        .Err(se) => {
+            let msg = "could not save the user message: ${session.Error.message(se)}"
+            emit_core(mut lp, core.Event.Failed { message: msg.clone() })
+            return TurnResult { outcome: .Failed { message: msg }, text: "", final_reason: .None, usage: .None, steps: 0 }
+        },
+    }
+
+    if cancelled {
+        emit_core(mut lp, core.Event.Failed { message: "cancelled".clone() })
+        return TurnResult { outcome: .Cancelled, text: "", final_reason: .None, usage: .None, steps: 0 }
+    }
+
+    let max_steps = if lp.cfg.max_steps == 0 { DEFAULT_MAX_STEPS } else { lp.cfg.max_steps }
+    let step: u64 = 0
+    let outcome: TurnOutcome = .Done
+    let failed_message: str = ""
+
+    while step < max_steps {
+        step += 1
+        lp.step_count = step
+
+        let entries = match try session.Session.entries(lp.store_session) {
+            .Ok(v) => v,
+            .Err(se) => {
+                failed_message = "could not read the session: ${session.Error.message(se)}"
+                outcome = .Failed { message: failed_message.clone() }
+                break
+            },
+        }
+        let built = match try lp.ctx.build(entries.view_of(), now_ms()) {
+            .Ok(b) => b,
+            .Err(ce) => {
+                failed_message = "could not build the request: ${context.Error.message(ce)}"
+                outcome = .Failed { message: failed_message.clone() }
+                break
+            },
+        }
+        match maybe_compact(mut lp, built.clone()) {
+            .Ok(_) => {},
+            .Err(se) => {
+                failed_message = "could not save a compaction note: ${session.Error.message(se)}"
+                outcome = .Failed { message: failed_message.clone() }
+                break
+            },
+        }
+
+        let reply_blocks: Vec<core.Block> = []
+        let reply_failed: Option<str> = .None
+        let reply_usage: Option<core.Usage> = .None
+        let seen_reason: Option<core.StopReason> = .None
+        let stream_error: Option<provider.Error> = .None
+        let stream_sink = lp.sink.share()
+        let partial_blocks: Vec<core.Block> = []
+        // Calls get their final ids as they arrive, so the events, the saved
+        // answer and the results all use the same one.
+        let taken: Vec<str> = used_call_ids(entries.view_of())
+        let given: Vec<(str, str)> = []
+        let got = try provider.stream(lp.prov, built.request.clone(), .Some(lp.model.price), { move raw => {
+            let e: core.Event = match raw {
+                core.Event.ToolStart { id, name } => {
+                    let new_id = unique_call_id(taken.view_of(), id)
+                    taken.push(new_id.clone())
+                    given.push((id.clone(), new_id.clone()))
+                    core.Event.ToolStart { id: new_id, name: name.clone() }
+                },
+                core.Event.ToolArgs { id, args } => core.Event.ToolArgs { id: latest_id(given.view_of(), id), args: args.clone() },
+                core.Event.ToolEnd { id } => core.Event.ToolEnd { id: latest_id(given.view_of(), id) },
+                other => other,
+            }
+            match e {
+                core.Event.Usage { usage } => {
+                    reply_usage = .Some(usage)
+                },
+                core.Event.Failed { message } => {
+                    reply_failed = .Some(message.clone())
+                },
+                core.Event.Done { reason } => {
+                    seen_reason = .Some(reason)
+                },
+                core.Event.TextDelta { text } => {
+                    partial_blocks.push(core.Block.Text { text: text.clone() })
+                },
+                core.Event.ToolStart { id, name } => {
+                    partial_blocks.push(core.Block.ToolUse { id: id.clone(), name: name.clone(), args: "" })
+                },
+                core.Event.ToolArgs { id, args } => {
+                    let i: u64 = 0
+                    while i < partial_blocks.len() {
+                        match partial_blocks[i] {
+                            core.Block.ToolUse { id: bid, name: bname, args: bargs } => {
+                                if bid == id {
+                                    partial_blocks[i] = core.Block.ToolUse { id: bid.clone(), name: bname.clone(), args: "${bargs}${args}" }
+                                }
+                            },
+                            _ => {},
+                        }
+                        i += 1
+                    }
+                },
+                _ => {},
+            }
+            match std.sync.Sink.send(stream_sink, LoopEvent.Core(e)) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        } })
+        std.sync.Sink.release(move stream_sink)
+        match got {
+            .Ok(reply) => {
+                reply_blocks = reply.blocks.clone()
+                if reply_usage is .None {
+                    reply_usage = reply.usage
+                }
+                if reply_failed is .None {
+                    reply_failed = reply.failed
+                }
+            },
+            .Err(pe) => {
+                stream_error = .Some(pe)
+            },
+        }
+        if seen_reason is .Some(r) {
+            lp.last_reason = .Some(r)
+        }
+        if reply_blocks.is_empty() && partial_blocks.len() > 0 {
+            reply_blocks = partial_blocks.clone()
+        }
+        let (norm_blocks, bad_args) = normalize_blocks(reply_blocks.view_of(), used_call_ids(entries.view_of()).view_of())
+
+        if stream_error is .Some(pe) {
+            if norm_blocks.len() > 0 {
+                match add_entry(mut lp, core.EntryKind.Assistant { blocks: norm_blocks.clone() }) {
+                    .Ok(_) => {},
+                    .Err(se) => {
+                        failed_message = "could not save the partial answer: ${session.Error.message(se)}"
+                        outcome = .Failed { message: failed_message.clone() }
+                        break
+                    },
+                }
+                match settle_pending(mut lp, norm_blocks.view_of(), settle_text(pe)) {
+                    .Ok(_) => {},
+                    .Err(se) => {
+                        failed_message = "could not save a tool result: ${session.Error.message(se)}"
+                        outcome = .Failed { message: failed_message.clone() }
+                        break
+                    },
+                }
+            }
+            match pe {
+                provider.Error.Cancelled => {
+                    outcome = .Cancelled
+                },
+                other => {
+                    failed_message = provider.Error.message(other)
+                    outcome = .Failed { message: failed_message.clone() }
+                },
+            }
+            break
+        }
+
+        if reply_failed is .Some(fm) {
+            failed_message = fm.clone()
+            if norm_blocks.len() > 0 {
+                match add_entry(mut lp, core.EntryKind.Assistant { blocks: norm_blocks.clone() }) {
+                    .Ok(_) => {},
+                    .Err(se) => {
+                        failed_message = "could not save the partial answer: ${session.Error.message(se)}"
+                        outcome = .Failed { message: failed_message.clone() }
+                        break
+                    },
+                }
+                match settle_pending(mut lp, norm_blocks.view_of(), "the model failed (${fm}); this tool call did not finish") {
+                    .Ok(_) => {},
+                    .Err(se) => {
+                        failed_message = "could not save a tool result: ${session.Error.message(se)}"
+                        outcome = .Failed { message: failed_message.clone() }
+                        break
+                    },
+                }
+            }
+            outcome = .Failed { message: failed_message.clone() }
+            break
+        }
+
+        if reply_usage is .Some(u) {
+            lp.last_usage = .Some(u)
+            lp.ctx.note_usage(u)
+        }
+
+        // Save the assistant entry before running any tool, so a kill here
+        // still resumes with the calls recorded (repair settles them as
+        // may-have-run). A failed save stops the turn: no tool runs whose
+        // call was not saved.
+        lp.answer_text = collect_text(norm_blocks.view_of())
+        match add_entry(mut lp, core.EntryKind.Assistant { blocks: norm_blocks.clone() }) {
+            .Ok(_) => {},
+            .Err(se) => {
+                failed_message = "could not save the answer: ${session.Error.message(se)}"
+                outcome = .Failed { message: failed_message.clone() }
+                break
+            },
+        }
+
+        let calls = tool_calls_of(norm_blocks.view_of())
+        if calls.is_empty() {
+            outcome = .Done
+            break
+        }
+
+        if lp.last_reason is .Some(core.StopReason.MaxTokens) {
+            match settle_pending(mut lp, norm_blocks.view_of(), "the reply stopped at the output limit; this tool call was cut off and did not run") {
+                .Ok(_) => {},
+                .Err(se) => {
+                    failed_message = "could not save a tool result: ${session.Error.message(se)}"
+                    outcome = .Failed { message: failed_message.clone() }
+                    break
+                },
+            }
+            failed_message = "the reply stopped at the output limit before its tool calls could run"
+            outcome = .Failed { message: failed_message.clone() }
+            break
+        }
+
+        match run_tools_phase(mut lp, norm_blocks.view_of(), calls.clone(), bad_args.view_of(), max_steps, step) {
+            .Some(oc) => {
+                outcome = oc
+                break
+            },
+            .None => {},
+        }
+
+        // Safe point: everything from this step is saved. Waiting messages
+        // go in now, in order, before the next request.
+        let waiting = lp.queued.drain()
+        match save_queued(mut lp, waiting.view_of()) {
+            .Ok(_) => {},
+            .Err(se) => {
+                failed_message = "could not save queued messages: ${session.Error.message(se)}"
+                outcome = .Failed { message: failed_message.clone() }
+                break
+            },
+        }
+    }
+
+    match outcome {
+        TurnOutcome.Done => {},
+        TurnOutcome.Cancelled => {
+            emit_core(mut lp, core.Event.Failed { message: "cancelled".clone() })
+        },
+        TurnOutcome.StepLimit => {
+            emit_core(mut lp, core.Event.Failed { message: "step limit reached (${max_steps} steps per turn)".clone() })
+        },
+        TurnOutcome.Failed { message } => {
+            emit_core(mut lp, core.Event.Failed { message: message.clone() })
+        },
+    }
+
+    TurnResult {
+        outcome,
+        text: lp.answer_text.clone(),
+        final_reason: lp.last_reason,
+        usage: lp.last_usage,
+        steps: step,
+    }
+}
+
+/// Run queued messages left over after a turn, one turn each, in order.
+pub fn Loop.drain_queued(mut lp: Loop) -> TurnResult needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    Approver,
+    std.tasks.Tasks,
+} {
+    let q = lp.queued
+    let pending = q.drain()
+    let last: TurnResult = TurnResult { outcome: .Done, text: "", final_reason: .None, usage: .None, steps: 0 }
+    for m in pending {
+        last = run_turn(mut lp, m.text.clone())
+        match last.outcome {
+            TurnOutcome.Done => {},
+            _ => break,
+        }
+    }
+    last
+}

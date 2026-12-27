@@ -1,11 +1,603 @@
 namespace app
 
+// Command line wiring: `bloodrun -p "..."` runs one turn and prints the
+// answer, `--json` prints one JSON event per line (nothing else on stdout),
+// and errors go to stderr with a non-zero exit code. With nobody there to
+// ask, permission asks are denied through `Approver.Headless` and the output
+// says so; nothing is ever allowed silently.
+//
+// Startup stays inside the section 2 budgets: nothing touches the network
+// before the first request, the model limit lookup is memory/disk only
+// (no probe request), and the loop starts no timers, servers or indexes.
+
+pub const SYSTEM_PROMPT: str = "You are Bloodrun, a coding agent. Use the tools to read, write, edit, search and run commands in the project. Explain briefly, then act with tools. When the task is done, answer plainly."
+
 pub fn greeting() -> str {
     "bloodrun\n"
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greeting())?
+priv fn json_loop_line(ev: LoopEvent) -> str {
+    match ev {
+        LoopEvent.Core(inner) => json_line(inner),
+        LoopEvent.ToolOutput { id, text, error } => "{\"type\":\"tool_output\",\"id\":${std.json.encode(id)},\"text\":${std.json.encode(text)},\"error\":${error}}",
+    }
+}
+
+priv fn json_line(ev: core.Event) -> str {
+    match ev {
+        core.Event.TextDelta { text } => "{\"type\":\"text_delta\",\"text\":${std.json.encode(text)}}",
+        core.Event.ThinkDelta { text } => "{\"type\":\"think_delta\",\"text\":${std.json.encode(text)}}",
+        core.Event.ToolStart { id, name } => "{\"type\":\"tool_start\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)}}",
+        core.Event.ToolArgs { id, args } => "{\"type\":\"tool_args\",\"id\":${std.json.encode(id)},\"args\":${std.json.encode(args)}}",
+        core.Event.ToolEnd { id } => "{\"type\":\"tool_end\",\"id\":${std.json.encode(id)}}",
+        core.Event.Usage { usage } => "{\"type\":\"usage\",\"fresh\":${usage.fresh},\"cache_read\":${usage.cache_read},\"cache_write\":${usage.cache_write},\"output\":${usage.output},\"reasoning\":${usage.reasoning}}",
+        core.Event.Done { reason } => "{\"type\":\"done\",\"reason\":${std.json.encode("${reason}")}}",
+        core.Event.Failed { message } => "{\"type\":\"failed\",\"message\":${std.json.encode(message)}}",
+    }
+}
+
+/// Text from a model or a tool, without the codes that could move the cursor,
+/// recolor or retitle the terminal. New lines and tabs stay.
+priv fn plain_text(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        // U+0080 to U+009F are control codes too, two bytes in UTF-8.
+        if b == 0xC2u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] <= 0x9Fu8 {
+            i += 2u64
+            continue
+        }
+        if b == 0x0Au8 || b == 0x09u8 || (b >= 0x20u8 && b != 0x7Fu8) {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn out_line(text: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(std.bytes.of_str(text)) {
+        .Ok(_) => {},
+        .Err(e) => std.sys.Stdio.eprintln("bloodrun: could not write output: ${e.path}"),
+    }
+}
+
+priv fn err_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn env_or(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+priv fn data_root() -> str needs { std.sys.Env } {
+    let explicit = env_or("BLOODRUN_DATA_HOME")
+    if !explicit.is_empty() {
+        return explicit
+    }
+    let xdg = env_or("XDG_DATA_HOME")
+    if !xdg.is_empty() {
+        return std.path.join(xdg, "bloodrun")
+    }
+    let home = env_or("HOME")
+    if !home.is_empty() {
+        return std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "bloodrun")
+    }
+    "/tmp/bloodrun"
+}
+
+priv fn civil_date(days: i64) -> str {
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z } else { z - 146096i64 } / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    if m <= 2i64 {
+        y += 1i64
+    }
+    let ys: str = "${y}"
+    let ms_raw: str = "${m}"
+    let ds_raw: str = "${d}"
+    let ms = if ms_raw.len() < 2u64 { "0${ms_raw}" } else { ms_raw }
+    let ds = if ds_raw.len() < 2u64 { "0${ds_raw}" } else { ds_raw }
+    "${ys}-${ms}-${ds}"
+}
+
+priv fn today() -> str needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        return ""
+    }
+    let days: i64 = (ns / 86_400_000_000_000i64)
+    civil_date(days)
+}
+
+priv fn split_provider_model(s: str) -> (str, str) {
+    let slash = s.find("/") ?? s.len()
+    if slash < s.len() && slash > 0u64 && slash + 1u64 < s.len() {
+        (s[0..slash].clone(), s[slash + 1..s.len()].clone())
+    } else {
+        ("", s.clone())
+    }
+}
+
+priv fn first_provider(settings: config.Settings) -> str {
+    let keys: Vec<str> = []
+    for k in settings.providers.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    if keys.len() > 0 {
+        keys[0].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn cache_mode_for(w: core.Wire) -> core.CacheMode {
+    match w {
+        core.Wire.AnthropicMessages => core.CacheMode.Explicit,
+        core.Wire.OpenAiChat => core.CacheMode.Automatic,
+        _ => core.CacheMode.Off,
+    }
+}
+
+priv fn usage_text() -> str {
+    "usage: bloodrun -p \"task\" [--json] [--model provider/model] [--provider NAME --model ID] [--session ID] [--max-steps N]\n"
+}
+
+priv struct ExtraFlags {
+    pub session_id: str = ""
+    pub max_steps: u64 = 0
+}
+
+priv fn extra_flags(args: [str]) -> ExtraFlags {
+    let f: ExtraFlags = ExtraFlags {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        i += 1
+        if a == "--session" && i < args.len() {
+            f.session_id = args[i].clone()
+            i += 1
+        } else if a == "--max-steps" && i < args.len() {
+            let raw: str = args[i].clone()
+            i += 1
+            let parsed: Option<u64> = try {
+                let n = std.num.parse_u64(raw)?
+                .Some(n)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(n) {
+                if n > 0u64 {
+                    f.max_steps = n
+                }
+            }
+        }
+    }
+    f
+}
+
+/// Wait for Ctrl+C or a stop request and cancel the turn's scope, which ends
+/// the stream and any running tool. Ends by itself once the turn is over.
+priv fn signal_watcher(turn: std.tasks.CancelToken, over: std.sync.Shared<std.sync.Mutex<bool>>) needs { std.sys.Signals, std.tasks.Tasks } {
+    match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) {
+        .Ok(w) => {
+            while !std.sync.Shared.with_mutex<bool, bool>(over, { mut b => b }) && !std.tasks.CancelToken.is_cancelled(turn) {
+                match try std.sys.Signals.wait(w, .Some(50_000_000u64)) {
+                    .Ok(Some(_)) => {
+                        std.tasks.CancelToken.cancel(turn)
+                    },
+                    .Ok(None) => {},
+                    .Err(_) => break,
+                }
+            }
+            match try std.sys.Signals.close(move w) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+/// Consume events beside the loop: write each one live instead of collecting
+/// them after the turn. A failed stdout write sets `broken` and the consumer
+/// keeps draining (discarding) so the bounded channel never leaves the loop
+/// blocked; the run then ends cleanly instead of losing the result.
+priv fn event_consumer(ch: std.sync.Channel<LoopEvent>, json: bool, move stop: std.sync.Shared<std.sync.Mutex<bool>>, move broken: std.sync.Shared<std.sync.Mutex<bool>>) needs { std.sys.Stdio } {
+    let closed: bool = false
+    loop {
+        let stop = std.sync.Shared.with_mutex<bool, bool>(stop, { mut b => b })
+        match std.sync.Channel.recv_timeout(ch, 50_000_000u64) {
+            .Ok(ev) => {
+                if json && !closed {
+                    match try std.sys.Stdio.write_out(std.bytes.of_str("${json_loop_line(ev)}\n")) {
+                        .Ok(_) => {},
+                        .Err(_) => {
+                            closed = true
+                            std.sync.Shared.with_mutex<bool, ()>(broken, { mut b => b = true })
+                        },
+                    }
+                } else if !json {
+                    match ev {
+                        LoopEvent.Core(core.Event.ToolStart { id: _, name }) => {
+                            std.sys.Stdio.eprintln("tool: ${plain_text(name)}")
+                        },
+                        LoopEvent.ToolOutput { id: _, text, error } => {
+                            std.sys.Stdio.eprintln("tool output${if error { " (error)" } else { "" }}: ${plain_text(text)}")
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            .Err(std.sync.RecvTimeoutError.Timeout) => {
+                if stop {
+                    break
+                }
+            },
+            .Err(std.sync.RecvTimeoutError.Closed) => break,
+        }
+    }
+    std.sync.Shared.release_mutex(move stop)
+    std.sync.Shared.release_mutex(move broken)
+}
+
+/// Run the turn inside one scope so a signal cancels the stream and any
+/// running tool promptly, with the event consumer forked beside the loop.
+/// The channel is bounded; the consumer waits and drains, so nothing is
+/// dropped for a slow reader. Returns the result and whether stdout broke.
+priv fn run_scoped(mut lp: Loop, prompt: str) -> (TurnResult, bool) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Signals,
+    std.sys.Stdio,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    Approver,
+    std.tasks.Tasks,
+} {
+    let result: TurnResult = TurnResult { outcome: .Done, text: "", final_reason: .None, usage: .None, steps: 0 }
+    let broken: bool = false
+    let ch = lp.evt_ch_take()
+    scope {
+        let broken_flag = std.sync.Shared.new_mutex<bool>(false)
+        let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+        let json_mode = lp.cfg.json
+        let consumer = fork {
+            let broken_w = broken_flag.share()
+            let stop_w = stop_flag.share()
+            event_consumer(ch, json_mode, move stop_w, move broken_w)
+        }
+        // The turn has its own scope: a cancel ends the turn, while the
+        // consumer outside it still writes everything that is left.
+        let over_flag = std.sync.Shared.new_mutex<bool>(false)
+        scope {
+            let turn = std.tasks.scope_token()
+            let watcher = fork {
+                signal_watcher(turn, over_flag)
+            }
+            result = Loop.run_turn(mut lp, prompt.clone())
+            std.sync.Shared.with_mutex<bool, ()>(over_flag, { mut b => b = true })
+            match std.tasks.Task.join(move watcher) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        std.sync.Shared.release_mutex(move over_flag)
+        lp.flush_unsent()
+        std.sync.Shared.with_mutex<bool, ()>(stop_flag, { mut b => b = true })
+        match std.tasks.Task.join(move consumer) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        std.sync.Channel.release(move ch)
+        broken = std.sync.Shared.with_mutex<bool, bool>(broken_flag, { mut b => b })
+        std.sync.Shared.release_mutex(move broken_flag)
+        std.sync.Shared.release_mutex(move stop_flag)
+    }
+    (result, broken)
+}
+
+priv fn headless_run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Signals,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    Approver,
+    std.tasks.Tasks,
+} {
+    let flags = config.parse_flags(args.clone())
+    let extra = extra_flags(args.view_of())
+
+    if flags.help {
+        out_line(usage_text())
+        return 0u8
+    }
+    let prompt: str = match flags.prompt.clone() {
+        .Some(p) => p,
+        .None => "",
+    }
+    if prompt.is_empty() {
+        err_line(usage_text())
+        return 2u8
+    }
+
+    let cwd: str = match try std.sys.Fs.resolve(".") {
+        .Ok(c) => c,
+        .Err(_) => {
+            let pwd = env_or("PWD")
+            if pwd.is_empty() { "." } else { pwd }
+        },
+    }
+
+    let user_cfg: str = config.user_config_path() ?? ""
+    let project_cfg: str = config.project_config_path(cwd.clone())
+    let loaded = match try config.load(user_cfg, project_cfg, flags.clone(), false) {
+        .Ok(v) => v,
+        .Err(bad) => {
+            err_line("bloodrun: ${bad.message}")
+            return 1u8
+        },
+    }
+    let settings: config.Settings = loaded.settings.clone()
+    for refused in loaded.refused.clone() {
+        err_line("bloodrun: ${refused}")
+    }
+
+    // Pick provider and model from flags, then environment, then the first
+    // configured provider. The model id is never guessed when none is set.
+    let provider_name: str = ""
+    let model_id: str = ""
+    match flags.model.clone() {
+        .Some(m) => {
+            let (pname, mid) = split_provider_model(m.clone())
+            if !pname.is_empty() {
+                provider_name = pname.clone()
+                model_id = mid.clone()
+            } else {
+                model_id = m.clone()
+            }
+        },
+        .None => {},
+    }
+    match flags.provider.clone() {
+        .Some(p) => {
+            if provider_name.is_empty() {
+                provider_name = p.clone()
+            }
+        },
+        .None => {},
+    }
+    if model_id.is_empty() {
+        let env_model = env_or("BLOODRUN_MODEL")
+        if !env_model.is_empty() {
+            let (pname, mid) = split_provider_model(env_model.clone())
+            if !pname.is_empty() {
+                if provider_name.is_empty() {
+                    provider_name = pname.clone()
+                }
+                model_id = mid.clone()
+            } else {
+                model_id = env_model.clone()
+            }
+        }
+    }
+    if provider_name.is_empty() {
+        provider_name = first_provider(settings.clone())
+    }
+    let env_provider = env_or("BLOODRUN_PROVIDER")
+    if provider_name.is_empty() && !env_provider.is_empty() {
+        provider_name = env_provider.clone()
+    }
+    if provider_name.is_empty() {
+        err_line("bloodrun: no provider is configured; add a [provider.NAME] table to your config or pass --provider NAME --model ID")
+        return 1u8
+    }
+    if model_id.is_empty() {
+        err_line("bloodrun: no model is configured; pass --model ID (or provider/model)")
+        return 1u8
+    }
+
+    let prov_entry: config.Provider = match settings.providers.lookup(provider_name.clone()) {
+        .Some(e) => e.clone(),
+        .None => {
+            // Environment override, for local/replay servers: a provider
+            // that exists only in the environment.
+            let env_url = env_or("BLOODRUN_PROVIDER_URL")
+            if env_url.is_empty() {
+                err_line("bloodrun: unknown provider \"${provider_name}\" in settings")
+                return 1u8
+            }
+            let env_wire_name = env_or("BLOODRUN_WIRE")
+            let parsed_wire: Option<core.Wire> = if env_wire_name == "anthropic-messages" {
+                .Some(core.Wire.AnthropicMessages)
+            } else if env_wire_name == "openai-chat" || env_wire_name.is_empty() {
+                .Some(core.Wire.OpenAiChat)
+            } else {
+                .None
+            }
+            match parsed_wire {
+                .Some(w) => config.Provider { wire: w, url: env_url.clone(), key: "env:BLOODRUN_PROVIDER_KEY".clone() },
+                .None => {
+                    err_line("bloodrun: BLOODRUN_WIRE \"${env_wire_name}\" is not supported; use anthropic-messages or openai-chat")
+                    return 1u8
+                },
+            }
+        },
+    }
+    let prov_url_env = env_or("BLOODRUN_PROVIDER_URL")
+    let entry: config.Provider = if !prov_url_env.is_empty() && settings.providers.lookup(provider_name.clone()) is .Some(_) {
+        config.Provider { wire: prov_entry.wire, url: prov_url_env.clone(), key: prov_entry.key.clone() }
+    } else {
+        prov_entry.clone()
+    }
+    let prov = provider.Provider.from_config(provider_name.clone(), entry.clone())
+    match probe_wire_supported(prov.wire) {
+        .Ok(_) => {},
+        .Err(msg) => {
+            err_line("bloodrun: ${msg}")
+            return 1u8
+        },
+    }
+    match provider.Provider.warning(prov) {
+        .Some(w) => err_line("bloodrun: warning: ${w}"),
+        .None => {},
+    }
+
+    let root = data_root()
+    let cache = provider.LimitCache.open(std.path.join(root, "limits.json"))
+    let resolved = provider.LimitCache.resolve(cache, settings.clone(), prov, model_id.clone(), session.now_ms())
+    let limits: core.Limits = if resolved.limits.source == core.LimitSource.Unknown {
+        config.limits_of(settings.clone(), provider_name.clone(), model_id.clone())
+    } else {
+        resolved.limits.clone()
+    }
+    let price: core.Price = resolved.price ?? core.Price { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 }
+    let inputs: Vec<core.Modality> = if resolved.inputs.len() > 0 { resolved.inputs.clone() } else { [core.Modality.Text] }
+    let model: core.Model = core.Model {
+        id: model_id.clone(),
+        provider: provider_name.clone(),
+        wire: prov.wire,
+        limits: limits.clone(),
+        r#in: inputs.clone(),
+        tools: true,
+        price,
+        cache: core.Cache { mode: cache_mode_for(prov.wire), min_tokens: 1024, ttls: [300] },
+        thinking: resolved.thinking,
+    }
+
+    // Session store: resume the named session, else start a new one.
+    let store = session.Store.new(root.clone())
+    let sess_id: str = if !extra.session_id.is_empty() { extra.session_id.clone() } else { env_or("BLOODRUN_SESSION_ID") }
+    let sess: session.Session = match try open_or_create(store, sess_id.clone(), cwd.clone(), model_id.clone()) {
+        .Ok(s) => s,
+        .Err(se) => {
+            err_line("bloodrun: could not open a session: ${session.Error.message(se)}")
+            return 1u8
+        },
+    }
+    match try session.Session.set_model(mut sess, "${provider_name}/${model_id}") {
+        .Ok(_) => {},
+        .Err(se) => err_line("bloodrun: could not record the model in the session: ${session.Error.message(se)}"),
+    }
+    let agents_md: str = match try std.sys.Fs.read(std.path.join(cwd.clone(), "AGENTS.md")) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+        .Err(_) => "",
+    }
+    let wire_tools: Vec<wire.Tool> = []
+    for d in tools.definitions() {
+        wire_tools.push(wire.Tool.new(d.name.clone(), d.description.clone(), d.parameters.clone()))
+    }
+    let prefix = context.Prefix.new(SYSTEM_PROMPT.clone(), agents_md, Vec.new<context.SkillRef>(), "", wire_tools)
+    let opts = context.Options.new(sess.meta.id.clone())
+    opts.cwd = cwd.clone()
+    opts.date = today()
+    opts.compact_at = settings.compact.at.clone()
+    opts.compact_keep = settings.compact.keep
+    let ctx = context.Session.new(model.clone(), prefix, opts)
+
+    let perm_ctx = perm.Context { mode: settings.mode, project: cwd.clone() }
+    let tb = tools.Toolbox.new(settings.clone(), perm_ctx, std.path.join(root.clone(), "spill"))
+
+    let ch = std.sync.Channel.new<LoopEvent>(64u64)
+    let sink = ch.sink()
+    let max_steps_cfg = if extra.max_steps > 0 { extra.max_steps } else { DEFAULT_MAX_STEPS }
+    let lp = Loop.new(prov, model.clone(), sess, move ctx, tb, LoopConfig { max_steps: max_steps_cfg, json: flags.json }, Queued.new(), sink, .Some(ch))
+    match repair_pending(mut lp) {
+        .Ok(_) => {},
+        .Err(se) => {
+            err_line("bloodrun: could not read or repair the session: ${session.Error.message(se)}")
+            close_loop_session(move lp)
+            return 1u8
+        },
+    }
+    let (result, stdout_broken) = run_scoped(mut lp, prompt.clone())
+    if stdout_broken {
+        err_line("bloodrun: stdout closed; output stopped but the turn was saved")
+    }
+    if !flags.json && !result.text.is_empty() {
+        out_line("${plain_text(result.text)}\n")
+    }
+
+    match result.outcome {
+        TurnOutcome.Done => {
+            close_loop_session(move lp)
+            0u8
+        },
+        TurnOutcome.Cancelled => {
+            err_line("bloodrun: cancelled")
+            close_loop_session(move lp)
+            130u8
+        },
+        TurnOutcome.StepLimit => {
+            err_line("bloodrun: step limit reached (${max_steps_cfg} steps per turn)")
+            close_loop_session(move lp)
+            1u8
+        },
+        TurnOutcome.Failed { message } => {
+            err_line("bloodrun: ${plain_text(message)}")
+            close_loop_session(move lp)
+            1u8
+        },
+    }
+}
+
+priv fn probe_wire_supported(w: core.Wire) -> Result<(), str> {
+    match try provider.check_wire(w) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(provider.Error.message(e)),
+    }
+}
+
+priv fn open_or_create(store: session.Store, id: str, cwd: str, model_id: str) -> session.Session needs { std.sys.Fs, std.sys.Clock } fails { session.Error } {
+    if !id.is_empty() {
+        let s = session.Store.open(store, id.clone())?
+        return s
+    }
+    let title: str = model_id.clone()
+    let created = session.Store.create(store, title, cwd.clone())?
+    created
+}
+
+priv fn close_loop_session(move lp: Loop) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let Loop { prov: _, model: _, ctx: _, store_session: sess, toolbox: tb, cfg: _, queued: q, sink: sk, evt_ch: ch_opt, last_reason: _, last_usage: _, answer_text: _, step_count: _, unsent: _ } = move lp
+    tb.shutdown()
+    session.Session.close(move sess)
+    std.sync.Sink.release(move sk)
+    match ch_opt {
+        .Some(ch) => std.sync.Channel.release(move ch),
+        .None => {},
+    }
+    let _qdrained = q.drain()
+    std.sync.Shared.release_mutex(move q.inner)
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Host,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Curl, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        headless_run(std.os.args())
+    }
 }
 
 test "prints the command name" {
