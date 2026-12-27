@@ -1,0 +1,381 @@
+namespace agents
+
+// Edge cases: unborn repos, non-git dirs, detached HEAD, submodules, branch moves
+// and branch switches, special/binary/case-differing names, concurrent
+// Bloodrun processes, large repos, and safe worktree removal.
+
+test "repo with no commits unborn HEAD and colliding untracked file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tunborn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        let m = tr_open_manager(t)?
+        // Main unborn with user untracked file not colliding and another branch collision tested separately.
+        let info = m.create_worktree("un1")?
+        tr_ok(info.base_commit.is_none(), "base_commit should be None on unborn repo")?
+        std.sys.Fs.write(path_join(info.path, "from worker.txt"), std.bytes.of_str("worker first commit content\n"))?
+        std.sys.Fs.write(path_join(t.repo, "user existing.txt"), std.bytes.of_str("user file before first commit\n"))?
+
+        let rep = m.bring_in("un1", BringOptions {})?
+        tr_ok(rep.outcome == .Merged, "unborn bring_in should merge (fast-forward): ${rep.outcome} ${rep.reason}")?
+        tr_ok(tr_read(t.repo, "from worker.txt")? == "worker first commit content\n", "worker root file landed in main")?
+        tr_ok(tr_read(t.repo, "user existing.txt")? == "user file before first commit\n", "user untracked file survived unborn merge")?
+        tr_ok(git_branch_current(t.repo, m.ctx) == .Some("main"), "main stayed on branch main")?
+        tr_ok(git_head(t.repo, m.ctx).is_some(), "main now has a HEAD commit")?
+
+        // Second unborn repo where incoming branch file collides with user's untracked file.
+        let sub = path_join(tmp.path(), "second")
+        std.sys.Fs.make_dir_all(sub)?
+        let t2_opts = t.opts.clone()
+        let repo2 = path_join(sub, "repo")
+        std.sys.Fs.make_dir_all(repo2)?
+        let e_list = tr_env_list(t)
+        tr_git_ok(repo2, ["init", "-q", "-b", "main"], e_list)?
+        let base2 = path_join(sub, "wts")
+        let m2 = TreeManager.open(repo2, TreeOptions { policy: t2_opts.policy, base_dir: .Some(base2) })?
+        let info2 = m2.create_worktree("un2")?
+        std.sys.Fs.write(path_join(info2.path, "same.txt"), std.bytes.of_str("worker version\n"))?
+        std.sys.Fs.write(path_join(repo2, "same.txt"), std.bytes.of_str("USER UNTRACKED KEEP ME\n"))?
+        let before_w = tr_working_snapshot(repo2)?
+        let rep2 = m2.bring_in("un2", BringOptions {})?
+        tr_ok(rep2.outcome == .LocalChangesConflict, "colliding untracked on unborn must block: ${rep2.outcome}")?
+        tr_ok(tr_first_diff(before_w, tr_working_snapshot(repo2)?) == "", "user untracked file bytes untouched")?
+        tr_ok(tr_read(repo2, "same.txt")? == "USER UNTRACKED KEEP ME\n", "same.txt content preserved")?
+    }
+}
+
+test "not a git repo refuses cleanly without touching folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tnotgit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let plain = path_join(tmp.path(), "plain")
+        std.sys.Fs.make_dir_all(plain)?
+        std.sys.Fs.write(path_join(plain, "important.txt"), std.bytes.of_str("not a repo\n"))?
+        let before = tr_snapshot_tree(plain)?
+        let r: Result<TreeManager, TreeError> = try TreeManager.open(plain, TreeOptions { policy: TreePolicy {}, base_dir: .Some(path_join(tmp.path(), "wts")) })
+        match r {
+            .Err(e) => {
+                tr_ok(e.kind == .NotGitRepo, "error kind should be NotGitRepo, got ${e.kind}")?
+                tr_ok(e.message.contains("not inside a git worktree"), "clear message: ${e.message}")?
+            }
+            .Ok(_) => fail terr(.GitFailed, "non-git directory was accepted"),
+        }
+        tr_ok(tr_first_diff(before, tr_snapshot_tree(plain)?) == "", "plain directory unchanged")?
+    }
+}
+
+test "detached HEAD refused by default and opt-in merge works" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tdet")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "f.txt", "v1\n", "init", t)?
+        let sha = git_head(t.repo, tr_open_manager(t)?.ctx) ?? ""
+        tr_git_ok(t.repo, ["update-ref", "--no-deref", "HEAD", sha], tr_env_list(t))?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("det1")?
+        std.sys.Fs.write(path_join(info.path, "f.txt"), std.bytes.of_str("v1\nfrom worktree\n"))?
+        let before_w = tr_working_snapshot(t.repo)?
+        let rep1 = m.bring_in("det1", BringOptions {})?
+        tr_ok(rep1.outcome == .DetachedHead, "expected DetachedHead refusal, got ${rep1.outcome}")?
+        tr_assert_main_untouched(before_w, tr_main_git_identity(t.repo, t), t, "main after detached refusal")?
+
+        let rep2 = m.bring_in("det1", BringOptions { allow_detached: true })?
+        tr_ok(rep2.outcome == .Merged, "opt-in detached merge succeeds: ${rep2.outcome} ${rep2.reason}")?
+        tr_ok(tr_read(t.repo, "f.txt")? == "v1\nfrom worktree\n", "file content merged on detached HEAD")?
+        tr_ok(git_branch_current(t.repo, m.ctx).is_none(), "still on detached HEAD")?
+    }
+}
+
+test "branch moved on nonconflicting and conflicting and user switches branch midway" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tmove")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "shared.txt", "base\n", "init", t)?
+        tr_seed_commit(t.repo, "mainfile.txt", "m0\n", "init2", t)?
+
+        // 1) Branch moves forward on non-overlapping file.
+        let m = tr_open_manager(t)?
+        let i1 = m.create_worktree("mv1")?
+        std.sys.Fs.write(path_join(i1.path, "worker1.txt"), std.bytes.of_str("from worker 1\n"))?
+        tr_seed_commit(t.repo, "mainfile.txt", "m0\nmain moved on\n", "main advanced", t)?
+        let r1 = m.bring_in("mv1", BringOptions {})?
+        tr_ok(r1.outcome == .Merged, "moved-on branch nonconflicting should merge: ${r1.outcome} ${r1.reason}")?
+        tr_ok(tr_read(t.repo, "worker1.txt")? == "from worker 1\n" && tr_read(t.repo, "mainfile.txt")? == "m0\nmain moved on\n", "both main and worker changes present")?
+
+        // 2) User switches branch midway (HEAD symbolic-ref -> other branch at current main HEAD).
+        let i2 = m.create_worktree("sw1")?
+        std.sys.Fs.write(path_join(i2.path, "sw-file.txt"), std.bytes.of_str("switch test\n"))?
+        tr_git_ok(t.repo, ["branch", "other-branch"], tr_env_list(t))?
+        tr_git_ok(t.repo, ["symbolic-ref", "HEAD", "refs/heads/other-branch"], tr_env_list(t))?
+        tr_ok(git_branch_current(t.repo, m.ctx) == .Some("other-branch"), "switched main HEAD to other-branch")?
+        let before_w = tr_working_snapshot(t.repo)?
+        let rep_blocked = m.bring_in("sw1", BringOptions {})?
+        tr_ok(rep_blocked.outcome == .BranchChanged, "expected BranchChanged when user switches branch midway: ${rep_blocked.outcome}")?
+        tr_ok(rep_blocked.reason.contains("other-branch") && rep_blocked.reason.contains("main"), "reason names both branches: ${rep_blocked.reason}")?
+        tr_ok(tr_first_diff(before_w, tr_working_snapshot(t.repo)?) == "", "nothing changed on unexpected branch")?
+        let rep_allow = m.bring_in("sw1", BringOptions { allow_branch_switch: true })?
+        tr_ok(rep_allow.outcome == .Merged, "explicit allow_branch_switch merges into current branch: ${rep_allow.outcome}")?
+        tr_ok(git_branch_current(t.repo, m.ctx) == .Some("other-branch") && tr_read(t.repo, "sw-file.txt")? == "switch test\n", "merge landed on other-branch and HEAD stayed there")?
+    }
+}
+
+test "renames binary files spaces newlines tabs non-English and case differences" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tnames")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "old name.txt", "rename content\n", "init", t)?
+        tr_seed_commit(t.repo, "héllo-日本語.txt", "v1\n", "init2", t)?
+        tr_seed_commit(t.repo, "Case.txt", "case base\n", "init3", t)?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("names")?
+
+        // Rename file with space to name with newline + non-English.
+        let new_name = "renamed line\n日本.txt"
+        std.sys.Fs.write(path_join(info.path, new_name), std.bytes.of_str("rename content\nplus edit\n"))?
+        std.sys.Fs.remove(path_join(info.path, "old name.txt"))?
+        // Binary file with NUL and 0xFF bytes.
+        let bin_bytes = std.bytes.Bytes.new()
+        bin_bytes.push_byte(0u8)
+        bin_bytes.push_byte(255u8)
+        bin_bytes.push_byte(10u8)
+        bin_bytes.push_byte(0u8)
+        bin_bytes.push_str("binary\n\0tail")
+        let bin_path = path_join(info.path, "bin dir/with space\x09tab.bin")
+        tw_make_parent(bin_path)?
+        std.sys.Fs.write(bin_path, bin_bytes.view_of().to_vec())?
+        // Update non-English file and case-variant path.
+        std.sys.Fs.write(path_join(info.path, "héllo-日本語.txt"), std.bytes.of_str("v2 ü ö 漢字\n"))?
+        std.sys.Fs.write(path_join(info.path, "case.txt"), std.bytes.of_str("lower variant from branch\n"))?
+        // Dirty untracked uppercase CASE.TXT file in main.
+        let case_dirty_rel = "CASE.TXT"
+        std.sys.Fs.write(path_join(t.repo, case_dirty_rel), std.bytes.of_str("MAIN DIRTY UPPERCASE\n"))?
+
+        let rep = m.bring_in("names", BringOptions {})?
+        tr_ok(rep.outcome == .Merged || rep.outcome == .LocalChangesConflict, "unexpected outcome for name/case test: ${rep.outcome} ${rep.reason}")?
+        if rep.outcome == .Merged {
+            // If FS is case-sensitive, both Case.txt (from branch untouched) and case.txt (added) and CASE.TXT (dirty) exist separately.
+            // If FS is case-insensitive, tree_dirty_overlap would have caught case.txt vs CASE.TXT and blocked; so Merged means distinct files on disk.
+            tr_ok(tr_read(t.repo, "CASE.TXT")? == "MAIN DIRTY UPPERCASE\n", "main dirty CASE.TXT was modified")?
+            tr_ok(tr_read(t.repo, new_name)? == "rename content\nplus edit\n", "renamed newline/UTF8 path content mismatch")?
+            tr_ok(!(std.sys.Fs.exists(path_join(t.repo, "old name.txt")) ?? false), "old path removed by rename")?
+            let got_bin = std.sys.Fs.read(path_join(t.repo, "bin dir/with space\x09tab.bin"))?
+            tr_ok(got_bin.view_of().to_vec() == bin_bytes.view_of().to_vec(), "binary bytes identical")?
+            tr_ok(tr_read(t.repo, "héllo-日本語.txt")? == "v2 ü ö 漢字\n", "non-English content merged")?
+        } else {
+            // Case collision caught on case-insensitive filesystem: main dirty file preserved intact.
+            tr_ok(tr_read(t.repo, "CASE.TXT")? == "MAIN DIRTY UPPERCASE\n", "main dirty file preserved when case collision blocked")?
+        }
+    }
+}
+
+test "submodules never touched by worktree and gitlink changes refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tsub")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        // Create a local submodule source repo.
+        let subsrc = path_join(tmp.path(), "subsrc")
+        std.sys.Fs.make_dir_all(subsrc)?
+        let env = tr_env_list(t)
+        tr_git_ok(subsrc, ["init", "-q", "-b", "main"], env)?
+        std.sys.Fs.write(path_join(subsrc, "in_sub.txt"), std.bytes.of_str("sub module v1\n"))?
+        tr_git_ok(subsrc, ["add", "-A"], env)?
+        tr_git_ok(subsrc, ["commit", "-q", "-m", "sub init"], env)?
+        
+        // Add submodule to main repo (file protocol explicitly allowed for this local test command only).
+        tr_seed_commit(t.repo, "root.txt", "root v1\n", "root init", t)?
+        tr_git_ok(t.repo, ["-c", "protocol.file.allow=always", "submodule", "add", subsrc, "sub"], env)?
+        tr_git_ok(t.repo, ["commit", "-q", "-m", "add submodule"], env)?
+        let sub_before = tr_snapshot_tree(path_join(t.repo, "sub"))?
+
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("subtask")?
+        tr_ok(info.has_submodules, "worktree detects .gitmodules")?
+        std.sys.Fs.write(path_join(info.path, "root.txt"), std.bytes.of_str("root v1\nworker edit\n"))?
+        let r1 = m.bring_in("subtask", BringOptions {})?
+        tr_ok(r1.outcome == .Merged, "normal file merge with submodules present succeeds: ${r1.outcome} ${r1.reason}")?
+        tr_ok(tr_read(t.repo, "root.txt")? == "root v1\nworker edit\n", "root edit merged")?
+        tr_ok(tr_first_diff(sub_before, tr_snapshot_tree(path_join(t.repo, "sub"))?) == "", "main submodule directory untouched")?
+
+        // Now create a branch commit changing the gitlink pointer in worktree (plumbing update-index --cacheinfo).
+        let info2 = m.create_worktree("subgitlink")?
+        let fake_sha = "1111111111111111111111111111111111111111"
+        let upd = m.ctx.run_git(info2.path, ["update-index", "--add", "--cacheinfo", "160000,${fake_sha},sub"], false)
+        tr_ok(upd.ok, "test setup update-index gitlink: ${git_short_msg(upd)}")?
+        m.snapshot("subgitlink")?
+        let bw = tr_working_snapshot(t.repo)?
+        let r2 = m.bring_in("subgitlink", BringOptions {})?
+        tr_ok(r2.outcome == .UnsupportedChange, "gitlink change should be refused with UnsupportedChange: ${r2.outcome} ${r2.reason}")?
+        tr_assert_main_untouched(bw, tr_main_git_identity(t.repo, t), t, "main untouched after gitlink refusal")?
+    }
+}
+
+test "two Bloodrun programs at once serialize via nonblocking repo lock and remove never deletes unmerged work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tbusy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        let m1 = tr_open_manager(t)?
+        let m2 = tr_open_manager(t)?
+        let info = m1.create_worktree("busy1")?
+        std.sys.Fs.write(path_join(info.path, "new.txt"), std.bytes.of_str("work\n"))?
+        m1.snapshot("busy1")?
+
+        // Hold the repository lock externally (as a second Bloodrun process would).
+        tw_run_lock_contention_checks(m1, mut m2)?
+
+        // Now lock released: second manager brings in cleanly (not yet merged -> remove refused first).
+        let rem_before = m2.remove_worktree("busy1")?
+        tr_ok(!rem_before.removed && rem_before.branch_kept, "remove_worktree refuses before branch is merged")?
+        tr_ok(std.sys.Fs.exists(info.path)?, "unmerged worktree directory still present")?
+
+        let r = m2.bring_in("busy1", BringOptions {})?
+        tr_ok(r.outcome == .Merged, "after releasing lock bring_in succeeds: ${r.outcome}")?
+        let rem_after = m2.remove_worktree("busy1")?
+        tr_ok(rem_after.removed, "merged clean worktree removed: ${rem_after.reason}")?
+        tr_ok(!(std.sys.Fs.exists(info.path) ?? false), "worktree dir gone after safe removal")?
+        tr_ok(git_ref_sha(t.repo, "refs/heads/bloodrun/busy1", m2.ctx).is_some(), "branch ref is never deleted by worktree removal")?
+    }
+}
+
+priv fn tw_run_lock_contention_checks(m1: TreeManager, mut m2: TreeManager) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { TreeError } {
+    let lock_path = tree_repo_lock_path(m1)
+    let .Some(lock_fd) = tree_try_lock(lock_path)? else {
+        fail terr(.GitFailed, "test failed to acquire repo lock")
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let rep_busy = m2.bring_in("busy1", BringOptions {})?
+    tr_ok(rep_busy.outcome == .Busy, "second manager bring_in returns Busy while lock held: ${rep_busy.outcome}")?
+    let rec_busy = m2.recover()
+    tr_ok(rec_busy.busy, "recover while lock held returns busy=true without touching active run")?
+    let cr: Result<WorktreeInfo, TreeError> = try m2.create_worktree("other-task")
+    match cr {
+        .Err(e) => tr_ok(e.kind == .Busy, "create_worktree under lock fails with Busy kind")?,
+        .Ok(_) => fail terr(.GitFailed, "create_worktree succeeded while lock held"),
+    }
+}
+
+test "hooks and signing policies are explicit and default off without silent side effects" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("thooks")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "f.txt", "base\n", "init", t)?
+        let m_off = tr_open_manager(t)?
+        let hook_dir = path_join(m_off.common_dir, "hooks")
+        tw_make_dirs(hook_dir)?
+        let marker_pc = path_join(tmp.path(), "hook-post-checkout-ran")
+        let marker_mc = path_join(tmp.path(), "hook-pre-merge-ran")
+        // Failing hooks: with hooks Off (default) neither may run.
+        tr_write_exec(path_join(hook_dir, "post-checkout"), "#!/usr/bin/env sh\ntouch '${marker_pc}'\nexit 42\n")?
+        tr_write_exec(path_join(hook_dir, "pre-merge-commit"), "#!/usr/bin/env sh\ntouch '${marker_mc}'\nexit 42\n")?
+
+        let info = m_off.create_worktree("hk1")?
+        std.sys.Fs.write(path_join(info.path, "feat.txt"), std.bytes.of_str("feature\n"))?
+        tr_ok(!std.sys.Fs.exists(marker_pc)?, "post-checkout hook ran despite HookPolicy.Off")?
+        let r1 = m_off.bring_in("hk1", BringOptions {})?
+        tr_ok(r1.outcome == .Merged && !r1.hooks_used, "default merge runs hooks off and reports hooks_used=false: ${r1.outcome}")?
+        tr_ok(!std.sys.Fs.exists(marker_mc)?, "pre-merge-commit hook ran despite HookPolicy.Off")?
+
+        // HookPolicy.Run with passing hooks runs them and reports hooks_used=true.
+        let marker_pc2 = path_join(tmp.path(), "hook-pc-ran-policy2")
+        let marker_mc2 = path_join(tmp.path(), "hook-mc-ran-policy2")
+        tr_write_exec(path_join(hook_dir, "post-checkout"), "#!/usr/bin/env sh\ntouch '${marker_pc2}'\nexit 0\n")?
+        tr_write_exec(path_join(hook_dir, "pre-merge-commit"), "#!/usr/bin/env sh\ntouch '${marker_mc2}'\nexit 0\n")?
+        let opts_run = t.opts.clone()
+        let pr = TreePolicy { hooks: .Run, signing: .Off, timeout_ms: opts_run.policy.timeout_ms, env_overrides: opts_run.policy.env_overrides.clone() }
+        let m_run = TreeManager.open(t.repo, TreeOptions { policy: pr, base_dir: .Some(t.base.clone()) })?
+        let info2 = m_run.create_worktree("hk2")?
+        tr_ok(std.sys.Fs.exists(marker_pc2)?, "post-checkout hook should run when HookPolicy.Run")?
+        std.sys.Fs.write(path_join(info2.path, "feat2.txt"), std.bytes.of_str("feature2\n"))?
+        let r2 = m_run.bring_in("hk2", BringOptions {})?
+        tr_ok(r2.outcome == .Merged && r2.hooks_used, "HookPolicy.Run merge succeeds and reports hooks_used=true: ${r2.outcome} ${r2.reason}")?
+        tr_ok(std.sys.Fs.exists(marker_mc2)?, "pre-merge-commit hook should run when HookPolicy.Run")?
+
+        // Failing pre-merge-commit under HookPolicy.Run: merge aborted/cleanly failed, work preserved on branch.
+        tr_write_exec(path_join(hook_dir, "pre-merge-commit"), "#!/usr/bin/env sh\nexit 42\n")?
+        let info3 = m_run.create_worktree("hk3")?
+        std.sys.Fs.write(path_join(info3.path, "feat3.txt"), std.bytes.of_str("feature3\n"))?
+        let bw3 = tr_working_snapshot(t.repo)?
+        let bg3 = tr_main_git_identity(t.repo, t)
+        let r3 = m_run.bring_in("hk3", BringOptions {})?
+        tr_ok(r3.outcome != .Merged, "failing hook must prevent merge")?
+        tr_assert_main_untouched(bw3, bg3, t, "main after failing merge hook")?
+        tr_ok(git_ref_sha(t.repo, "refs/heads/bloodrun/hk3", m_run.ctx).is_some(), "branch hk3 preserved after hook failure")?
+
+        // Signing policy: repo config demands gpg signing via failing gpg.program.
+        let gpg_fake = path_join(tmp.path(), "fake-gpg")
+        tr_write_exec(gpg_fake, "#!/usr/bin/env sh\nexit 9\n")?
+        tr_git_ok(t.repo, ["config", "commit.gpgsign", "true"], tr_env_list(t))?
+        tr_git_ok(t.repo, ["config", "gpg.program", gpg_fake], tr_env_list(t))?
+        // Hooks Off + Signing Off: succeeds despite gpg signing required by repo config.
+        let m_soff = tr_open_manager(t)?
+        let is1 = m_soff.create_worktree("sg1")?
+        std.sys.Fs.write(path_join(is1.path, "sg1.txt"), std.bytes.of_str("s1\n"))?
+        let rs1 = m_soff.bring_in("sg1", BringOptions {})?
+        tr_ok(rs1.outcome == .Merged && !rs1.signing_used, "SigningPolicy.Off merges cleanly without invoking broken gpg: ${rs1.outcome} ${rs1.reason}")?
+
+        // SigningPolicy.Config honors signing config -> fails cleanly on broken gpg, preserves branch and main.
+        let pr_sign = TreePolicy { signing: .Config, hooks: .Off, timeout_ms: 30_000, env_overrides: t.opts.policy.env_overrides.clone() }
+        let m_son = TreeManager.open(t.repo, TreeOptions { policy: pr_sign, base_dir: .Some(t.base.clone()) })?
+        let is2 = m_son.create_worktree("sg2")?
+        std.sys.Fs.write(path_join(is2.path, "sg2.txt"), std.bytes.of_str("s2\n"))?
+        let bw_s = tr_working_snapshot(t.repo)?
+        let bg_s = tr_main_git_identity(t.repo, t)
+        let rs2 = m_son.bring_in("sg2", BringOptions {})?
+        tr_ok(rs2.outcome != .Merged && rs2.signing_used, "SigningPolicy.Config should attempt signing and fail on broken gpg")?
+        tr_assert_main_untouched(bw_s, bg_s, t, "main after failed signing")?
+        tr_ok(git_ref_sha(t.repo, "refs/heads/bloodrun/sg2", m_son.ctx).is_some(), "branch sg2 kept after signing failure")?
+    }
+}
+
+@timeout(ms: 90000)
+test "base directory inside project refused and large repo merges quickly without touching dirty files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tlarge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        // Try opening with base_dir inside project -> refused.
+        let inside_base = path_join(t.repo, "my-worktrees-inside")
+        let bad_open: Result<TreeManager, TreeError> = try TreeManager.open(t.repo, TreeOptions { policy: TreePolicy {}, base_dir: .Some(inside_base) })
+        match bad_open {
+            .Err(e) => tr_ok(e.kind == .UnsafePath, "base_dir inside project refused with UnsafePath")?,
+            .Ok(_) => fail terr(.GitFailed, "base_dir inside project was accepted"),
+        }
+
+        // Large repo: 2500 files across 25 dirs.
+        for d in 0..20u64 {
+            for f in 0..50u64 {
+                let rel = "dir${d}/file${f}.txt"
+                tw_make_parent(path_join(t.repo, rel))?
+                std.sys.Fs.write(path_join(t.repo, rel), std.bytes.of_str("value ${d} ${f}\n"))?
+            }
+        }
+        tr_git_ok(t.repo, ["add", "-A"], tr_env_list(t))?
+        tr_git_ok(t.repo, ["commit", "-q", "-m", "1000 files"], tr_env_list(t))?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("big1")?
+        // Worker edits 4 files and adds 2.
+        for f in 0..4u64 {
+            std.sys.Fs.write(path_join(info.path, "dir0/file${f}.txt"), std.bytes.of_str("worker updated ${f}\n"))?
+        }
+        std.sys.Fs.write(path_join(info.path, "dir0/new file A.txt"), std.bytes.of_str("new A\n"))?
+        std.sys.Fs.write(path_join(info.path, "dir1/new file B.txt"), std.bytes.of_str("new B\n"))?
+        // Dirty untracked files in main outside branch paths.
+        for i in 0..150u64 {
+            std.sys.Fs.write(path_join(t.repo, "user-temp-${i}.log"), std.bytes.of_str("temp ${i}\n"))?
+        }
+        let t0 = std.perf.now_ns()
+        let rep = m.bring_in("big1", BringOptions {})?
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        tr_ok(rep.outcome == .Merged, "large repo merge should succeed: ${rep.outcome} ${rep.reason}")?
+        tr_ok(elapsed_ms < 30_000, "large repo merge too slow: ${elapsed_ms} ms")?
+        tr_ok(tr_read(t.repo, "dir0/file0.txt")? == "worker updated 0\n" && tr_read(t.repo, "dir0/new file A.txt")? == "new A\n", "large repo edited and added files merged")?
+        tr_ok(tr_read(t.repo, "dir1/new file B.txt")? == "new B\n", "new file B present")?
+        tr_ok(tr_read(t.repo, "user-temp-149.log")? == "temp 149\n", "untracked local files untouched in large repo")?
+    }
+}

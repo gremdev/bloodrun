@@ -1,0 +1,776 @@
+namespace agents
+
+// Worktree lifecycle, snapshots, diffs, safe removal and non-destructive
+// crash recovery reporting. Works with real git via argv-only invocations.
+
+pub struct TreeManager {
+    pub repo_root: str
+    pub base_dir: str
+    pub git_dir: str
+    pub common_dir: str
+    pub ctx: GitCtx
+    pub fault_after: u64 = 0
+    pub steps_done: u64 = 0
+}
+
+priv fn tw_io_err(e: std.sys.IoError) -> TreeError {
+    terr(.Io, "file operation failed at ${e.path}: ${std.sys.IoKind.message(e.kind)}")
+}
+
+fn tw_make_dirs(path: str) -> () needs { std.sys.Fs } fails { TreeError } {
+    if path.is_empty() || path == "/" || path == "." {
+        return
+    }
+    let exists = std.sys.Fs.exists(path) catch { e => fail tw_io_err(e) }
+    if exists {
+        let st = std.sys.Fs.lstat(path) catch { e => fail tw_io_err(e) }
+        if st.kind != std.sys.FileKind.Dir {
+            fail terr(.UnsafePath, "expected directory but found non-directory: ${path}")
+        }
+        return
+    }
+    let parent = path_dirname(path)
+    if parent != path {
+        tw_make_dirs(parent)?
+    }
+    std.sys.Fs.create_dir_mode(path, 0o700u32) catch {
+        e => {
+            if e.kind == std.sys.IoKind.Exists {
+                return
+            }
+            fail tw_io_err(e)
+        }
+    }
+}
+
+pub fn tree_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+pub fn tree_journal_dir(m: TreeManager) -> str {
+    path_join(m.base_dir, "journals")
+}
+
+pub fn tree_journal_path(m: TreeManager, task_id: str) -> str {
+    path_join(tree_journal_dir(m), "${task_id}.json")
+}
+
+pub fn tree_load_journal(m: TreeManager, task_id: str) -> Option<TreeJournal> needs { std.sys.Fs } fails { TreeError } {
+    let p = tree_journal_path(m, task_id)
+    let exists = std.sys.Fs.exists(p) catch { e => fail tw_io_err(e) }
+    if !exists {
+        return .None
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(p, 4 * 1024 * 1024) catch { e => fail tw_io_err(e) }
+    let j = std.json.decode<TreeJournal>(std.text.from_utf8_lossy(bytes.view_of())) catch {
+        std.json.Bad { .. } => fail terr(.CorruptState, "journal file is not valid JSON: ${p}"),
+    }
+    .Some(j)
+}
+
+pub fn tree_save_journal(m: TreeManager, j: TreeJournal) -> () needs { std.sys.Fs } fails { TreeError } {
+    tw_make_dirs(tree_journal_dir(m))?
+    let text = std.json.encode(j)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_durable(tree_journal_path(m, j.task_id), bytes.view_of(), std.os.SyncMode.Ordered) catch {
+        e => fail tw_io_err(e),
+    }
+}
+
+/// Fault-injection checkpoint used by crash-recovery tests (fault_after == 0 disables).
+pub fn tree_step(mut m: TreeManager, label: str) -> () fails { TreeError } {
+    m.steps_done += 1
+    if m.fault_after > 0 && m.steps_done == m.fault_after {
+        fail terr(.SimulatedKill, "simulated kill at step ${m.steps_done} (${label})")
+    }
+}
+
+fn tree_same_inode(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind && a.inode != 0 && a.inode == b.inode && a.inode_hi == b.inode_hi && a.dev == b.dev
+}
+
+/// Non-blocking exclusive lock for Bloodrun's worktree operations. The flock is
+/// held on the parent directory inode (which is never unlinked or recreated by
+/// lock-file cleanup), and the named lock file at `lock_path` is also opened and
+/// checked so its open fd matches the path. After locking we compare the locked
+/// file with the one at the path and return `.None` (Busy) if they differ or if
+/// another holder still locks a replaced lock file. Give the returned fd
+/// to `tree_unlock` to release the lock.
+pub fn tree_try_lock(lock_path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { TreeError } {
+    let dir_path = path_dirname(lock_path)
+    tw_make_dirs(dir_path)?
+    let dir_fd = std.sys.Fs.open(dir_path, std.sys.OpenHow.Read) catch { e => fail tw_io_err(e) }
+    let rdir: Result<(), std.sys.IoError> = try std.sys.Fs.lock(dir_fd, std.os.FlockMode.ExclusiveNonBlocking)
+    match move rdir {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move dir_fd)
+            if e.kind == std.sys.IoKind.WouldBlock {
+                return .None
+            }
+            fail tw_io_err(e)
+        }
+    }
+    // Confirm our locked directory fd still names the directory at its path.
+    let dir_ok = (tree_dir_fd_matches(dir_fd, dir_path) ?? false)
+    if !dir_ok {
+        tree_unlock(move dir_fd)
+        return .None
+    }
+    let fd = std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow) catch {
+        e => {
+            tree_unlock(move dir_fd)
+            fail tw_io_err(e)
+        },
+    }
+    let rf: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)
+    match move rf {
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            tree_unlock(move dir_fd)
+            if e.kind == std.sys.IoKind.WouldBlock {
+                return .None
+            }
+            fail tw_io_err(e)
+        }
+        .Ok(_) => {}
+    }
+    // Compare the locked file fd with the file currently at `lock_path`; release
+    // our file descriptor after the check (mutual exclusion stays on dir_fd).
+    let file_ok = tree_fd_matches_path(fd, lock_path) ?? false
+    tree_unlock(move fd)
+    if !file_ok {
+        tree_unlock(move dir_fd)
+        return .None
+    }
+    .Some(move dir_fd)
+}
+
+/// Releases a lock from `tree_try_lock`. Closing alone is not enough: a program
+/// being started at that moment has a copy of the file until it is running, and
+/// the copy would keep the lock, so the next step would say "busy".
+pub fn tree_unlock(move fd: std.os.Fd) -> () needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn tree_fd_matches_path(fd: std.os.Fd, path: str) -> Option<bool> needs { std.sys.Fs } {
+    let a = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return .None }
+    let b = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(tree_same_inode(a, b))
+}
+
+fn tree_dir_fd_matches(dir_fd: std.os.Fd, dir_path: str) -> Option<bool> needs { std.sys.Fs } {
+    let a = std.sys.Fs.stat_fd(dir_fd) catch { std.sys.IoError { .. } => return .None }
+    let b = std.sys.Fs.lstat(dir_path) catch { std.sys.IoError { .. } => return .None }
+    .Some(a.kind == std.sys.FileKind.Dir && tree_same_inode(a, b))
+}
+
+/// Re-checks right before merge that our held lock fd still names the lock
+/// directory at its path, so a lock replacement cannot pass unnoticed.
+pub fn tree_lock_still_valid(lock_fd: std.os.Fd, lock_path: str) -> bool needs { std.sys.Fs } {
+    tree_dir_fd_matches(lock_fd, path_dirname(lock_path)) ?? false
+}
+
+pub fn tree_repo_lock_path(m: TreeManager) -> str {
+    path_join(m.common_dir, "bloodrun-worktrees.lock")
+}
+
+fn tw_rev_parse_path(ctx: GitCtx, cwd: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { TreeError } {
+    let p = ctx.git_text(cwd, args, true)?
+    if p.is_empty() {
+        fail terr(.GitFailed, "git rev-parse returned an empty path for ${std.text.join(args, " ")}")
+    }
+    let raw = if std.path.is_abs(p) { p } else { path_join(cwd, p) }
+    return std.path.resolve(raw) catch { std.sys.IoError { .. } => std.path.normalize(raw) }
+}
+
+pub fn TreeManager.open(repo_root: str, opts: TreeOptions) -> TreeManager needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { TreeError } {
+    let ctx = GitCtx.new(opts.policy)
+    let probe_args: Vec<str> = ["rev-parse", "--show-toplevel"]
+    let probe = ctx.run_git(repo_root, probe_args, true)
+    if !probe.ok {
+        fail terr(.NotGitRepo, "${repo_root} is not inside a git worktree: ${git_short_msg(probe)}")
+    }
+    let top_raw = probe.stdout_text().trim()
+    let repo_root_abs = std.path.resolve(top_raw) catch { e => fail tw_io_err(e) }
+    let gd_args: Vec<str> = ["rev-parse", "--absolute-git-dir"]
+    let git_dir = tw_rev_parse_path(ctx, repo_root_abs, gd_args)?
+    let cd_args: Vec<str> = ["rev-parse", "--git-common-dir"]
+    let common_dir = tw_rev_parse_path(ctx, repo_root_abs, cd_args)?
+    let chosen_base = match opts.base_dir {
+        .Some(b) => b,
+        .None => path_join(path_dirname(repo_root_abs), ".bloodrun-worktrees/${leaf_name(repo_root_abs)}"),
+    }
+    tw_make_dirs(chosen_base)?
+    let base_abs = std.path.resolve(chosen_base) catch { e => fail tw_io_err(e) }
+    if path_inside(base_abs, repo_root_abs) {
+        fail terr(.UnsafePath, "worktree base directory ${base_abs} must be outside the main working tree ${repo_root_abs} so git status never sees it")
+    }
+    TreeManager {
+        repo_root: repo_root_abs,
+        base_dir: base_abs,
+        git_dir: git_dir,
+        common_dir: common_dir,
+        ctx: ctx,
+        fault_after: opts.fault_after_step,
+        steps_done: 0,
+    }
+}
+
+pub fn tree_worktrees(m: TreeManager) -> Vec<WtEntry> needs { std.sys.Process } {
+    let args: Vec<str> = ["worktree", "list", "--porcelain", "-z"]
+    let r = m.ctx.run_git(m.repo_root, args, true)
+    if !r.ok {
+        return Vec.new()
+    }
+    parse_worktree_list_z(r.out.view_of())
+}
+
+pub fn tree_find_wt(entries: Vec<WtEntry>, path: str) -> Option<WtEntry> {
+    for e in entries {
+        if e.path == path {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+pub fn tree_worktree_status(m: TreeManager, wt_path: str, include_ignored: bool) -> DirtyStatus needs { std.sys.Process } {
+    let args: Vec<str> = if include_ignored { ["-c", "core.excludesFile=", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"] } else { ["status", "--porcelain=v1", "-z", "--untracked-files=all"] }
+    let r = m.ctx.run_git(wt_path, args, true)
+    if !r.ok {
+        return DirtyStatus { paths: [], staged_paths: [], has_staged: false }
+    }
+    parse_porcelain_z(r.out.view_of())
+}
+
+/// Describe an in-progress git operation in `dir` (MERGE_HEAD, rebase, etc.).
+pub fn tree_in_progress_op(git_dir: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    let gd = if git_dir.is_empty() { path_join(dir, ".git") } else { git_dir }
+    // For main worktree git_dir is the gitdir; for linked worktree use its own gitdir from rev-parse if needed.
+    let markers: Vec<str> = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]
+    for name in markers {
+        let p = path_join(gd, name)
+        if std.sys.Fs.exists(p) ?? false {
+            return .Some("an in-progress git operation (${name}) already exists at ${p}")
+        }
+    }
+    .None
+}
+
+
+
+fn tw_info_default(m: TreeManager, task_id: str) -> WorktreeInfo needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let path = path_join(m.base_dir, task_id)
+    WorktreeInfo {
+        task_id: task_id.clone(),
+        branch: task_branch_name(task_id),
+        path: path,
+        base_commit: git_head(m.repo_root, m.ctx),
+        origin_branch: git_branch_current(m.repo_root, m.ctx),
+        has_submodules: std.sys.Fs.exists(path_join(m.repo_root, ".gitmodules")) ?? false,
+        created_ms: tree_now_ms(),
+    }
+}
+
+pub fn TreeManager.worktree_path_for(m: TreeManager, task_id: str) -> str needs { std.sys.Fs } {
+    match (tree_load_journal(m, task_id) ?? .None) {
+        .Some(j) => j.info.path,
+        .None => path_join(m.base_dir, task_id),
+    }
+}
+
+pub fn TreeManager.get_info(m: TreeManager, task_id: str) -> Option<WorktreeInfo> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let j_opt: Option<TreeJournal> = tree_load_journal(m, task_id) ?? .None
+    match j_opt {
+        .Some(j) => .Some(j.info),
+        .None => {
+            let branch = task_branch_name(task_id)
+            let sha = git_ref_sha(m.repo_root, short_branch_ref(branch), m.ctx)
+            let wts = tree_worktrees(m)
+            for e in wts {
+                if e.branch == .Some(branch.clone()) {
+                    return .Some(WorktreeInfo {
+                        task_id: task_id.clone(),
+                        branch: branch.clone(),
+                        path: e.path,
+                        base_commit: git_head(m.repo_root, m.ctx),
+                        origin_branch: git_branch_current(m.repo_root, m.ctx),
+                        has_submodules: false,
+                        created_ms: tree_now_ms(),
+                    })
+                }
+            }
+            if sha is .Some(s) {
+                return .Some(WorktreeInfo {
+                    task_id: task_id.clone(),
+                    branch: branch.clone(),
+                    path: path_join(m.base_dir, task_id),
+                    base_commit: git_head(m.repo_root, m.ctx),
+                    origin_branch: git_branch_current(m.repo_root, m.ctx),
+                    has_submodules: false,
+                    created_ms: tree_now_ms(),
+                })
+            }
+            .None
+        }
+    }
+}
+
+/// Creates an isolated git worktree on branch `bloodrun/<task_id>` outside the
+/// main working tree. Idempotent across crashes: an already-registered worktree
+/// is returned; an existing branch is attached, never reset or deleted.
+pub fn TreeManager.create_worktree(mut m: TreeManager, task_id: str) -> WorktreeInfo needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TreeError } {
+    if !valid_tree_task_id(task_id) {
+        fail terr(.InvalidArg, "invalid task id '${task_id}': use 1-80 ASCII letters, digits, '_' or '-'")
+    }
+    let lock_path = tree_repo_lock_path(m)
+    let .Some(lock_fd) = tree_try_lock(lock_path)? else {
+        fail terr(.Busy, "another Bloodrun process is creating or merging worktrees for this repository")
+    }
+    defer tree_unlock(move lock_fd)
+
+    let branch = task_branch_name(task_id)
+    let default_path = std.path.normalize(path_join(m.base_dir, task_id))
+    let wts = tree_worktrees(m)
+
+    // Reconcile already-created worktree on disk.
+    let registered = tree_find_wt(wts, default_path)
+    if registered is .Some(re) {
+        if re.branch != .Some(branch.clone()) {
+            fail terr(.UnsafePath, "worktree path ${default_path} is registered on branch ${re.branch}, expected ${branch}")
+        }
+        let existing_j: Option<TreeJournal> = tree_load_journal(m, task_id) ?? .None
+        let info = match existing_j {
+            .Some(j) => j.info,
+            .None => WorktreeInfo {
+                task_id: task_id.clone(),
+                branch: branch.clone(),
+                path: default_path.clone(),
+                base_commit: git_merge_base(m.repo_root, git_head(m.repo_root, m.ctx) ?? branch, branch, m.ctx),
+                origin_branch: git_branch_current(m.repo_root, m.ctx),
+                has_submodules: std.sys.Fs.exists(path_join(m.repo_root, ".gitmodules")) ?? false,
+                created_ms: tree_now_ms(),
+            },
+        }
+        let j = TreeJournal { task_id: task_id.clone(), info: info.clone(), phase: "created", updated_ms: tree_now_ms() }
+        tree_save_journal(m, j)?
+        // If a previous process crashed after `worktree add --no-checkout` but
+        // before checkout, finish checkout only after confirming the guard and
+        // only when nothing but `.git` is in the directory. An existing
+        // worktree never gets a first baseline created silently here.
+        let cur_entries = std.sys.Fs.list(default_path) catch { std.sys.IoError { .. } => [] }
+        let unpopulated = cur_entries.len() == 0 || (cur_entries.len() == 1 && cur_entries[0].name == ".git")
+        if unpopulated && git_ref_sha(m.repo_root, short_branch_ref(branch), m.ctx).is_some() {
+            let g_ok = match tree_guard_check(m, task_id, m.ctx.policy.confirm_config_changes)? {
+                .Some(_) => false,
+                .None => true,
+            }
+            if g_ok {
+                let co_r = m.ctx.run_git(default_path, ["checkout", "-q"], false)
+                if !co_r.ok {
+                    fail terr(.GitFailed, "checkout of re-attached unpopulated worktree ${default_path} failed: ${git_short_msg(co_r)}")
+                }
+            }
+        }
+        // Never grant a first baseline to an already-existing worktree here: a
+        // missing/damaged baseline is refused by tree_guard_check until the
+        // user explicitly confirms it.
+        return info
+    }
+
+    // Target path exists on disk but is not registered in git worktrees.
+    let target_exists = std.sys.Fs.exists(default_path) ?? false
+    if target_exists {
+        let entries = std.sys.Fs.list(default_path) catch { e => fail tw_io_err(e) }
+        if entries.len() > 0 {
+            fail terr(.UnsafePath, "worktree target directory ${default_path} exists and is non-empty but is not a registered worktree; recover() reports it, refusing to overwrite")
+        }
+    }
+
+    let base_commit = git_head(m.repo_root, m.ctx)
+    let origin_branch = git_branch_current(m.repo_root, m.ctx)
+    let info = WorktreeInfo {
+        task_id: task_id.clone(),
+        branch: branch.clone(),
+        path: default_path.clone(),
+        base_commit: base_commit.clone(),
+        origin_branch: origin_branch,
+        has_submodules: std.sys.Fs.exists(path_join(m.repo_root, ".gitmodules")) ?? false,
+        created_ms: tree_now_ms(),
+    }
+    let guard0 = tree_capture_guard(m)
+    // Provisional baseline from BEFORE worktree add so a crash mid-create still
+    // has a pre-create baseline (never silently adopted from later settings).
+    tree_guard_save(m, task_id, guard0)?
+    let prev_j = tree_load_journal(m, task_id)?
+    let j_creating = TreeJournal { task_id: task_id.clone(), info: info.clone(), phase: "creating", updated_ms: tree_now_ms() }
+    tree_save_journal(m, j_creating)?
+    tree_step(mut m, "journal-creating")?
+
+    let bref = short_branch_ref(branch)
+    let existing_ref = git_ref_sha(m.repo_root, bref, m.ctx)
+    let created_branch_here = existing_ref.is_none()
+    // Create without checkout first so program-capable settings added during
+    // worktree add can be caught BEFORE any smudge/checkout program could run.
+    // On an unborn main (no commit at all) there are zero files to check out and
+    // git forbids combining `--orphan` with `--no-checkout`, so use plain
+    // `--orphan` there (an empty checkout cannot run any filter).
+    let unborn_new_branch = base_commit.is_none() && existing_ref.is_none()
+    let add_args: Vec<str> = if unborn_new_branch { ["worktree", "add"] } else { ["worktree", "add", "--no-checkout"] }
+    if existing_ref.is_some() {
+        // Branch already exists from an earlier interrupted create: attach without reset.
+        add_args.push(default_path.clone())
+        add_args.push(branch.clone())
+    } else if base_commit is .Some(bc) {
+        add_args.push("-b")
+        add_args.push(branch.clone())
+        add_args.push(default_path.clone())
+        add_args.push(bc.clone())
+    } else {
+        // Unborn HEAD: create an orphan unborn branch in the linked worktree.
+        add_args.push("--orphan")
+        add_args.push("-b")
+        add_args.push(branch.clone())
+        add_args.push(default_path.clone())
+    }
+    let r1 = m.ctx.run_git(m.repo_root, add_args, false)
+    let ok_add = if r1.ok {
+        true
+    } else if unborn_new_branch && r1.stderr_text().contains("unknown option") {
+        // Fallback for git without `worktree add --orphan` (git infers orphan).
+        let fb: Vec<str> = ["worktree", "add", "-b", branch.clone(), default_path.clone()]
+        m.ctx.run_git(m.repo_root, fb, false).ok
+    } else {
+        false
+    }
+
+    if !ok_add {
+        // Check if git registered our worktree before failing; remove only that
+        // empty un-checked-out worktree we just made and our own new branch.
+        tw_cleanup_failed_create(m, task_id, branch, default_path, created_branch_here, base_commit)
+        tree_restore_journal_after_create_fail(m, task_id, prev_j)?
+        fail terr(.GitFailed, "git worktree add failed for task ${task_id}; our empty worktree and new branch were removed: ${git_short_msg(r1)}")
+    }
+
+    let guard1 = tree_capture_guard(m)
+    let create_diff = tree_guard_diff(guard0, guard1)
+    if !create_diff.is_empty() {
+        tw_cleanup_failed_create(m, task_id, branch, default_path, created_branch_here, base_commit)
+        tree_restore_journal_after_create_fail(m, task_id, prev_j)?
+        fail terr(.ConfigChanged, "git settings or hooks changed while creating worktree ${task_id}; nothing was checked out or run, and our own empty worktree and new branch were removed: ${std.text.join(create_diff, "; ")}")
+    }
+
+    // Settings and hooks match the pre-create capture: now check out files (only
+    // non-orphan creates used `--no-checkout`; unborn branches have no commit).
+    let has_commit = git_ref_sha(m.repo_root, bref, m.ctx).is_some()
+    if has_commit {
+        let co = m.ctx.run_git(default_path, ["checkout", "-q"], false)
+        if !co.ok {
+            tw_cleanup_failed_create(m, task_id, branch, default_path, created_branch_here, base_commit)
+            tree_restore_journal_after_create_fail(m, task_id, prev_j)?
+            fail terr(.GitFailed, "checkout of newly created worktree ${task_id} failed; our own empty worktree and new branch were removed: ${git_short_msg(co)}")
+        }
+    }
+
+    // Save the baseline only for this worktree we created in this call, after
+    // checkout succeeded and with settings verified unchanged.
+    let guard_done = tree_capture_guard(m)
+    tree_guard_save(m, task_id, guard_done)?
+
+    tree_step(mut m, "git-worktree-added")?
+    let resolved_path = std.path.resolve(default_path) catch { std.sys.IoError { .. } => default_path }
+    info.path = resolved_path
+    let jdone = TreeJournal { task_id: task_id.clone(), info: info.clone(), phase: "created", updated_ms: tree_now_ms() }
+    tree_save_journal(m, jdone)?
+    tree_step(mut m, "journal-created")?
+    return info
+}
+
+fn tw_cleanup_failed_create(m: TreeManager, task_id: str, branch: str, wt_path: str, created_branch_here: bool, branch_expected_tip: Option<str>) -> () needs { std.sys.Process, std.sys.Fs } {
+    let expected_path = std.path.normalize(path_join(m.base_dir, task_id))
+    let norm_base = std.path.normalize(m.base_dir)
+    if std.path.normalize(wt_path) == expected_path && expected_path != norm_base && path_inside(expected_path, norm_base) {
+        // Only remove if the folder still holds nothing but our `.git` link file
+        // (guaranteed by `--no-checkout` before checkout, and re-verified here
+        // so we never force-delete a folder anything else wrote into).
+        let dir_entries = std.sys.Fs.list(expected_path) catch { std.sys.IoError { .. } => return }
+        let dir_empty_except_git = dir_entries.len() == 0 || (dir_entries.len() == 1 && dir_entries[0].name == ".git")
+        if dir_empty_except_git {
+            let wts = tree_worktrees(m)
+            match tree_find_wt(wts, expected_path) {
+                .Some(entry) => {
+                    if entry.branch == .Some(branch.clone()) {
+                        let _ = m.ctx.run_git(m.repo_root, ["worktree", "remove", "--force", expected_path.clone()], false)
+                    }
+                }
+                .None => {}
+            }
+            if !(std.sys.Fs.exists(expected_path) ?? false) {
+                let _ = m.ctx.run_git(m.repo_root, ["worktree", "prune"], false)
+            }
+        }
+    }
+    if created_branch_here {
+        let bref = short_branch_ref(branch)
+        let cur = git_ref_sha(m.repo_root, bref, m.ctx)
+        match cur {
+            .Some(c) => {
+                // CAS delete only if tip is still the pre-create base commit we
+                // started from — never delete commits someone else made on it.
+                if branch_expected_tip == .Some(c.clone()) {
+                    let _ = m.ctx.run_git(m.repo_root, ["update-ref", "-d", bref.clone(), c.clone()], false)
+                }
+            }
+            .None => {
+                let _ = m.ctx.run_git(m.repo_root, ["update-ref", "-d", bref.clone()], false)
+            }
+        }
+    }
+    std.sys.Fs.remove(tree_guard_path(m, task_id)) ?? ()
+}
+
+fn tree_restore_journal_after_create_fail(m: TreeManager, task_id: str, prev_j: Option<TreeJournal>) -> () needs { std.sys.Fs } fails { TreeError } {
+    match prev_j {
+        .Some(pj) => tree_save_journal(m, pj)?,
+        .None => std.sys.Fs.remove(tree_journal_path(m, task_id)) ?? (),
+    }
+}
+
+
+
+/// Saves the worker's tracked, staged and untracked (non-ignored) changes on the
+/// task branch as a commit authored/committed by Bloodrun (`Bloodrun
+/// <bloodrun@localhost>`), never using the user's git identity or config, and
+/// never touching main. Uses plumbing `commit-tree` + CAS `update-ref` so hooks
+/// never run on snapshot commits and index/worktree stay clean afterwards.
+pub fn TreeManager.snapshot(mut m: TreeManager, task_id: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TreeError } {
+    let lock_path = tree_repo_lock_path(m)
+    let .Some(lock_fd) = tree_try_lock(lock_path)? else {
+        fail terr(.Busy, "another Bloodrun process holds the repository worktree lock")
+    }
+    defer tree_unlock(move lock_fd)
+    return tree_snapshot_locked(mut m, task_id)?
+}
+
+pub fn tree_snapshot_locked(mut m: TreeManager, task_id: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TreeError } {
+    if !valid_tree_task_id(task_id) {
+        fail terr(.InvalidArg, "invalid task id '${task_id}'")
+    }
+    let branch = task_branch_name(task_id)
+    let j_opt = tree_load_journal(m, task_id)?
+    let wt_path = match j_opt {
+        .Some(j) => j.info.path,
+        .None => path_join(m.base_dir, task_id),
+    }
+    if !(std.sys.Fs.exists(wt_path) ?? false) {
+        fail terr(.GitFailed, "worktree directory does not exist for task ${task_id}: ${wt_path}")
+    }
+    match tree_guard_check(m, task_id, m.ctx.policy.confirm_config_changes)? {
+        .Some(v) => fail terr(.ConfigChanged, "refusing to run git for task ${task_id} because git settings or hooks changed since the worktree was made: ${v}"),
+        .None => {}
+    }
+    let cur_branch = git_branch_current(wt_path, m.ctx)
+    if cur_branch != .Some(branch.clone()) {
+        fail terr(.GitFailed, "worktree for ${task_id} is on branch ${cur_branch} instead of ${branch}; refusing to move an unexpected branch")
+    }
+
+    tree_write_phase(m, j_opt, "snapshotting", .None, task_id)?
+    tree_step(mut m, "journal-snapshotting")?
+
+    let add_args: Vec<str> = ["add", "-A"]
+    m.ctx.git_ok(wt_path, add_args, false)?
+    let tree = m.ctx.git_text(wt_path, ["write-tree"], true)?
+    let cur_head = git_head(wt_path, m.ctx)
+    let head_tree: Option<str> = match cur_head {
+        .Some(h) => .Some(m.ctx.git_text(wt_path, ["rev-parse", "${h}^{tree}"], true)?),
+        .None => .None,
+    }
+    let tip: str = if head_tree == .Some(tree.clone()) {
+        cur_head ?? ""
+    } else {
+        let ca: Vec<str> = ["commit-tree", tree.clone()]
+        if cur_head is .Some(h2) {
+            ca.push("-p")
+            ca.push(h2.clone())
+        }
+        ca.push("-m")
+        ca.push("Bloodrun worker snapshot")
+        let new_commit = m.ctx.git_text(wt_path, ca, false)?
+        let expected_old = cur_head ?? ""
+        let refname = short_branch_ref(branch)
+        let upd_args: Vec<str> = ["update-ref", refname, new_commit.clone(), expected_old]
+        m.ctx.git_ok(wt_path, upd_args, false)?
+        new_commit
+    }
+    tree_step(mut m, "snapshot-ref-updated")?
+    let tip_opt: Option<str> = if tip.is_empty() { .None } else { .Some(tip) }
+    let phase_name = "snapshot-done"
+    tree_write_phase(m, j_opt, phase_name, tip_opt, task_id)?
+    return tip_opt
+}
+
+
+pub fn tree_journal_info_or_default(m: TreeManager, task_id: str) -> WorktreeInfo needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let j_opt = tree_load_journal(m, task_id) ?? .None
+    match j_opt {
+        .Some(j) => j.info,
+        .None => tw_info_default(m, task_id),
+    }
+}
+
+fn tree_write_phase(m: TreeManager, j_opt: Option<TreeJournal>, phase: str, tip: Option<str>, task_id: str) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { TreeError } {
+    let info = match j_opt {
+        .Some(j) => j.info,
+        .None => tw_info_default(m, task_id),
+    }
+    let j = TreeJournal { task_id: task_id.clone(), info: info.clone(), phase: phase.clone(), merge_target: ((tip ?? "").clone()), updated_ms: tree_now_ms() }
+    tree_save_journal(m, j)?
+}
+
+/// Computes diff of `tip` against the merge base with main HEAD (or the empty
+/// tree for unborn/unrelated roots), writes the full patch to a file outside
+/// both worktrees, and returns bounded preview + changed file names.
+pub fn tree_compute_diff(m: TreeManager, task_id: str, wt_path: str, tip: str) -> WorktreeDiff needs { std.sys.Process, std.sys.Fs } fails { TreeError } {
+    let base: Option<str> = match git_head(m.repo_root, m.ctx) {
+        .Some(mh) => git_merge_base(m.repo_root, mh, tip, m.ctx),
+        .None => .None,
+    }
+    let base_tree: str = match base {
+        .Some(b) => b.clone(),
+        .None => m.ctx.git_text(m.repo_root, ["mktree"], false)?, // empty stdin -> empty tree object written
+    }
+    let patch_args: Vec<str> = ["diff", "--binary", "-M", "--no-ext-diff", "--no-textconv", base_tree.clone(), tip.clone()]
+    let patch_r = m.ctx.git_ok(m.repo_root, patch_args, true)?
+    tw_make_dirs(path_join(m.base_dir, "patches"))?
+    let patch_path = path_join(path_join(m.base_dir, "patches"), "${task_id}.patch")
+    std.sys.Fs.write_durable(patch_path, patch_r.out.view_of(), std.os.SyncMode.Ordered) catch { e => fail tw_io_err(e) }
+
+    let stat_args: Vec<str> = ["diff", "--stat", "--no-ext-diff", "--no-textconv", base_tree.clone(), tip.clone()]
+    let stat = m.ctx.git_text(m.repo_root, stat_args, true)?
+
+    let files_args: Vec<str> = ["diff", "--name-status", "-z", "-M", "--no-ext-diff", "--no-textconv", base_tree.clone(), tip.clone()]
+    let files_r = m.ctx.git_ok(m.repo_root, files_args, true)?
+    let files = parse_name_status_z(files_r.out.view_of())
+    let preview = text_preview(patch_r.stdout_text(), m.ctx.policy.preview_bytes)
+    WorktreeDiff {
+        base: base,
+        head: tip.clone(),
+        patch_path: patch_path,
+        patch_preview: preview,
+        stat: stat,
+        files: files,
+        changed: !files.is_empty(),
+        preview_truncated: patch_r.stdout_text().len() > m.ctx.policy.preview_bytes || patch_r.out_capped,
+    }
+}
+
+pub fn TreeManager.show_diff(m: TreeManager, task_id: str) -> WorktreeDiff needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TreeError } {
+    match tree_guard_check(m, task_id, m.ctx.policy.confirm_config_changes)? {
+        .Some(v) => fail terr(.ConfigChanged, "refusing to diff task ${task_id} because git settings or hooks changed since the worktree was made: ${v}"),
+        .None => {}
+    }
+    let info_opt = m.get_info(task_id)
+    let .Some(info) = info_opt else {
+        fail terr(.GitFailed, "no worktree or branch found for task ${task_id}")
+    }
+    let tip_opt = git_ref_sha(m.repo_root, short_branch_ref(info.branch), m.ctx)
+    let .Some(tip) = tip_opt else {
+        fail terr(.GitFailed, "branch ${info.branch} has no commits yet")
+    }
+    return tree_compute_diff(m, task_id, info.path, tip)?
+}
+
+/// Safely removes a task's worktree ONLY after verifying the path is the
+/// expected Bloodrun worktree directory for this task inside `base_dir`, the
+/// registered worktree is on the task branch, the branch has commits, the
+/// branch tip is already in main HEAD, and the worktree has no unsaved work.
+/// Never passes `--force`, never touches a path from a tampered journal, and
+/// never deletes the branch ref.
+pub fn TreeManager.remove_worktree(mut m: TreeManager, task_id: str) -> RemoveReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TreeError } {
+    if !valid_tree_task_id(task_id) {
+        fail terr(.InvalidArg, "invalid task id '${task_id}'")
+    }
+    let lock_path = tree_repo_lock_path(m)
+    let .Some(lock_fd) = tree_try_lock(lock_path)? else {
+        return RemoveReport { removed: false, branch_kept: true, reason: "another Bloodrun process holds the repository lock" }
+    }
+    defer tree_unlock(move lock_fd)
+
+    let branch = task_branch_name(task_id)
+    let j_opt = tree_load_journal(m, task_id)?
+    let wt_path = match j_opt {
+        .Some(j) => j.info.path,
+        .None => path_join(m.base_dir, task_id),
+    }
+    // Containment and ownership checks come BEFORE touching anything, whatever
+    // a journal says. Resolve existing paths so symlink tricks cannot escape.
+    let expected = std.path.resolve(path_join(m.base_dir, task_id)) catch { std.sys.IoError { .. } => std.path.normalize(path_join(m.base_dir, task_id)) }
+    let wt_resolved = std.path.resolve(wt_path) catch { std.sys.IoError { .. } => std.path.normalize(wt_path) }
+    let base_resolved = std.path.resolve(m.base_dir) catch { std.sys.IoError { .. } => std.path.normalize(m.base_dir) }
+    if wt_resolved != expected || wt_resolved == base_resolved || !path_inside(wt_resolved, base_resolved) {
+        return RemoveReport { removed: false, branch_kept: true, reason: "refusing to remove ${wt_path}: it is not the Bloodrun worktree path for task ${task_id} inside ${m.base_dir}; nothing was touched" }
+    }
+    let j_task_ok = match j_opt {
+        .Some(j) => j.task_id == task_id,
+        .None => true,
+    }
+    if !j_task_ok {
+        return RemoveReport { removed: false, branch_kept: true, reason: "refusing to remove ${wt_path}: journal task id does not match ${task_id}; nothing was touched" }
+    }
+    if !(std.sys.Fs.exists(wt_resolved) ?? false) {
+        return RemoveReport { removed: false, branch_kept: true, reason: "worktree directory does not exist: ${wt_path}; branch ${branch} is kept" }
+    }
+    // The registered worktree at this exact path must belong to this task's branch.
+    let wts = tree_worktrees(m)
+    match tree_find_wt(wts, wt_resolved) {
+        .None => {
+            let wts2 = tree_worktrees(m)
+            match tree_find_wt(wts2, wt_path) {
+                .None => return RemoveReport { removed: false, branch_kept: true, reason: "refusing to remove ${wt_path}: it is not a registered git worktree for task ${task_id}; nothing was touched" },
+                .Some(e2) => {
+                    if e2.branch != .Some(branch.clone()) {
+                        return RemoveReport { removed: false, branch_kept: true, reason: "refusing to remove ${wt_path}: worktree is on branch ${e2.branch}, not ${branch}; nothing was touched" }
+                    }
+                }
+            }
+        }
+        .Some(entry) => {
+            if entry.branch != .Some(branch.clone()) {
+                return RemoveReport { removed: false, branch_kept: true, reason: "refusing to remove ${wt_path}: worktree is on branch ${entry.branch}, not ${branch}; nothing was touched" }
+            }
+        }
+    }
+    // Guard program-capable git settings and hook files before any later git command.
+    match tree_guard_check(m, task_id, m.ctx.policy.confirm_config_changes)? {
+        .Some(v) => return RemoveReport { removed: false, branch_kept: true, reason: "refusing to remove worktree ${wt_path} because git settings or hooks changed since it was made: ${v}" },
+        .None => {}
+    }
+    // Cannot verify mergedness on an unborn main (or if the branch has no commits).
+    let main_head = git_head(m.repo_root, m.ctx)
+    let .Some(main_head_s) = main_head else {
+        return RemoveReport { removed: false, branch_kept: true, reason: "main has no commits yet, so branch ${branch} cannot be verified as brought into main; worktree and branch kept unchanged" }
+    }
+    let tip_opt = git_ref_sha(m.repo_root, short_branch_ref(branch), m.ctx)
+    let .Some(tip) = tip_opt else {
+        return RemoveReport { removed: false, branch_kept: true, reason: "branch ${branch} has no commits yet; worktree and branch kept unchanged" }
+    }
+    // Unsaved work (staged, unstaged, untracked or ignored) means refuse; do not snapshot on removal.
+    let dirty = tree_worktree_status(m, wt_resolved, true)
+    if !dirty.paths.is_empty() {
+        return RemoveReport { removed: false, branch_kept: true, reason: "worktree ${wt_path} has unsaved changes (${std.text.join(dirty.paths, ", ")}); worktree and branch kept unchanged" }
+    }
+    if !git_is_ancestor(m.repo_root, tip, main_head_s, m.ctx) {
+        return RemoveReport { removed: false, branch_kept: true, reason: "branch ${branch} is not yet in main HEAD (work has not been brought in); keeping worktree and branch so no work is lost" }
+    }
+    tree_step(mut m, "before-worktree-remove")?
+    let rm_args: Vec<str> = ["worktree", "remove", wt_resolved.clone()]
+    let r = m.ctx.run_git(m.repo_root, rm_args, false)
+    if !r.ok {
+        return RemoveReport { removed: false, branch_kept: true, reason: "git refused worktree removal (worktree may hold untracked/ignored files): ${git_short_msg(r)}" }
+    }
+    tree_step(mut m, "git-worktree-removed")?
+    tree_write_phase(m, j_opt, "removed", .None, task_id)?
+    return RemoveReport { removed: true, branch_kept: true, reason: "worktree removed cleanly; branch ${branch} kept (its commits are in main HEAD)" }
+}

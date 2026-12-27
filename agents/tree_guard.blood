@@ -1,0 +1,338 @@
+namespace agents
+
+// Guard for git settings and hook files that can run programs. The baseline is
+// captured when a worktree is made and saved under the Bloodrun worktree area.
+// Before any later git command that could run a configured program, the current
+// `git config --show-origin --list -z` and hooks directory are compared with the
+// baseline. Filters and merge drivers remain enabled as the user configured them,
+// but any addition/change after the worktree was made stops the operation and
+// names the setting or hook file. New or changed hardware hook files are never run.
+
+priv fn guard_hex_nibble(n: u64) -> u32 {
+    if n < 10 {
+        return (48u64 + n).to_u32()
+    }
+    (87u64 + n).to_u32()
+}
+
+priv fn guard_hex(bytes: [u8]) -> str {
+    let out = ""
+    for i in 0..bytes.len() {
+        let b: u64 = bytes[i].to_u64()
+        out.push(std.text.from_scalar(guard_hex_nibble((b >> 4) & 15)))
+        out.push(std.text.from_scalar(guard_hex_nibble(b & 15)))
+    }
+    out
+}
+
+pub fn tree_hash_text(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let digest = std.hash.blake3(bytes.view_of())
+    return guard_hex(digest)
+}
+
+pub fn tree_hash_bytes(b: [u8]) -> str {
+    let digest = std.hash.blake3(b)
+    return guard_hex(digest)
+}
+
+fn guard_key_lower(key: str) -> str {
+    return lower_ascii_local(key)
+}
+
+/// Settings whose values can name programs or files that change program names.
+/// Every match is fingerprinted with its origin, key and value.
+pub fn tree_config_key_can_run(key: str) -> bool {
+    let k = guard_key_lower(key)
+    if k.starts_with("filter.") { return true }
+    if k.starts_with("merge.") && k.ends_with(".driver") { return true }
+    if k.starts_with("credential.") { return true }
+    if k.starts_with("includeif.") && k.ends_with(".path") { return true }
+    if k.starts_with("pager.") || k.starts_with("diff.") && (k.ends_with(".command") || k.ends_with(".textconv")) { return true }
+    if k.starts_with("gpg.") || k.starts_with("alias.") || k.starts_with("mergetool.") || k.starts_with("difftool.") { return true }
+    if k.starts_with("remote.") && (k.ends_with(".uploadpack") || k.ends_with(".receivepack")) { return true }
+    if k.starts_with("submodule.") && k.ends_with(".update") { return true }
+    if k == "include.path" || k == "core.sshcommand" || k == "core.fsmonitor" || k == "core.hookspath" || k == "core.pager" || k == "core.askpass" || k == "core.editor" || k == "core.sequenceeditor" || k == "core.attributesfile" || k == "core.gitproxy" || k == "core.alternaterefscommand" { return true }
+    if k == "diff.external" || k == "sequence.editor" || k == "gpg.program" || k == "commit.gpgsign" || k == "tag.gpgsign" || k == "ssh.program" { return true }
+    false
+}
+
+priv fn guard_split_kv(kv: str) -> (str, str) {
+    let i: u64 = 0
+    while i < kv.len() {
+        if kv.byte(i) == 10u8 {
+            let k: view str = kv[0..i]
+            let v: view str = kv[i + 1..]
+            return (k.to_owned(), v.to_owned())
+        }
+        i += 1
+    }
+    return (kv.clone(), "")
+}
+
+priv fn guard_capture_settings(ctx: GitCtx, cwd: str) -> Vec<TreeGuardEntry> needs { std.sys.Process } {
+    let args: Vec<str> = ["--no-pager", "config", "--show-origin", "--list", "-z"]
+    let r = run_argv_capture(ctx.policy.git_program, args, cwd, ctx.env, ctx.policy.timeout_ms, ctx.policy.max_capture_bytes, false)
+    let out: Vec<TreeGuardEntry> = []
+    if !r.ok {
+        out.push(TreeGuardEntry { origin: "guard-capture-error", key: "config.list", value: git_short_msg(r) })
+        return out
+    }
+    let toks = split_nul_tokens(r.out.view_of())
+    let i: u64 = 0
+    while i + 1 < toks.len() {
+        let origin = toks[i].clone()
+        let kv = toks[i + 1].clone()
+        let pair = guard_split_kv(kv)
+        if tree_config_key_can_run(pair.0) {
+            out.push(TreeGuardEntry { origin: origin, key: pair.0, value: pair.1 })
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn guard_hooks_dir(m: TreeManager) -> str needs { std.sys.Process, std.sys.Fs } {
+    let args: Vec<str> = ["--no-pager", "rev-parse", "--git-path", "hooks"]
+    let r = run_argv_capture(m.ctx.policy.git_program, args, m.repo_root, m.ctx.env, m.ctx.policy.timeout_ms, 65536, false)
+    if r.ok {
+        let raw = r.stdout_text().trim()
+        if !raw.is_empty() {
+            let joined = if std.path.is_abs(raw) { raw } else { path_join(m.repo_root, raw) }
+            let resolved = std.path.resolve(joined) catch { std.sys.IoError { .. } => std.path.normalize(joined) }
+            return resolved
+        }
+    }
+    return path_join(m.common_dir, "hooks")
+}
+
+pub fn tree_path_digest(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "missing" }
+    match st.kind {
+        std.sys.FileKind.File => {
+            let b = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "unreadable" }
+            return "F:${tree_hash_bytes(b.view_of())}"
+        }
+        std.sys.FileKind.Symlink => {
+            let t = std.sys.Fs.read_link(path) catch { std.sys.IoError { .. } => return "linkerr" }
+            return "L:${tree_hash_text(t)}"
+        }
+        std.sys.FileKind.Dir => {
+            let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return "direrr" }
+            let acc = "D:"
+            for e in entries {
+                let child = path_join(path, e.name)
+                acc.push("${e.name}=${tree_path_digest(child)};")
+            }
+            return "D:${tree_hash_text(acc)}"
+        }
+        std.sys.FileKind.Other => return "O",
+    }
+}
+
+priv fn guard_capture_hooks(m: TreeManager) -> Vec<TreeGuardEntry> needs { std.sys.Process, std.sys.Fs } {
+    let dir = guard_hooks_dir(m)
+    let out: Vec<TreeGuardEntry> = []
+    let exists = std.sys.Fs.exists(dir) ?? false
+    if !exists {
+        return out
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        let p = path_join(dir, e.name)
+        out.push(TreeGuardEntry { origin: dir.clone(), key: e.name.clone(), value: tree_path_digest(p) })
+    }
+    out
+}
+
+priv fn guard_entries_hash(entries: Vec<TreeGuardEntry>) -> str {
+    let acc = ""
+    for e in entries {
+        acc.push("${e.origin}\x1f${e.key}\x1f${e.value}\x1e")
+    }
+    return tree_hash_text(acc)
+}
+
+pub fn tree_capture_guard(m: TreeManager) -> TreeGuard needs { std.sys.Process, std.sys.Fs } {
+    let settings = guard_capture_settings(m.ctx, m.repo_root)
+    let hooks = guard_capture_hooks(m)
+    let sh = guard_entries_hash(settings)
+    let hh = guard_entries_hash(hooks)
+    TreeGuard { settings: settings, settings_hash: sh, hooks: hooks, hooks_hash: hh }
+}
+
+pub fn tree_guard_dir(m: TreeManager) -> str {
+    path_join(m.base_dir, "guards")
+}
+
+pub fn tree_guard_path(m: TreeManager, task_id: str) -> str {
+    path_join(tree_guard_dir(m), "${task_id}.json")
+}
+
+/// Loads the guard baseline together with a reason when it cannot be used.
+/// A missing file, undecodable/integrity-mismatched JSON, a symlink or an
+/// unreadable file all produce `.None` plus a human-readable reason — never an
+/// invitation to silently adopt current settings.
+pub fn tree_guard_load_state(m: TreeManager, task_id: str) -> (Option<TreeGuard>, str) needs { std.sys.Fs } {
+    if !valid_tree_task_id(task_id) {
+        return (.None, "invalid task id")
+    }
+    let p = tree_guard_path(m, task_id)
+    let exists = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => return (.None, "unreadable (stat failed at ${p})") }
+    if !exists {
+        return (.None, "missing (no baseline file at ${p})")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(p, 8 * 1024 * 1024) catch {
+        std.sys.IoError { .. } => return (.None, "unreadable (cannot read regular file at ${p})"),
+    }
+    let g = std.json.decode<TreeGuard>(std.text.from_utf8_lossy(bytes.view_of())) catch {
+        std.json.Bad { .. } => return (.None, "damaged (invalid JSON in ${p})"),
+    }
+    if g.settings_hash != guard_entries_hash(g.settings) || g.hooks_hash != guard_entries_hash(g.hooks) {
+        return (.None, "damaged (hash integrity mismatch in ${p})")
+    }
+    (.Some(g), "")
+}
+
+pub fn tree_guard_load(m: TreeManager, task_id: str) -> Option<TreeGuard> needs { std.sys.Fs } {
+    let state = tree_guard_load_state(m, task_id)
+    state.0
+}
+
+pub fn tree_guard_save(m: TreeManager, task_id: str, guard: TreeGuard) -> () needs { std.sys.Fs } fails { TreeError } {
+    if !valid_tree_task_id(task_id) {
+        fail terr(.InvalidArg, "invalid task id '${task_id}'")
+    }
+    tw_make_dirs(tree_guard_dir(m))?
+    let text = std.json.encode(guard)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_durable(tree_guard_path(m, task_id), bytes.view_of(), std.os.SyncMode.Ordered) catch {
+        e => fail tw_io_err(e),
+    }
+}
+
+priv fn guard_entry_find(entries: Vec<TreeGuardEntry>, origin: str, key: str) -> Option<TreeGuardEntry> {
+    for e in entries {
+        if e.origin == origin && e.key == key {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn guard_entry_exact(entries: Vec<TreeGuardEntry>, probe: TreeGuardEntry) -> bool {
+    for e in entries {
+        if e.origin == probe.origin && e.key == probe.key && e.value == probe.value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn guard_describe_changes(old_entries: Vec<TreeGuardEntry>, cur_entries: Vec<TreeGuardEntry>, is_hooks: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for c in cur_entries {
+        if guard_entry_exact(old_entries, c) {
+            continue
+        }
+        let old_opt = guard_entry_find(old_entries, c.origin, c.key)
+        match old_opt {
+            .Some(old) => {
+                if old.value != c.value {
+                    let msg = if is_hooks {
+                        "hook file ${c.key} changed (${c.origin})"
+                    } else {
+                        "git setting ${c.key} changed from '${old.value}' to '${c.value}' (origin ${c.origin})"
+                    }
+                    if !seen.contains(c.key) {
+                        let _ = seen.insert(c.key.clone())
+                        out.push(msg)
+                    }
+                }
+            }
+            .None => {
+                let msg = if is_hooks {
+                    "new hook file ${c.key} in ${c.origin}"
+                } else {
+                    "git setting ${c.key} was added with value '${c.value}' (origin ${c.origin})"
+                }
+                if !seen.contains(c.key) {
+                    let _ = seen.insert(c.key.clone())
+                    out.push(msg)
+                }
+            }
+        }
+    }
+    for o in old_entries {
+        if guard_entry_exact(cur_entries, o) {
+            continue
+        }
+        let has_same_key = guard_entry_find(cur_entries, o.origin, o.key).is_some()
+        if has_same_key {
+            continue
+        }
+        let msg = if is_hooks {
+            "hook file ${o.key} was removed from ${o.origin}"
+        } else {
+            "git setting ${o.key} was removed (was '${o.value}', origin ${o.origin})"
+        }
+        if !seen.contains(o.key) {
+            let _ = seen.insert(o.key.clone())
+            out.push(msg)
+        }
+    }
+    out
+}
+
+/// Lists the program-capable setting and hook differences between two captures,
+/// naming each changed setting and its value (or hook file and path).
+pub fn tree_guard_diff(old: TreeGuard, cur: TreeGuard) -> Vec<str> {
+    let desc: Vec<str> = []
+    if old.settings_hash != cur.settings_hash || old.settings.len() != cur.settings.len() {
+        for d in guard_describe_changes(old.settings, cur.settings, false) {
+            if !desc.contains(d.clone()) { desc.push(d.clone()) }
+        }
+    }
+    if old.hooks_hash != cur.hooks_hash || old.hooks.len() != cur.hooks.len() {
+        for d in guard_describe_changes(old.hooks, cur.hooks, true) {
+            if !desc.contains(d.clone()) { desc.push(d.clone()) }
+        }
+    }
+    if desc.is_empty() {
+        if old.settings_hash != cur.settings_hash || old.hooks_hash != cur.hooks_hash {
+            desc.push("git settings or hook files changed since the worktree was created")
+        }
+    }
+    desc
+}
+
+/// Compares current program-capable git settings and hook files with the
+/// baseline captured when the worktree was made. Returns a description naming
+/// the changed setting(s) or hook file(s), or `.None` when unchanged. With
+/// `confirm == true` the user has explicitly agreed: a deliberate change (or a
+/// missing/damaged baseline the user chose to re-establish) is saved as the new
+/// baseline. Without that yes a missing, damaged or unreadable baseline for an
+/// existing worktree is refused and NEVER captured or overwritten here; only a
+/// worktree created in this call gets a first baseline (in `create_worktree`).
+pub fn tree_guard_check(m: TreeManager, task_id: str, confirm: bool) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { TreeError } {
+    let state = tree_guard_load_state(m, task_id)
+    let .Some(old) = state.0 else {
+        if confirm {
+            let cur_first = tree_capture_guard(m)
+            tree_guard_save(m, task_id, cur_first)?
+            return .None
+        }
+        return .Some("guard baseline for task ${task_id} is ${state.1}; refusing to run git on an existing worktree without the user's confirmation. Nothing was adopted, re-baselined or merged; confirm the settings deliberately (confirm_config_changes) to proceed")
+    }
+    let cur = tree_capture_guard(m)
+    let desc = tree_guard_diff(old, cur)
+    if desc.is_empty() {
+        return .None
+    }
+    if confirm {
+        tree_guard_save(m, task_id, cur)?
+        return .None
+    }
+    return .Some(std.text.join(desc, "; "))
+}

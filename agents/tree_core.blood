@@ -1,0 +1,556 @@
+namespace agents
+
+// Shared types, policies and pure parsers for git worktrees and safe bring-in.
+//
+// Policy decisions (explicit, never silent):
+// - Hooks default to Off via `-c core.hooksPath=/dev/null`. Worker snapshot commits
+//   use plumbing (`commit-tree`), which never runs hooks. Project hooks can run on
+//   merge when the caller passes `HookPolicy.Run`; they run under a timeout and a
+//   failed/timed-out hook aborts the merge cleanly without losing branch work.
+//   Whether hooks ran is reported on every `BringReport` (`hooks_used`).
+// - Signing defaults to Off via `-c commit.gpgsign=false` so automated merges never
+//   block on pinentry/passphrase prompts or sign code on the user's behalf. Opt in
+//   with `SigningPolicy.Config`; reported as `signing_used`.
+// - `core.fsmonitor=false`, `--no-ext-diff`/`--no-textconv` on every diff, and
+//   `--no-pager`/`core.pager=cat` are always set for our own git commands so
+//   filesystem monitors, external diff programs and pagers never run. Filters
+//   (`filter.*`, e.g. Git LFS) and merge drivers (`merge.*.driver`) stay exactly as
+//   the user configured them because they are needed for correct file contents.
+//   Since an agent in a worktree can edit the shared `.git/config`, the program-
+//   capable settings (filters, merge drivers, ssh/credential helpers, includes,
+//   aliases, etc.) and the hooks folder are fingerprinted when each worktree is
+//   created (worktree added `--no-checkout`, settings compared before checkout).
+//   Before any later git command that could run one they are compared;
+//   any addition/change stops the operation and names the setting or hook file.
+//   New or changed hook files are reported and never run. A missing, damaged or
+//   unreadable baseline on an existing worktree is refused (never silently
+//   re-captured); `recover()` also reports changed settings and re-baselines or
+//   alters nothing. A caller confirms a deliberate change or re-establishes a
+//   confirmed missing baseline with `TreePolicy.confirm_config_changes: true`.
+// - `merge.autoStash=false`, `--no-autostash` (where supported via config) and
+//   `--no-overwrite-ignore` are always set on merge so git can never stash user
+//   changes or overwrite ignored files. `rerere.enabled=false` prevents reusing
+//   recorded conflict resolutions silently. Background auto-gc/maintenance is off
+//   during our commands so git never spawns detached housekeeping processes after
+//   we reap the command (`maintenance.auto=false`, `gc.auto=0`).
+// - Identity: internal commits and merge commits use explicit
+//   `user.name=Bloodrun` / `user.email=bloodrun@localhost` and author env vars, never
+//   the user's configured identity, and never write to any git config file.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TreeErrorKind {
+    InvalidArg
+    NotGitRepo
+    UnsafePath
+    GitFailed
+    Timeout
+    Io
+    Busy
+    CorruptState
+    SimulatedKill
+    ConfigChanged
+}
+
+@derive(Eq, Show)
+pub struct TreeError {
+    pub kind: TreeErrorKind
+    pub message: str
+}
+
+priv fn terr(kind: TreeErrorKind, msg: str) -> TreeError {
+    TreeError { kind: kind, message: msg.clone() }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HookPolicy {
+    Off
+    Run
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SigningPolicy {
+    Off
+    Config
+}
+
+@derive(Eq, Show)
+pub struct TreePolicy {
+    pub hooks: HookPolicy = .Off
+    pub signing: SigningPolicy = .Off
+    pub git_program: str = "git"
+    pub timeout_ms: u64 = 60_000
+    pub check_shell: str = "/bin/sh"
+    pub max_capture_bytes: u64 = 67108864
+    pub preview_bytes: u64 = 4000
+    pub env_overrides: Vec<(str, str)> = []
+    pub confirm_config_changes: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TreeOptions {
+    pub policy: TreePolicy
+    pub base_dir: Option<str> = .None
+    pub fault_after_step: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WorktreeInfo {
+    pub task_id: str
+    pub branch: str
+    pub path: str
+    pub base_commit: Option<str> = .None
+    pub origin_branch: Option<str> = .None
+    pub has_submodules: bool = false
+    pub created_ms: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TreeJournal {
+    pub task_id: str
+    pub info: WorktreeInfo
+    pub phase: str = "created"
+    pub main_head_before: Option<str> = .None
+    pub merge_target: str = ""
+    pub updated_ms: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct WorktreeDiff {
+    pub base: Option<str>
+    pub head: str
+    pub patch_path: str
+    pub patch_preview: str
+    pub stat: str
+    pub files: Vec<str>
+    pub changed: bool
+    pub preview_truncated: bool
+}
+
+@derive(Eq, Show)
+pub struct CheckInput {
+    pub command: str
+    pub decision: core.Decision
+    pub user_approved: bool = false
+    pub timeout_ms: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct CheckResult {
+    pub ran: bool
+    pub passed: bool
+    pub code: i32
+    pub timed_out: bool
+    pub output_preview: str
+    pub truncated: bool
+    pub duration_ms: u64
+    pub detail: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BringOutcome {
+    Merged
+    AlreadyMerged
+    Conflict
+    CheckFailed
+    CheckBlocked
+    LocalChangesConflict
+    BranchChanged
+    DetachedHead
+    InProgressMerge
+    UnsupportedChange
+    Busy
+    MergeFailed
+    ConfigChanged
+}
+
+@derive(Eq, Show)
+pub struct BringOptions {
+    pub check: Option<CheckInput> = .None
+    pub allow_branch_switch: bool = false
+    pub allow_detached: bool = false
+    pub expected_branch: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct RemoveReport {
+    pub removed: bool
+    pub branch_kept: bool
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub struct BringReport {
+    pub outcome: BringOutcome
+    pub branch: str
+    pub worktree_path: str
+    pub commit: Option<str> = .None
+    pub branch_tip: Option<str> = .None
+    pub main_head_before: Option<str> = .None
+    pub main_branch: Option<str> = .None
+    pub files: Vec<str> = []
+    pub conflict_files: Vec<str> = []
+    pub blocked_files: Vec<str> = []
+    pub reason: str = ""
+    pub check: Option<CheckResult> = .None
+    pub restored: bool = true
+    pub diff_stat: str = ""
+    pub patch_path: str = ""
+    pub hooks_used: bool = false
+    pub signing_used: bool = false
+}
+
+@derive(Eq, Show)
+pub struct RecoveryItem {
+    pub kind: str
+    pub task_id: str
+    pub branch: str
+    pub path: str
+    pub phase: str
+    pub head: Option<str> = .None
+    pub merged_into_main: bool = false
+    pub dirty: bool = false
+    pub detail: str = ""
+}
+
+@derive(Eq, Show)
+pub struct RecoveryReport {
+    pub busy: bool = false
+    pub in_progress_merge: bool
+    pub merge_head: Option<str>
+    pub unmerged_files: Vec<str>
+    pub lock_files: Vec<str>
+    pub items: Vec<RecoveryItem>
+    pub summary: Vec<str>
+}
+
+pub fn RecoveryReport.found_any(r: RecoveryReport) -> bool {
+    !r.items.is_empty() || r.in_progress_merge || !r.lock_files.is_empty()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TreeGuardEntry {
+    pub origin: str
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TreeGuard {
+    pub settings: Vec<TreeGuardEntry> = []
+    pub settings_hash: str = ""
+    pub hooks: Vec<TreeGuardEntry> = []
+    pub hooks_hash: str = ""
+}
+
+pub struct MergePreview {
+    pub clean: bool
+    pub tree: str
+    pub conflict_files: Vec<str>
+}
+
+pub struct DirtyStatus {
+    pub paths: Vec<str>
+    pub staged_paths: Vec<str>
+    pub has_staged: bool
+}
+
+pub struct WtEntry {
+    pub path: str
+    pub head: Option<str>
+    pub branch: Option<str>
+    pub detached: bool
+    pub prunable: bool
+}
+
+priv fn is_alnum_us_dash(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+pub fn valid_tree_task_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 80 {
+        return false
+    }
+    for i in 0..id.len() {
+        if !is_alnum_us_dash(id.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn task_branch_name(task_id: str) -> str {
+    "bloodrun/${task_id}"
+}
+
+pub fn short_branch_ref(branch: str) -> str {
+    "refs/heads/${branch}"
+}
+
+pub fn lower_ascii_local(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c >= 65 && c <= 90 {
+            out.push(std.text.from_scalar(c + 32))
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+/// Path containment on resolved normalized POSIX paths (case-sensitive).
+pub fn path_inside(child: str, dir: str) -> bool {
+    let c = std.path.normalize(child)
+    let d = std.path.normalize(dir)
+    if c == d {
+        return true
+    }
+    let prefix = if d == "/" { "/" } else { "${d}/" }
+    c.starts_with(prefix)
+}
+
+pub fn path_dirname(p: str) -> str {
+    match try std.path.parent(p) {
+        .Ok(v) => v,
+        .Err(_) => "/",
+    }
+}
+
+pub fn leaf_name(p: str) -> str {
+    let n = std.path.normalize(p)
+    let i: u64 = n.len()
+    loop {
+        if i == 0 {
+            break
+        }
+        let k: u64 = i - 1
+        if n.byte(k) == 47u8 {
+            let view_part: view str = n[i..]
+            return view_part.to_owned()
+        }
+        break
+    }
+    let j: u64 = n.len()
+    loop {
+        if j == 0 {
+            return n
+        }
+        let k: u64 = j - 1
+        if n.byte(k) == 47u8 {
+            let view_part: view str = n[j..]
+            return view_part.to_owned()
+        }
+        j = j - 1
+    }
+}
+
+pub fn path_join(a: str, b: str) -> str {
+    std.path.join(a, b)
+}
+
+pub fn clamp_tree_ms(ms: u64, fallback: u64) -> u64 {
+    let v = if ms == 0 { fallback } else { ms }
+    if v < 10 { return 10 }
+    if v > 3_600_000 { return 3_600_000 }
+    v
+}
+
+pub fn utf8_slice_str(bytes: [u8]) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn text_preview(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes || max_bytes < 16 {
+        return text.clone()
+    }
+    let marker: str = "\n... [shortened] ...\n"
+    let budget = max_bytes - marker.len()
+    let head_budget = budget / 3
+    let tail_budget = budget - head_budget
+    let head_end = text.floor_char_boundary(head_budget)
+    let tail_start = text.floor_char_boundary(text.len() - tail_budget)
+    let h: view str = text[0..head_end]
+    let t: view str = text[tail_start..]
+    "${h}${marker}${t}"
+}
+
+/// Splits NUL-delimited git output (`-z`) into tokens, dropping the final empty
+/// token produced by a trailing NUL. Handles spaces, newlines and UTF-8 names.
+pub fn split_nul_tokens(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = bytes.len()
+    let start: u64 = 0
+    let idx: u64 = start
+    loop {
+        if idx >= n {
+            break
+        }
+        if bytes[idx] == 0u8 {
+            out.push(std.text.from_utf8_lossy(bytes[start..idx]))
+            start = idx + 1
+        }
+        idx += 1
+    }
+    if start < n {
+        out.push(std.text.from_utf8_lossy(bytes[start..n]))
+    }
+    out
+}
+
+/// Parses `git status --porcelain=v1 -z` (`XY path\0`, renames `XY new\0old\0`).
+/// Collects staged, unstaged, untracked and ignored (`--ignored`) paths.
+pub fn parse_porcelain_z(bytes: [u8]) -> DirtyStatus {
+    let toks = split_nul_tokens(bytes)
+    let paths: Vec<str> = []
+    let staged: Vec<str> = []
+    let staged_flag: bool = false
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.len() >= 4 {
+            let x = t.byte(0)
+            let sub: view str = t[3..]
+            let p = sub.to_owned()
+            paths.push(p.clone())
+            if x != 32u8 && x != 63u8 && x != 33u8 {
+                staged.push(p)
+                staged_flag = true
+            }
+            let is_rename = x == 82u8 || x == 67u8
+            i += 1
+            if is_rename && i < toks.len() {
+                paths.push(toks[i].clone())
+                i += 1
+                continue
+            }
+        } else {
+            i += 1
+        }
+    }
+    DirtyStatus { paths: paths, staged_paths: staged, has_staged: staged_flag }
+}
+
+/// Parses `git diff --name-status -z` (`M\0p\0`, `R100\0old\0new\0`).
+pub fn parse_name_status_z(bytes: [u8]) -> Vec<str> {
+    let toks = split_nul_tokens(bytes)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        let st = toks[i]
+        i += 1
+        let multi = st.starts_with("R") || st.starts_with("C")
+        if i < toks.len() {
+            out.push(toks[i].clone())
+            i += 1
+        }
+        if multi && i < toks.len() {
+            out.push(toks[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+/// Parses `git merge-tree --write-tree -z --no-messages --name-only A B`.
+/// Token 0 is the resulting tree oid; tokens 1.. are conflicted paths (exit 1).
+pub fn parse_merge_tree_z(out: [u8], code: i32) -> MergePreview fails { TreeError } {
+    let toks = split_nul_tokens(out)
+    if toks.is_empty() || toks[0].is_empty() {
+        fail terr(.GitFailed, "git merge-tree returned no tree oid")
+    }
+    let files: Vec<str> = []
+    if code == 1 {
+        for i in 1..toks.len() {
+            if !toks[i].is_empty() {
+                files.push(toks[i].clone())
+            }
+        }
+    } else if code != 0 {
+        fail terr(.GitFailed, "git merge-tree failed with exit code ${code}")
+    }
+    MergePreview { clean: code == 0, tree: toks[0].clone(), conflict_files: files }
+}
+
+/// Parses `git worktree list --porcelain -z` (records separated by empty token).
+pub fn parse_worktree_list_z(bytes: [u8]) -> Vec<WtEntry> {
+    let toks = split_nul_tokens(bytes)
+    let out: Vec<WtEntry> = []
+    let state = TreeListBuilder { path: "", head: .None, branch: .None, detached: false, prunable: false }
+    for t in toks {
+        if t.is_empty() {
+            if !state.path.is_empty() {
+                out.push(WtEntry { path: state.path.clone(), head: state.head.clone(), branch: state.branch.clone(), detached: state.detached, prunable: state.prunable })
+                state = TreeListBuilder { path: "", head: .None, branch: .None, detached: false, prunable: false }
+            }
+            continue
+        }
+        if t.starts_with("worktree ") {
+            if !state.path.is_empty() {
+                out.push(WtEntry { path: state.path.clone(), head: state.head.clone(), branch: state.branch.clone(), detached: state.detached, prunable: state.prunable })
+            }
+            state = TreeListBuilder { path: substring_after(t, "worktree "), head: .None, branch: .None, detached: false, prunable: false }
+        } else if t.starts_with("HEAD ") {
+            let h = substring_after(t, "HEAD ")
+            state.head = if h == "0000000000000000000000000000000000000000" { .None } else { .Some(h) }
+        } else if t.starts_with("branch ") {
+            let b = substring_after(t, "branch ")
+            if b.starts_with("refs/heads/") {
+                let s: view str = b[11..]
+                state.branch = .Some(s.to_owned())
+            }
+        } else if t == "detached" {
+            state.detached = true
+        } else if t.starts_with("prunable") {
+            state.prunable = true
+        }
+    }
+    if !state.path.is_empty() {
+        out.push(WtEntry { path: state.path, head: state.head, branch: state.branch, detached: state.detached, prunable: state.prunable })
+    }
+    out
+}
+
+priv struct TreeListBuilder {
+    path: str
+    head: Option<str>
+    branch: Option<str>
+    detached: bool
+    prunable: bool
+}
+
+priv fn substring_after(s: str, prefix: str) -> str {
+    if s.starts_with(prefix) {
+        let v: view str = s[prefix.len()..]
+        return v.to_owned()
+    }
+    s.clone()
+}
+
+pub fn empty_bring_report(outcome: BringOutcome, branch: str, worktree_path: str) -> BringReport {
+    BringReport { outcome: outcome, branch: branch.clone(), worktree_path: worktree_path.clone() }
+}
+
+/// Builds a TaskSpec suitable for handing a merge conflict to a new agent task
+/// (through the task graph or command layer). Keeps paths to the conflicted files.
+pub fn conflict_task_spec(r: BringReport, task_id: str, agent: str) -> TaskSpec {
+    let files = if r.conflict_files.is_empty() { r.files.clone() } else { r.conflict_files.clone() }
+    let path_lines = std.text.join(files, ", ")
+    let target = match r.branch_tip {
+        .Some(b) => b,
+        .None => r.branch.clone(),
+    }
+    let base_txt = match r.main_head_before {
+        .Some(h) => h,
+        .None => "unborn HEAD",
+    }
+    TaskSpec {
+        id: task_id.clone(),
+        title: "Resolve merge conflict for ${r.branch}",
+        brief: "Resolve the git merge conflict bringing branch ${r.branch} (tip ${target}) into ${base_txt}.\nConflicting files: ${path_lines}\nA worktree or branch for ${r.branch} holds the original work; never force or discard changes.",
+        agent: agent.clone(),
+        needs: [],
+        paths: files,
+        read_only: false,
+    }
+}
+

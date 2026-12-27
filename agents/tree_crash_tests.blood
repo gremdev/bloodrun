@@ -1,0 +1,323 @@
+namespace agents
+
+// Crash at every step boundary (create, commit/snapshot, merge, removal),
+// real merge-in-progress recovery, process-group kill during git hooks, and
+// full-disk (ENOSPC) and read-only filesystem failure handling.
+
+priv fn twc_copy_tree(src: str, dst: str) -> () needs { std.sys.Fs } fails { TreeError } {
+    std.sys.Fs.make_dir_all(dst) catch { e => fail tw_test_io(e) }
+    let entries = std.sys.Fs.list(src) catch { e => fail tw_test_io(e) }
+    for e in entries {
+        let s = path_join(src, e.name)
+        let d = path_join(dst, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            twc_copy_tree(s, d)?
+        } else if e.kind == std.sys.FileKind.File {
+            std.sys.Fs.copy_file(s, d) catch { err => fail tw_test_io(err) }
+        }
+    }
+}
+
+priv fn twc_show_blob(repo: str, rev_path: str, ctx: GitCtx) -> str needs { std.sys.Process } {
+    let r = ctx.run_git(repo, ["show", rev_path.clone()], true)
+    if r.ok { return r.stdout_text() }
+    ""
+}
+
+@timeout(ms: 150000)
+test "fault injection kill at every step of create snapshot bring_in and remove recovers without losing work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tcrashall")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let seed_root = path_join(tmp.path(), "seed")
+        std.sys.Fs.make_dir_all(seed_root)?
+        let t_seed = tr_mk_env(seed_root)?
+        tr_seed_commit(t_seed.repo, "a.txt", "base\n", "init", t_seed)?
+        tr_seed_commit(t_seed.repo, "unrelated.txt", "u0\n", "init2", t_seed)?
+
+        let worker_a = "base\nworker content survives kill\n"
+        let worker_new = "new file body survives kill\n"
+
+        // Reference run without fault finds exact step count.
+        let ref_dir = path_join(tmp.path(), "refcase")
+        std.sys.Fs.make_dir_all(ref_dir)?
+        twc_copy_tree(t_seed.repo, path_join(ref_dir, "repo"))?
+        let ref_opts = t_seed.opts.clone()
+        let ref_m = TreeManager.open(path_join(ref_dir, "repo"), TreeOptions { policy: ref_opts.policy.clone(), base_dir: .Some(path_join(ref_dir, "wts")) })?
+        let ref_prog: Vec<u64> = [0]
+        let total_steps = twc_run_pipeline(ref_m, "c1", worker_a, worker_new, false, mut ref_prog)?
+        tr_ok(total_steps >= 8, "pipeline exercised expected checkpoints: ${total_steps}")?
+
+        let pol = ref_opts.policy.clone()
+        for k in 1..=total_steps {
+            for dirty_main in [false, true] {
+                let cdir = path_join(tmp.path(), "case-${k}-${dirty_main}")
+                std.sys.Fs.make_dir_all(cdir)?
+                let crepo = path_join(cdir, "repo")
+                twc_copy_tree(t_seed.repo, crepo)?
+                let cbase = path_join(cdir, "wts")
+                if dirty_main {
+                    // User's unrelated uncommitted edit in main before pipeline starts.
+                    std.sys.Fs.write(path_join(crepo, "unrelated.txt"), std.bytes.of_str("u0\nuser local edit\n"))?
+                    std.sys.Fs.write(path_join(crepo, "user-note.txt"), std.bytes.of_str("user note\n"))?
+                }
+
+                let m_fault = twc_open_fault(crepo, cbase, pol, k)?
+                let prog: Vec<u64> = [0]
+                // Run pipeline, catching SimulatedKill only (assert it is SimulatedKill, not another bug).
+                let pr: Result<u64, TreeError> = try twc_run_pipeline(m_fault, "c1", worker_a, worker_new, false, mut prog)
+                match pr {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        if e.kind != .SimulatedKill {
+                            fail TreeError { kind: e.kind, message: "fault K=${k} raised non-simulated error: ${e.message}" }
+                        }
+                    }
+                }
+
+                // Restart as a fresh Bloodrun process; call recover() and prove it changes nothing.
+                let m_new = twc_open_fault(crepo, cbase, pol, 0)?
+                let main_before_rec_w = tr_working_snapshot(crepo)?
+                let main_head_before_rec = git_head(crepo, m_new.ctx)
+                let rec = m_new.recover()
+                tr_ok(!rec.busy, "recover should acquire free lock after crashed process exited")?
+                tr_ok(rec.summary.len() >= 1, "next start says what it found (K=${k}): summary was empty")?
+                tr_ok(tr_first_diff(main_before_rec_w, tr_working_snapshot(crepo)?) == "", "recover modified main working tree at K=${k}")?
+                tr_ok(git_head(crepo, m_new.ctx) == main_head_before_rec, "recover changed main HEAD at K=${k}")?
+
+                // Verify user files in main never lost, and worker content still recoverable somewhere.
+                if dirty_main {
+                    tr_ok(tr_read(crepo, "unrelated.txt")? == "u0\nuser local edit\n", "user unstaged edit lost at K=${k}")?
+                    tr_ok(tr_read(crepo, "user-note.txt")? == "user note\n", "user untracked file lost at K=${k}")?
+                }
+                let branch_blob = twc_show_blob(crepo, "bloodrun/c1:a.txt", m_new.ctx)
+                let wt_a_path = path_join(cbase, "c1/a.txt")
+                let wt_blob = if std.sys.Fs.exists(wt_a_path) ?? false { tr_read(path_join(cbase, "c1"), "a.txt")? } else { "" }
+                let main_blob = tr_read(crepo, "a.txt")?
+                let found_worker = branch_blob == worker_a || wt_blob == worker_a || main_blob == worker_a
+                if prog[0] == 1 {
+                    tr_ok(found_worker, "worker's work missing everywhere after kill at step ${k} (dirty=${dirty_main})")?
+                }
+
+                // Resume cleanly from fresh manager to full merged completion.
+                let info = m_new.create_worktree("c1")?
+                // If worktree was removed just before crash and recreated from branch, worker changes are on branch commit.
+                // If worktree existed and still has uncommitted worker content, snapshot commits it; if empty on branch, ensure content:
+                if m_new.get_info("c1") is .Some(_) {
+                    let cur_wt_a = if std.sys.Fs.exists(path_join(info.path, "a.txt")) ?? false { tr_read(info.path, "a.txt")? } else { "" }
+                    let br_a = twc_show_blob(crepo, "bloodrun/c1:a.txt", m_new.ctx)
+                    if cur_wt_a != worker_a && br_a != worker_a {
+                        std.sys.Fs.write(path_join(info.path, "a.txt"), std.bytes.of_str(worker_a))?
+                    }
+                }
+                let res = m_new.bring_in("c1", BringOptions {})?
+                tr_ok(res.outcome == .Merged || res.outcome == .AlreadyMerged, "resumed bring_in should finish cleanly at K=${k} (dirty=${dirty_main}): ${res.outcome} ${res.reason}")?
+                tr_ok(tr_read(crepo, "a.txt")? == worker_a, "final main has worker's file after resume at K=${k}")?
+                tr_ok(tr_read(crepo, "a.txt")? == worker_a || twc_show_blob(crepo, "bloodrun/c1:a.txt", m_new.ctx) == worker_a, "worker content reachable")?
+                if dirty_main {
+                    tr_ok(tr_read(crepo, "unrelated.txt")? == "u0\nuser local edit\n" && tr_read(crepo, "user-note.txt")? == "user note\n", "user dirty files survived resume at K=${k}")?
+                }
+            }
+        }
+    }
+}
+
+priv fn twc_run_pipeline(move m: TreeManager, task_id: str, content_a: str, content_new: str, cleanup_after: bool, mut progress: Vec<u64>) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TreeError } {
+    let info = m.create_worktree(task_id)?
+    // Simulate the worker writing files (worker is an external process that survives Bloodrun's crash).
+    // Only write if current worktree content doesn't already hold worker's content (idempotent worker).
+    let cur_a = if std.sys.Fs.exists(path_join(info.path, "a.txt")) ?? false { tr_read(info.path, "a.txt")? } else { "" }
+    if cur_a != content_a {
+        std.sys.Fs.write(path_join(info.path, "a.txt"), std.bytes.of_str(content_a)) catch { e => fail tw_test_io(e) }
+    }
+    if !(std.sys.Fs.exists(path_join(info.path, "new-b.txt")) ?? false) {
+        std.sys.Fs.write(path_join(info.path, "new-b.txt"), std.bytes.of_str(content_new)) catch { e => fail tw_test_io(e) }
+    }
+    progress[0] = 1
+    m.snapshot(task_id)?
+    let rep = m.bring_in(task_id, BringOptions {})?
+    tr_ok(rep.outcome == .Merged || rep.outcome == .AlreadyMerged, "reference pipeline bring_in outcome ${rep.outcome}: ${rep.reason}")?
+    if cleanup_after {
+        m.remove_worktree(task_id)?
+    }
+    return m.steps_done
+}
+
+@timeout(ms: 120000)
+test "kill during and after worktree removal never loses merged work or branch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tcrashrm")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let seed_dir = path_join(tmp.path(), "seed")
+        std.sys.Fs.make_dir_all(seed_dir)?
+        let t_seed = tr_mk_env(seed_dir)?
+        tr_seed_commit(t_seed.repo, "a.txt", "base\n", "init", t_seed)?
+        let worker_a = "base\nworker content survives kill\n"
+        let worker_new = "new file body survives kill\n"
+
+        let ref_root = path_join(tmp.path(), "ref")
+        std.sys.Fs.make_dir_all(ref_root)?
+        twc_copy_tree(t_seed.repo, path_join(ref_root, "repo"))?
+        let ref_m = TreeManager.open(path_join(ref_root, "repo"), TreeOptions { policy: t_seed.opts.policy.clone(), base_dir: .Some(path_join(ref_root, "wts")) })?
+        let rprog: Vec<u64> = [0]
+        let total_steps = twc_run_pipeline(ref_m, "c1", worker_a, worker_new, true, mut rprog)?
+        tr_ok(total_steps >= 10, "expected removal checkpoints: ${total_steps}")?
+
+        for k in (total_steps - 4)..=total_steps {
+            let cdir = path_join(tmp.path(), "rm-${k}")
+            std.sys.Fs.make_dir_all(cdir)?
+            twc_copy_tree(t_seed.repo, path_join(cdir, "repo"))?
+            let crepo = path_join(cdir, "repo")
+            let cbase = path_join(cdir, "wts")
+            let m_fault = TreeManager.open(crepo, TreeOptions { policy: t_seed.opts.policy.clone(), base_dir: .Some(cbase.clone()), fault_after_step: k })?
+            let pprog: Vec<u64> = [0]
+            let pr: Result<u64, TreeError> = try twc_run_pipeline(m_fault, "c1", worker_a, worker_new, true, mut pprog)
+            match pr {
+                .Ok(_) => {}
+                .Err(e) => {
+                    if e.kind != .SimulatedKill {
+                        fail TreeError { kind: e.kind, message: "unexpected error at removal kill ${k}: ${e.message}" }
+                    }
+                    let m_new = TreeManager.open(crepo, TreeOptions { policy: t_seed.opts.policy.clone(), base_dir: .Some(cbase.clone()) })?
+                    let rec = m_new.recover()
+                    tr_ok(!rec.busy && rec.summary.len() >= 1, "recover after removal kill reports findings")?
+                    // Branch commit must still exist on branch ref (never deleted) and main must be consistent.
+                    let br_tip = git_ref_sha(crepo, "refs/heads/bloodrun/c1", m_new.ctx)
+                    tr_ok(br_tip.is_some(), "branch ref never deleted even by removal kill at ${k}")?
+                    let branch_blob = twc_show_blob(crepo, "bloodrun/c1:a.txt", m_new.ctx)
+                    let main_blob = tr_read(crepo, "a.txt")?
+                    tr_ok(branch_blob == worker_a || main_blob == worker_a, "worker work intact on branch or main at removal kill ${k}")?
+                    let _ = m_new.create_worktree("c1")?
+                    let res = m_new.bring_in("c1", BringOptions {})?
+                    tr_ok(res.outcome == .AlreadyMerged || res.outcome == .Merged, "post-removal-crash bring_in resolves cleanly: ${res.outcome} ${res.reason}")?
+                    tr_ok(tr_read(crepo, "a.txt")? == worker_a, "main ends with worker content after removal kill resume")?
+                }
+            }
+        }
+    }
+}
+
+test "real child git process killed by timeout during merge hook leaves recoverable work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tchildkill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "f.txt", "base\n", "init", t)?
+        let pol_base = t.opts.policy.clone()
+        let m0 = TreeManager.open(t.repo, TreeOptions { policy: pol_base.clone(), base_dir: .Some(t.base.clone()) })?
+        // Install pre-merge-commit hook before the worktree is created so it is part of
+        // the creation baseline; set git timeout to 700 ms for the Run policy.
+        let hook_dir = path_join(m0.common_dir, "hooks")
+        tw_make_dirs(hook_dir)?
+        tr_write_exec(path_join(hook_dir, "pre-merge-commit"), "#!/usr/bin/env sh\nsleep 5\nexit 0\n")?
+        let info = m0.create_worktree("hkto")?
+        std.sys.Fs.write(path_join(info.path, "f.txt"), std.bytes.of_str("worker change for hook timeout\n"))?
+        m0.snapshot("hkto")?
+        let pol_fast = TreePolicy { hooks: .Run, signing: .Off, timeout_ms: 700, env_overrides: pol_base.env_overrides.clone() }
+        let m_kill = TreeManager.open(t.repo, TreeOptions { policy: pol_fast, base_dir: .Some(t.base.clone()) })?
+        let t0 = std.perf.now_ns()
+        let rep = m_kill.bring_in("hkto", BringOptions {})?
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        tr_ok(rep.outcome != .Merged, "merge with timed-out hook must not report Merged: ${rep.outcome}")?
+        tr_ok(elapsed_ms < 10_000, "merge timeout took too long: ${elapsed_ms} ms")?
+
+        // Worker branch tip still intact with worker content.
+        let blob = twc_show_blob(t.repo, "bloodrun/hkto:f.txt", m_kill.ctx)
+        tr_ok(blob == "worker change for hook timeout\n", "branch content intact after child SIGKILL mid-merge: '${blob}'")?
+        let rec = m_kill.recover()
+        tr_ok(rec.summary.len() >= 1 || !rec.in_progress_merge || rec.lock_files.len() > 0, "recover reports state after child kill")?
+        // If a merge is still open and no stale lock prevents abort, clean it up and verify worker branch stays.
+        if rec.in_progress_merge && rec.lock_files.is_empty() {
+            let ok_ab = m_kill.abort_interrupted_merge()?
+            tr_ok(ok_ab, "abort after timed-out hook cleans up merge")?
+        }
+        tr_ok(git_ref_sha(t.repo, "refs/heads/bloodrun/hkto", m_kill.ctx).is_some(), "worker branch never lost after hook timeout")?
+    }
+}
+
+fn twc_hdiutil(args: Vec<str>, cwd: str, env: Vec<str>) -> ProcResult needs { std.sys.Process } {
+    run_argv_capture("hdiutil", args, cwd, env, 60_000, 1024 * 1024, false)
+}
+
+fn twc_detach_img(mnt: str, env: Vec<str>) -> () needs { std.sys.Process } {
+    let _ = twc_hdiutil(["detach", mnt.clone()], "", env)
+}
+
+@target(os: "macos")
+test "full disk ENOSPC on worktree storage fails cleanly and main repository never loses work" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tfull")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // Build normal git repo on regular temp disk.
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "main.txt", "main base\n", "init", t)?
+        let env = tr_env_list(t)
+        let img = path_join(tmp.path(), "small.dmg")
+        let mnt = path_join(tmp.path(), "mnt")
+        std.sys.Fs.make_dir_all(mnt)?
+        let cr = twc_hdiutil(["create", "-size", "14m", "-fs", "APFS", "-volname", "brfull", "-type", "UDIF", img.clone()], tmp.path(), env)
+        if !cr.ok {
+            // Environment cannot create disk images (sandbox restriction): verify graceful non-execution and note.
+            tr_ok(tr_read(t.repo, "main.txt")? == "main base\n", "main untouched when disk image unavailable")?
+            return
+        }
+        let att = twc_hdiutil(["attach", "-nobrowse", "-mountpoint", mnt.clone(), img.clone()], tmp.path(), env)
+        tr_ok(att.ok, "hdiutil attach failed: ${git_short_msg(att)}")?
+        defer twc_detach_img(mnt, env)
+
+        // Worktree base lives on small volume; main repo lives on normal disk.
+        let wbase = path_join(mnt, "wts")
+        let m = TreeManager.open(t.repo, TreeOptions { policy: t.opts.policy.clone(), base_dir: .Some(wbase) })?
+        let info = m.create_worktree("full1")?
+        // Fill small volume nearly full using a filler file, leaving room for worktree creation but little for new objects.
+        // First write worker data file of ~1MB into worktree.
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        for i in 0..65536u64 { chunk.push_byte(65u8) }
+        let big_bytes = chunk.view_of().to_vec()
+        let fpath = path_join(info.path, "worker-big.bin")
+        // 16 writes of 64KB = 1MB.
+        let fb = std.bytes.Bytes.new()
+        for j in 0..16u64 { fb.push_bytes(big_bytes.view_of()) }
+        std.sys.Fs.write(fpath, fb.view_of().to_vec())?
+
+        // Fill remaining free space until ENOSPC with dd (argv-only, timeout 30s, SIGKILL not needed as dd exits on ENOSPC).
+        let fill_path = path_join(mnt, "filler.bin")
+        let dd = run_argv_capture("dd", ["if=/dev/zero", "of=${fill_path}", "bs=1024k"], mnt, env, 30_000, 8192, true)
+        tr_ok(!dd.ok, "dd should stop on ENOSPC when volume full")?
+
+        // Snapshot (git add of 1MB file) needs new object blocks on small volume's .git/objects -> ENOSPC expected.
+        let snap_r: Result<Option<str>, TreeError> = try m.snapshot("full1")
+        // Even if loose object compression fits in remaining blocks, merging or writing journal/patch should hit ENOSPC cleanly.
+        let res: Result<BringReport, TreeError> = try m.bring_in("full1", BringOptions {})
+        let failed_cleanly = match res {
+            .Err(_) => true,
+            .Ok(r) => r.outcome != .Merged,
+        }
+        // Also main working tree must be untouched whatever happened (merge never overwrote user files).
+        tr_ok(main_repo_clean_untouched(t.repo, m.ctx), "main working tree content preserved even on full disk ENOSPC")?
+        let _ = snap_r
+        tr_ok(failed_cleanly, "full disk ENOSPC must not report clean completion of work that could not be persisted")?
+        let _ = fill_path
+
+        // Free space on small volume by removing filler and detach cleanly -> then recover/bring-in succeeds with worker data!
+        std.sys.Fs.remove(fill_path)?
+        // Snapshot worker's file explicitly after freeing space.
+        let _ = m.snapshot("full1")?
+        let rec = m.recover()
+        tr_ok(!rec.busy, "recover works after ENOSPC and cleanup")?
+        let r_after = m.bring_in("full1", BringOptions {})?
+        tr_ok(r_after.outcome == .Merged || r_after.outcome == .AlreadyMerged, "after freeing disk space worker work merges cleanly: ${r_after.outcome} ${r_after.reason}")?
+        let merged_big = std.sys.Fs.read(path_join(t.repo, "worker-big.bin"))?
+        tr_ok(merged_big.view_of().len() == 16 * 65536, "full worker big file recovered after ENOSPC: len=${merged_big.view_of().len()}")?
+    }
+}
+
+fn main_repo_clean_untouched(repo: str, ctx: GitCtx) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let content = std.sys.Fs.read_text(path_join(repo, "main.txt")) ?? ""
+    let r = ctx.run_git(repo, ["status", "--porcelain=v1", "--", "main.txt"], true)
+    content == "main base\n" && r.stdout_text().trim().is_empty()
+}
+
+fn twc_open_fault(repo: str, cbase: str, pol: TreePolicy, fa: u64) -> TreeManager needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { TreeError } {
+    TreeManager.open(repo, TreeOptions { policy: pol.clone(), base_dir: .Some(cbase.clone()), fault_after_step: fa })?
+}

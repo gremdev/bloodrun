@@ -1,0 +1,889 @@
+namespace agents
+
+// Project check command (caller-supplied permission decision) and one-task-at-a-time
+// safe bring-in with merge-tree conflict preview, dirty/ignored/untracked/staged
+// overlap protection, clean abort on conflict, and durable journal checkpoints.
+
+/// Runs a project check command in `wt_path` under the caller's permission
+/// decision (`core.Decision`): Deny never runs; Ask runs only with
+/// `user_approved`; Allow runs. Output is bounded to a short preview.
+pub fn tree_run_check_in(wt_path: str, ctx: GitCtx, input: CheckInput) -> CheckResult needs { std.sys.Process } {
+    match input.decision {
+        core.Decision.Deny { why } => {
+            return CheckResult {
+                ran: false,
+                passed: false,
+                code: -3,
+                timed_out: false,
+                output_preview: "",
+                truncated: false,
+                duration_ms: 0,
+                detail: "check command denied by permission rules: ${why}",
+            }
+        }
+        core.Decision.Ask { why } => {
+            if !input.user_approved {
+                return CheckResult {
+                    ran: false,
+                    passed: false,
+                    code: -2,
+                    timed_out: false,
+                    output_preview: "",
+                    truncated: false,
+                    duration_ms: 0,
+                    detail: "check command needs user approval (not approved): ${why}",
+                }
+            }
+        }
+        core.Decision.Allow => {}
+    }
+
+    let t_ms = clamp_tree_ms(input.timeout_ms, 120_000)
+    let cap: u64 = 2 * 1024 * 1024
+    let pr = run_argv_capture(ctx.policy.check_shell, ["-c", input.command.clone()], wt_path, ctx.env, t_ms, cap, true)
+    let full_text = pr.stdout_text()
+    let preview = text_preview(full_text, ctx.policy.preview_bytes)
+    let truncated = pr.out_capped || preview.len() < full_text.len()
+    let detail: str = if pr.timed_out {
+        "check command timed out after ${t_ms} ms in worktree"
+    } else if pr.ok {
+        "check command passed"
+    } else {
+        text_preview("check command failed (exit ${pr.code}): ${preview}", ctx.policy.preview_bytes + 256)
+    }
+    CheckResult {
+        ran: true,
+        passed: pr.ok,
+        code: pr.code,
+        timed_out: pr.timed_out,
+        output_preview: preview,
+        truncated: truncated,
+        duration_ms: pr.elapsed_ms,
+        detail: detail,
+    }
+}
+
+pub fn TreeManager.run_check(m: TreeManager, task_id: str, input: CheckInput) -> CheckResult needs { std.sys.Process, std.sys.Fs } {
+    let wt_path = m.worktree_path_for(task_id)
+    return tree_run_check_in(wt_path, m.ctx, input)
+}
+
+fn strip_trailing_slash(p: str) -> str {
+    if p.len() > 1 && p.ends_with("/") {
+        let v: view str = p[0..p.len() - 1]
+        return v.to_owned()
+    }
+    p.clone()
+}
+
+
+
+
+/// Finds merge result paths that would touch any local changed, staged,
+/// untracked or ignored file/dir in the main folder. O(merge_paths) set lookups.
+pub fn tree_dirty_overlap(m: TreeManager, merge_paths: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let st = tree_worktree_status(m, m.repo_root, true)
+    // S contains each dirty path (trailing slash removed) plus all of its ancestor dirs.
+    let set: Set<str> = Set.new()
+    for raw_p in st.paths {
+        let clean = strip_trailing_slash(raw_p)
+        if clean.is_empty() { continue }
+        let _ = set.insert(clean.clone())
+        let low = lower_ascii_local(clean)
+        if low != clean { let _ = set.insert(low) }
+        for i in 1..clean.len() {
+            if clean.byte(i) == 47u8 {
+                let pref: view str = clean[0..i]
+                let own = pref.to_owned()
+                let _ = set.insert(own.clone())
+                let lown = lower_ascii_local(own)
+                if lown != own { let _ = set.insert(lown) }
+            }
+        }
+    }
+    let cfg_args: Vec<str> = ["config", "--type=bool", "core.ignorecase"]
+    let cfg = m.ctx.run_git(m.repo_root, cfg_args, true)
+    let ignore_case = cfg.ok && cfg.stdout_text().trim() == "true"
+
+    let blocked: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p0 in merge_paths {
+        let p = strip_trailing_slash(p0)
+        if p.is_empty() { continue }
+        let pl = if ignore_case { lower_ascii_local(p) } else { p.clone() }
+        let mut_hit = set.contains(p) || (ignore_case && set.contains(pl))
+        // Also check ancestor dirs of incoming path (dirty file at an ancestor path).
+        if !mut_hit {
+            for i in 1..p.len() {
+                if p.byte(i) == 47u8 {
+                    let apref: view str = p[0..i]
+                    if set.contains(apref) || (ignore_case && set.contains(lower_ascii_local(apref))) {
+                        mut_hit = true
+                    }
+                }
+            }
+        }
+        if mut_hit && !seen.contains(p) {
+            let _ = seen.insert(p.clone())
+            blocked.push(p.clone())
+        }
+    }
+    blocked
+}
+
+/// Extracts paths of gitlink (submodule mode 160000) changes from `git diff --raw -z`.
+pub fn tree_gitlink_paths(raw_out: [u8]) -> Vec<str> {
+    let toks = split_nul_tokens(raw_out)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        if i >= toks.len() {
+            break
+        }
+        let meta = toks[i]
+        if meta.starts_with(":") {
+            let parts = meta.split(" ")
+            let old_gitlink = parts.len() > 0 && parts[0] == ":160000"
+            let new_gitlink = parts.len() > 1 && parts[1] == "160000"
+            let is_rename = parts.len() >= 5 && (parts[4].starts_with("R") || parts[4].starts_with("C"))
+            i += 1
+            let npaths: u64 = if is_rename { 2 } else { 1 }
+            for n in 0..npaths {
+                if i < toks.len() {
+                    if old_gitlink || new_gitlink {
+                        out.push(toks[i].clone())
+                    }
+                    i += 1
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+fn unmerged_paths_now(m: TreeManager) -> Vec<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--diff-filter=U", "-z"]
+    let r = m.ctx.run_git(m.repo_root, args, true)
+    if r.ok {
+        let toks = split_nul_tokens(r.out.view_of())
+        let clean: Vec<str> = []
+        for t in toks {
+            if !t.is_empty() {
+                clean.push(t.clone())
+            }
+        }
+        return clean
+    }
+    Vec.new()
+}
+
+// Aborting writes files, so it can run a filter program from the git settings.
+// The settings must be the ones agreed to for the task being merged or, when no
+// task says it was merging, for every task that still has its worktree.
+priv fn tree_guard_before_abort(m: TreeManager) -> () needs { std.sys.Process, std.sys.Fs } fails { TreeError } {
+    let jdir = tree_journal_dir(m)
+    if !(std.sys.Fs.exists(jdir) ?? true) {
+        return
+    }
+    let entries = std.sys.Fs.list(jdir) catch { e => fail tw_io_err(e) }
+    let merging: Vec<str> = []
+    let present: Vec<str> = []
+    for e in entries {
+        if e.kind != std.sys.FileKind.File || !e.name.ends_with(".json") {
+            continue
+        }
+        let name: str = e.name[0..e.name.len() - 5].clone()
+        if tree_load_journal(m, name)? is .Some(j) {
+            if j.phase == "merging" {
+                merging.push(j.task_id.clone())
+            } else if std.sys.Fs.exists(j.info.path) ?? true {
+                present.push(j.task_id.clone())
+            }
+        }
+    }
+    let ids = if merging.is_empty() { present } else { merging }
+    for id in ids {
+        if tree_guard_check(m, id, m.ctx.policy.confirm_config_changes)? is .Some(why) {
+            fail terr(.ConfigChanged, "settings changed for task ${id}: ${why}. The open merge was left as it is")
+        }
+    }
+}
+
+pub fn TreeManager.abort_interrupted_merge(mut m: TreeManager) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TreeError } {
+    let lock_path = tree_repo_lock_path(m)
+    let .Some(lock_fd) = tree_try_lock(lock_path)? else {
+        fail terr(.Busy, "another Bloodrun process holds the repository lock")
+    }
+    defer tree_unlock(move lock_fd)
+
+    let mh_path = path_join(m.git_dir, "MERGE_HEAD")
+    if !(std.sys.Fs.exists(mh_path) ?? false) {
+        return true
+    }
+    tree_guard_before_abort(m)?
+    let abort_args: Vec<str> = ["merge", "--abort"]
+    let ar = m.ctx.run_git(m.repo_root, abort_args, false)
+    let still_there = std.sys.Fs.exists(mh_path) ?? false
+    if ar.ok && !still_there {
+        // Update any Bloodrun journal that was mid-merge so recover reflects the abort.
+        let jdir = tree_journal_dir(m)
+        if std.sys.Fs.exists(jdir) ?? false {
+            let entries = std.sys.Fs.list(jdir) catch { e => fail tw_io_err(e) }
+            for e in entries {
+                if e.name.ends_with(".json") && e.kind == std.sys.FileKind.File {
+                    let tid = e.name
+                    let without: view str = tid[0..tid.len() - 5]
+                    let tname = without.to_owned()
+                    let j_opt = tree_load_journal(m, tname)?
+                    match j_opt {
+                        .Some(j) => {
+                            if j.phase == "merging" {
+                                let nj = TreeJournal { task_id: j.task_id.clone(), info: j.info.clone(), phase: "conflict_aborted", main_head_before: j.main_head_before.clone(), merge_target: j.merge_target.clone(), updated_ms: tree_now_ms() }
+                                tree_save_journal(m, nj)?
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        return true
+    }
+    return false
+}
+
+
+@derive(Eq, Show)
+pub struct TreeMainState {
+    pub branch: Option<str>
+    pub head: Option<str>
+    pub in_progress: Option<str>
+    pub status_hash: str
+    pub index_hash: str
+    pub paths: Vec<str>
+    pub files: Vec<(str, str)>
+}
+
+@derive(Eq, Show)
+struct TreeMainDelta {
+    pub any: bool
+    pub branch_changed: bool
+    pub op_changed: bool
+    pub desc: str
+}
+
+priv fn tree_opt_display(o: Option<str>) -> str {
+    match o {
+        .Some(v) => return v.clone(),
+        .None => return "(none)",
+    }
+}
+
+priv fn tree_main_state(m: TreeManager) -> TreeMainState needs { std.sys.Process, std.sys.Fs } {
+    let branch = git_branch_current(m.repo_root, m.ctx)
+    let head = git_head(m.repo_root, m.ctx)
+    let op = tree_in_progress_op(m.git_dir, m.repo_root)
+    let st_args: Vec<str> = ["-c", "core.excludesFile=", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"]
+    let st_r = m.ctx.run_git(m.repo_root, st_args, true)
+    let status_hash = tree_hash_bytes(st_r.out.view_of())
+    let ds = parse_porcelain_z(st_r.out.view_of())
+    let idx_r = m.ctx.run_git(m.repo_root, ["ls-files", "--stage", "-z"], true)
+    let index_hash = tree_hash_bytes(idx_r.out.view_of())
+    let files: Vec<(str, str)> = []
+    let seen: Set<str> = Set.new()
+    for raw in ds.paths {
+        let clean = strip_trailing_slash(raw)
+        if clean.is_empty() || seen.contains(clean.clone()) {
+            continue
+        }
+        let _ = seen.insert(clean.clone())
+        let full = path_join(m.repo_root, clean)
+        let digest = tree_path_digest(full)
+        files.push((clean, digest))
+    }
+    TreeMainState { branch: branch, head: head, in_progress: op, status_hash: status_hash, index_hash: index_hash, paths: ds.paths, files: files }
+}
+
+priv fn tree_file_digest_find(files: Vec<(str, str)>, path: str) -> Option<str> {
+    for f in files {
+        if f.0 == path {
+            return .Some(f.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn tree_main_delta(old: TreeMainState, cur: TreeMainState) -> TreeMainDelta {
+    let parts: Vec<str> = []
+    let branch_changed = old.branch != cur.branch
+    if branch_changed {
+        parts.push("main branch changed from ${tree_opt_display(old.branch)} to ${tree_opt_display(cur.branch)}")
+    }
+    if old.head != cur.head {
+        parts.push("main HEAD changed from ${tree_opt_display(old.head)} to ${tree_opt_display(cur.head)}")
+    }
+    let op_changed = old.in_progress != cur.in_progress
+    if op_changed {
+        parts.push("main unfinished git operation changed from ${tree_opt_display(old.in_progress)} to ${tree_opt_display(cur.in_progress)}")
+    }
+    let changed: Vec<str> = []
+    for f in cur.files {
+        let old_v = tree_file_digest_find(old.files, f.0)
+        match old_v {
+            .Some(ov) => {
+                if ov != f.1 {
+                    changed.push(f.0.clone())
+                }
+            }
+            .None => changed.push(f.0.clone()),
+        }
+    }
+    for o in old.files {
+        if tree_file_digest_find(cur.files, o.0).is_none() {
+            changed.push(o.0.clone())
+        }
+    }
+    for p in cur.paths {
+        if !old.paths.contains(p) {
+            changed.push(p.clone())
+        }
+    }
+    for p in old.paths {
+        if !cur.paths.contains(p) {
+            changed.push(p.clone())
+        }
+    }
+    let status_changed = old.status_hash != cur.status_hash || old.index_hash != cur.index_hash || ch_digest(old.files) != ch_digest(cur.files)
+    if status_changed {
+        let detail = if changed.is_empty() { "" } else { ": ${std.text.join(changed, ", ")}" }
+        parts.push("user's changed files/staging in main changed${detail}")
+    }
+    let any = branch_changed || op_changed || old.head != cur.head || status_changed
+    let desc = if parts.is_empty() { "" } else { std.text.join(parts, "; ") }
+    TreeMainDelta { any: any, branch_changed: branch_changed, op_changed: op_changed, desc: desc }
+}
+
+priv fn ch_digest(files: Vec<(str, str)>) -> str {
+    let acc = ""
+    for f in files {
+        acc.push("${f.0}\x1f${f.1}\x1e")
+    }
+    tree_hash_text(acc)
+}
+
+priv fn tree_main_refusal(move rep: BringReport, d: TreeMainDelta, when: str) -> BringReport {
+    rep.outcome = if d.branch_changed {
+        .BranchChanged
+    } else if d.op_changed {
+        .InProgressMerge
+    } else {
+        .LocalChangesConflict
+    }
+    rep.reason = "main changed ${when}; nothing was merged and branch ${rep.branch} is kept. Changed: ${d.desc}. Try bring_in again."
+    rep.restored = true
+    rep
+}
+
+pub fn TreeManager.bring_in(mut m: TreeManager, task_id: str, opts: BringOptions) -> BringReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TreeError } {
+    if !valid_tree_task_id(task_id) {
+        fail terr(.InvalidArg, "invalid task id '${task_id}'")
+    }
+    let branch = task_branch_name(task_id)
+    let j_init = tree_load_journal(m, task_id)?
+    let wt_path = match j_init {
+        .Some(j) => j.info.path,
+        .None => path_join(m.base_dir, task_id),
+    }
+    let rep = BringReport {
+        outcome: .MergeFailed,
+        branch: branch.clone(),
+        worktree_path: wt_path.clone(),
+        hooks_used: m.ctx.policy.hooks == .Run,
+        signing_used: m.ctx.policy.signing != .Off,
+    }
+
+    let lock_path = tree_repo_lock_path(m)
+    let lock_opt = tree_try_lock(lock_path)?
+    let .Some(lock_fd) = lock_opt else {
+        let busy = BringReport { outcome: .Busy, branch: branch.clone(), worktree_path: wt_path, hooks_used: rep.hooks_used, signing_used: rep.signing_used, reason: "another Bloodrun process is merging or updating worktrees for this repository; try again shortly", restored: true }
+        return busy
+    }
+    defer tree_unlock(move lock_fd)
+
+    // Before any later git command that could run a configured program, compare
+    // program-capable git settings and hook files with the creation baseline.
+    match tree_guard_check(m, task_id, m.ctx.policy.confirm_config_changes)? {
+        .Some(v) => {
+            rep.outcome = .ConfigChanged
+            rep.reason = "git settings or hook files changed since worktree ${task_id} was made; nothing was touched. Confirm the change before retrying: ${v}"
+            return rep
+        }
+        .None => {}
+    }
+
+    // Refuse if user or a previous run left an in-progress merge/rebase in main.
+    if tw_in_progress_report(m, rep) is .Some(inrep) {
+        return inrep
+    }
+
+    let main_head_before = git_head(m.repo_root, m.ctx)
+    let main_branch = git_branch_current(m.repo_root, m.ctx)
+    rep.main_head_before = main_head_before.clone()
+    rep.main_branch = main_branch.clone()
+
+    if main_branch.is_none() && !opts.allow_detached {
+        rep.outcome = .DetachedHead
+        rep.reason = "main checkout is on a detached HEAD; pass allow_detached: true to merge without advancing a branch (nothing changed)"
+        return rep
+    }
+
+    if !opts.allow_branch_switch {
+        let origin_expected: Option<str> = match opts.expected_branch { .Some(b) => .Some(b.clone()), .None => match j_init { .Some(j) => j.info.origin_branch.clone(), .None => main_branch } }
+        if main_branch != origin_expected {
+            rep.outcome = .BranchChanged
+            rep.reason = "main branch changed since worktree creation (expected ${origin_expected}, currently ${main_branch}); nothing changed. Switch back or set allow_branch_switch to merge deliberately."
+            return rep
+        }
+    }
+
+    if !(std.sys.Fs.exists(rep.worktree_path) ?? false) {
+        let bsha = git_ref_sha(m.repo_root, short_branch_ref(branch), m.ctx)
+        if main_head_before.is_some() && bsha.is_some() && git_is_ancestor(m.repo_root, bsha ?? "", main_head_before ?? "", m.ctx) {
+            rep.outcome = .AlreadyMerged
+            rep.branch_tip = bsha
+            rep.commit = main_head_before.clone()
+            rep.reason = "branch ${branch} is already merged into main HEAD and its worktree directory was removed; nothing lost"
+            return rep
+        }
+        rep.outcome = .MergeFailed
+        rep.reason = "worktree directory is missing (${rep.worktree_path}); branch ${branch} is kept. Call create_worktree(${task_id}) to re-attach the existing branch worktree before bring_in."
+        return rep
+    }
+
+    // Baseline of main (branch, HEAD, unfinished operation, user changed files)
+    // captured before snapshot/diff/check; compared again after the check command
+    // and right before the merge so any concurrent change stops without merging.
+    let main_state0 = tree_main_state(m)
+
+    // Snapshot worker's uncommitted changes onto task branch BEFORE check/merge.
+    let tip_opt = tree_snapshot_locked(mut m, task_id)?
+    let .Some(tip) = tip_opt else {
+        rep.outcome = .AlreadyMerged
+        rep.reason = "task branch has no commits yet (no work committed); nothing to bring in"
+        return rep
+    }
+    rep.branch_tip = .Some(tip.clone())
+    rep.commit = .Some(tip.clone())
+
+    let d = tree_compute_diff(m, task_id, rep.worktree_path, tip)?
+    rep.diff_stat = d.stat
+    rep.patch_path = d.patch_path
+    rep.files = d.files
+    if !d.changed {
+        rep.outcome = .AlreadyMerged
+        rep.reason = "no file changes on the task branch to bring in"
+        return rep
+    }
+
+    // Never auto-merge submodule gitlink pointer changes.
+    let raw_base = match d.base {
+        .Some(b) => b,
+        .None => m.ctx.git_text(m.repo_root, ["mktree"], false)?,
+    }
+    let raw_r = m.ctx.git_ok(m.repo_root, ["diff", "--raw", "-z", "--no-ext-diff", "--no-textconv", raw_base.clone(), tip.clone()], true)?
+    let gl_paths = tree_gitlink_paths(raw_r.out.view_of())
+    if !gl_paths.is_empty() {
+        rep.outcome = .UnsupportedChange
+        rep.files = gl_paths.clone()
+        rep.blocked_files = gl_paths
+        rep.reason = "branch changes submodule gitlink pointer(s); submodule updates are never auto-merged. Worktree and branch are kept unchanged."
+        return rep
+    }
+
+    // Project check command runs in the worktree under caller permission decision.
+    match opts.check {
+        .Some(ci) => {
+            let cr = tree_run_check_in(rep.worktree_path, m.ctx, ci)
+            rep.check = .Some(cr.clone())
+            if !cr.passed {
+                rep.outcome = if cr.ran { .CheckFailed } else { .CheckBlocked }
+                rep.reason = cr.detail.clone()
+                return rep
+            }
+        }
+        .None => {}
+    }
+
+    // Re-look after the check command: branch, HEAD, unfinished operations and
+    // the user's changed files must be exactly as they were before; otherwise
+    // nothing is merged and the caller can try again.
+    let state_post_check = tree_main_state(m)
+    let delta_post = tree_main_delta(main_state0, state_post_check)
+    if delta_post.any {
+        return tree_main_refusal(move rep, delta_post, "after the check command")
+    }
+    match tree_guard_check(m, task_id, m.ctx.policy.confirm_config_changes)? {
+        .Some(v) => {
+            rep.outcome = .ConfigChanged
+            rep.reason = "git settings or hook files changed during the check command; nothing was merged. Confirm the change before retrying: ${v}"
+            return rep
+        }
+        .None => {}
+    }
+
+    // Compute dirty overlap inputs and merge result without touching main working tree.
+    let dirty_now = tree_worktree_status(m, m.repo_root, true)
+    let merge_paths: Vec<str> = if main_head_before.is_some() {
+        let mh: str = main_head_before.clone() ?? ""
+        if git_is_ancestor(m.repo_root, tip, mh, m.ctx) {
+            rep.outcome = .AlreadyMerged
+            rep.commit = .Some(mh)
+            rep.reason = "task branch is already merged into main HEAD"
+            return rep
+        }
+        let mt_args: Vec<str> = ["merge-tree", "--write-tree", "-z", "--no-messages", "--name-only"]
+        if git_merge_base(m.repo_root, mh, tip, m.ctx).is_none() {
+            mt_args.push("--allow-unrelated-histories")
+        }
+        mt_args.push(mh.clone())
+        mt_args.push(tip.clone())
+        let mt_r = m.ctx.run_git(m.repo_root, mt_args, false)
+        let mt_unsupported = mt_r.code == 129 || mt_r.stderr_text().contains("unknown option") || mt_r.stderr_text().contains("unrecognized option")
+        if !mt_unsupported {
+            if mt_r.code != 0 && mt_r.code != 1 {
+                rep.outcome = .MergeFailed
+                rep.reason = "git merge-tree could not compute merge preview: ${git_short_msg(mt_r)}"
+                return rep
+            }
+            let mp = parse_merge_tree_z(mt_r.out.view_of(), mt_r.code)?
+            if !mp.clean {
+                rep.outcome = .Conflict
+                rep.conflict_files = mp.conflict_files
+                rep.reason = "merge would conflict in ${rep.conflict_files.len()} file(s); main was never entered and its state is unchanged. Task branch ${branch} is kept."
+                rep.restored = true
+                return rep
+            }
+            let dm_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", mh.clone(), mp.tree.clone()]
+            let dm_r = m.ctx.git_ok(m.repo_root, dm_args, true)?
+            parse_name_status_z(dm_r.out.view_of())
+        } else {
+            // Fallback for git < 2.38 without merge-tree --write-tree: use branch changes
+            // relative to merge base as the candidate touched paths and let git merge
+            // itself run under our abort-on-conflict protection below.
+            let mb = git_merge_base(m.repo_root, mh, tip, m.ctx) ?? mh.clone()
+            let fb_args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", mb, tip.clone()]
+            let fb_r = m.ctx.git_ok(m.repo_root, fb_args, true)?
+            parse_name_status_z(fb_r.out.view_of())
+        }
+    } else {
+        let ls_args: Vec<str> = ["ls-tree", "-r", "-z", "--name-only", tip.clone()]
+        let ls_r = m.ctx.git_ok(m.repo_root, ls_args, true)?
+        let lp: Vec<str> = []
+        for t in split_nul_tokens(ls_r.out.view_of()) {
+            if !t.is_empty() {
+                lp.push(t.clone())
+            }
+        }
+        lp
+    }
+
+    let blocked = tree_dirty_overlap(m, merge_paths)
+    if !blocked.is_empty() {
+        rep.outcome = .LocalChangesConflict
+        rep.blocked_files = blocked
+        rep.reason = "bringing in would touch file(s) the user has changed, staged, untracked or ignored: ${std.text.join(rep.blocked_files, ", ")}. Main was not changed and work is kept on branch ${branch}."
+        rep.restored = true
+        return rep
+    }
+
+    // Capture index stage bytes and last full state look before the guard and
+    // journal writes. Branch, HEAD, unfinished operations and user files must
+    // match the baseline.
+    let pre_stage_r = m.ctx.run_git(m.repo_root, ["ls-files", "--stage", "-z"], true)
+    let pre_stage = pre_stage_r.out
+    let state_pre_merge = tree_main_state(m)
+    let delta_pre = tree_main_delta(main_state0, state_pre_merge)
+    if delta_pre.any {
+        return tree_main_refusal(move rep, delta_pre, "right before the merge")
+    }
+    // Guard check runs BEFORE the journal write and the final branch/HEAD check.
+    match tree_guard_check(m, task_id, m.ctx.policy.confirm_config_changes)? {
+        .Some(v) => {
+            rep.outcome = .ConfigChanged
+            rep.reason = "git settings or hook files changed right before the merge; nothing was merged. Confirm the change before retrying: ${v}"
+            return rep
+        }
+        .None => {}
+    }
+
+    let merge_args: Vec<str> = if main_head_before.is_none() {
+        ["merge", "--ff-only", "--no-edit", "--no-overwrite-ignore", "--no-autostash", tip.clone()]
+    } else {
+        ["merge", "--no-ff", "--no-edit", "--no-overwrite-ignore", "--no-autostash", "-m", "Merge branch '${branch}'", tip.clone()]
+    }
+
+    // Write the journal durably first; after this only the final branch/commit
+    // check and `git merge` itself run — no other program in between.
+    let info = tree_journal_info_or_default(m, task_id)
+    let j_merge = TreeJournal {
+        task_id: task_id.clone(),
+        info: info.clone(),
+        phase: "merging",
+        main_head_before: main_head_before.clone(),
+        merge_target: tip.clone(),
+        updated_ms: tree_now_ms(),
+    }
+    tree_save_journal(m, j_merge)?
+    tree_step(mut m, "journal-before-merge")?
+
+    let expected_ref: Option<str> = match main_branch {
+        .Some(b) => .Some(short_branch_ref(b)),
+        .None => .None,
+    }
+
+    // Final branch and commit check right before `git merge` (the HEAD commit
+    // query is the last git program; only in-memory comparisons and non-program
+    // filesystem stat calls happen before `git merge` below).
+    let cur_ref_now = tree_head_full_ref(m)
+    let head_now = git_head(m.repo_root, m.ctx)
+    let lock_ok = tree_lock_still_valid(lock_fd, lock_path)
+    if !lock_ok {
+        let j_cancel = TreeJournal { task_id: task_id.clone(), info: info.clone(), phase: "conflict_aborted", main_head_before: main_head_before.clone(), merge_target: tip.clone(), updated_ms: tree_now_ms() }
+        tree_save_journal(m, j_cancel)?
+        rep.outcome = .Busy
+        rep.reason = "the Bloodrun lock no longer matches its directory on disk (lock file replaced or removed); refused to merge without verified mutual exclusion. Nothing was merged and branch ${branch} is kept."
+        rep.restored = true
+        return rep
+    }
+    if cur_ref_now != expected_ref {
+        let j_cancel = TreeJournal { task_id: task_id.clone(), info: info.clone(), phase: "conflict_aborted", main_head_before: main_head_before.clone(), merge_target: tip.clone(), updated_ms: tree_now_ms() }
+        tree_save_journal(m, j_cancel)?
+        rep.outcome = .BranchChanged
+        rep.main_branch = main_branch.clone()
+        rep.reason = "main HEAD branch changed right before merge (expected ref ${tree_opt_display(expected_ref)}, HEAD is now ${tree_opt_display(cur_ref_now)}); nothing was merged and branch ${branch} is kept"
+        rep.restored = true
+        return rep
+    }
+    if head_now != main_head_before {
+        let j_cancel = TreeJournal { task_id: task_id.clone(), info: info.clone(), phase: "conflict_aborted", main_head_before: main_head_before.clone(), merge_target: tip.clone(), updated_ms: tree_now_ms() }
+        tree_save_journal(m, j_cancel)?
+        rep.outcome = .LocalChangesConflict
+        rep.reason = "main HEAD commit changed right before merge (expected ${tree_opt_display(main_head_before)}, now ${tree_opt_display(head_now)}); nothing was merged and branch ${branch} is kept. Try bring_in again."
+        rep.restored = true
+        return rep
+    }
+
+    // No program or journal write between the final check above and git merge.
+    let mr_first = m.ctx.run_git(m.repo_root, merge_args, false)
+    let bad_flag = mr_first.code == 129 && (mr_first.stderr_text().contains("unknown") || mr_first.stderr_text().contains("unrecognized") || mr_first.stderr_text().contains("unknown switch"))
+    let mr = if bad_flag {
+        // Older git without newer merge flags: every protection is kept by the
+        // dirty/ignored overlap pre-check, final re-check immediately before
+        // merge, global merge.autoStash=false/rerere.enabled=false/hooks policy
+        // identity, and by keeping --ff-only for an unborn HEAD.
+        let min_args: Vec<str> = if main_head_before.is_none() {
+            ["merge", "--ff-only", "--no-edit", tip.clone()]
+        } else {
+            ["merge", "--no-ff", "--no-edit", "-m", "Merge branch '${branch}'", tip.clone()]
+        }
+        m.ctx.run_git(m.repo_root, min_args, false)
+    } else {
+        mr_first
+    }
+    tree_step(mut m, "after-git-merge")?
+
+    // Post-merge verification: NEVER report Merged for another branch or when
+    // the expected branch did not move from the recorded commit to our merge.
+    let cur_ref_after = tree_head_full_ref(m)
+    let new_head = git_head(m.repo_root, m.ctx)
+    let expected_tip = match expected_ref {
+        .Some(er) => git_ref_sha(m.repo_root, er, m.ctx),
+        .None => new_head,
+    }
+    let head_right = cur_ref_after == expected_ref
+    let expected_moved_ok = match main_head_before {
+        .Some(mhb) => expected_tip.is_some() && expected_tip != .Some(mhb.clone()),
+        .None => expected_tip.is_some(),
+    }
+    if mr.ok && head_right && expected_tip == new_head && new_head.is_some() && expected_moved_ok {
+        let merged_ok = main_head_before.is_none() || git_is_ancestor(m.repo_root, tip, new_head ?? "", m.ctx)
+        if merged_ok {
+            tree_step(mut m, "after-merge-verify")?
+            let jd = TreeJournal { task_id: task_id.clone(), info: info.clone(), phase: "merge_finished", main_head_before: main_head_before.clone(), merge_target: tip.clone(), updated_ms: tree_now_ms() }
+            tree_save_journal(m, jd)?
+            rep.outcome = .Merged
+            rep.commit = new_head
+            rep.reason = "merged branch ${branch} into main"
+            rep.restored = true
+            return rep
+        }
+    }
+
+    // Branch or ref moved unexpectedly: repair only our own merge on a wrongly
+    // moved branch, by compare-and-swap update-ref, and only when safe (branch
+    // tip is exactly our merge commit and its files are clean). Never reset
+    // files, never delete commits we cannot prove are our merge, never report
+    // Merged here.
+    if cur_ref_after != expected_ref || (mr.ok && (!expected_moved_ok || expected_tip != new_head)) {
+        let exp_desc = tree_opt_display(main_branch)
+        let cur_desc = tree_opt_display(cur_ref_after)
+        let notes: Vec<str> = []
+        let repaired = false
+        let safe_clean = true
+        if cur_ref_after != expected_ref {
+            notes.push("HEAD is on ${cur_desc} but merge was verified for ${exp_desc}")
+        } else {
+            notes.push("branch ${exp_desc} state after merge did not match expected merge commit")
+        }
+        let wrong_branch: Option<str> = match cur_ref_after {
+            .Some(w) => {
+                let is_diff = match expected_ref { .Some(er) => w != er, .None => true }
+                if is_diff { .Some(w.clone()) } else { .None }
+            }
+            .None => .None,
+        }
+        match wrong_branch {
+            .Some(wref) => {
+                let wt_sha_opt = git_ref_sha(m.repo_root, wref, m.ctx)
+                match wt_sha_opt {
+                    .Some(wt_sha) => {
+                        let p2_r = m.ctx.run_git(m.repo_root, ["rev-parse", "--verify", "${wt_sha}^2"], true)
+                        let p1_r = m.ctx.run_git(m.repo_root, ["rev-parse", "--verify", "${wt_sha}^1"], true)
+                        let p2 = p2_r.stdout_text().trim()
+                        let w_before = p1_r.stdout_text().trim()
+                        let is_our_merge_commit = p2_r.ok && p2 == tip && p1_r.ok && !w_before.is_empty()
+                        if is_our_merge_commit {
+                            let dirty_w = tree_worktree_status(m, m.repo_root, true)
+                            let files_clean = dirty_w.paths.is_empty() && !dirty_w.has_staged
+                            if files_clean {
+                                // CAS: only moves branch back if its current value
+                                // is still our merge commit `wt_sha`.
+                                let cas = m.ctx.run_git(m.repo_root, ["update-ref", wref.clone(), w_before.clone(), wt_sha.clone()], false)
+                                let tip_back = git_ref_sha(m.repo_root, wref, m.ctx)
+                                if cas.ok && tip_back == .Some(w_before.clone()) {
+                                    repaired = true
+                                    notes.push("branch ${wref} was advanced to our merge ${wt_sha}; restored it to its pre-merge commit ${w_before} via compare-and-swap update-ref. No files were reset or deleted; all worker commits remain on branch ${branch} (${tip})")
+                                } else {
+                                    safe_clean = false
+                                    notes.push("branch ${wref} moved again during repair (compare-and-swap failed); left it untouched at ${tree_opt_display(tip_back)} so no concurrent work is lost. Worker commits remain on branch ${branch} (${tip})")
+                                }
+                            } else {
+                                safe_clean = false
+                                notes.push("did NOT move branch ${wref} back because its working tree or staging area is not clean after the merge; left branch pointer and all files untouched to preserve user work. Worker commits remain on branch ${branch} (${tip}); user should inspect and move the branch back manually")
+                            }
+                        } else {
+                            safe_clean = false
+                            notes.push("branch ${wref} is now at ${wt_sha}, which is not exactly our merge commit of ${tip}; left branch and files completely untouched so no user commits or work are lost. Worker commits remain on branch ${branch} (${tip}); user should inspect and move the branch back manually")
+                        }
+                    }
+                    .None => {
+                        safe_clean = false
+                        notes.push("branch ${wref} ref could not be read after merge; left everything untouched")
+                    }
+                }
+            }
+            .None => {
+                if cur_ref_after.is_none() && expected_ref.is_some() {
+                    let nh_txt = tree_opt_display(new_head)
+                    safe_clean = false
+                    notes.push("merge landed on a detached HEAD (${nh_txt}) instead of expected branch ${exp_desc}; detached HEAD and working tree left untouched (no reset), worker commits remain on branch ${branch} (${tip})")
+                }
+            }
+        }
+        let expected_untouched = expected_tip == main_head_before
+        if !expected_untouched {
+            safe_clean = false
+            notes.push("expected branch ${exp_desc} also changed from ${tree_opt_display(main_head_before)} to ${tree_opt_display(expected_tip)}; left it untouched")
+        }
+        let mh_file0 = path_join(m.git_dir, "MERGE_HEAD")
+        if std.sys.Fs.exists(mh_file0) ?? false {
+            notes.push("an in-progress MERGE_HEAD is present; run recover() and abort_interrupted_merge() to inspect/abort")
+        }
+        let fully_restored = repaired && safe_clean && expected_untouched && !(std.sys.Fs.exists(mh_file0) ?? false)
+        let phase_after = if fully_restored { "conflict_aborted" } else { "merging" }
+        let j_after_wrong = TreeJournal {
+            task_id: task_id.clone(),
+            info: info.clone(),
+            phase: phase_after,
+            main_head_before: main_head_before.clone(),
+            merge_target: tip.clone(),
+            updated_ms: tree_now_ms(),
+        }
+        tree_save_journal(m, j_after_wrong)?
+        rep.outcome = .BranchChanged
+        rep.reason = "refusing to report Merged: merge did not stay on expected branch ${exp_desc}. ${std.text.join(notes, "; ")}. Branch ${branch} is kept."
+        rep.restored = fully_restored
+        rep.commit = git_head(m.repo_root, m.ctx)
+        return rep
+    }
+
+    // Failure / timeout / conflict path on the expected branch: abort cleanly
+    // if a merge is in progress.
+    let conflicts_before = unmerged_paths_now(m)
+    let mh_file = path_join(m.git_dir, "MERGE_HEAD")
+    let had_merge_head = std.sys.Fs.exists(mh_file) ?? false
+    if had_merge_head {
+        let _ = m.ctx.run_git(m.repo_root, ["merge", "--abort"], false)
+    }
+    let still_merge = std.sys.Fs.exists(mh_file) ?? false
+    let post_stage_r = m.ctx.run_git(m.repo_root, ["ls-files", "--stage", "-z"], true)
+    let post_stage = post_stage_r.out
+    let head_after = git_head(m.repo_root, m.ctx)
+    let branch_after = tree_head_full_ref(m)
+    let restored = !still_merge && (post_stage == pre_stage) && (head_after == main_head_before) && (branch_after == expected_ref)
+
+    let j_after = TreeJournal {
+        task_id: task_id.clone(),
+        info: info.clone(),
+        phase: if restored { "conflict_aborted" } else { "merging" },
+        main_head_before: main_head_before.clone(),
+        merge_target: tip.clone(),
+        updated_ms: tree_now_ms(),
+    }
+    tree_save_journal(m, j_after)?
+
+    rep.restored = restored
+    rep.commit = head_after
+    if !conflicts_before.is_empty() {
+        rep.outcome = .Conflict
+        rep.conflict_files = conflicts_before
+        rep.reason = if restored {
+            "git merge reported conflicts; main restored exactly and branch ${branch} is kept"
+        } else {
+            "git merge reported conflicts and main could not be cleanly aborted automatically; branch ${branch} is kept. Run recover() and abort_interrupted_merge()."
+        }
+    } else if m.ctx.run_git(m.repo_root, ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"], true).code != 0 || mr.stderr_text().contains("overwritten") || mr.stderr_text().contains("local changes") {
+        rep.outcome = .LocalChangesConflict
+        rep.blocked_files = if !dirty_now.staged_paths.is_empty() { dirty_now.staged_paths } else { dirty_now.paths }
+        rep.reason = "git refused merge because of local changes in main; main state preserved (${git_short_msg(mr)})"
+    } else {
+        rep.outcome = .MergeFailed
+        rep.reason = "git merge failed: ${git_short_msg(mr)}${if restored { "; main unchanged" } else { "; run recover() for main state" }}"
+    }
+    return rep
+}
+
+priv fn tree_head_full_ref(m: TreeManager) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path_join(m.git_dir, "HEAD")) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let t = raw.trim()
+    if !t.starts_with("ref:") {
+        return .None
+    }
+    let v: view str = t[4..]
+    let name = v.trim()
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+fn tw_in_progress_report(m: TreeManager, rep: BringReport) -> Option<BringReport> needs { std.sys.Fs } {
+    match tree_in_progress_op(m.git_dir, m.repo_root) {
+        .Some(desc) => {
+            let inr = rep.clone()
+            inr.outcome = .InProgressMerge
+            inr.reason = "${desc}. Refusing to touch main; run recover() to inspect and abort_interrupted_merge() (or your own git workflow) first."
+            .Some(inr)
+        }
+        .None => .None,
+    }
+}

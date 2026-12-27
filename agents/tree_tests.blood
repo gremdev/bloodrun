@@ -1,0 +1,349 @@
+namespace agents
+
+// Real-git offline tests in fresh temp directories with isolated HOME and
+// GIT_CONFIG_GLOBAL. Never read or touch the user's git config, and never
+// call a model or network remote.
+
+priv fn tr_ok(ok: bool, msg: str) fails { TreeError } {
+    if !ok {
+        fail TreeError { kind: .GitFailed, message: msg.clone() }
+    }
+}
+
+struct TrEnv {
+    root: str
+    repo: str
+    home: str
+    cfg: str
+    base: str
+    opts: TreeOptions
+}
+
+
+priv fn tw_test_io(e: std.sys.IoError) -> TreeError {
+    terr(.Io, "test io error at ${e.path}: ${e.kind}")
+}
+
+priv fn tr_write_exec(path: str, body: str) -> () needs { std.sys.Fs } fails { TreeError } {
+    std.sys.Fs.remove(path) ?? ()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 493u32) catch {
+        e => fail terr(.Io, "open_mode failed at ${path}: ${e.kind}"),
+    }
+    let wbytes = std.bytes.of_str(body)
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, wbytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match move wr {
+        .Ok(_) => {}
+        .Err(e) => fail tw_test_io(e),
+    }
+}
+
+
+
+priv fn tr_git_raw(cwd: str, args: Vec<str>, env: Vec<str>) -> ProcResult needs { std.sys.Process } {
+    let full: Vec<str> = ["--no-pager", "-c", "user.name=Seed", "-c", "user.email=seed@example.com", "-c", "commit.gpgsign=false"]
+    for a in args {
+        full.push(a.clone())
+    }
+    run_argv_capture("git", full, cwd, env, 30_000, 64 * 1024 * 1024, false)
+}
+
+priv fn tr_git_ok(cwd: str, args: Vec<str>, env: Vec<str>) -> () needs { std.sys.Process } fails { TreeError } {
+    let r = tr_git_raw(cwd, args, env)
+    if !r.ok {
+        fail TreeError { kind: .GitFailed, message: "seed git ${std.text.join(args, " ")} failed: ${git_short_msg(r)}" }
+    }
+}
+
+priv fn tr_env_list(t: TrEnv) -> Vec<str> needs { std.sys.Env } {
+    let p = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    [
+        "PATH=${p}",
+        "HOME=${t.home}",
+        "TMPDIR=${t.root}",
+        "GIT_CONFIG_GLOBAL=${t.cfg}",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_TERMINAL_PROMPT=0",
+        "LANG=C",
+    ]
+}
+
+priv fn tr_mk_env(base_tmp: str) -> TrEnv needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { TreeError } {
+    let home = path_join(base_tmp, "home")
+    std.sys.Fs.create_dir_mode(home, 0o700u32) catch { e => fail tw_test_io(e) }
+    let cfg = path_join(base_tmp, "gitconfig")
+    // Deliberately NO user.name/email in global config: Bloodrun must never rely on it.
+    std.sys.Fs.write(cfg, std.bytes.of_str("[init]\n\tdefaultBranch = main\n")) catch { e => fail tw_test_io(e) }
+    let repo = path_join(base_tmp, "repo")
+    std.sys.Fs.make_dir_all(repo) catch { e => fail tw_test_io(e) }
+    let base = path_join(base_tmp, "bloodrun-wts")
+    let env_over: Vec<(str, str)> = [
+        ("HOME", home.clone()),
+        ("GIT_CONFIG_GLOBAL", cfg.clone()),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ]
+    let policy = TreePolicy { env_overrides: env_over, timeout_ms: 30_000 }
+    let t = TrEnv { root: base_tmp.clone(), repo: repo.clone(), home: home.clone(), cfg: cfg.clone(), base: base.clone(), opts: TreeOptions { policy: policy.clone() } }
+    tr_git_ok(repo, ["init", "-q", "-b", "main"], tr_env_list(t))?
+    return t
+}
+
+priv fn tr_seed_commit(repo: str, fname: str, content: str, msg: str, t: TrEnv) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { TreeError } {
+    let p = path_join(repo, fname)
+    tw_make_parent(p)?
+    std.sys.Fs.write(p, std.bytes.of_str(content)) catch { e => fail tw_test_io(e) }
+    tr_git_ok(repo, ["add", "-A"], tr_env_list(t))?
+    tr_git_ok(repo, ["commit", "-q", "-m", msg.clone()], tr_env_list(t))?
+}
+
+priv fn tw_make_parent(file_path: str) -> () needs { std.sys.Fs } fails { TreeError } {
+    let parent = path_dirname(file_path)
+    std.sys.Fs.make_dir_all(parent) catch { e => fail tw_test_io(e) }
+}
+
+priv fn tr_policy_with_sh(t: TrEnv) -> TreePolicy needs { std.sys.Env } {
+    let p_pol = t.opts.policy.clone()
+    match (std.sys.Env.var("BLOODRUN_TEST_SH")) {
+        .Some(sh_path) => {
+            if !sh_path.is_empty() {
+                p_pol.check_shell = sh_path
+            }
+        }
+        .None => {}
+    }
+    p_pol
+}
+
+priv fn tr_open_manager(t: TrEnv) -> TreeManager needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { TreeError } {
+    let p = tr_policy_with_sh(t)
+    TreeManager.open(t.repo, TreeOptions { policy: p, base_dir: .Some(t.base.clone()) })?
+}
+
+/// Full recursive byte snapshot of a folder (including `.git` objects/refs/index),
+/// returning sorted `(kind:relpath, bytes)` entries for exact comparison.
+priv fn tr_snapshot_tree(dir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { TreeError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    tw_collect_tree(dir, "", mut out)?
+    out.sort()
+    return out
+}
+
+priv fn tw_collect_tree(root: str, rel: str, mut out: Vec<(str, Vec<u8>)>) -> () needs { std.sys.Fs } fails { TreeError } {
+    let full = if rel.is_empty() { root } else { path_join(root, rel) }
+    let entries = std.sys.Fs.list(full) catch { e => fail tw_test_io(e) }
+    for e in entries {
+        let erel = if rel.is_empty() { e.name.clone() } else { "${rel}/${e.name}" }
+        let epath = path_join(root, erel)
+        match e.kind {
+            std.sys.FileKind.Dir => {
+                out.push(("D:${erel}", []))
+                tw_collect_tree(root, erel, mut out)?
+            }
+            std.sys.FileKind.File => {
+                let b = std.sys.Fs.read(epath) catch { err => fail tw_test_io(err) }
+                out.push(("F:${erel}", b.view_of().to_vec()))
+            }
+            std.sys.FileKind.Symlink => {
+                // Read target content via Fs.read (follows link) plus kind marker.
+                let b = std.sys.Fs.read(epath) catch { err => fail tw_test_io(err) }
+                out.push(("L:${erel}", b.view_of().to_vec()))
+            }
+            std.sys.FileKind.Other => {
+                out.push(("O:${erel}", []))
+            }
+        }
+    }
+}
+
+priv fn tr_first_diff(a: Vec<(str, Vec<u8>)>, b: Vec<(str, Vec<u8>)>) -> str {
+    if a.len() != b.len() {
+        return "entry count differs: before=${a.len()} after=${b.len()}"
+    }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 {
+            return "entry ${i} path differs: before='${a[i].0}' after='${b[i].0}'"
+        }
+        if a[i].1 != b[i].1 {
+            return "entry '${a[i].0}' content differs (${a[i].1.len()} vs ${b[i].1.len()} bytes)"
+        }
+    }
+    ""
+}
+
+priv fn tr_assert_folder_same(before: Vec<(str, Vec<u8>)>, root: str, label: str) -> () needs { std.sys.Fs } fails { TreeError } {
+    let after = tr_snapshot_tree(root)?
+    let diff = tr_first_diff(before, after)
+    if !diff.is_empty() {
+        fail TreeError { kind: .GitFailed, message: "${label}: folder changed unexpectedly: ${diff}" }
+    }
+}
+
+priv fn tr_stage_dump(repo: str, t: TrEnv) -> Vec<u8> needs { std.sys.Process, std.sys.Env } {
+    let r = tr_git_raw(repo, ["ls-files", "--stage", "-z"], tr_env_list(t))
+    return r.out
+}
+
+priv fn tr_read(repo: str, rel: str) -> str needs { std.sys.Fs } fails { TreeError } {
+    let p = path_join(repo, rel)
+    let b = std.sys.Fs.read(p) catch { e => fail tw_test_io(e) }
+    return b.to_str() catch { std.Malformed { .. } => fail terr(.Io, "file is not valid UTF-8: ${p}") }
+}
+
+test "create worktree outside status worker uncommitted changes saved and merged without user git identity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tree-basic")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "src/a.txt", "base\n", "init", t)?
+        let status_before = tr_git_raw(t.repo, ["status", "--porcelain=v1", "-uall"], tr_env_list(t)).out
+
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("task1")?
+        require_info_outside(t.repo, info.path)?
+        // Main git status unchanged (worktrees outside project never picked up).
+        let status_after = tr_git_raw(t.repo, ["status", "--porcelain=v1", "-uall"], tr_env_list(t)).out
+        tr_ok(status_before == status_after, "main status changed after worktree add")?
+        // Worktree created on base commit; write changes + untracked file without staging or committing.
+        std.sys.Fs.write(path_join(info.path, "src/a.txt"), std.bytes.of_str("base\nworker change\n"))?
+        std.sys.Fs.write(path_join(info.path, "worker new file.txt"), std.bytes.of_str("untracked work\n"))?
+        // Keep one dirty file in main unrelated to branch changes.
+        std.sys.Fs.write(path_join(t.repo, "main-local-untracked.txt"), std.bytes.of_str("user untracked\n"))?
+        let user_untracked_before = tr_read(t.repo, "main-local-untracked.txt")?
+
+        let tip_opt = m.snapshot("task1")?
+        let .Some(tip) = tip_opt else { fail terr(.GitFailed, "snapshot returned no commit") }
+        let wt_clean = tr_git_raw(info.path, ["status", "--porcelain=v1", "-uall"], tr_env_list(t)).stdout_text()
+        tr_ok(wt_clean.is_empty(), "worktree should be clean after snapshot, got: ${wt_clean}")?
+        let author = tr_git_raw(info.path, ["log", "-1", "--format=%an <%ae>"], tr_env_list(t)).stdout_text().trim()
+        tr_ok(author == "Bloodrun <bloodrun@localhost>", "snapshot author must be Bloodrun, got ${author}")?
+        // Check `show_diff` lists both files.
+        let diff = m.show_diff("task1")?
+        tr_ok(diff.files.contains("src/a.txt") && diff.files.contains("worker new file.txt"), "diff files wrong: ${std.text.join(diff.files, ",")}")?
+        tr_ok(std.sys.Fs.exists(diff.patch_path)?, "patch file written outside worktree")?
+
+        let rep = m.bring_in("task1", BringOptions {})?
+        tr_ok(rep.outcome == .Merged, "expected Merged, got ${rep.outcome}: ${rep.reason}")?
+        tr_ok(tr_read(t.repo, "src/a.txt")? == "base\nworker change\n", "main missing worker edit to src/a.txt")?
+        tr_ok(tr_read(t.repo, "worker new file.txt")? == "untracked work\n", "main missing worker new file")?
+        tr_ok(tr_read(t.repo, "main-local-untracked.txt")? == user_untracked_before, "main untracked file changed")?
+        // Worktree and branch kept by default.
+        tr_ok(std.sys.Fs.exists(info.path)?, "worktree still present")?
+        // Idempotent second bring-in -> AlreadyMerged, main tree unchanged.
+        let before_second = tr_snapshot_tree(t.repo)?
+        let rep2 = m.bring_in("task1", BringOptions {})?
+        tr_ok(rep2.outcome == .AlreadyMerged, "second bring_in should be AlreadyMerged, got ${rep2.outcome}")?
+        tr_assert_folder_same(before_second, t.repo, "after second bring_in")?
+    }
+}
+
+priv fn require_info_outside(repo: str, wt: str) -> () fails { TreeError } {
+    if path_inside(wt, repo) {
+        fail terr(.UnsafePath, "worktree ${wt} is inside main repo ${repo}")
+    }
+}
+
+test "dirty main files staged unstaged untracked ignored are never touched and conflicts name files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tree-dirty")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, ".gitignore", "ignored.txt\nignored-dir/\n", "ignore", t)?
+        tr_seed_commit(t.repo, "overlap.txt", "base\n", "base", t)?
+        tr_seed_commit(t.repo, "cleanmerge.txt", "c0\n", "cm", t)?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("dt")?
+        std.sys.Fs.write(path_join(info.path, "overlap.txt"), std.bytes.of_str("worker version\n"))?
+        std.sys.Fs.write(path_join(info.path, "cleanmerge.txt"), std.bytes.of_str("c0\nworker-cm\n"))?
+        std.sys.Fs.write(path_join(t.repo, "overlap.txt"), std.bytes.of_str("USER LOCAL EDIT\n"))?
+        std.sys.Fs.write(path_join(t.repo, "staged-user.txt"), std.bytes.of_str("user staged\n"))?
+        tr_git_ok(t.repo, ["add", "staged-user.txt"], tr_env_list(t))?
+        std.sys.Fs.write(path_join(t.repo, "user untracked\nfile.txt"), std.bytes.of_str("user untracked\n"))?
+        std.sys.Fs.write(path_join(t.repo, "ignored.txt"), std.bytes.of_str("user ignored\n"))?
+
+        let before_w = tr_working_snapshot(t.repo)?
+        let before_g = tr_main_git_identity(t.repo, t)
+
+        let rep1 = m.bring_in("dt", BringOptions {})?
+        tr_ok(rep1.outcome == .LocalChangesConflict, "expected LocalChangesConflict, got ${rep1.outcome}: ${rep1.reason}")?
+        tr_ok(rep1.blocked_files.contains("overlap.txt"), "blocked files should name overlap.txt: ${std.text.join(rep1.blocked_files, ",")}")?
+        tr_assert_main_untouched(before_w, before_g, t, "main after blocked overlap")?
+
+        let info2 = m.create_worktree("dt-clean")?
+        std.sys.Fs.write(path_join(info2.path, "another-new.txt"), std.bytes.of_str("new from worker\n"))?
+        std.sys.Fs.write(path_join(info2.path, ".gitignore"), std.bytes.of_str("ignored-dir/\n"))?
+        std.sys.Fs.write(path_join(info2.path, "ignored.txt"), std.bytes.of_str("TRACKED ON BRANCH\n"))?
+        let rep2 = m.bring_in("dt-clean", BringOptions {})?
+        tr_ok(rep2.outcome == .LocalChangesConflict, "ignored local file collision should block: ${rep2.outcome} ${rep2.reason}")?
+        tr_ok(rep2.blocked_files.contains("ignored.txt"), "blocked files name ignored.txt: ${std.text.join(rep2.blocked_files, ",")}")?
+        tr_ok(tr_read(t.repo, "ignored.txt")? == "user ignored\n", "ignored file content was overwritten")?
+        tr_assert_main_untouched(before_w, before_g, t, "main after ignored collision")?
+
+        // Non-overlapping merge in main with staged file + unrelated dirty files: never lose local state.
+        let info3 = m.create_worktree("dt-nonoverlap")?
+        std.sys.Fs.write(path_join(info3.path, "cleanmerge2.txt"), std.bytes.of_str("brand new file\n"))?
+        let bw3 = tr_working_snapshot(t.repo)?
+        let bg3 = tr_main_git_identity(t.repo, t)
+        let rep3 = m.bring_in("dt-nonoverlap", BringOptions {})?
+        if rep3.outcome == .Merged {
+            tr_ok(tr_read(t.repo, "cleanmerge2.txt")? == "brand new file\n", "nonoverlap file merged")?
+            tr_ok(tr_read(t.repo, "overlap.txt")? == "USER LOCAL EDIT\n", "unstaged edit lost")?
+            tr_ok(tr_read(t.repo, "staged-user.txt")? == "user staged\n", "staged file lost")?
+            tr_ok(tr_read(t.repo, "ignored.txt")? == "user ignored\n", "ignored file lost")?
+            // Stage list still contains staged-user.txt and index entries for cleanmerge2 added.
+            let after_st = tr_git_raw(t.repo, ["diff", "--cached", "--name-only"], tr_env_list(t)).stdout_text()
+            tr_ok(after_st.contains("staged-user.txt"), "user staged change no longer staged after merge: ${after_st}")?
+        } else {
+            tr_assert_main_untouched(bw3, bg3, t, "main after non-overlap refusal")?
+        }
+    }
+}
+
+priv fn tr_working_snapshot(repo: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { TreeError } {
+    let all = tr_snapshot_tree(repo)?
+    let filtered: Vec<(str, Vec<u8>)> = []
+    for item in all {
+        if item.0.len() > 5 {
+            let p = item.0[2..]
+            if p == ".git" || p.starts_with(".git/") {
+                continue
+            }
+        }
+        filtered.push(item.clone())
+    }
+    return filtered
+}
+
+priv fn tr_main_git_identity(repo: str, t: TrEnv) -> Vec<u8> needs { std.sys.Process, std.sys.Env } {
+    let stage = tr_git_raw(repo, ["ls-files", "--stage", "-z"], tr_env_list(t))
+    let refs_all = tr_git_raw(repo, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/"], tr_env_list(t))
+    let rb = std.bytes.Bytes.new()
+    for ln in refs_all.stdout_text().lines() {
+        if !ln.starts_with("refs/heads/bloodrun/") && !ln.is_empty() {
+            rb.push_str("${ln}\n")
+        }
+    }
+    let refs = ProcResult { code: refs_all.code, ok: refs_all.ok, timed_out: false, out: rb.view_of().to_vec(), err: [], out_capped: false, err_capped: false, elapsed_ms: 0 }
+    let head = tr_git_raw(repo, ["symbolic-ref", "-q", "HEAD"], tr_env_list(t))
+    let head_oid = tr_git_raw(repo, ["rev-parse", "--verify", "HEAD"], tr_env_list(t))
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(stage.out.view_of())
+    buf.push_byte(10u8)
+    buf.push_bytes(refs.out.view_of())
+    buf.push_byte(10u8)
+    buf.push_bytes(head.out.view_of())
+    buf.push_byte(10u8)
+    buf.push_bytes(head_oid.out.view_of())
+    return buf.view_of().to_vec()
+}
+
+priv fn tr_assert_main_untouched(before_w: Vec<(str, Vec<u8>)>, before_g: Vec<u8>, t: TrEnv, label: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { TreeError } {
+    let after_w = tr_working_snapshot(t.repo)?
+    let d = tr_first_diff(before_w, after_w)
+    if !d.is_empty() {
+        fail terr(.GitFailed, "${label}: main working tree changed: ${d}")
+    }
+    let after_g = tr_main_git_identity(t.repo, t)
+    if after_g != before_g {
+        fail terr(.GitFailed, "${label}: main git HEAD/refs/index entries changed")
+    }
+}

@@ -1,0 +1,181 @@
+namespace agents
+
+// Offline real-git tests for check command permission/timeouts, conflicts,
+// hooks policy and signing policy. Shell text used here is POSIX (dash-safe).
+
+test "check command runs in worktree under caller permission decision and keeps output short" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tcheck1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("chk1")?
+        std.sys.Fs.write(path_join(info.path, "only_in_worktree.flag"), std.bytes.of_str("yes"))?
+
+        // Deny decision: never runs.
+        std.sys.Fs.remove(path_join(info.path, "deny-ran.flag")) ?? ()
+        let cmd_deny = "touch deny-ran.flag"
+        let r_deny = m.bring_in("chk1", BringOptions { check: .Some(CheckInput { command: cmd_deny.clone(), decision: core.Decision.Deny { why: "user deny rule" } }) })?
+        tr_ok(r_deny.outcome == .CheckBlocked, "deny should block check: ${r_deny.outcome}")?
+        tr_ok(!std.sys.Fs.exists(path_join(info.path, "deny-ran.flag"))?, "denied command still ran")?
+        tr_ok(tr_read(t.repo, "base.txt")? == "base\n", "main touched after check deny")?
+
+        // Ask without approval: blocked.
+        let r_ask = m.bring_in("chk1", BringOptions { check: .Some(CheckInput { command: cmd_deny, decision: core.Decision.Ask { why: "ask rule" }, user_approved: false }) })?
+        tr_ok(r_ask.outcome == .CheckBlocked && !std.sys.Fs.exists(path_join(info.path, "deny-ran.flag"))?, "unapproved Ask should not run")?
+
+        // Ask WITH user approval runs and passes, proving cwd is the worktree (only_in_worktree.flag exists there, not in main).
+        let check_cmd = "test -f only_in_worktree.flag && test ! -f /nonexistent-bloodrun-test"
+        let r_ok = m.bring_in("chk1", BringOptions { check: .Some(CheckInput { command: check_cmd, decision: core.Decision.Ask { why: "ask rule" }, user_approved: true }) })?
+        tr_ok(r_ok.outcome == .Merged, "approved check should merge: ${r_ok.outcome} ${r_ok.reason}")?
+        tr_ok(r_ok.check is .Some(_), "check result attached")?
+        match r_ok.check {
+            .Some(cr) => tr_ok(cr.ran && cr.passed, "check ran and passed")?,
+            .None => {}
+        }
+        tr_ok(std.sys.Fs.exists(path_join(t.repo, "only_in_worktree.flag"))?, "branch changes merged into main")?
+    }
+}
+
+test "failing check does not bring anything in and output preview is short" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tcheck2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("chkfail")?
+        std.sys.Fs.write(path_join(info.path, "feature.txt"), std.bytes.of_str("worker feature\n"))?
+        let before_w = tr_working_snapshot(t.repo)?
+        let before_g = tr_main_git_identity(t.repo, t)
+
+        // Generate >20KB output with a distinctive marker near the end, then exit 7.
+        let big_cmd = "seq 1 1500 | while read line; do echo \"filler output line 0123456789\"; done; echo FINAL_TAIL_MARKER; exit 7"
+        let rep = m.bring_in("chkfail", BringOptions { check: .Some(CheckInput { command: big_cmd, decision: core.Decision.Allow }) })?
+        tr_ok(rep.outcome == .CheckFailed, "expected CheckFailed, got ${rep.outcome}")?
+        match rep.check {
+            .Some(cr) => {
+                tr_ok(cr.ran && !cr.passed && cr.code == 7, "check exit code preserved: ${cr.code}")?
+                tr_ok(cr.truncated, "long output flagged truncated")?
+                tr_ok(cr.output_preview.len() < 5000, "preview too long: ${cr.output_preview.len()}")?
+                tr_ok(cr.output_preview.contains("FINAL_TAIL_MARKER"), "tail of failure output kept in preview")?
+            }
+            .None => fail TreeError { kind: .GitFailed, message: "check result missing" },
+        }
+        tr_assert_main_untouched(before_w, before_g, t, "main after failed check")?
+        // Worker branch still holds feature.txt committed.
+        let d = m.show_diff("chkfail")?
+        tr_ok(d.files.contains("feature.txt"), "branch kept worker files after check failure")?
+    }
+}
+
+test "timed out check kills whole process group and never merges" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tcheckto")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("chktop")?
+        std.sys.Fs.write(path_join(info.path, "w.txt"), std.bytes.of_str("w"))?
+        // Subshell grandchild would write orphan-after-sleep after 1s if group kill failed.
+        let slow_cmd = "(sleep 1; touch orphan-after-sleep) & echo started; wait"
+        let rep = m.bring_in("chktop", BringOptions { check: .Some(CheckInput { command: slow_cmd, decision: core.Decision.Allow, timeout_ms: 150 }) })?
+        tr_ok(rep.outcome == .CheckFailed, "expected CheckFailed on timeout: ${rep.outcome}")?
+        match rep.check {
+            .Some(cr) => tr_ok(cr.timed_out && !cr.passed, "check marked timed_out")?,
+            .None => fail TreeError { kind: .GitFailed, message: "missing check result" },
+        }
+        // Wait real 1.5s with a direct process run to give any orphan a chance to write the marker.
+        let _ = run_argv_capture("sleep", ["1.5"], "", tr_env_list(t), 5_000, 1024, false)
+        tr_ok(!std.sys.Fs.exists(path_join(info.path, "orphan-after-sleep"))?, "orphan grandchild survived check timeout process-group kill")?
+        tr_ok(!(std.sys.Fs.exists(path_join(t.repo, "w.txt")) ?? false), "timed out check must not merge branch files")?
+    }
+}
+
+test "conflict returns exact conflict files leaves main untouched and builds task spec" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tconf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        let fname = "conflict file.txt"
+        tr_seed_commit(t.repo, fname, "original\n", "init", t)?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("conf1")?
+        std.sys.Fs.write(path_join(info.path, fname), std.bytes.of_str("worker branch change\n"))?
+        m.snapshot("conf1")?
+        // Main advances on same file (branch diverged on main).
+        tr_seed_commit(t.repo, fname, "main branch change\n", "main move", t)?
+        std.sys.Fs.write(path_join(info.path, "worker-extra.txt"), std.bytes.of_str("extra\n"))?
+        // Also an uncommitted worker file should be snapshotted into branch and kept.
+        std.sys.Fs.write(path_join(info.path, fname), std.bytes.of_str("worker uncommitted latest\n"))?
+
+        let before_w = tr_working_snapshot(t.repo)?
+        let before_g = tr_main_git_identity(t.repo, t)
+        let rep = m.bring_in("conf1", BringOptions {})?
+        tr_ok(rep.outcome == .Conflict, "expected Conflict, got ${rep.outcome}: ${rep.reason}")?
+        tr_ok(rep.conflict_files.contains(fname), "conflict file list names '${fname}': ${std.text.join(rep.conflict_files, ",")}")?
+        tr_ok(rep.restored, "report marks main restored")?
+        tr_assert_main_untouched(before_w, before_g, t, "main after conflict")?
+
+        // Conflict branch work is intact and recoverable.
+        let btip = git_ref_sha(info.path, "refs/heads/bloodrun/conf1", m.ctx)
+        tr_ok(btip.is_some(), "task branch still exists after conflict")?
+        let wt_content = tr_read(info.path, fname)?
+        tr_ok(wt_content == "worker uncommitted latest\n", "worker latest uncommitted change was kept")?
+
+        // Build task spec for an agent to resolve the conflict -> feeds straight into task graph.
+        let spec = conflict_task_spec(rep, "resolve-conf1", "opencode")
+        let graph_init = GraphInit { tasks: [spec], limits: GraphLimits {}, lead_agent: "builtin" }
+        let g = new_graph(graph_init)?
+        tr_ok(g.tasks.len() == 1 && g.tasks[0].paths.contains(fname) && !g.tasks[0].read_only, "conflict TaskSpec valid in task graph")?
+    }
+}
+
+test "crash during real merge with MERGE_HEAD on disk recovers via report and abort restores main" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tmmerge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "a.txt", "base\n", "init", t)?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("midm")?
+        std.sys.Fs.write(path_join(info.path, "a.txt"), std.bytes.of_str("branch side\n"))?
+        m.snapshot("midm")?
+        tr_seed_commit(t.repo, "a.txt", "main side\n", "main change", t)?
+        // Also add an unrelated untracked file in main before the interrupted merge.
+        std.sys.Fs.write(path_join(t.repo, "untracked-before.txt"), std.bytes.of_str("keep me\n"))?
+
+        let before_w = tr_working_snapshot(t.repo)?
+        let before_stage = tr_stage_dump(t.repo, t)
+        let head_before = tr_git_raw(t.repo, ["rev-parse", "HEAD"], tr_env_list(t)).stdout_text()
+
+        // Simulate Bloodrun being SIGKILLed right after `git merge` entered conflict and exited:
+        // run git merge directly on main (leaves MERGE_HEAD, unmerged index stages and conflict markers).
+        let raw_merge = m.ctx.run_git(t.repo, ["merge", "--no-ff", "--no-edit", "bloodrun/midm"], false)
+        tr_ok(!raw_merge.ok, "raw merge should conflict for this setup")?
+        tr_ok(std.sys.Fs.exists(path_join(m.git_dir, "MERGE_HEAD")) ?? false, "MERGE_HEAD should exist after conflicted merge")?
+
+        let opts2 = TreeOptions { policy: m.ctx.policy.clone(), base_dir: .Some(t.base.clone()) }
+        let m2 = TreeManager.open(t.repo, opts2)?
+        let rec = m2.recover()
+        tr_ok(!rec.busy && rec.in_progress_merge, "recover reports in-progress merge in main")?
+        tr_ok(rec.unmerged_files.contains("a.txt"), "recover lists unmerged files: ${std.text.join(rec.unmerged_files, ",")}")?
+        tr_ok(rec.summary.len() >= 1, "recover summary says what it found")?
+
+        // While merge in progress, bring_in refuses cleanly and touches nothing.
+        let refused = m2.bring_in("midm", BringOptions {})?
+        tr_ok(refused.outcome == .InProgressMerge, "bring_in refuses over open MERGE_HEAD: ${refused.outcome}")?
+
+        // Abort interrupted merge -> restores main exactly.
+        let aborted = m2.abort_interrupted_merge()?
+        tr_ok(aborted, "abort_interrupted_merge succeeded")?
+        let after_w = tr_working_snapshot(t.repo)?
+        tr_ok(tr_first_diff(before_w, after_w) == "", "working tree restored exactly: ${tr_first_diff(before_w, after_w)}")?
+        tr_ok(before_stage == tr_stage_dump(t.repo, t), "index stage entries restored exactly")?
+        tr_ok(tr_git_raw(t.repo, ["rev-parse", "HEAD"], tr_env_list(t)).stdout_text() == head_before, "HEAD restored")?
+        // Worker branch tip still holds worker commit.
+        tr_ok(git_ref_sha(t.repo, "refs/heads/bloodrun/midm", m2.ctx).is_some(), "worker branch kept after abort")?
+    }
+}

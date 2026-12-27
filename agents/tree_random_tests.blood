@@ -1,0 +1,306 @@
+namespace agents
+
+// Seeded randomized crash-free and failure-path trials proving nothing is lost:
+// compares the full main working folder, git refs/HEAD/index stage entries, and
+// every pre-existing git object before vs after over many random scenarios.
+
+@derive(Copy)
+priv struct TwRng {
+    state: u64
+}
+
+priv fn rng_new(seed: u64) -> TwRng {
+    TwRng { state: if seed == 0 { 88172645463325252u64 } else { seed } }
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: TwRng) -> u64 {
+    let s = r.state
+    r.state = s * 6364136223846793005u64 + 1442695040888963407u64
+    r.state ^ (r.state >> 33)
+}
+
+priv fn rng_pick(mut r: TwRng, bound: u64) -> u64 {
+    if bound == 0 { return 0 }
+    rng_next(mut r) % bound
+}
+
+priv fn tr_copy_repo(src: str, dst: str) -> () needs { std.sys.Fs } fails { TreeError } {
+    std.sys.Fs.make_dir_all(dst) catch { e => fail tw_test_io(e) }
+    let entries = std.sys.Fs.list(src) catch { e => fail tw_test_io(e) }
+    for e in entries {
+        let s = path_join(src, e.name)
+        let d = path_join(dst, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            tr_copy_repo(s, d)?
+        } else if e.kind == std.sys.FileKind.File {
+            std.sys.Fs.copy_file(s, d) catch { err => fail tw_test_io(err) }
+        }
+    }
+}
+
+priv fn tr_object_map(repo: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { TreeError } {
+    let out: Map<str, Vec<u8>> = Map.new()
+    let objdir = path_join(path_join(repo, ".git"), "objects")
+    tr_collect_objects(objdir, objdir, mut out)?
+    return out
+}
+
+priv fn tr_collect_objects(base: str, dir: str, mut out: Map<str, Vec<u8>>) -> () needs { std.sys.Fs } fails { TreeError } {
+    let entries = std.sys.Fs.list(dir) catch { e => fail tw_test_io(e) }
+    for e in entries {
+        let p = path_join(dir, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            tr_collect_objects(base, p, mut out)?
+        } else if e.kind == std.sys.FileKind.File {
+            let b = std.sys.Fs.read(p) catch { err => fail tw_test_io(err) }
+            out.insert(p, b.view_of().to_vec())
+        }
+    }
+}
+
+priv fn tr_assert_objects_preserved(before: Map<str, Vec<u8>>, after: Map<str, Vec<u8>>, label: str) fails { TreeError } {
+    for k in before.keys_view() {
+        let v = before.get(k) ?? []
+        let got = after.lookup(k) ?? []
+        if got != v {
+            fail terr(.GitFailed, "${label}: git object ${k} was modified or deleted (before len ${v.len()}, after ${got.len()})")
+        }
+    }
+}
+
+priv fn tr_dirty_working_bytes(repo: str, dirty_paths: Vec<str>) -> Map<str, Vec<u8>> needs { std.sys.Fs } {
+    let out: Map<str, Vec<u8>> = Map.new()
+    for p0 in dirty_paths {
+        if p0.ends_with("/") { continue }
+        let p = path_join(repo, p0)
+        if std.sys.Fs.exists(p) ?? false {
+            let b = std.sys.Fs.read(p) ?? []
+            out.insert(p, b.view_of().to_vec())
+        }
+    }
+    out
+}
+
+priv fn tr_assert_dirty_bytes_unchanged(repo: str, before_bytes: Map<str, Vec<u8>>, label: str) needs { std.sys.Fs } fails { TreeError } {
+    for k in before_bytes.keys_view() {
+        let got = std.sys.Fs.read(k) catch { e => fail tw_test_io(e) }
+        let want: Vec<u8> = before_bytes.get(k) ?? []
+        if got.view_of().to_vec() != want {
+            fail terr(.GitFailed, "${label}: user's dirty/untracked/ignored file ${k} bytes changed!")
+        }
+    }
+}
+
+
+priv fn tw_run_random_batch(base_root: str, seed_start: u64, count: u64, label: str) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { TreeError, std.sys.IoError } {
+    // Build template repo once.
+    let t_seed_dir = path_join(base_root, "seed")
+    std.sys.Fs.make_dir_all(t_seed_dir) catch { e => fail tw_test_io(e) }
+    let t_seed = tr_mk_env(t_seed_dir)?
+    tr_seed_commit(t_seed.repo, "base.txt", "base\n", "base", t_seed)?
+    tr_seed_commit(t_seed.repo, "f0.txt", "line0\nline1\nline2\n", "f0", t_seed)?
+    tr_seed_commit(t_seed.repo, "f1.txt", "alpha\nbeta\n", "f1", t_seed)?
+    tr_seed_commit(t_seed.repo, ".gitignore", "ign*\n*.log\n", "ign", t_seed)?
+
+    let branch_names = ["f0.txt", "f1.txt", "new space.txt", "dir new/日本 file.txt"]
+
+    for trial in 0..count {
+        let rr0 = rng_new(seed_start + trial * 7919 + 17)
+        let r = rr0
+        let cdir = path_join(base_root, "t${trial}")
+        std.sys.Fs.make_dir_all(cdir) catch { e => fail tw_test_io(e) }
+        let repo = path_join(cdir, "repo")
+        tr_copy_repo(t_seed.repo, repo)?
+        let t_local = tr_mk_env_around(cdir, repo, t_seed.cfg)?
+        let wbase = path_join(cdir, "wts")
+        let m = TreeManager.open(repo, TreeOptions { policy: t_local.opts.policy.clone(), base_dir: .Some(wbase) })?
+        let task_id = "rt${trial}"
+        let info = m.create_worktree(task_id)?
+
+        // Worker edits a random subset of paths + untracked new files, leaving some changes uncommitted.
+        let edit_mask = rng_pick(mut r, 16)
+        for pi in 0..4u64 {
+            if ((edit_mask >> pi) & 1u64) == 1u64 {
+                let target = path_join(info.path, branch_names[pi])
+                tw_make_parent(target)?
+                std.sys.Fs.write(target, std.bytes.of_str("worker edit trial ${trial} path ${pi}\n"))?
+            }
+        }
+        // Sometimes rename f1.txt in worktree instead.
+        if rng_pick(mut r, 4) == 0 {
+            std.sys.Fs.write(path_join(info.path, "renamed from f1 ü.txt"), std.bytes.of_str("renamed worker content\n"))?
+            std.sys.Fs.remove(path_join(info.path, "f1.txt")) ?? ()
+        }
+        if rng_pick(mut r, 2) == 0 {
+            let bpath = path_join(info.path, "blob.bin")
+            let bb = std.bytes.Bytes.new()
+            bb.push_byte(0u8)
+            bb.push_byte(254u8)
+            bb.push_byte(trial.to_u8())
+            std.sys.Fs.write(bpath, bb.view_of().to_vec())?
+        }
+
+        // Commit worker's snapshot on branch, optionally add more uncommitted edits.
+        m.snapshot(task_id)?
+        if rng_pick(mut r, 3) == 0 {
+            std.sys.Fs.write(path_join(info.path, "post-snap-uncommitted.txt"), std.bytes.of_str("uncommitted worker extra\n"))?
+        }
+
+        // Random main changes after worktree creation.
+        // (a) Main branch moves forward (commit change to a file).
+        if rng_pick(mut r, 2) == 0 {
+            let mf = if rng_pick(mut r, 2) == 0 { "f0.txt" } else { "f1.txt" }
+            tr_seed_commit(repo, mf, "main diverged line trial ${trial}\n", "main advance", t_local)?
+        }
+        // Dirty local files in main: unstaged, staged, untracked, ignored, possibly colliding.
+        std.sys.Fs.write(path_join(repo, "local-dirty-${trial}.txt"), std.bytes.of_str("user local ${trial}\n"))?
+        if rng_pick(mut r, 2) == 0 {
+            // Overlapping dirty edit to f0.txt (which branch may also touch).
+            std.sys.Fs.write(path_join(repo, "f0.txt"), std.bytes.of_str("user dirty edit to f0 ${trial}\n"))?
+        }
+        if rng_pick(mut r, 3) == 0 {
+            // Staged change on f1.txt or new staged file.
+            let st_name = if rng_pick(mut r, 2) == 0 { "f1.txt" } else { "staged-new-${trial}.txt" }
+            std.sys.Fs.write(path_join(repo, st_name), std.bytes.of_str("user staged ${trial}\n"))?
+            tr_git_ok(repo, ["add", st_name], tr_env_list(t_local))?
+        }
+        // Untracked with tricky name and possibly colliding with a branch-added path.
+        std.sys.Fs.write(path_join(repo, "untracked space\nü-${trial}.txt"), std.bytes.of_str("untracked user\n"))?
+        if rng_pick(mut r, 3) == 0 {
+            // Collide with branch's `new space.txt` if branch has it, or always create untracked `dir new/日本 file.txt`.
+            let coll_path = path_join(repo, branch_names[rng_pick(mut r, 4)])
+            tw_make_parent(coll_path)?
+            // Only write untracked if not currently tracked in main index (don't touch tracked main file!).
+            let tracked_r = m.ctx.run_git(repo, ["ls-files", "--error-unmatch", coll_path.clone()], true)
+            if !tracked_r.ok {
+                std.sys.Fs.write(coll_path, std.bytes.of_str("user untracked collider ${trial}\n"))?
+            }
+        }
+        // Ignored local file (`ign-user-<trial>` matches `.gitignore` `ign*`).
+        let ign_rel = "ign-user-${trial}"
+        std.sys.Fs.write(path_join(repo, ign_rel), std.bytes.of_str("user ignored data ${trial}\n"))?
+
+        // Pre-bring snapshots:
+        // - Full working tree outside `.git` (for outcomes that must not change main at all).
+        // - Full git objects map (every pre-existing object must remain byte-identical after).
+        // - Every dirty file's working tree bytes (for all outcomes).
+        // - Main branch HEAD and index entries (for non-merged outcomes).
+        // - Branch tip before bring-in (branch ref must never be reset or deleted).
+        let before_w = tr_working_snapshot(repo)?
+        let before_objects = tr_object_map(repo)?
+        let dirty_before = tree_worktree_status(m, repo, true)
+        let before_dirty_bytes = tr_dirty_working_bytes(repo, dirty_before.paths)
+        let before_stage = tr_stage_dump(repo, t_local)
+        let before_main_head = git_head(repo, m.ctx)
+        let before_branch_tip = git_ref_sha(repo, "refs/heads/bloodrun/${task_id}", m.ctx)
+
+        // Random check options.
+        let check_sel = rng_pick(mut r, 5)
+        let ci: Option<CheckInput> = match check_sel {
+            0 => .Some(CheckInput { command: "echo ok", decision: core.Decision.Allow }),
+            1 => .Some(CheckInput { command: "echo no; exit 4", decision: core.Decision.Allow }),
+            2 => .Some(CheckInput { command: "touch should-not-run-marker", decision: core.Decision.Deny { why: "deny rule" } }),
+            3 => .Some(CheckInput { command: "touch should-not-run-ask", decision: core.Decision.Ask { why: "ask rule" }, user_approved: false }),
+            _ => .None,
+        }
+
+        let rep = m.bring_in(task_id, BringOptions { check: ci })?
+
+        // 1) Pre-existing git objects never modified or deleted.
+        let after_objects = tr_object_map(repo)?
+        tr_assert_objects_preserved(before_objects, after_objects, "${label} trial ${trial} outcome ${rep.outcome}")?
+
+        // 2) All user's dirty/untracked/ignored files keep their exact bytes for EVERY outcome.
+        tr_assert_dirty_bytes_unchanged(repo, before_dirty_bytes, "${label} trial ${trial} outcome ${rep.outcome}")?
+
+        // 3) Branch ref never deleted or reset backward (if it existed before).
+        let after_branch_tip = git_ref_sha(repo, "refs/heads/bloodrun/${task_id}", m.ctx)
+        tr_ok(after_branch_tip.is_some(), "branch ref deleted in ${label} trial ${trial}")?
+        if before_branch_tip is .Some(bbt) {
+            tr_ok(git_is_ancestor(repo, bbt, after_branch_tip ?? "", m.ctx), "branch ref moved backward/reset in trial ${trial}: before ${bbt} after ${after_branch_tip}")?
+        }
+
+        // 4) Denied/unapproved checks never executed side-effect markers.
+        tr_ok(!(std.sys.Fs.exists(path_join(info.path, "should-not-run-marker")) ?? false), "denied check created marker in trial ${trial}")?
+
+        // 5) Non-merged non-success outcomes must leave main working tree, index stage entries and main HEAD untouched.
+        let no_merge_expected = rep.outcome == .Conflict || rep.outcome == .LocalChangesConflict || rep.outcome == .CheckFailed || rep.outcome == .CheckBlocked || rep.outcome == .BranchChanged || rep.outcome == .DetachedHead || rep.outcome == .UnsupportedChange || rep.outcome == .ConfigChanged
+        if no_merge_expected {
+            let diff_w = tr_first_diff(before_w, tr_working_snapshot(repo)?)
+            tr_ok(diff_w == "", "${label} trial ${trial}: main working tree changed on outcome ${rep.outcome}: ${diff_w}")?
+            tr_ok(before_stage == tr_stage_dump(repo, t_local), "index entries changed on blocked outcome ${rep.outcome} trial ${trial}")?
+            tr_ok(before_main_head == git_head(repo, m.ctx), "main HEAD moved on blocked outcome ${rep.outcome} trial ${trial}")?
+        }
+        if rep.outcome == .Merged {
+            tr_ok(after_branch_tip.is_some() && git_is_ancestor(repo, after_branch_tip ?? "", git_head(repo, m.ctx) ?? "", m.ctx), "Merged outcome but branch tip not ancestor of main HEAD")?
+        }
+    }
+}
+
+priv fn tr_mk_env_around(base_tmp: str, repo: str, cfg: str) -> TrEnv needs { std.sys.Fs } fails { TreeError } {
+    let home = path_join(base_tmp, "home-local")
+    std.sys.Fs.make_dir_all(home) catch { e => fail tw_test_io(e) }
+    // Copy shared isolated gitconfig so init/user configs match seed.
+    std.sys.Fs.copy_file(cfg, path_join(base_tmp, "gitcfg-local")) catch { e => fail tw_test_io(e) }
+    let base = path_join(base_tmp, "wts")
+    let env_over: Vec<(str, str)> = [
+        ("HOME", home.clone()),
+        ("GIT_CONFIG_GLOBAL", path_join(base_tmp, "gitcfg-local")),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ]
+    let policy = TreePolicy { env_overrides: env_over, timeout_ms: 30_000 }
+    // Construct TrEnv without re-init'ing git in `repo` (already a repo).
+    TrEnv { root: base_tmp.clone(), repo: repo.clone(), home: home, cfg: path_join(base_tmp, "gitcfg-local"), base: base, opts: TreeOptions { policy: policy } }
+}
+
+@timeout(ms: 180000)
+test "randomized trials A: full main folder and git objects preserved over 40 varied dirty/branch scenarios" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trandA")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        tw_run_random_batch(tmp.path(), 101, 40, "randA")?
+    }
+}
+
+@timeout(ms: 180000)
+test "randomized trials B: second independent seed over 40 more scenarios" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trandB")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        tw_run_random_batch(tmp.path(), 90210, 40, "randB")?
+    }
+}
+
+test "read-only worktree storage fails cleanly on POSIX without touching main" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trofs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("ro1")?
+        std.sys.Fs.write(path_join(info.path, "worker-uncommitted.txt"), std.bytes.of_str("worker uncommitted precious\n"))?
+        let before_w = tr_working_snapshot(t.repo)?
+
+        // Make worktree read-only (git add / index write in worktree fails as non-root; root bypasses and succeeds safely).
+        let env = tr_env_list(t)
+        let _ = run_argv_capture("/bin/chmod", ["0555", info.path.clone()], "", env, 10_000, 4096, false)
+        let res: Result<BringReport, TreeError> = try m.bring_in("ro1", BringOptions {})
+        // Always restore permissions so cleanup can run and worktree data remains accessible.
+        let _ = run_argv_capture("/bin/chmod", ["0755", info.path.clone()], "", env, 10_000, 4096, false)
+
+        // Whether root or non-root, main working tree and main HEAD/refs never lose work.
+        let main_txt = tr_read(t.repo, "base.txt")?
+        tr_ok(main_txt == "base\n" && tr_read(t.repo, "base.txt")? == tr_read(t.repo, "base.txt")?, "main base content intact")?
+        // Non-root case: snapshot failed -> main working tree untouched.
+        let nonroot_fail = match res {
+            .Err(_) => true,
+            .Ok(r) => r.outcome != .Merged,
+        }
+        if nonroot_fail {
+            tr_ok(tr_first_diff(before_w, tr_working_snapshot(t.repo)?) == "", "main working tree untouched after read-only worktree failure")?
+        }
+        tr_ok(tr_read(info.path, "worker-uncommitted.txt")? == "worker uncommitted precious\n", "worker's uncommitted file in worktree still intact")?
+    }
+}

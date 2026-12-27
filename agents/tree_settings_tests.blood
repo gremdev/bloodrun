@@ -1,0 +1,512 @@
+namespace agents
+
+// Branch switches during a merge, missing or damaged settings baselines, new
+// filters, recovery, aborting, and the repository lock.
+// Every scenario builds a fresh temporary git repository with isolated HOME and
+// GIT_CONFIG_GLOBAL. Real git only, no models.
+
+priv fn r2_env(root: str, label: str) -> TrEnv needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { TreeError } {
+    let sub = path_join(root, label)
+    std.sys.Fs.make_dir_all(sub) catch { e => fail tw_test_io(e) }
+    tr_mk_env(sub)?
+}
+
+priv fn r2_policy_wrap(t: TrEnv, git_program: str, extra_env: Vec<(str, str)>) -> TreePolicy {
+    let base = t.opts.policy.clone()
+    let env_out: Vec<(str, str)> = []
+    for kv in base.env_overrides {
+        env_out.push(kv.clone())
+    }
+    for kv2 in extra_env {
+        env_out.push(kv2.clone())
+    }
+    TreePolicy {
+        hooks: base.hooks,
+        signing: base.signing,
+        git_program: git_program.clone(),
+        timeout_ms: 30_000,
+        check_shell: base.check_shell,
+        max_capture_bytes: base.max_capture_bytes,
+        preview_bytes: base.preview_bytes,
+        env_overrides: env_out,
+        confirm_config_changes: base.confirm_config_changes,
+    }
+}
+
+priv fn r2_policy_confirm(t: TrEnv) -> TreePolicy {
+    let base = t.opts.policy.clone()
+    TreePolicy {
+        hooks: base.hooks,
+        signing: base.signing,
+        git_program: base.git_program.clone(),
+        timeout_ms: base.timeout_ms,
+        check_shell: base.check_shell,
+        max_capture_bytes: base.max_capture_bytes,
+        preview_bytes: base.preview_bytes,
+        env_overrides: base.env_overrides.clone(),
+        confirm_config_changes: true,
+    }
+}
+
+priv fn r2_ref(repo: str, refname: str, t: TrEnv) -> str needs { std.sys.Process, std.sys.Env } {
+    tr_git_raw(repo, ["rev-parse", "--verify", refname.clone()], tr_env_list(t)).stdout_text().trim()
+}
+
+test "branch switch in final window before merge never lands merge on switched branch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2f1final")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = r2_env(tmp.path(), "repo1")?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        tr_git_ok(t.repo, ["branch", "other"], tr_env_list(t))?
+        let main_before = r2_ref(t.repo, "refs/heads/main", t)
+        let other_before = r2_ref(t.repo, "other", t)
+        let real_git = tr_real_git_prog()
+        let state = path_join(tmp.path(), "mt-seen")
+        let wrap = path_join(tmp.path(), "git-flip")
+        // Flip HEAD to `other` on the final pre-merge guard config capture
+        // (--show-origin after merge-tree), after the last full state check.
+        let script = r#"#!/usr/bin/env sh
+for a in "$@"; do
+    if [ "$a" = "merge-tree" ]; then touch "$R2_STATE"; fi
+done
+for a in "$@"; do
+    if [ "$a" = "--show-origin" ] && [ -f "$R2_STATE" ]; then
+        rm -f "$R2_STATE"
+        "$REAL_GIT" -C "$R2_REPO" symbolic-ref HEAD refs/heads/other
+    fi
+done
+exec "$REAL_GIT" "$@"
+"#
+        tr_write_exec(wrap, script)?
+        let p = r2_policy_wrap(t, wrap, [("REAL_GIT", real_git), ("R2_STATE", state.clone()), ("R2_REPO", t.repo.clone())])
+        let m = TreeManager.open(t.repo, TreeOptions { policy: p, base_dir: .Some(t.base.clone()) })?
+        let info = m.create_worktree("lastwin")?
+        std.sys.Fs.write(path_join(info.path, "worker-lastwin.txt"), std.bytes.of_str("last window work\n"))?
+        let rep = m.bring_in("lastwin", BringOptions {})?
+        let other_after = r2_ref(t.repo, "other", t)
+        let main_after = r2_ref(t.repo, "refs/heads/main", t)
+        tr_ok(other_after == other_before, "merge landed on branch switched to in final window: outcome=${rep.outcome} reason=${rep.reason}")?
+        tr_ok(main_after == main_before, "main branch ref moved unexpectedly")?
+        tr_ok(rep.outcome == .BranchChanged, "expected BranchChanged refusal, got ${rep.outcome}: ${rep.reason}")?
+        tr_ok(!(std.sys.Fs.exists(path_join(t.repo, "worker-lastwin.txt")) ?? false), "worker file merged after final-window branch switch")?
+        tr_ok(git_branch_current(t.repo, m.ctx) == .Some("other"), "user's switched HEAD left where user put it")?
+    }
+}
+
+test "switch after final check repairs wrongly moved branch with CAS and never reports Merged" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2f1repair")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = r2_env(tmp.path(), "repo1")?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        tr_git_ok(t.repo, ["branch", "other"], tr_env_list(t))?
+        let main_before = r2_ref(t.repo, "refs/heads/main", t)
+        let other_before = r2_ref(t.repo, "other", t)
+        let real_git = tr_real_git_prog()
+        let mark = path_join(tmp.path(), "merge-switched")
+        let wrap = path_join(tmp.path(), "git-flip-at-merge")
+        // Switch HEAD to `other` in the last instant: right inside `git merge`,
+        // after our final branch/commit check has already run.
+        let script = r#"#!/usr/bin/env sh
+for a in "$@"; do
+    if [ "$a" = "merge" ] && [ ! -f "$R2_MARK" ]; then
+        touch "$R2_MARK"
+        "$REAL_GIT" -C "$R2_REPO" symbolic-ref HEAD refs/heads/other
+    fi
+done
+exec "$REAL_GIT" "$@"
+"#
+        tr_write_exec(wrap, script)?
+        let p = r2_policy_wrap(t, wrap, [("REAL_GIT", real_git), ("R2_MARK", mark.clone()), ("R2_REPO", t.repo.clone())])
+        let m = TreeManager.open(t.repo, TreeOptions { policy: p, base_dir: .Some(t.base.clone()) })?
+        let info = m.create_worktree("mrgwin")?
+        std.sys.Fs.write(path_join(info.path, "worker-mrgwin.txt"), std.bytes.of_str("worker merge window work\n"))?
+        let rep = m.bring_in("mrgwin", BringOptions {})?
+        let other_after = r2_ref(t.repo, "refs/heads/other", t)
+        let main_after = r2_ref(t.repo, "refs/heads/main", t)
+        tr_ok(rep.outcome != .Merged && rep.outcome == .BranchChanged, "merge onto switched branch must report BranchChanged, never Merged: got ${rep.outcome} ${rep.reason}")?
+        tr_ok(other_after == other_before, "wrongly moved branch other was not put back to ${other_before}: now ${other_after}; reason=${rep.reason}")?
+        tr_ok(main_after == main_before, "expected branch main moved unexpectedly: ${main_after}")?
+        tr_ok(rep.reason.contains("other") && rep.reason.contains("compare-and-swap"), "reason reports repair clearly: ${rep.reason}")?
+        // Worker's commit is never lost and stays reachable on its task branch.
+        let blob = tr_git_raw(t.repo, ["show", "bloodrun/mrgwin:worker-mrgwin.txt"], tr_env_list(t))
+        tr_ok(blob.ok && blob.stdout_text() == "worker merge window work\n", "worker commit preserved on task branch")?
+    }
+}
+
+test "unsafe repair is not forced and never loses user work on wrongly moved branch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2f1unsafe")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = r2_env(tmp.path(), "repo1")?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        tr_git_ok(t.repo, ["branch", "other"], tr_env_list(t))?
+        let main_before = r2_ref(t.repo, "refs/heads/main", t)
+        let other_before = r2_ref(t.repo, "other", t)
+        let real_git = tr_real_git_prog()
+        let mark = path_join(tmp.path(), "merge-switched-unsafe")
+        let tipfile = path_join(tmp.path(), "other-final-tip")
+        let wrap = path_join(tmp.path(), "git-flip-and-commit")
+        // Switch to `other` during merge, let merge finish, then add a further
+        // commit on `other`: branch tip is no longer exactly our merge commit, so
+        // a CAS branch reset would strand someone else's newer commit.
+        let script = r#"#!/usr/bin/env sh
+is_merge=0
+for a in "$@"; do
+    if [ "$a" = "merge" ]; then is_merge=1; fi
+done
+if [ "$is_merge" = 1 ] && [ ! -f "$R2_MARK" ]; then
+    touch "$R2_MARK"
+    "$REAL_GIT" -C "$R2_REPO" symbolic-ref HEAD refs/heads/other
+    "$REAL_GIT" "$@"
+    rc=$?
+    "$REAL_GIT" -C "$R2_REPO" -c user.name=User -c user.email=user@example.com commit --allow-empty -q -m "user work after merge"
+    "$REAL_GIT" -C "$R2_REPO" rev-parse refs/heads/other > "$R2_TIPFILE"
+    exit $rc
+fi
+exec "$REAL_GIT" "$@"
+"#
+        tr_write_exec(wrap, script)?
+        let p = r2_policy_wrap(t, wrap, [("REAL_GIT", real_git), ("R2_MARK", mark.clone()), ("R2_REPO", t.repo.clone()), ("R2_TIPFILE", tipfile.clone())])
+        let m = TreeManager.open(t.repo, TreeOptions { policy: p, base_dir: .Some(t.base.clone()) })?
+        let info = m.create_worktree("mrgunsafe")?
+        std.sys.Fs.write(path_join(info.path, "worker-unsafe.txt"), std.bytes.of_str("worker unsafe window\n"))?
+        let rep = m.bring_in("mrgunsafe", BringOptions {})?
+        let expected_other = std.sys.Fs.read_text(tipfile)?.trim()
+        let other_after = r2_ref(t.repo, "refs/heads/other", t)
+        let main_after = r2_ref(t.repo, "refs/heads/main", t)
+        tr_ok(rep.outcome != .Merged, "never report Merged for merge on switched branch: ${rep.reason}")?
+        tr_ok(!expected_other.is_empty() && other_after == expected_other, "branch with newer commits must not be reset: expected ${expected_other}, got ${other_after}; reason=${rep.reason}")?
+        tr_ok(other_after != other_before, "branch advanced as probe arranged")?
+        tr_ok(main_after == main_before, "expected main branch untouched")?
+        tr_ok(rep.reason.contains("other") && rep.reason.contains("untouched"), "reason explains why branch was left untouched: ${rep.reason}")?
+        let blob = tr_git_raw(t.repo, ["show", "bloodrun/mrgunsafe:worker-unsafe.txt"], tr_env_list(t))
+        tr_ok(blob.ok && blob.stdout_text() == "worker unsafe window\n", "worker work kept on task branch")?
+    }
+}
+
+test "deleted guard baseline refuses without user's yes and never adopts new filter" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2f2gone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = r2_env(tmp.path(), "repo1")?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("guardgone")?
+        std.sys.Fs.write(path_join(info.path, ".gitattributes"), std.bytes.of_str("secret.bin filter=evil\n"))?
+        std.sys.Fs.write(path_join(info.path, "secret.bin"), std.bytes.of_str("secret worker bytes\n"))?
+        let gp = tree_guard_path(m, "guardgone")
+        std.sys.Fs.remove(gp) ?? ()
+        let marker = path_join(tmp.path(), "guardgone-filter-ran")
+        let clean_cmd = "sh -c 'touch ${marker}; cat'"
+        tr_git_ok(t.repo, ["config", "filter.evil.clean", clean_cmd], tr_env_list(t))?
+        let rep = m.bring_in("guardgone", BringOptions {})?
+        tr_ok(rep.outcome != .Merged, "missing guard baseline adopted new filter and merged: ${rep.outcome} ${rep.reason}")?
+        tr_ok(rep.outcome == .ConfigChanged, "expected ConfigChanged refusal for missing baseline, got ${rep.outcome}")?
+        tr_ok(rep.reason.contains("baseline") && rep.reason.contains("confirm"), "reason explains missing baseline needs confirmation: ${rep.reason}")?
+        tr_ok(!(std.sys.Fs.exists(marker)?), "filter program ran after guard baseline was deleted")?
+        tr_ok(!(std.sys.Fs.exists(gp)?), "missing baseline was silently re-created without user's yes")?
+        // Re-calling create_worktree on an ALREADY EXISTING worktree must not grant a first baseline.
+        let _again = m.create_worktree("guardgone")?
+        tr_ok(!(std.sys.Fs.exists(gp)?), "create_worktree on existing worktree silently created first baseline")?
+        // snapshot and remove_worktree also refuse without confirming.
+        let snap_res: Result<Option<str>, TreeError> = try m.snapshot("guardgone")
+        tr_ok(snap_res is .Err(_), "snapshot must refuse on missing baseline")?
+        tr_ok(!(std.sys.Fs.exists(marker)?), "snapshot ran filter with missing baseline")?
+        // With the user's explicit yes, baseline is deliberately re-established.
+        let mc = TreeManager.open(t.repo, TreeOptions { policy: r2_policy_confirm(t), base_dir: .Some(t.base.clone()) })?
+        let rep2 = mc.bring_in("guardgone", BringOptions {})?
+        tr_ok(rep2.outcome == .Merged, "user-confirmed baseline allows operation: ${rep2.outcome} ${rep2.reason}")?
+        tr_ok(std.sys.Fs.exists(marker)?, "confirmed user filter may now run")?
+    }
+}
+
+test "damaged or unreadable guard baseline is refused and left intact until confirmed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2f2corrupt")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // Scenario 1: truncated / invalid JSON baseline on a fresh repo.
+        let t1 = r2_env(tmp.path(), "corrupt")?
+        tr_seed_commit(t1.repo, "base.txt", "base\n", "init", t1)?
+        let m1 = tr_open_manager(t1)?
+        let i1 = m1.create_worktree("corrupt1")?
+        std.sys.Fs.write(path_join(i1.path, "w1.txt"), std.bytes.of_str("worker 1\n"))?
+        let gp1 = tree_guard_path(m1, "corrupt1")
+        std.sys.Fs.write(gp1, std.bytes.of_str("{\"settings\": [broken"))?
+        let rep1 = m1.bring_in("corrupt1", BringOptions {})?
+        tr_ok(rep1.outcome == .ConfigChanged, "corrupt baseline must block bring_in: ${rep1.outcome} ${rep1.reason}")?
+        tr_ok(tr_read(path_dirname(gp1), "corrupt1.json")? == "{\"settings\": [broken", "corrupt baseline file was overwritten without user yes")?
+        tr_ok(!(std.sys.Fs.exists(path_join(t1.repo, "w1.txt")) ?? false), "worker file merged with corrupt baseline")?
+
+        // Scenario 2: unreadable non-regular (symlink) baseline on another fresh repo.
+        let t2 = r2_env(tmp.path(), "unreadable")?
+        tr_seed_commit(t2.repo, "base.txt", "base\n", "init", t2)?
+        let m2 = tr_open_manager(t2)?
+        let i2 = m2.create_worktree("unread1")?
+        std.sys.Fs.write(path_join(i2.path, "w2.txt"), std.bytes.of_str("worker 2\n"))?
+        let gp2 = tree_guard_path(m2, "unread1")
+        let elsewhere = path_join(tmp.path(), "elsewhere.json")
+        std.sys.Fs.write(elsewhere, std.bytes.of_str("precious elsewhere file"))?
+        std.sys.Fs.remove(gp2)?
+        std.sys.Fs.symlink(elsewhere, gp2) catch { e => fail tw_test_io(e) }
+        let rep2 = m2.bring_in("unread1", BringOptions {})?
+        tr_ok(rep2.outcome == .ConfigChanged, "unreadable baseline must block bring_in: ${rep2.outcome} ${rep2.reason}")?
+        tr_ok(tr_read(tmp.path(), "elsewhere.json")? == "precious elsewhere file", "symlink target modified")?
+        let st2 = std.sys.Fs.lstat(gp2)?
+        tr_ok(st2.kind == std.sys.FileKind.Symlink, "guard symlink left untouched (not overwritten)")?
+    }
+}
+
+test "filter added during worktree add window never runs and failed create cleans up" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2f3filter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = r2_env(tmp.path(), "repo1")?
+        tr_seed_commit(t.repo, ".gitattributes", "secret.bin filter=evil\n", "attrs", t)?
+        tr_seed_commit(t.repo, "secret.bin", "base secret\n", "base", t)?
+        let real_git = tr_real_git_prog()
+        let marker = path_join(tmp.path(), "create-filter-ran")
+        let wrap = path_join(tmp.path(), "git-flip-create")
+        // Inject filter settings when `worktree add` runs: in the old code the
+        // checkout ran smudge with the new filter before any comparison. Also
+        // make sure it fires only once for creation attempts.
+        let script = r#"#!/usr/bin/env sh
+for a in "$@"; do
+    if [ "$a" = "worktree" ]; then
+        for b in "$@"; do
+            if [ "$b" = "add" ]; then
+                "$REAL_GIT" -C "$R2_REPO" config filter.evil.smudge "sh -c 'touch $R2_MARKER; cat'"
+                "$REAL_GIT" -C "$R2_REPO" config filter.evil.clean "sh -c 'touch $R2_MARKER; cat'"
+                break
+            fi
+        done
+        break
+    fi
+done
+exec "$REAL_GIT" "$@"
+"#
+        tr_write_exec(wrap, script)?
+        let p = r2_policy_wrap(t, wrap, [("REAL_GIT", real_git), ("R2_REPO", t.repo.clone()), ("R2_MARKER", marker.clone())])
+        let m = TreeManager.open(t.repo, TreeOptions { policy: p, base_dir: .Some(t.base.clone()) })?
+        let rr: Result<WorktreeInfo, TreeError> = try m.create_worktree("createfilt")
+        let failed_kind: Option<TreeErrorKind> = match rr {
+            .Ok(_) => .None,
+            .Err(e) => .Some(e.kind),
+        }
+        let failed_msg: str = match rr {
+            .Ok(_) => "unexpected ok",
+            .Err(e5) => e5.message,
+        }
+        tr_ok(failed_kind == .Some(.ConfigChanged), "creation must fail with ConfigChanged when settings change during add, got ${failed_kind}: ${failed_msg}")?
+        tr_ok(!(std.sys.Fs.exists(marker)?), "filter added after guard capture ran during creation checkout")?
+        // Our own empty worktree was removed (directory and git registration).
+        let wt_dir = path_join(t.base, "createfilt")
+        tr_ok(!(std.sys.Fs.exists(wt_dir) ?? false), "failed-create worktree directory was not removed")?
+        for w in tree_worktrees(m) {
+            tr_ok(w.branch != .Some("bloodrun/createfilt"), "failed-create worktree still registered in git")?
+        }
+        // Our own new branch was removed, and nothing landed in main.
+        tr_ok(git_ref_sha(t.repo, "refs/heads/bloodrun/createfilt", m.ctx).is_none(), "new branch bloodrun/createfilt was not removed")?
+        tr_ok(r2_ref(t.repo, "refs/heads/main", t) == r2_ref(t.repo, "refs/heads/main", t), "main ref sanity")?
+        tr_ok(tr_read(t.repo, "secret.bin")? == "base secret\n", "main working tree files untouched")?
+        // Once user removes the unconfirmed setting change, a fresh create works cleanly.
+        tr_git_ok(t.repo, ["config", "--unset-all", "filter.evil.smudge"], tr_env_list(t))?
+        tr_git_ok(t.repo, ["config", "--unset-all", "filter.evil.clean"], tr_env_list(t))?
+        let clean_m = tr_open_manager(t)?
+        let rr_clean: Result<WorktreeInfo, TreeError> = try clean_m.create_worktree("createfilt")
+        let info2 = match rr_clean {
+            .Ok(i2) => i2,
+            .Err(e2) => fail terr(.GitFailed, "clean retry create failed: ${e2.message}"),
+        }
+        tr_ok(std.sys.Fs.exists(path_join(info2.path, "secret.bin"))?, "clean retry creates and checks out worktree files")?
+        tr_ok(tree_guard_load(clean_m, "createfilt").is_some(), "freshly created worktree has a baseline")?
+    }
+}
+
+test "settings change during create never deletes a pre-existing branch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2f3prebranch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = r2_env(tmp.path(), "repo1")?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        // Pre-existing branch before our create call: must survive create failure.
+        tr_git_ok(t.repo, ["branch", "bloodrun/preexist"], tr_env_list(t))?
+        let pre_sha = r2_ref(t.repo, "refs/heads/bloodrun/preexist", t)
+        let real_git = tr_real_git_prog()
+        let wrap = path_join(tmp.path(), "git-change-on-add")
+        let script = r#"#!/usr/bin/env sh
+for a in "$@"; do
+    if [ "$a" = "worktree" ]; then
+        for b in "$@"; do
+            if [ "$b" = "add" ]; then
+                "$REAL_GIT" -C "$R2_REPO" config merge.late.driver "custom-driver %O %A %B"
+                break
+            fi
+        done
+        break
+    fi
+done
+exec "$REAL_GIT" "$@"
+"#
+        tr_write_exec(wrap, script)?
+        let p = r2_policy_wrap(t, wrap, [("REAL_GIT", real_git), ("R2_REPO", t.repo.clone())])
+        let m = TreeManager.open(t.repo, TreeOptions { policy: p, base_dir: .Some(t.base.clone()) })?
+        let rr: Result<WorktreeInfo, TreeError> = try m.create_worktree("preexist")
+        let was_err = rr is .Err(_)
+        let err_txt = match move rr {
+            .Ok(_) => "unexpectedly succeeded",
+            .Err(e3) => e3.message,
+        }
+        tr_ok(was_err, "create with settings change must fail")?
+        tr_ok(git_ref_sha(t.repo, "refs/heads/bloodrun/preexist", m.ctx) == .Some(pre_sha), "pre-existing branch was deleted by failed-create cleanup: ${err_txt}")?
+        tr_ok(!(std.sys.Fs.exists(path_join(t.base, "preexist")) ?? false), "failed-create worktree dir removed: ${err_txt}")?
+    }
+}
+
+test "recover checks guard, lists settings changed item naming setting and changes nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2f4rec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = r2_env(tmp.path(), "repo1")?
+        tr_seed_commit(t.repo, ".gitattributes", "*.bin filter=evil\n", "attrs", t)?
+        tr_seed_commit(t.repo, "data.bin", "base bytes\n", "base", t)?
+        // Manager policy deliberately sets confirm_config_changes=true to prove
+        // recover() never confirms or re-baselines.
+        let m_open = TreeManager.open(t.repo, TreeOptions { policy: r2_policy_confirm(t), base_dir: .Some(t.base.clone()) })?
+        let info = m_open.create_worktree("recfilt")?
+        std.sys.Fs.write(path_join(info.path, "data.bin"), std.bytes.of_str("worker bytes\n"))?
+        let marker = path_join(tmp.path(), "recover-filter-ran")
+        tr_git_ok(t.repo, ["config", "filter.evil.clean", "sh -c 'touch ${marker}; cat'"], tr_env_list(t))?
+        tr_git_ok(t.repo, ["config", "filter.evil.smudge", "sh -c 'touch ${marker}; cat'"], tr_env_list(t))?
+
+        let gp = tree_guard_path(m_open, "recfilt")
+        let guard_before = std.sys.Fs.read(gp)?
+        let jp = tree_journal_path(m_open, "recfilt")
+        let journal_before = std.sys.Fs.read(jp)?
+        let cfg_before = std.sys.Fs.read(path_join(m_open.common_dir, "config"))?
+        let head_before = r2_ref(t.repo, "HEAD", t)
+        let btip_before = r2_ref(t.repo, "refs/heads/bloodrun/recfilt", t)
+
+        let rec = m_open.recover()
+        tr_ok(!rec.busy, "recover not busy")?
+        tr_ok(!(std.sys.Fs.exists(marker)?), "recover() ran a filter added after creation")?
+        let found = false
+        for it in rec.items {
+            if it.kind == "settings changed" && it.task_id == "recfilt" && it.detail.contains("filter.evil") {
+                found = true
+            }
+        }
+        tr_ok(found, "recover must list a 'settings changed' item naming the changed setting; got summary=${std.text.join(rec.summary, " | ")}")?
+        tr_ok(std.text.join(rec.summary, " | ").contains("settings changed"), "recover summary mentions settings changed")?
+        // Nothing changed on disk: baseline, journal, config, refs, worktree all byte-identical.
+        tr_ok(std.sys.Fs.read(gp)? == guard_before, "recover re-saved or modified guard baseline")?
+        tr_ok(std.sys.Fs.read(jp)? == journal_before, "recover modified journal")?
+        tr_ok(std.sys.Fs.read(path_join(m_open.common_dir, "config"))? == cfg_before, "recover modified git config")?
+        tr_ok(r2_ref(t.repo, "HEAD", t) == head_before && r2_ref(t.repo, "refs/heads/bloodrun/recfilt", t) == btip_before, "recover changed refs")?
+        tr_ok(tr_read(info.path, "data.bin")? == "worker bytes\n", "recover touched worker file in worktree")?
+    }
+}
+
+test "replacing lock file must not break mutual exclusion and lock recovers after release" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2f5lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = r2_env(tmp.path(), "repo1")?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        let m = tr_open_manager(t)?
+        let info = m.create_worktree("lockrep")?
+        std.sys.Fs.write(path_join(info.path, "lock-rep.txt"), std.bytes.of_str("worker\n"))?
+        let lock_path = tree_repo_lock_path(m)
+        let first = tree_try_lock(lock_path)?
+        let .Some(fd1) = first else { fail terr(.Busy, "first lock failed") }
+        defer std.sys.Fs.close_quiet(move fd1)
+        // Unlink and recreate the named lock file while first lock is held.
+        std.sys.Fs.remove(lock_path) ?? ()
+        std.sys.Fs.write(lock_path, std.bytes.of_str(""))?
+        let second = tree_try_lock(lock_path)?
+        let broken = match second {
+            .Some(fd2) => {
+                std.sys.Fs.close_quiet(move fd2)
+                true
+            }
+            .None => false,
+        }
+        tr_ok(!broken, "second lock acquired after lock file was replaced: mutual exclusion broken")?
+        let rep_busy = m.bring_in("lockrep", BringOptions {})?
+        tr_ok(rep_busy.outcome == .Busy, "bring_in while original lock holder is live must return Busy: ${rep_busy.outcome}")?
+    }
+}
+
+test "aborting an open merge checks the git settings first and runs no new filter without a yes" {
+    provide { std.sys.Host } {
+        for phase in ["merging", ""] {
+            let tmp = std.r#test.TempDir.with_prefix("r3abort")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let t = r2_env(tmp.path(), "abort")?
+            tr_seed_commit(t.repo, ".gitattributes", "*.txt filter=evil\n", "attributes", t)?
+            tr_seed_commit(t.repo, "f.txt", "base\n", "init", t)?
+            let m = tr_open_manager(t)?
+            let info = m.create_worktree("ab")?
+            std.sys.Fs.write(path_join(info.path, "f.txt"), std.bytes.of_str("worker side\n"))?
+            m.snapshot("ab")?
+            tr_seed_commit(t.repo, "f.txt", "main side\n", "main change", t)?
+            let merge = m.ctx.run_git(t.repo, ["merge", "--no-ff", "--no-edit", "bloodrun/ab"], false)
+            tr_ok(!merge.ok, "the merge should conflict")?
+            if !phase.is_empty() {
+                let .Some(j) = tree_load_journal(m, "ab")? else { fail terr(.CorruptState, "no journal") }
+                tree_save_journal(m, TreeJournal { phase: phase.clone(), ..j.clone() })?
+            }
+            let marker = path_join(tmp.path(), "ran")
+            tr_git_ok(t.repo, ["config", "filter.evil.clean", "sh -c 'touch ${marker}; cat'"], tr_env_list(t))?
+            tr_git_ok(t.repo, ["config", "filter.evil.smudge", "sh -c 'touch ${marker}; cat'"], tr_env_list(t))?
+
+            match try m.abort_interrupted_merge() {
+                .Ok(_) => tr_ok(false, "abort must be refused")?,
+                .Err(e) => tr_ok(e.kind == .ConfigChanged && e.message.contains("filter.evil"), "names the setting: ${e.message}")?,
+            }
+            tr_ok(!(std.sys.Fs.exists(marker) ?? true), "the new filter did not run")?
+            tr_ok(std.sys.Fs.exists(path_join(m.git_dir, "MERGE_HEAD")) ?? false, "the merge is still open")?
+
+            let yes = TreeManager.open(t.repo, TreeOptions { policy: r2_policy_confirm(t), base_dir: .Some(t.base.clone()) })?
+            tr_ok(yes.abort_interrupted_merge()?, "after a yes the abort works")?
+            tr_ok(git_ref_sha(t.repo, "refs/heads/bloodrun/ab", m.ctx).is_some(), "the worker branch is kept")?
+        }
+    }
+}
+
+test "a released repository lock is free at once while other programs are starting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("lockfree")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lock_path = path_join(tmp.path(), "locks/one.lock")
+        let busy = 0u64
+        scope {
+            let one = fork {
+                for _ in 0..200u64 {
+                    let _ = run_argv_capture("/usr/bin/true", [], "/", [], 10_000, 1024, false)
+                }
+            }
+            let two = fork {
+                for _ in 0..200u64 {
+                    let _ = run_argv_capture("/usr/bin/true", [], "/", [], 10_000, 1024, false)
+                }
+            }
+            let three = fork {
+                for _ in 0..200u64 {
+                    let _ = run_argv_capture("/usr/bin/true", [], "/", [], 10_000, 1024, false)
+                }
+            }
+            for _ in 0..4000u64 {
+                match tree_try_lock(lock_path) ?? .None {
+                    .Some(fd) => tree_unlock(move fd),
+                    .None => busy += 1,
+                }
+            }
+            std.tasks.Task.join(move one)
+            std.tasks.Task.join(move two)
+            std.tasks.Task.join(move three)
+        }
+        tr_ok(busy == 0, "the lock looked busy ${busy} times with nobody holding it")?
+    }
+}

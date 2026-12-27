@@ -1,0 +1,146 @@
+namespace agents
+
+// Compatibility and prefix-overlap tests: git wrappers simulating older git
+// options, nested directory/file collisions, and non-registered leftover dirs.
+
+test "ignored directory prefix and untracked file parent prefix never overwritten" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tprefix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, ".gitignore", "build/\n", "ign", t)?
+        tr_seed_commit(t.repo, "keep.txt", "keep\n", "init", t)?
+        let m = tr_open_manager(t)?
+
+        // 1) Incoming branch tracks build/keep.txt while main ignores build/ and has user file build/cache.bin inside it.
+        let info = m.create_worktree("pref1")?
+        let bdir = path_join(info.path, "build")
+        std.sys.Fs.make_dir_all(bdir) catch { e => fail tw_test_io(e) }
+        std.sys.Fs.write(path_join(bdir, "keep.txt"), std.bytes.of_str("branch build keep\n"))?
+        tr_git_ok(info.path, ["add", "-f", "build/keep.txt"], tr_env_list(t))?
+        tr_git_ok(info.path, ["commit", "-q", "-m", "track build/keep.txt"], tr_env_list(t))?
+
+        let mbuild = path_join(t.repo, "build")
+        std.sys.Fs.make_dir_all(mbuild) catch { e => fail tw_test_io(e) }
+        std.sys.Fs.write(path_join(mbuild, "cache.bin"), std.bytes.of_str("USER CACHED BINARY\n"))?
+
+        let bw1 = tr_working_snapshot(t.repo)?
+        let r1 = m.bring_in("pref1", BringOptions {})?
+        tr_ok(r1.outcome == .LocalChangesConflict, "ignored dir build/ collision should block: ${r1.outcome} ${r1.reason}")?
+        tr_ok(!r1.blocked_files.is_empty(), "blocked_files non-empty: ${std.text.join(r1.blocked_files, ",")}")?
+        tr_ok(tr_read(t.repo, "build/cache.bin")? == "USER CACHED BINARY\n", "user ignored file inside ignored dir untouched")?
+        tr_ok(tr_first_diff(bw1, tr_working_snapshot(t.repo)?) == "", "main working tree unchanged")?
+
+        // 2) Main has an untracked FILE `nest`; branch adds tracked directory `nest/child.txt`.
+        let info2 = m.create_worktree("pref2")?
+        let nd = path_join(info2.path, "nest")
+        std.sys.Fs.make_dir_all(nd) catch { e => fail tw_test_io(e) }
+        std.sys.Fs.write(path_join(nd, "child.txt"), std.bytes.of_str("child\n"))?
+        std.sys.Fs.write(path_join(t.repo, "nest"), std.bytes.of_str("USER UNTITLED FILE nest\n"))?
+        let r2 = m.bring_in("pref2", BringOptions {})?
+        tr_ok(r2.outcome == .LocalChangesConflict, "incoming dir over untracked file nest must block: ${r2.outcome} ${r2.reason}")?
+        tr_ok(tr_read(t.repo, "nest")? == "USER UNTITLED FILE nest\n", "user file nest at directory path untouched")?
+    }
+}
+
+priv fn tr_real_git_prog() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("/usr/bin/git") ?? false { return "/usr/bin/git" }
+    "/bin/git"
+}
+
+test "older git without merge-tree write-tree or newer merge flags still merges safely via fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("twrap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        let real_git = tr_real_git_prog()
+
+        // Wrapper 1: rejects `merge-tree` subcommand with exit 129 like git < 2.38.
+        let wrap_mt = path_join(tmp.path(), "git-wrap-mt")
+        let mt_script = r#"#!/usr/bin/env sh
+for a in "$@"; do
+    if [ "$a" = "merge-tree" ]; then
+        echo "error: unknown option 'write-tree'" >&2
+        exit 129
+    fi
+done
+exec "$REAL_GIT" "$@"
+"#
+        tr_write_exec(wrap_mt, mt_script)?
+
+        // Wrapper 2: also rejects `--no-overwrite-ignore` on merge to exercise minimal flag fallback.
+        let wrap_fl = path_join(tmp.path(), "git-wrap-flags")
+        let fl_script = r#"#!/usr/bin/env sh
+for a in "$@"; do
+    if [ "$a" = "merge-tree" ] || [ "$a" = "--no-overwrite-ignore" ]; then
+        echo "error: unknown switch 'overwrite-ignore'" >&2
+        exit 129
+    fi
+done
+exec "$REAL_GIT" "$@"
+"#
+        tr_write_exec(wrap_fl, fl_script)?
+
+        for wp in [wrap_mt.clone(), wrap_fl] {
+            // Append REAL_GIT override explicitly so wrappers never depend on inherited git env.
+            let pol2 = TreePolicy {
+                git_program: wp.clone(),
+                timeout_ms: 30_000,
+                env_overrides: t.opts.policy.env_overrides.clone(),
+            }
+            // Replace policy env overrides including REAL_GIT via helper:
+            let policy_full = tree_policy_with_real_git(pol2, real_git)
+            let m = TreeManager.open(t.repo, TreeOptions { policy: policy_full, base_dir: .Some(t.base.clone()) })?
+            let tid = if wp == wrap_mt { "compatmt" } else { "compatfl" }
+            let info = m.create_worktree(tid)?
+            std.sys.Fs.write(path_join(info.path, "worker-${tid}.txt"), std.bytes.of_str("worker via fallback ${tid}\n"))?
+            let rep = m.bring_in(tid, BringOptions {})?
+            tr_ok(rep.outcome == .Merged, "fallback path merges cleanly for wrapper ${tid}: ${rep.outcome} ${rep.reason}")?
+            tr_ok(tr_read(t.repo, "worker-${tid}.txt")? == "worker via fallback ${tid}\n", "worker file merged via fallback")?
+        }
+    }
+}
+
+fn tree_policy_with_real_git(p: TreePolicy, real_git: str) -> TreePolicy {
+    let pairs = p.env_overrides.clone()
+    let out: Vec<(str, str)> = []
+    for kv in pairs {
+        out.push(kv.clone())
+    }
+    out.push(("REAL_GIT", real_git.clone()))
+    TreePolicy {
+        hooks: p.hooks,
+        signing: p.signing,
+        git_program: p.git_program.clone(),
+        timeout_ms: p.timeout_ms,
+        check_shell: p.check_shell.clone(),
+        max_capture_bytes: p.max_capture_bytes,
+        preview_bytes: p.preview_bytes,
+        env_overrides: out,
+    }
+}
+
+test "partial non-empty unregistered leftover worktree directory reported by recover and never overwritten" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tleftdir")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = tr_mk_env(tmp.path())?
+        tr_seed_commit(t.repo, "base.txt", "base\n", "init", t)?
+        let m = tr_open_manager(t)?
+        // Simulate git worktree add killed leaving non-empty directory not registered in git, with branch ref created:
+        let partial = path_join(m.base_dir, "leftover")
+        std.sys.Fs.make_dir_all(partial)?
+        std.sys.Fs.write(path_join(partial, "worker-saved.txt"), std.bytes.of_str("precious partial work\n"))?
+
+        let rec = m.recover()
+        tr_ok(!rec.busy, "recover works with leftover non-registered directory")?
+        // Create attempt on that id must refuse to overwrite non-empty dir, preserving files.
+        let cr: Result<WorktreeInfo, TreeError> = try m.create_worktree("leftover")
+        match cr {
+            .Err(e) => tr_ok(e.kind == .UnsafePath, "refuses to overwrite non-empty unregistered dir with UnsafePath")?,
+            .Ok(_) => fail terr(.GitFailed, "overwrote non-empty leftover directory"),
+        }
+        tr_ok(tr_read(partial, "worker-saved.txt")? == "precious partial work\n", "partial directory files preserved byte-for-byte")?
+    }
+}

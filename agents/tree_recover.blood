@@ -1,0 +1,320 @@
+namespace agents
+
+// Non-destructive startup recovery report. `recover()` never deletes, resets,
+// aborts or prunes anything: it compares durable journals, git worktree
+// registrations, branch refs and main's MERGE_HEAD/index state, then describes
+// exactly what a restarted Bloodrun found and what can safely be done next.
+
+pub fn TreeManager.list_managed_worktrees(m: TreeManager) -> Vec<WorktreeInfo> needs { std.sys.Process } {
+    let wts = tree_worktrees(m)
+    let out: Vec<WorktreeInfo> = []
+    for e in wts {
+        if e.branch is .Some(b) {
+            if b.starts_with("bloodrun/") {
+                let tail: view str = b[9..]
+                out.push(WorktreeInfo {
+                    task_id: tail.to_owned(),
+                    branch: b.clone(),
+                    path: e.path.clone(),
+                    base_commit: git_head(m.repo_root, m.ctx),
+                    origin_branch: git_branch_current(m.repo_root, m.ctx),
+                    has_submodules: false,
+                    created_ms: 0,
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn TreeManager.recover(m: TreeManager) -> RecoveryReport needs { std.sys.Process, std.sys.Fs } {
+    let lock_path = tree_repo_lock_path(m)
+    let lock_opt: Option<std.os.Fd> = tree_try_lock(lock_path) ?? .None
+    let .Some(lock_fd) = lock_opt else {
+        return RecoveryReport {
+            busy: true,
+            in_progress_merge: false,
+            merge_head: .None,
+            unmerged_files: [],
+            lock_files: [],
+            items: [],
+            summary: ["another Bloodrun process holds the repository lock; retry recover() once that process finishes"],
+        }
+    }
+    defer tree_unlock(move lock_fd)
+
+    let main_head = git_head(m.repo_root, m.ctx)
+    let mh_file = path_join(m.git_dir, "MERGE_HEAD")
+    let has_mh = std.sys.Fs.exists(mh_file) ?? false
+    let merge_head_str: Option<str> = if has_mh {
+        let raw = std.sys.Fs.read_text(mh_file) ?? ""
+        let first = raw.trim().lines()
+        if first.len() > 0 && !first[0].trim().is_empty() { .Some(first[0].trim()) } else { .None }
+    } else {
+        .None
+    }
+    let unmerged_files: Vec<str> = []
+    if has_mh {
+        let ur = m.ctx.run_git(m.repo_root, ["diff", "--name-only", "--diff-filter=U", "-z"], true)
+        for t in split_nul_tokens(ur.out.view_of()) {
+            if !t.is_empty() {
+                unmerged_files.push(t.clone())
+            }
+        }
+    }
+    let items: Vec<RecoveryItem> = []
+    let summary: Vec<str> = []
+    if has_mh {
+        let sha_txt = merge_head_str.clone() ?? "unknown"
+        items.push(RecoveryItem {
+            kind: "main_merge",
+            task_id: "",
+            branch: "",
+            path: m.repo_root.clone(),
+            phase: "merging",
+            head: merge_head_str.clone(),
+            detail: "main has an in-progress merge (MERGE_HEAD=${sha_txt}) with ${unmerged_files.len()} unmerged file(s). Use abort_interrupted_merge() to restore pre-merge state, or resolve it manually.",
+        })
+        summary.push("found an in-progress merge in main (MERGE_HEAD=${sha_txt}); conflicted/unmerged files: ${std.text.join(unmerged_files, ", ")}")
+    } else {
+        match tree_in_progress_op(m.git_dir, m.repo_root) {
+            .Some(op_desc) => {
+                items.push(RecoveryItem { kind: "main_operation", task_id: "", branch: "", path: m.repo_root.clone(), phase: "in_progress", detail: op_desc.clone() })
+                summary.push("found another git operation in progress in main: ${op_desc}")
+            }
+            .None => {}
+        }
+    }
+
+    let wts = tree_worktrees(m)
+    let seen_paths: Set<str> = Set.new()
+    let seen_branches: Set<str> = Set.new()
+
+    let jdir = tree_journal_dir(m)
+    let jdir_exists = std.sys.Fs.exists(jdir) ?? false
+    let jentries: Vec<std.sys.DirEntry> = if jdir_exists { std.sys.Fs.list(jdir) ?? [] } else { [] }
+    for e in jentries {
+        if e.kind != std.sys.FileKind.File || !e.name.ends_with(".json") {
+            continue
+        }
+        let tname = e.name[0..e.name.len() - 5]
+        let tid: str = tname.clone()
+        let j_opt: Option<TreeJournal> = match try tree_load_journal(m, tid) {
+            .Ok(o) => o,
+            .Err(er) => {
+                items.push(RecoveryItem { kind: "corrupt_journal", task_id: tid.clone(), branch: "", path: m.repo_root.clone(), phase: "corrupt", detail: er.message.clone() })
+                summary.push("journal for ${tid} could not be read (${er.message}); worktrees and branches were left untouched")
+                continue
+            }
+        }
+        match j_opt {
+            .None => continue,
+            .Some(j2) => {
+                // Check the program-capable settings/hooks guard first (never
+                // confirming or re-baselining). On a change report a "settings
+                // changed" item naming the setting and do not run status/git
+                // probes inside that worktree; recover() changes nothing.
+                let g_res: Option<str> = match try tree_guard_check(m, j2.task_id, false) {
+                    .Ok(o) => o,
+                    .Err(er) => .Some("guard check failed: ${er.message}"),
+                }
+                match g_res {
+                    .Some(gwhy) => {
+                        items.push(RecoveryItem {
+                            kind: "settings changed",
+                            task_id: j2.task_id.clone(),
+                            branch: j2.info.branch.clone(),
+                            path: j2.info.path.clone(),
+                            phase: j2.phase.clone(),
+                            detail: "settings changed (guard check): ${gwhy}; worktree left untouched, no baseline re-saved and no status/checkout probes run inside it",
+                        })
+                        summary.push("settings changed for task ${j2.task_id} on branch ${j2.info.branch}: ${gwhy} (left untouched, baseline not re-saved)")
+                        let _ = seen_paths.insert(j2.info.path.clone())
+                        let _ = seen_branches.insert(short_branch_ref(j2.info.branch))
+                    }
+                    .None => {
+                        tree_record_journal(m, j2, wts, main_head, has_mh, merge_head_str, mut seen_paths, mut seen_branches, mut items, mut summary)
+                    }
+                }
+            }
+        }
+    }
+
+    // Registered bloodrun worktrees without a journal (killed before journal write).
+    for w in wts {
+        let b_matches = match w.branch {
+            .Some(b) => b.starts_with("bloodrun/"),
+            .None => false,
+        }
+        if path_inside(w.path, m.base_dir) || b_matches {
+            if !seen_paths.contains(w.path) {
+                let short_b = w.branch ?? "detached"
+                let merged = branch_merged_flag(m, short_b, main_head)
+                items.push(RecoveryItem {
+                    kind: "unrecorded_worktree",
+                    task_id: leaf_name(w.path),
+                    branch: short_b.clone(),
+                    path: w.path.clone(),
+                    phase: "unrecorded",
+                    head: w.head.clone(),
+                    merged_into_main: merged,
+                    detail: "worktree is registered in git under the Bloodrun worktree area or on a bloodrun branch but has no journal; it was preserved untouched",
+                })
+                summary.push("found worktree without a journal at ${w.path} on branch ${short_b} (merged into main: ${merged}); left untouched")
+                let _ = seen_paths.insert(w.path.clone())
+                let _ = seen_branches.insert("refs/heads/${short_b}")
+            }
+        }
+    }
+
+    // Branch-only refs refs/heads/bloodrun/* without a worktree: commits preserved.
+    let refs = git_list_refs(m.repo_root, "refs/heads/bloodrun", m.ctx)
+    for pair in refs {
+        let refname = pair.0
+        let tip_sha = pair.1
+        if seen_branches.contains(refname) {
+            continue
+        }
+        let short_b = if refname.starts_with("refs/heads/") { refname[11..] } else { refname }
+        let merged = main_head.is_some() && git_is_ancestor(m.repo_root, tip_sha, main_head ?? "", m.ctx)
+        items.push(RecoveryItem {
+            kind: "branch_only",
+            task_id: short_b.clone(),
+            branch: short_b.clone(),
+            path: "",
+            phase: "branch_only",
+            head: .Some(tip_sha.clone()),
+            merged_into_main: merged,
+            detail: "branch ${short_b} has commit ${tip_sha} not checked out in a worktree (merged into main: ${merged}); commits are safe on the branch",
+        })
+        summary.push("found branch ${short_b} at ${tip_sha} without a worktree (merged into main: ${merged}); commits preserved")
+    }
+
+    // Unknown folders directly inside our worktree area: report them, never
+    // descend into or touch them. Known entries are our internal folders and
+    // paths already seen as journals or registered worktrees.
+    let base_exists = std.sys.Fs.exists(m.base_dir) ?? false
+    if base_exists {
+        let base_entries = std.sys.Fs.list(m.base_dir) ?? []
+        for e in base_entries {
+            if e.kind != std.sys.FileKind.Dir {
+                continue
+            }
+            if e.name == "journals" || e.name == "patches" || e.name == "guards" {
+                continue
+            }
+            let full = std.path.normalize(path_join(m.base_dir, e.name))
+            let resolved = std.path.resolve(full) catch { std.sys.IoError { .. } => full.clone() }
+            if seen_paths.contains(full.clone()) || seen_paths.contains(resolved.clone()) {
+                continue
+            }
+            items.push(RecoveryItem {
+                kind: "unknown_folder",
+                task_id: e.name.clone(),
+                branch: "",
+                path: full.clone(),
+                phase: "unknown",
+                detail: "folder ${full} inside the Bloodrun worktree area is not a known worktree, journal or internal folder; left untouched",
+            })
+            summary.push("found unknown folder in worktree area: ${full} (left untouched)")
+        }
+    }
+
+    let locks = tw_find_lock_files(m)
+    for lp in locks {
+        summary.push("found a git lock file (possible leftover from a killed git process; remove manually once confirmed no git runs): ${lp}")
+    }
+
+    RecoveryReport {
+        busy: false,
+        in_progress_merge: has_mh,
+        merge_head: merge_head_str.clone(),
+        unmerged_files: unmerged_files,
+        lock_files: locks,
+        items: items,
+        summary: summary,
+    }
+}
+
+fn branch_merged_flag(m: TreeManager, branch: str, main_head: Option<str>) -> bool needs { std.sys.Process } {
+    let bsha = git_ref_sha(m.repo_root, short_branch_ref(branch), m.ctx)
+    match (bsha, main_head) {
+        (.Some(b), .Some(mh)) => git_is_ancestor(m.repo_root, b, mh, m.ctx),
+        _ => false,
+    }
+}
+
+priv fn tree_record_journal(m: TreeManager, j: TreeJournal, wts: Vec<WtEntry>, main_head: Option<str>, has_mh: bool, merge_head_str: Option<str>, mut seen_paths: Set<str>, mut seen_branches: Set<str>, mut items: Vec<RecoveryItem>, mut summary: Vec<str>) needs { std.sys.Process, std.sys.Fs } {
+    let bref = short_branch_ref(j.info.branch)
+    let tip = git_ref_sha(m.repo_root, bref, m.ctx)
+    let entry = tree_find_wt(wts, j.info.path)
+    let dir_exists = std.sys.Fs.exists(j.info.path) ?? false
+    let dirty = if dir_exists && entry.is_some() { !tree_worktree_status(m, j.info.path, false).paths.is_empty() } else { false }
+    let merged = match (tip, main_head) {
+        (.Some(t), .Some(mh)) => git_is_ancestor(m.repo_root, t, mh, m.ctx),
+        _ => false,
+    }
+    let detail = tw_compute_detail(m, j, entry.is_some(), dir_exists, merged, dirty, has_mh, merge_head_str)
+    items.push(RecoveryItem {
+        kind: "journal",
+        task_id: j.task_id.clone(),
+        branch: j.info.branch.clone(),
+        path: j.info.path.clone(),
+        phase: j.phase.clone(),
+        head: tip,
+        merged_into_main: merged,
+        dirty: dirty,
+        detail: detail.clone(),
+    })
+    summary.push("journal ${j.task_id} (phase ${j.phase}): ${detail}")
+    let _ = seen_paths.insert(j.info.path.clone())
+    let _ = seen_branches.insert(bref)
+}
+
+priv fn tw_compute_detail(m: TreeManager, j: TreeJournal, registered: bool, dir_exists: bool, merged: bool, dirty: bool, has_mh: bool, merge_head_str: Option<str>) -> str needs { std.sys.Process } {
+    if j.phase == "merging" {
+        if has_mh && merge_head_str == .Some(j.merge_target.clone()) {
+            return "process stopped during git merge; main has an open merge of target ${j.merge_target} (pre-merge HEAD was ${j.main_head_before}). Branch work is safe; abort_interrupted_merge() restores main, or resolve manually."
+        }
+        if merged {
+            return "git merge commit completed before stop, and branch tip is now merged into main HEAD; re-running bring_in is a safe no-op"
+        }
+        let cur_head = git_head(m.repo_root, m.ctx)
+        if cur_head != j.main_head_before {
+            return "main HEAD changed after merge started; branch is intact — verify with git status"
+        }
+        return "process stopped after writing merge journal before main HEAD moved; main is still at pre-merge HEAD and branch work is intact"
+    }
+    if j.phase == "creating" {
+        return "interrupted during worktree creation: directory on disk=${dir_exists}, registered in git=${registered}; nothing on the branch was reset"
+    }
+    if j.phase == "removed" {
+        return "worktree removal was recorded; branch ${j.info.branch} still exists with its commits preserved"
+    }
+    return "worktree on disk=${dir_exists}, registered=${registered}, uncommitted changes=${dirty}, branch merged into main=${merged}"
+}
+
+fn tw_find_lock_files(m: TreeManager) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let top: Vec<std.sys.DirEntry> = std.sys.Fs.list(m.git_dir) ?? []
+    for e in top {
+        if e.name.ends_with(".lock") {
+            out.push(path_join(m.git_dir, e.name))
+        }
+    }
+    let wadmin = path_join(m.git_dir, "worktrees")
+    if std.sys.Fs.exists(wadmin) ?? false {
+        let sub: Vec<std.sys.DirEntry> = std.sys.Fs.list(wadmin) ?? []
+        for d in sub {
+            if d.kind == std.sys.FileKind.Dir {
+                let files: Vec<std.sys.DirEntry> = std.sys.Fs.list(path_join(wadmin, d.name)) ?? []
+                for f in files {
+                    if f.name.ends_with(".lock") {
+                        out.push(path_join(path_join(wadmin, d.name), f.name))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
