@@ -1,0 +1,398 @@
+namespace provider
+
+// One provider request: encode through `wire`, send through `transport`, pass
+// decoded `core.Event`s to the caller as chunks arrive, and retry before any
+// event has been passed. Cancellation follows the surrounding task scope.
+
+/// The result of a completed streamed request, including usage and cost.
+@derive(Eq, Show)
+pub struct Reply {
+    pub blocks: Vec<core.Block>
+    pub usage: Option<core.Usage>
+    pub cost: Option<f64>
+    pub failed: Option<str>
+    pub attempts: u64
+}
+
+priv enum Attempt {
+    Complete { reply: Reply }
+    Retry { error: Error, retry_after_ns: Option<u64> }
+    Fail { error: Error }
+}
+
+priv enum Dec {
+    Anthropic(wire.anthropic.Decoder)
+    OpenAi(wire.openai_chat.Decoder)
+}
+
+priv fn dec_new(w: core.Wire) -> Dec {
+    if w is core.Wire.AnthropicMessages {
+        Dec.Anthropic(wire.anthropic.Decoder.new())
+    } else {
+        Dec.OpenAi(wire.openai_chat.Decoder.new())
+    }
+}
+
+priv fn dec_feed(move d: Dec, chunk: [u8]) -> (Dec, Result<Vec<core.Event>, wire.Error>) {
+    match move d {
+        Dec.Anthropic(inner) => {
+            let events: Result<Vec<core.Event>, wire.Error> = try wire.anthropic.Decoder.feed(mut inner, chunk)
+            (Dec.Anthropic(inner), events)
+        },
+        Dec.OpenAi(inner) => {
+            let events: Result<Vec<core.Event>, wire.Error> = try wire.openai_chat.Decoder.feed(mut inner, chunk)
+            (Dec.OpenAi(inner), events)
+        },
+    }
+}
+
+priv fn dec_finish(move d: Dec) -> (Dec, Result<Vec<core.Event>, wire.Error>) {
+    match move d {
+        Dec.Anthropic(inner) => {
+            let events: Result<Vec<core.Event>, wire.Error> = try wire.anthropic.Decoder.finish(mut inner)
+            (Dec.Anthropic(inner), events)
+        },
+        Dec.OpenAi(inner) => {
+            let events: Result<Vec<core.Event>, wire.Error> = try wire.openai_chat.Decoder.finish(mut inner)
+            (Dec.OpenAi(inner), events)
+        },
+    }
+}
+
+priv fn dec_blocks(d: Dec) -> Vec<core.Block> {
+    match d {
+        Dec.Anthropic(inner) => wire.anthropic.Decoder.blocks(inner),
+        Dec.OpenAi(inner) => wire.openai_chat.Decoder.blocks(inner),
+    }
+}
+
+priv fn deliver(
+    move events: Vec<core.Event>,
+    key: Option<str>,
+    on_event: (move core.Event) -> (),
+    move usage: Option<core.Usage>,
+    move failed: Option<str>,
+    move emitted: bool,
+) -> (Option<core.Usage>, Option<str>, bool) {
+    let now_usage = usage
+    let now_failed = failed
+    let now_emitted = emitted
+    for event in move events {
+        let out = match event {
+            core.Event.Usage { usage: got } => {
+                now_usage = .Some(got)
+                core.Event.Usage { usage: got }
+            },
+            core.Event.Failed { message } => {
+                let clean = redact_with(key, message)
+                now_failed = .Some(clean.clone())
+                core.Event.Failed { message: clean }
+            },
+            other => other,
+        }
+        now_emitted = true
+        on_event(out)
+    }
+    (now_usage, now_failed, now_emitted)
+}
+
+priv fn is_cancelled_transport(e: transport.Error) -> bool {
+    match e {
+        transport.Error.Cancelled => true,
+        _ => false,
+    }
+}
+
+priv fn is_retryable_transport(e: transport.Error) -> bool {
+    match e {
+        transport.Error.UnexpectedEof => true,
+        transport.Error.Io => true,
+        transport.Error.Timeout => true,
+        transport.Error.CurlFailed { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn sanitize_transport(move e: transport.Error, key: Option<str>) -> transport.Error {
+    match move e {
+        transport.Error.CurlFailed { exit_code, stderr } => transport.Error.CurlFailed {
+            exit_code,
+            stderr: redact_with(key, stderr),
+        },
+        other => other,
+    }
+}
+
+priv fn classify_transport(move e: transport.Error, key: Option<str>, emitted: bool) -> Attempt {
+    let clean = sanitize_transport(move e, key)
+    if is_cancelled_transport(clean) || std.tasks.scope_cancelled() {
+        return Attempt.Fail { error: Error.Cancelled }
+    }
+    if !emitted && is_retryable_transport(clean) {
+        Attempt.Retry { error: Error.Transport { cause: clean }, retry_after_ns: .None }
+    } else {
+        Attempt.Fail { error: Error.Transport { cause: clean } }
+    }
+}
+
+priv fn classify_wire(e: wire.Error, emitted: bool) -> Attempt {
+    if !emitted && e == wire.Error.UnexpectedEof {
+        Attempt.Retry { error: Error.Wire { cause: e }, retry_after_ns: .None }
+    } else {
+        Attempt.Fail { error: Error.Wire { cause: e } }
+    }
+}
+
+/// Encode a request through the provider's wire format.
+pub fn encode_body(p: Provider, req: wire.Request) -> str needs { wire.MediaSource } fails { Error } {
+    check_wire(p.wire)?
+    match try wire.encode(p.wire, req) {
+        .Ok(body) => body,
+        .Err(e) => {
+            match e {
+                wire.Error.UnsupportedWire => fail Error.UnsupportedWire { wire: wire_name(p.wire) },
+                _ => fail Error.Wire { cause: e },
+            }
+        },
+    }
+}
+
+/// Send one request and pass each decoded event to `on_event` as it arrives.
+/// Usage is recorded and cost computed from `price`; an unknown price leaves
+/// the cost unknown.
+pub fn stream(
+    p: Provider,
+    req: wire.Request,
+    price: Option<core.Price>,
+    on_event: (move core.Event) -> (),
+) -> Reply needs { wire.MediaSource, transport.Transport, std.sys.Env, std.sys.Clock, std.sys.Process } fails { Error } {
+    stream_with(p, req, price, RetryPolicy.default(), on_event)?
+}
+
+/// Like `stream`, with an explicit retry policy.
+pub fn stream_with(
+    p: Provider,
+    req: wire.Request,
+    price: Option<core.Price>,
+    policy: RetryPolicy,
+    on_event: (move core.Event) -> (),
+) -> Reply needs { wire.MediaSource, transport.Transport, std.sys.Env, std.sys.Clock, std.sys.Process } fails { Error } {
+    check_wire(p.wire)?
+    if std.tasks.scope_cancelled() {
+        fail Error.Cancelled
+    }
+    let url = endpoint(p.url, p.wire)?
+    let body = encode_body(p, req)?
+    let key = resolve_auth(p)?
+    let max_attempts = if policy.max_attempts == 0 { 1 } else { policy.max_attempts }
+    let attempt_index: u64 = 1
+    loop {
+        if std.tasks.scope_cancelled() {
+            fail Error.Cancelled
+        }
+        let outcome = attempt_once(p.wire, url, body, key, price, on_event)
+        match outcome {
+            Attempt.Complete { reply } => {
+                let done = reply
+                done.attempts = attempt_index
+                return done
+            },
+            Attempt.Fail { error } => fail error,
+            Attempt.Retry { error, retry_after_ns } => {
+                if attempt_index >= max_attempts {
+                    fail error
+                }
+                let delay = delay_ns(policy, attempt_index, retry_after_ns)
+                wait_delay(delay)?
+                attempt_index += 1
+            },
+        }
+    }
+}
+
+
+priv fn wait_delay(delay_ns: u64) -> () needs { std.sys.Clock } fails { Error } {
+    let remaining = delay_ns
+    while remaining > 0 {
+        if std.tasks.scope_cancelled() {
+            fail Error.Cancelled
+        }
+        let step = if remaining > 50_000_000 { 50_000_000 } else { remaining }
+        std.sys.Clock.sleep(std.time.nanos(step))
+        remaining -= step
+    }
+    if std.tasks.scope_cancelled() {
+        fail Error.Cancelled
+    }
+}
+
+priv fn attempt_once(
+    w: core.Wire,
+    url: str,
+    body: str,
+    key: Option<str>,
+    price: Option<core.Price>,
+    on_event: (move core.Event) -> (),
+) -> Attempt needs { transport.Transport } {
+    let treq = transport.Request.new(url)
+    treq.method = "POST"
+    add_headers(mut treq, w, key)
+    treq.body.push_str(body)
+    let started: Result<transport.Exchange, transport.Error> = try transport.Transport.start(treq, transport.Options.new())
+    let ex = match move started {
+        .Ok(exchange) => exchange,
+        .Err(e) => return classify_transport(move e, key, false),
+    }
+    let head_outcome: Result<transport.ResponseHead, transport.Error> = try transport.Transport.read_head(mut ex)
+    let head = match move head_outcome {
+        .Ok(h) => h,
+        .Err(e) => {
+            transport.Transport.cancel(move ex)
+            return classify_transport(move e, key, false)
+        },
+    }
+    let status = head.status
+    if status >= 200 && status <= 299 {
+        return stream_body(move ex, w, key, price, on_event)
+    }
+    let retry_after: Option<u64> = match head.retry_after() {
+        .Some(v) => retry_after_ns(v),
+        .None => .None,
+    }
+    let body_buf = std.bytes.Bytes.with_capacity(4096)
+    let read_err: Option<transport.Error> = .None
+    loop {
+        let outcome: Result<u64, transport.Error> = try transport.Transport.read_body_some(mut ex, mut body_buf)
+        match move outcome {
+            .Ok(0) => break,
+            .Ok(_) => {
+                if body_buf.len() >= 65_536 {
+                    break
+                }
+            },
+            .Err(e) => {
+                read_err = .Some(e.clone())
+                break
+            },
+        }
+    }
+    let body_text = std.text.from_utf8_lossy(body_buf.view_of())
+    let cancelled: bool = false
+    match read_err {
+        .Some(e) => {
+            transport.Transport.cancel(move ex)
+            if is_cancelled_transport(e) || std.tasks.scope_cancelled() {
+                cancelled = true
+            }
+        },
+        .None => {
+            let fin: Result<transport.Finished, transport.Error> = try transport.Transport.finish(move ex)
+            match move fin {
+                .Ok(_) => {},
+                .Err(e) => {
+                    if is_cancelled_transport(e) || std.tasks.scope_cancelled() {
+                        cancelled = true
+                    }
+                },
+            }
+        },
+    }
+    if cancelled {
+        return Attempt.Fail { error: Error.Cancelled }
+    }
+    let classified = classify_http(status, body_text, key)
+    if is_balance_error(classified) {
+        return Attempt.Fail { error: classified }
+    }
+    if status == 429 || (status >= 500 && status <= 599) {
+        Attempt.Retry { error: classified, retry_after_ns: retry_after }
+    } else {
+        Attempt.Fail { error: classified }
+    }
+}
+
+priv fn stream_body(
+    move ex: transport.Exchange,
+    w: core.Wire,
+    key: Option<str>,
+    price: Option<core.Price>,
+    on_event: (move core.Event) -> (),
+) -> Attempt needs { transport.Transport } {
+    let dec = dec_new(w)
+    let usage: Option<core.Usage> = .None
+    let failed: Option<str> = .None
+    let emitted: bool = false
+    let body_err: Option<transport.Error> = .None
+    let dec_err: Option<wire.Error> = .None
+    loop {
+        if std.tasks.scope_cancelled() {
+            body_err = .Some(transport.Error.Cancelled)
+            break
+        }
+        let chunk = std.bytes.Bytes.with_capacity(65_536)
+        let outcome: Result<u64, transport.Error> = try transport.Transport.read_body_some(mut ex, mut chunk)
+        match move outcome {
+            .Ok(0) => break,
+            .Ok(_) => {
+                let (next_dec, fed) = dec_feed(move dec, chunk.view_of())
+                dec = next_dec
+                match move fed {
+                    .Ok(events) => {
+                        let (u, f, e) = deliver(move events, key, on_event, move usage, move failed, move emitted)
+                        usage = u
+                        failed = f
+                        emitted = e
+                    },
+                    .Err(e) => {
+                        dec_err = .Some(e)
+                        break
+                    },
+                }
+            },
+            .Err(e) => {
+                body_err = .Some(e.clone())
+                break
+            },
+        }
+    }
+    match body_err {
+        .Some(e) => {
+            transport.Transport.cancel(move ex)
+            return classify_transport(move e, key, emitted)
+        },
+        .None => {},
+    }
+    match dec_err {
+        .Some(e) => {
+            transport.Transport.cancel(move ex)
+            return classify_wire(e, emitted)
+        },
+        .None => {},
+    }
+    let fin: Result<transport.Finished, transport.Error> = try transport.Transport.finish(move ex)
+    match move fin {
+        .Ok(_) => {},
+        .Err(e) => return classify_transport(move e, key, emitted),
+    }
+    let (final_dec, finished) = dec_finish(move dec)
+    match move finished {
+        .Ok(events) => {
+            let (u, f, e) = deliver(move events, key, on_event, move usage, move failed, move emitted)
+            usage = u
+            failed = f
+            emitted = e
+            let blocks = dec_blocks(final_dec)
+            let cost: Option<f64> = match usage {
+                .Some(u) => cost_of(u, price),
+                .None => .None,
+            }
+            Attempt.Complete {
+                reply: Reply { blocks, usage, cost, failed, attempts: 0 },
+            }
+        },
+        .Err(e) => {
+            let _ = final_dec
+            classify_wire(e, emitted)
+        },
+    }
+}

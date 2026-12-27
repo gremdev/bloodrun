@@ -1,0 +1,807 @@
+namespace provider
+
+const FAKE_ANTHROPIC_KEY: str = "sk-ant-FAKE-provider-6d1a"
+const FAKE_OPENROUTER_KEY: str = "sk-or-FAKE-provider-93bc"
+const FAKE_CMD_KEY: str = "sk-cmd-FAKE-provider-5b7e"
+const FAKE_CHAIN_KEY: str = "sk-chain-FAKE-provider-8a40"
+const FAKE_PLAIN_KEY: str = "sk-plain-FAKE-provider-2f17"
+const FAKE_ENV_NAME: str = "BLOODRUN_TEST_PROVIDER_KEY"
+
+// --- Deterministic test Process service ---
+
+@derive(Eq, Show)
+pub struct SeenCommand {
+    pub program: str
+    pub args: Vec<str>
+}
+
+service TestProcessControl {
+    fn push_output(text: str);
+    fn commands() -> Vec<SeenCommand>;
+    fn reset();
+}
+
+struct TestProcessState {
+    outputs: Vec<str>
+    next: u64
+    commands: Vec<SeenCommand>
+}
+
+priv fn empty_process_state() -> TestProcessState {
+    TestProcessState { outputs: Vec.new(), next: 0, commands: Vec.new() }
+}
+
+layer TestProcess: std.sys.Process, TestProcessControl {
+    let state: std.sync.Shared<std.sync.Mutex<TestProcessState>> =
+        std.sync.Shared.new_mutex<TestProcessState>(empty_process_state())
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let seen = SeenCommand { program: cmd.program.clone(), args: cmd.args.clone() }
+        let out = std.sync.Shared.with_mutex<TestProcessState, str>(state, |mut s: TestProcessState| {
+            s.commands.push(seen)
+            if s.next < s.outputs.len() {
+                let text = s.outputs[s.next].clone()
+                s.next += 1
+                text
+            } else {
+                ""
+            }
+        })
+        std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } {
+        "/test/bloodrun-process"
+    }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+    fn push_output(text: str) {
+        std.sync.Shared.with_mutex<TestProcessState, ()>(state, |mut s: TestProcessState| {
+            s.outputs.push(text.clone())
+        })
+    }
+    fn commands() -> Vec<SeenCommand> {
+        std.sync.Shared.with_mutex<TestProcessState, Vec<SeenCommand>>(state, |mut s: TestProcessState| {
+            s.commands.clone()
+        })
+    }
+    fn reset() {
+        std.sync.Shared.with_mutex<TestProcessState, ()>(state, |mut s: TestProcessState| {
+            s.outputs.clear()
+            s.commands.clear()
+            s.next = 0
+        })
+    }
+}
+
+// Cancels the scope token after the first non-empty body read, to check
+// cancellation during a live stream.
+layer CancelOnFirstChunk(move tok: std.tasks.CancelToken): transport.Transport needs { transport.Transport, std.tasks.Tasks } {
+    fn read_body_some(mut ex: transport.Exchange, mut into: std.bytes.Bytes) -> u64 fails { transport.Error } {
+        let n = transport.Transport.read_body_some(mut ex, mut into)?
+        if n > 0 {
+            std.tasks.CancelToken.cancel(tok)
+        }
+        n
+    }
+    ..
+}
+
+// --- Helpers ---
+
+priv fn make_provider(name: str, w: core.Wire, url: str, key: str) -> Provider {
+    Provider.from_config(name, config.Provider { wire: w, url: url.clone(), key: key.clone() })
+}
+
+priv fn test_price() -> core.Price {
+    core.Price { input: 2.0, output: 10.0, cache_read: 0.5, cache_write: 2.5 }
+}
+
+priv fn simple_request(model: str) -> wire.Request {
+    let req = wire.Request.new(model).with_max_tokens(128)
+    req.messages.push(wire.Message.user([core.Block.Text { text: "Hi" }]))
+    req
+}
+
+priv fn sse_response(text: str, chunk_size: u64) -> transport.FakeResponse {
+    let r = transport.FakeResponse.new(200)
+    r.headers.push(transport.Header { name: "Content-Type", value: "text/event-stream" })
+    let data: Vec<u8> = std.bytes.of_str(text)
+    let size = if chunk_size == 0 { data.len() } else { chunk_size }
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min<u64>(at + size, data.len())
+        let piece = std.bytes.Bytes.new()
+        piece.push_bytes(data[at..end])
+        let part = std.text.from_utf8(std.bytes.Bytes.into_vec(move piece)) ?? ""
+        r.chunks.push(transport.FakeChunk.text(part))
+        at = end
+    }
+    r
+}
+
+priv fn json_response(status: u64, body: str) -> transport.FakeResponse {
+    let r = transport.FakeResponse.text(status, body)
+    r.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+    r
+}
+
+priv fn header_value(headers: Vec<transport.Header>, name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn request_body(req: transport.Request) -> str {
+    std.text.from_utf8(req.body) ?? ""
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    let d = a - b
+    let abs = if d < 0.0 { -d } else { d }
+    abs < 0.000000000001
+}
+
+priv fn anthropic_events() -> Vec<core.Event> {
+    [
+        core.Event.TextDelta { text: "Hello from Anthropic fixture." },
+        core.Event.Usage {
+            usage: core.Usage { fresh: 12, cache_read: 40, cache_write: 3, output: 7, reasoning: 0 },
+        },
+        core.Event.Done { reason: core.StopReason.EndTurn },
+    ]
+}
+
+priv fn openrouter_events() -> Vec<core.Event> {
+    [
+        core.Event.ThinkDelta { text: "Thinking about the fixture." },
+        core.Event.TextDelta { text: "Hello from OpenRouter fixture." },
+        core.Event.Usage {
+            usage: core.Usage { fresh: 12, cache_read: 40, cache_write: 0, output: 7, reasoning: 2 },
+        },
+        core.Event.Done { reason: core.StopReason.EndTurn },
+    ]
+}
+
+priv fn ollama_events() -> Vec<core.Event> {
+    [
+        core.Event.TextDelta { text: "Hello from Ollama fixture." },
+        core.Event.Usage {
+            usage: core.Usage { fresh: 15, cache_read: 0, cache_write: 0, output: 4, reasoning: 0 },
+        },
+        core.Event.Done { reason: core.StopReason.EndTurn },
+    ]
+}
+
+// --- Endpoint, configuration and wire support ---
+
+test "endpoints match each wire format" {
+    assert endpoint("https://api.anthropic.test", core.Wire.AnthropicMessages)? == "https://api.anthropic.test/v1/messages"
+    assert endpoint("https://api.anthropic.test/", core.Wire.AnthropicMessages)? == "https://api.anthropic.test/v1/messages"
+    assert endpoint("https://api.anthropic.test/v1", core.Wire.AnthropicMessages)? == "https://api.anthropic.test/v1/messages"
+    assert endpoint("https://api.anthropic.test/v1/messages", core.Wire.AnthropicMessages)? == "https://api.anthropic.test/v1/messages"
+    assert endpoint("https://openrouter.test/api/v1", core.Wire.OpenAiChat)? == "https://openrouter.test/api/v1/chat/completions"
+    assert endpoint("https://openrouter.test/api/v1/", core.Wire.OpenAiChat)? == "https://openrouter.test/api/v1/chat/completions"
+    assert endpoint("http://localhost:11434/v1", core.Wire.OpenAiChat)? == "http://localhost:11434/v1/chat/completions"
+    assert endpoint("http://localhost:11434/v1/chat/completions", core.Wire.OpenAiChat)? == "http://localhost:11434/v1/chat/completions"
+    assert endpoint("https://api.example.invalid", core.Wire.OpenAiChat)? == "https://api.example.invalid/v1/chat/completions"
+    let endpoint_result: Result<str, Error> = try endpoint("https://example.invalid", core.Wire.Gemini)
+    let unsupported = match move endpoint_result {
+        .Err(Error.UnsupportedWire { wire }) => wire == "gemini",
+        _ => false,
+    }
+    assert unsupported
+    let message = Error.message(Error.UnsupportedWire { wire: "openai-responses" })
+    assert message.contains("openai-responses")
+    assert message.contains("anthropic-messages")
+    assert message.contains("openai-chat")
+}
+
+test "providers come from settings and unknown names fail clearly" {
+    let user: str = "[provider.openrouter]\nwire = \"openai-chat\"\nurl = \"https://openrouter.ai/api/v1\"\nkey = \"env:OPENROUTER_API_KEY\"\n"
+    let loaded = config.load_from(user, "", config.Flags {
+        mode: .None,
+        mouse: .None,
+        theme: .None,
+        model: .None,
+        provider: .None,
+        help: false,
+        json: false,
+        prompt: .None,
+    }, true)?
+    let p = Provider.from_settings(loaded.settings, "openrouter")?
+    assert p.name == "openrouter"
+    assert p.wire == core.Wire.OpenAiChat
+    assert p.url == "https://openrouter.ai/api/v1"
+    assert Provider.warning(p) is .None
+    let missing_result: Result<Provider, Error> = try Provider.from_settings(loaded.settings, "nope")
+    let missing = match move missing_result {
+        .Err(Error.UnknownProvider { name }) => name == "nope",
+        _ => false,
+    }
+    assert missing
+    assert is_local_url("http://localhost:11434/v1")
+    assert is_local_url("http://127.0.0.1:8080/v1")
+    assert is_local_url("http://127.5.6.7:8080/v1")
+    assert is_local_url("http://[::1]:8080/v1")
+    assert !is_local_url("https://openrouter.ai/api/v1")
+    assert !is_local_url("http://localhost.example.invalid/v1")
+}
+
+// --- Anthropic, OpenRouter and Ollama with the fake transport ---
+
+test "anthropic streams fixture events and auth headers" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        std.sys.Env.Test.set(FAKE_ENV_NAME, FAKE_ANTHROPIC_KEY.clone())
+        let p = make_provider("anthropic", core.Wire.AnthropicMessages, "https://api.anthropic.test", "env:${FAKE_ENV_NAME}")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse_response(provider.fixtures.ANTHROPIC_SSE, 23))
+        let events: Vec<core.Event> = []
+        let req = simple_request("claude-test-1")
+        let reply = stream(p, req, .Some(test_price()), { move e => events.push(e) })?
+        assert events == anthropic_events()
+        assert reply.blocks == [core.Block.Text { text: "Hello from Anthropic fixture." }]
+        assert reply.usage == .Some(core.Usage { fresh: 12, cache_read: 40, cache_write: 3, output: 7, reasoning: 0 })
+        assert reply.cost.is_some()
+        if reply.cost is .Some(c) {
+            assert near(c, 0.0001215)
+        }
+        assert reply.failed is .None
+        assert reply.attempts == 1
+        let record = Reply.record(reply, "anthropic", "claude-test-1")
+        assert record.is_some()
+        if record is .Some(r) {
+            assert r.provider == "anthropic"
+            assert r.model == "claude-test-1"
+            assert r.cost is .Some(_)
+        }
+        let seen = transport.FakeControl.requests()
+        assert seen.len() == 1
+        assert seen[0].url == "https://api.anthropic.test/v1/messages"
+        assert seen[0].method == "POST"
+        assert header_value(seen[0].headers.clone(), "x-api-key") == .Some(FAKE_ANTHROPIC_KEY)
+        assert header_value(seen[0].headers.clone(), "anthropic-version") == .Some("2023-06-01")
+        assert header_value(seen[0].headers.clone(), "authorization") is .None
+        assert header_value(seen[0].headers.clone(), "content-type") == .Some("application/json")
+        let body = request_body(seen[0])
+        assert body.contains("\"model\":\"claude-test-1\"")
+        assert body.contains("\"stream\":true")
+        assert !body.contains(FAKE_ANTHROPIC_KEY)
+        assert TestProcessControl.commands().len() == 0
+    }
+}
+
+test "openrouter streams fixture events with bearer auth" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        std.sys.Env.Test.set(FAKE_ENV_NAME, FAKE_OPENROUTER_KEY.clone())
+        let p = make_provider("openrouter", core.Wire.OpenAiChat, "https://openrouter.test/api/v1", "env:${FAKE_ENV_NAME}")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse_response(provider.fixtures.OPENROUTER_SSE, 37))
+        let events: Vec<core.Event> = []
+        let req = simple_request("openrouter-test/model")
+        let reply = stream(p, req, .Some(test_price()), { move e => events.push(e) })?
+        assert events == openrouter_events()
+        assert reply.blocks == [
+            core.Block.Thinking { text: "Thinking about the fixture.", sig: "" },
+            core.Block.Text { text: "Hello from OpenRouter fixture." },
+        ]
+        assert reply.usage == .Some(core.Usage { fresh: 12, cache_read: 40, cache_write: 0, output: 7, reasoning: 2 })
+        if reply.cost is .Some(c) {
+            assert near(c, 0.000114)
+        } else {
+            assert false
+        }
+        assert reply.failed is .None
+        let seen = transport.FakeControl.requests()
+        assert seen.len() == 1
+        assert seen[0].url == "https://openrouter.test/api/v1/chat/completions"
+        assert header_value(seen[0].headers.clone(), "authorization") == .Some("Bearer ${FAKE_OPENROUTER_KEY}")
+        assert header_value(seen[0].headers.clone(), "x-api-key") is .None
+        assert header_value(seen[0].headers.clone(), "content-type") == .Some("application/json")
+        let body = request_body(seen[0])
+        assert body.contains("prompt_cache_key") == false
+        assert body.contains("\"model\":\"openrouter-test/model\"")
+        assert !body.contains(FAKE_OPENROUTER_KEY)
+    }
+}
+
+test "ollama local provider needs no key and unknown price means unknown cost" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = make_provider("ollama", core.Wire.OpenAiChat, "http://localhost:11434/v1", "")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse_response(provider.fixtures.OLLAMA_SSE, 29))
+        let events: Vec<core.Event> = []
+        let req = simple_request("local-test-1")
+        let reply = stream(p, req, .None, { move e => events.push(e) })?
+        assert events == ollama_events()
+        assert reply.blocks == [core.Block.Text { text: "Hello from Ollama fixture." }]
+        assert reply.usage == .Some(core.Usage { fresh: 15, cache_read: 0, cache_write: 0, output: 4, reasoning: 0 })
+        assert reply.cost is .None
+        let record = Reply.record(reply, "ollama", "local-test-1")
+        assert record.is_some()
+        if record is .Some(r) {
+            assert r.cost is .None
+        }
+        let seen = transport.FakeControl.requests()
+        assert seen.len() == 1
+        assert seen[0].url == "http://localhost:11434/v1/chat/completions"
+        assert header_value(seen[0].headers.clone(), "authorization") is .None
+        assert header_value(seen[0].headers.clone(), "x-api-key") is .None
+        let body = request_body(seen[0])
+        assert body.contains("\"model\":\"local-test-1\"")
+        assert body.contains("\"stream\":true")
+        assert TestProcessControl.commands().len() == 0
+    }
+}
+
+test "remote provider with no key fails clearly" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = make_provider("anthropic", core.Wire.AnthropicMessages, "https://api.anthropic.test", "")
+        transport.FakeControl.reset()
+        let events: Vec<core.Event> = []
+        let got: Result<Reply, Error> = try stream(p, simple_request("claude-test-1"), .None, { move e => events.push(e) })
+        let failed = match move got {
+            .Err(Error.MissingKey { provider }) => provider == "anthropic",
+            _ => false,
+        }
+        assert failed
+        assert transport.FakeControl.requests().len() == 0
+        assert events.len() == 0
+    }
+}
+
+test "unknown wire formats give a clear error before sending" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = make_provider("gem", core.Wire.Gemini, "https://gemini.test", "env:${FAKE_ENV_NAME}")
+        transport.FakeControl.reset()
+        let got: Result<Reply, Error> = try stream(p, simple_request("gem-test"), .None, { move _ => () })
+        let failed = match move got {
+            .Err(Error.UnsupportedWire { wire }) => wire == "gemini",
+            _ => false,
+        }
+        assert failed
+        assert transport.FakeControl.requests().len() == 0
+    }
+}
+
+// --- Keys ---
+
+test "env, command and keychain key sources work and stay out of process arguments" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        // env:
+        std.sys.Env.Test.set(FAKE_ENV_NAME, FAKE_ANTHROPIC_KEY.clone())
+        let env_p = make_provider("anthropic", core.Wire.AnthropicMessages, "https://api.anthropic.test", "env:${FAKE_ENV_NAME}")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse_response(provider.fixtures.ANTHROPIC_SSE, 0))
+        let _ = stream(env_p, simple_request("claude-test-1"), .None, { move _ => () })?
+        assert header_value(transport.FakeControl.requests()[0].headers.clone(), "x-api-key") == .Some(FAKE_ANTHROPIC_KEY)
+        let shown_env = "${env_p}"
+        assert !shown_env.contains(FAKE_ANTHROPIC_KEY)
+
+        // cmd:
+        TestProcessControl.reset()
+        TestProcessControl.push_output("${FAKE_CMD_KEY}\n")
+        let cmd_p = make_provider("cmd", core.Wire.OpenAiChat, "https://openrouter.test/api/v1", "cmd:keytool --profile \"fake profile\"")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse_response(provider.fixtures.OPENROUTER_SSE, 0))
+        let _ = stream(cmd_p, simple_request("openrouter-test/model"), .None, { move _ => () })?
+        assert header_value(transport.FakeControl.requests()[0].headers.clone(), "authorization") == .Some("Bearer ${FAKE_CMD_KEY}")
+        let cmds = TestProcessControl.commands()
+        assert cmds.len() == 1
+        assert cmds[0].program == "keytool"
+        assert cmds[0].args == ["--profile", "fake profile"]
+        assert !cmds[0].program.contains(FAKE_CMD_KEY)
+        for a in cmds[0].args.clone() {
+            assert !a.contains(FAKE_CMD_KEY)
+        }
+        let shown_cmd = "${cmd_p}"
+        assert !shown_cmd.contains(FAKE_CMD_KEY)
+        assert !shown_cmd.contains("keytool")
+
+        // keychain through its own program:
+        TestProcessControl.reset()
+        TestProcessControl.push_output(FAKE_CHAIN_KEY.clone())
+        let chain_spec = keychain_command("bloodrun-test-service", "bloodrun-test-account")
+        let chain_p = make_provider("chain", core.Wire.AnthropicMessages, "https://api.anthropic.test", chain_spec)
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse_response(provider.fixtures.ANTHROPIC_SSE, 0))
+        let _ = stream(chain_p, simple_request("claude-test-1"), .None, { move _ => () })?
+        assert header_value(transport.FakeControl.requests()[0].headers.clone(), "x-api-key") == .Some(FAKE_CHAIN_KEY)
+        let chain_cmds = TestProcessControl.commands()
+        assert chain_cmds.len() == 1
+        let expected_program = if std.os.linux() { "secret-tool" } else { "security" }
+        assert chain_cmds[0].program == expected_program
+        let chain_args: Vec<str> = chain_cmds[0].args.clone()
+        let joined = std.text.join(chain_args, " ")
+        assert joined.contains("bloodrun-test-service")
+        assert joined.contains("bloodrun-test-account")
+        for a in chain_cmds[0].args.clone() {
+            assert !a.contains(FAKE_CHAIN_KEY)
+        }
+        let shown_chain = "${chain_p}"
+        assert !shown_chain.contains(FAKE_CHAIN_KEY)
+        assert !shown_chain.contains("security")
+        assert !shown_chain.contains("secret-tool")
+    }
+}
+
+test "missing env key and failing key command give clear errors without the key" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = make_provider("env", core.Wire.OpenAiChat, "https://openrouter.test/api/v1", "env:BLOODRUN_TEST_NO_SUCH_VAR")
+        let missing_result: Result<Reply, Error> = try stream(p, simple_request("openrouter-test/model"), .None, { move _ => () })
+        let missing = match move missing_result {
+            .Err(Error.MissingKey { provider }) => provider == "env",
+            _ => false,
+        }
+        assert missing
+        assert transport.FakeControl.requests().len() == 0
+
+        TestProcessControl.reset()
+        TestProcessControl.push_output("")
+        let cmd_p = make_provider("cmd", core.Wire.OpenAiChat, "https://openrouter.test/api/v1", "cmd:keytool --read fake")
+        let cmd_failed: Result<Reply, Error> = try stream(cmd_p, simple_request("openrouter-test/model"), .None, { move _ => () })
+        let failed = match move cmd_failed {
+            .Err(Error.KeyCommandFailed { provider, program }) => provider == "cmd" && program == "keytool",
+            _ => false,
+        }
+        assert failed
+        let message = Error.message(Error.KeyCommandFailed { provider: "cmd", program: "keytool" })
+        assert message.contains("keytool")
+        assert !message.contains(FAKE_CMD_KEY)
+    }
+}
+
+test "plain text key warns and never appears in Show or errors" {
+    let text: str = "[provider.plain]\nwire = \"openai-chat\"\nurl = \"https://openrouter.test/api/v1\"\nkey = \"${FAKE_PLAIN_KEY}\"\n"
+    let problems = config.check_text("user.toml", text)
+    let warned_config: bool = false
+    for p in problems {
+        if p.message.contains("plain text") {
+            warned_config = true
+        }
+    }
+    assert warned_config
+    let p = make_provider("plain", core.Wire.OpenAiChat, "https://openrouter.test/api/v1", FAKE_PLAIN_KEY)
+    let warning = Provider.warning(p) ?? ""
+    assert warning.contains("plain text")
+    assert !warning.contains(FAKE_PLAIN_KEY)
+    assert Provider.warnings(p).len() == 1
+    let shown = "${p}"
+    assert !shown.contains(FAKE_PLAIN_KEY)
+    assert shown.contains("plain:<redacted>")
+
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse_response(provider.fixtures.OPENROUTER_SSE, 0))
+        let events: Vec<core.Event> = []
+        let reply = stream(p, simple_request("openrouter-test/model"), .None, { move e => events.push(e) })?
+        assert events == openrouter_events()
+        assert !("${reply}").contains(FAKE_PLAIN_KEY)
+
+        transport.FakeControl.reset()
+        let leak_body = "{\"error\":{\"message\":\"bad key ${FAKE_PLAIN_KEY} rejected\"}}"
+        transport.FakeControl.push(json_response(400, leak_body))
+        let got = try stream(p, simple_request("openrouter-test/model"), .None, { move _ => () })
+        match move got {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let shown_err = "${e}"
+                let msg = Error.message(e)
+                assert !shown_err.contains(FAKE_PLAIN_KEY)
+                assert !msg.contains(FAKE_PLAIN_KEY)
+                assert msg.contains("HTTP 400")
+            },
+        }
+        assert transport.FakeControl.requests()[0].headers.len() > 0
+        for h in transport.FakeControl.requests()[0].headers.clone() {
+            assert !h.name.contains(FAKE_PLAIN_KEY)
+            assert !h.value.contains(FAKE_PLAIN_KEY) || h.name == "Authorization"
+        }
+        let cmds = TestProcessControl.commands()
+        assert cmds.len() == 0
+    }
+}
+
+// --- Balance errors and pricing ---
+
+test "balance too low is a clear error and is not retried" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        std.sys.Env.Test.set(FAKE_ENV_NAME, FAKE_ANTHROPIC_KEY.clone())
+        let p = make_provider("anthropic", core.Wire.AnthropicMessages, "https://api.anthropic.test", "env:${FAKE_ENV_NAME}")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(json_response(400, provider.fixtures.ANTHROPIC_BALANCE_JSON))
+        let got = try stream(p, simple_request("claude-test-1"), .None, { move _ => () })
+        match move got {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert is_balance_error(e)
+                let msg = Error.message(e)
+                assert msg.contains("balance")
+                assert msg.contains("too low")
+                match e {
+                    Error.BalanceTooLow { message, link } => {
+                        assert message.contains("credit balance")
+                        assert link is .None
+                    },
+                    _ => assert false,
+                }
+            },
+        }
+        assert transport.FakeControl.requests().len() == 1
+
+        std.sys.Env.Test.set(FAKE_ENV_NAME, FAKE_OPENROUTER_KEY.clone())
+        let or = make_provider("openrouter", core.Wire.OpenAiChat, "https://openrouter.test/api/v1", "env:${FAKE_ENV_NAME}")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(json_response(402, provider.fixtures.OPENROUTER_BALANCE_JSON))
+        let got2 = try stream(or, simple_request("openrouter-test/model"), .None, { move _ => () })
+        match move got2 {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert is_balance_error(e)
+                let msg = Error.message(e)
+                assert msg.contains("balance")
+                assert msg.contains("https://example.invalid/billing")
+                match e {
+                    Error.BalanceTooLow { message, link } => {
+                        assert message.contains("Insufficient credits")
+                        assert link == .Some("https://example.invalid/billing")
+                    },
+                    _ => assert false,
+                }
+            },
+        }
+        assert transport.FakeControl.requests().len() == 1
+    }
+}
+
+test "cost formula and unknown price" {
+    let usage = core.Usage { fresh: 1000, cache_read: 2000, cache_write: 500, output: 300, reasoning: 100 }
+    let price = core.Price { input: 2.0, output: 10.0, cache_read: 0.5, cache_write: 2.5 }
+    let c = cost_of(usage, .Some(price)) ?? -1.0
+    // (1000*2 + 2000*0.5 + 500*2.5 + 300*10) / 1e6 = 7250 / 1e6
+    assert near(c, 0.00725)
+    assert cost_of(usage, .None) is .None
+    let free = core.Price { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 }
+    assert cost_of(usage, .Some(free)) == .Some(0.0)
+}
+
+// --- Retries and backoff ---
+
+test "retry-after seconds and exponential backoff are bounded" {
+    let policy = RetryPolicy { max_attempts: 5, base_delay_ns: 1_000_000_000, max_delay_ns: 10_000_000_000 }
+    assert retry_after_ns("7") == .Some(7_000_000_000)
+    assert retry_after_ns(" 0 ") == .Some(0)
+    assert retry_after_ns("Wed, 21 Oct 2015 07:28:00 GMT") is .None
+    assert retry_after_ns("nope") is .None
+    assert delay_ns(policy, 1, .None) == 1_000_000_000
+    assert delay_ns(policy, 2, .None) == 2_000_000_000
+    assert delay_ns(policy, 3, .None) == 4_000_000_000
+    assert delay_ns(policy, 4, .None) == 8_000_000_000
+    assert delay_ns(policy, 5, .None) == 10_000_000_000
+    assert delay_ns(policy, 6, .None) == 10_000_000_000
+    assert delay_ns(policy, 1, .Some(3_000_000_000)) == 3_000_000_000
+    assert delay_ns(policy, 1, .Some(120_000_000_000)) == 10_000_000_000
+    assert delay_ns(RetryPolicy.none(), 1, .None) == 0
+}
+
+test "429 honors Retry-After with the fake clock and does not repeat events" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        std.sys.Env.Test.set(FAKE_ENV_NAME, FAKE_ANTHROPIC_KEY.clone())
+        let p = make_provider("anthropic", core.Wire.AnthropicMessages, "https://api.anthropic.test", "env:${FAKE_ENV_NAME}")
+        transport.FakeControl.reset()
+        let limited = json_response(429, "{\"error\":{\"message\":\"slow down\"}}")
+        limited.headers.push(transport.Header { name: "Retry-After", value: "3" })
+        transport.FakeControl.push(limited)
+        transport.FakeControl.push(sse_response(provider.fixtures.ANTHROPIC_SSE, 0))
+        let events: Vec<core.Event> = []
+        let policy = RetryPolicy { max_attempts: 4, base_delay_ns: 500_000_000, max_delay_ns: 30_000_000_000 }
+        let before = std.sys.Clock.now()
+        let reply = stream_with(p, simple_request("claude-test-1"), .None, policy, { move e => events.push(e) })?
+        let elapsed = std.sys.Clock.now() - before
+        assert elapsed == 3_000_000_000
+        assert reply.attempts == 2
+        assert events == anthropic_events()
+        assert transport.FakeControl.requests().len() == 2
+    }
+}
+
+test "5xx retries with exponential backoff and stops at the attempt bound" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        std.sys.Env.Test.set(FAKE_ENV_NAME, FAKE_OPENROUTER_KEY.clone())
+        let p = make_provider("openrouter", core.Wire.OpenAiChat, "https://openrouter.test/api/v1", "env:${FAKE_ENV_NAME}")
+        let policy = RetryPolicy { max_attempts: 4, base_delay_ns: 1_000_000_000, max_delay_ns: 10_000_000_000 }
+        transport.FakeControl.reset()
+        transport.FakeControl.push(json_response(500, "{\"error\":{\"message\":\"minor\"}}"))
+        transport.FakeControl.push(json_response(502, "{\"error\":{\"message\":\"gateway\"}}"))
+        transport.FakeControl.push(sse_response(provider.fixtures.OPENROUTER_SSE, 0))
+        let events: Vec<core.Event> = []
+        let before = std.sys.Clock.now()
+        let reply = stream_with(p, simple_request("openrouter-test/model"), .None, policy, { move e => events.push(e) })?
+        assert std.sys.Clock.now() - before == 3_000_000_000
+        assert reply.attempts == 3
+        assert events == openrouter_events()
+        assert transport.FakeControl.requests().len() == 3
+
+        // Always 503: the upper bound stops after three attempts.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(json_response(503, "{\"error\":{\"message\":\"unavailable\"}}"))
+        transport.FakeControl.push(json_response(503, "{\"error\":{\"message\":\"unavailable\"}}"))
+        transport.FakeControl.push(json_response(503, "{\"error\":{\"message\":\"unavailable\"}}"))
+        let short = RetryPolicy { max_attempts: 3, base_delay_ns: 1_000_000_000, max_delay_ns: 10_000_000_000 }
+        let before2 = std.sys.Clock.now()
+        let got = try stream_with(p, simple_request("openrouter-test/model"), .None, short, { move _ => () })
+        match move got {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                match e {
+                    Error.Http { status, .. } => assert status == 503,
+                    _ => assert false,
+                }
+                assert Error.message(e).contains("HTTP 503")
+            },
+        }
+        assert std.sys.Clock.now() - before2 == 3_000_000_000
+        assert transport.FakeControl.requests().len() == 3
+    }
+}
+
+test "retry-after is capped by the maximum delay" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        std.sys.Env.Test.set(FAKE_ENV_NAME, FAKE_OPENROUTER_KEY.clone())
+        let p = make_provider("openrouter", core.Wire.OpenAiChat, "https://openrouter.test/api/v1", "env:${FAKE_ENV_NAME}")
+        transport.FakeControl.reset()
+        let limited = json_response(429, "{\"error\":{\"message\":\"slow down\"}}")
+        limited.headers.push(transport.Header { name: "Retry-After", value: "120" })
+        transport.FakeControl.push(limited)
+        transport.FakeControl.push(sse_response(provider.fixtures.OPENROUTER_SSE, 0))
+        let policy = RetryPolicy { max_attempts: 2, base_delay_ns: 1_000_000_000, max_delay_ns: 5_000_000_000 }
+        let before = std.sys.Clock.now()
+        let _ = stream_with(p, simple_request("openrouter-test/model"), .None, policy, { move _ => () })?
+        assert std.sys.Clock.now() - before == 5_000_000_000
+    }
+}
+
+test "dropped connection before any event retries; after an event it never retries" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        std.sys.Env.Test.set(FAKE_ENV_NAME, FAKE_ANTHROPIC_KEY.clone())
+        let p = make_provider("anthropic", core.Wire.AnthropicMessages, "https://api.anthropic.test", "env:${FAKE_ENV_NAME}")
+        let policy = RetryPolicy { max_attempts: 4, base_delay_ns: 1_000_000_000, max_delay_ns: 10_000_000_000 }
+
+        // Before any event: retry and get the second response's events only.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse_response(provider.fixtures.ANTHROPIC_NO_EVENT_PARTIAL_SSE, 0))
+        transport.FakeControl.push(sse_response(provider.fixtures.ANTHROPIC_SSE, 0))
+        let events: Vec<core.Event> = []
+        let before = std.sys.Clock.now()
+        let reply = stream_with(p, simple_request("claude-test-1"), .None, policy, { move e => events.push(e) })?
+        assert std.sys.Clock.now() - before == 1_000_000_000
+        assert reply.attempts == 2
+        assert events == anthropic_events()
+        assert transport.FakeControl.requests().len() == 2
+
+        // After a text event: no retry, no repeated text.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse_response(provider.fixtures.ANTHROPIC_PARTIAL_SSE, 0))
+        let events2: Vec<core.Event> = []
+        let before2 = std.sys.Clock.now()
+        let got = try stream_with(p, simple_request("claude-test-1"), .None, policy, { move e => events2.push(e) })
+        match move got {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                match e {
+                    Error.Wire { cause } => assert cause == wire.Error.UnexpectedEof,
+                    _ => assert false,
+                }
+            },
+        }
+        assert std.sys.Clock.now() - before2 == 0
+        assert events2 == [core.Event.TextDelta { text: "Once" }]
+        assert transport.FakeControl.requests().len() == 1
+
+        // After tool events: the tool is not started twice.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse_response(provider.fixtures.ANTHROPIC_PARTIAL_TOOL_SSE, 0))
+        let events3: Vec<core.Event> = []
+        let got3 = try stream_with(p, simple_request("claude-test-1"), .None, policy, { move e => events3.push(e) })
+        match move got3 {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+        assert events3 == [
+            core.Event.ToolStart { id: "toolu_fake_1", name: "lookup" },
+            core.Event.ToolArgs { id: "toolu_fake_1", args: "{\"city\":" },
+            core.Event.ToolArgs { id: "toolu_fake_1", args: "\"Fakeville\"}" },
+            core.Event.ToolEnd { id: "toolu_fake_1" },
+        ]
+        assert transport.FakeControl.requests().len() == 1
+
+        // A transport timeout before any response head is retryable too.
+        transport.FakeControl.reset()
+        let timed = transport.FakeResponse.new(200)
+        timed.head_delay_ns = 31_000_000_000
+        transport.FakeControl.push(timed)
+        transport.FakeControl.push(sse_response(provider.fixtures.ANTHROPIC_SSE, 0))
+        let events4: Vec<core.Event> = []
+        let before4 = std.sys.Clock.now()
+        let reply4 = stream_with(p, simple_request("claude-test-1"), .None, policy, { move e => events4.push(e) })?
+        assert std.sys.Clock.now() - before4 == 1_000_000_000
+        assert reply4.attempts == 2
+        assert events4 == anthropic_events()
+        assert transport.FakeControl.requests().len() == 2
+    }
+}
+
+test "stream errors keep the fake key out of errors and Show" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        std.sys.Env.Test.set(FAKE_ENV_NAME, FAKE_ANTHROPIC_KEY.clone())
+        let p = make_provider("anthropic", core.Wire.AnthropicMessages, "https://api.anthropic.test", "env:${FAKE_ENV_NAME}")
+        transport.FakeControl.reset()
+        let body = "{\"error\":{\"message\":\"Insufficient credits for ${FAKE_ANTHROPIC_KEY}\",\"link\":\"https://example.invalid/help/${FAKE_ANTHROPIC_KEY}\"}}"
+        transport.FakeControl.push(json_response(402, body))
+        let got = try stream(p, simple_request("claude-test-1"), .None, { move _ => () })
+        match move got {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert is_balance_error(e)
+                let shown = "${e}"
+                let msg = Error.message(e)
+                assert !shown.contains(FAKE_ANTHROPIC_KEY)
+                assert !msg.contains(FAKE_ANTHROPIC_KEY)
+                assert msg.contains("<REDACTED>")
+            },
+        }
+    }
+}
+
+// --- Cancellation ---
+
+test "cancel during a stream stops the request and keeps delivered events" {
+    provide {
+        TestProcess,
+        transport.Transport.Fake,
+        std.tasks.Tasks.Deterministic,
+        std.sys.Clock.Test,
+        std.sys.Env.Test,
+        wire.MediaSource.Empty,
+    } {
+        std.sys.Env.Test.set(FAKE_ENV_NAME, FAKE_ANTHROPIC_KEY.clone())
+        let p = make_provider("anthropic", core.Wire.AnthropicMessages, "https://api.anthropic.test", "env:${FAKE_ENV_NAME}")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse_response(provider.fixtures.ANTHROPIC_SSE, 0))
+        let events: Vec<core.Event> = []
+        let captured: Option<Result<Reply, Error>> = .None
+        scope {
+            let tok = std.tasks.scope_token()
+            provide { CancelOnFirstChunk(tok) } {
+                let outcome: Result<Reply, Error> = try stream(p, simple_request("claude-test-1"), .None, { move e => events.push(e) })
+                captured = .Some(outcome)
+            }
+        }
+        assert events.len() >= 1
+        assert transport.FakeControl.requests().len() == 1
+        match captured {
+            .Some(r) => {
+                match move r {
+                    .Ok(_) => assert false,
+                    .Err(e) => {
+                        match e {
+                            Error.Cancelled => {},
+                            _ => assert false,
+                        }
+                    },
+                }
+            },
+            .None => assert false,
+        }
+    }
+}

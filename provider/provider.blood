@@ -1,0 +1,607 @@
+namespace provider
+
+// Provider configuration, key resolution, endpoint and auth headers, error
+// classification and balance errors. Keys are never placed in Show output,
+// process arguments or error text.
+
+const KEY_COMMAND_TIMEOUT_NS: u64 = 10_000_000_000
+const MAX_ERROR_BODY_BYTES: u64 = 65_536
+
+/// A provider failure with a plain-language message and no key material.
+@derive(Eq, Show)
+pub enum Error {
+    UnknownProvider { name: str }
+    UnsupportedWire { wire: str }
+    MissingKey { provider: str }
+    BadKeySource { provider: str }
+    KeyCommandFailed { provider: str, program: str }
+    Http { status: u64, message: str }
+    BalanceTooLow { message: str, link: Option<str> }
+    Transport { cause: transport.Error }
+    Wire { cause: wire.Error }
+    Cancelled
+}
+
+/// A plain-language message for a provider failure.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.UnknownProvider { name } => "unknown provider \"${name}\" in settings",
+        Error.UnsupportedWire { wire } => "wire format \"${wire}\" is not supported yet; only anthropic-messages and openai-chat are available",
+        Error.MissingKey { provider } => "provider \"${provider}\" needs an API key; set key to env:NAME, cmd:..., or a keychain command (local providers need no key)",
+        Error.BadKeySource { provider } => "provider \"${provider}\" has an empty or malformed key command",
+        Error.KeyCommandFailed { provider, program } => "provider \"${provider}\" could not read its key from the command \"${program}\"",
+        Error.Http { status, message } => {
+            if message.is_empty() {
+                "provider returned HTTP ${status}"
+            } else {
+                "provider returned HTTP ${status}: ${message}"
+            }
+        },
+        Error.BalanceTooLow { message, link } => {
+            let out = "provider balance is too low"
+            if !message.is_empty() {
+                out.push(": ")
+                out.push(message)
+            }
+            match link {
+                .Some(l) => {
+                    if !l.is_empty() {
+                        out.push(" (")
+                        out.push(l)
+                        out.push(")")
+                    }
+                },
+                .None => {},
+            }
+            out
+        },
+        Error.Transport { cause } => "transport error: ${transport.Error.message(cause)}",
+        Error.Wire { cause } => "wire error: ${wire.Error.message(cause)}",
+        Error.Cancelled => "the request was cancelled",
+    }
+}
+
+/// Replace every occurrence of `secret` in `text`; an empty secret changes nothing.
+pub fn redact(text: str, secret: str) -> str {
+    if secret.is_empty() {
+        text.clone()
+    } else {
+        text.replace(secret, "<REDACTED>")
+    }
+}
+
+priv fn redact_with(key: Option<str>, text: str) -> str {
+    match key {
+        .Some(k) => redact(text, k),
+        .None => text.clone(),
+    }
+}
+
+priv enum KeySource {
+    None
+    Env { name: str }
+    Command { command: str }
+    Plain { value: str }
+}
+
+/// A provider entry ready to resolve and call. A provider is configuration:
+/// wire format, base URL and where its key comes from.
+pub struct Provider {
+    pub name: str
+    pub wire: core.Wire
+    pub url: str
+    priv source: KeySource
+    priv key_label: str
+    priv plain_warning: Option<str>
+}
+
+impl std.Show for Provider {
+    fn show(p: Provider, mut s: str) {
+        let warning = if p.plain_warning.is_some() { "plain text key warning" } else { "none" }
+        s.push("Provider { name: ${p.name}, wire: ${p.wire}, url: ${p.url}, key: ${p.key_label}, warning: ${warning} }")
+    }
+}
+
+/// Build a provider from one `[provider.NAME]` settings entry.
+pub fn Provider.from_config(name: str, entry: config.Provider) -> Provider {
+    let spec = entry.key.trim()
+    let source = parse_key(spec)
+    let label = key_label(spec)
+    let warning: Option<str> = if is_plain_key(spec) {
+        .Some("provider ${name} has a plain text key in its config; use env:NAME, cmd:... or a keychain command")
+    } else {
+        .None
+    }
+    Provider { name: name.clone(), wire: entry.wire, url: entry.url.clone(), source, key_label: label, plain_warning: warning }
+}
+
+/// Look up a named provider in settings.
+pub fn Provider.from_settings(settings: config.Settings, name: str) -> Provider fails { Error } {
+    match settings.providers.lookup(name) {
+        .Some(entry) => Provider.from_config(name, entry),
+        .None => fail Error.UnknownProvider { name: name.clone() },
+    }
+}
+
+/// A warning for a plain-text key in a config file, if any.
+pub fn Provider.warning(p: Provider) -> Option<str> {
+    match p.plain_warning.clone() {
+        .Some(w) => .Some(w),
+        .None => .None,
+    }
+}
+
+/// All warnings for this provider; currently at most the plain-text key warning.
+pub fn Provider.warnings(p: Provider) -> Vec<str> {
+    let out: Vec<str> = []
+    match p.plain_warning.clone() {
+        .Some(w) => out.push(w),
+        .None => {},
+    }
+    out
+}
+
+priv fn is_plain_key(spec: str) -> bool {
+    !spec.is_empty() && !spec.starts_with("env:") && !spec.starts_with("cmd:")
+}
+
+priv fn parse_key(spec: str) -> KeySource {
+    if spec.is_empty() {
+        KeySource.None
+    } else if spec.starts_with("env:") {
+        KeySource.Env { name: spec[4..spec.len()].trim().clone() }
+    } else if spec.starts_with("cmd:") {
+        KeySource.Command { command: spec[4..spec.len()].trim().clone() }
+    } else {
+        KeySource.Plain { value: spec.clone() }
+    }
+}
+
+priv fn key_label(spec: str) -> str {
+    if spec.is_empty() {
+        "<none>"
+    } else if spec.starts_with("env:") {
+        let out = "env:"
+        out.push(spec[4..spec.len()].trim())
+        out
+    } else if spec.starts_with("cmd:") {
+        "cmd:<redacted>"
+    } else {
+        "plain:<redacted>"
+    }
+}
+
+/// A `cmd:...` key specification that asks the system keychain through its own
+/// program: `security` on macOS and `secret-tool` on Linux. `account` may be
+/// empty. The returned value is configuration text, not a secret.
+pub fn keychain_command(service: str, account: str) -> str {
+    let out = "cmd:"
+    if std.os.linux() {
+        out.push("secret-tool lookup service ")
+        out.push(quote_arg(service))
+        if !account.is_empty() {
+            out.push(" account ")
+            out.push(quote_arg(account))
+        }
+    } else {
+        out.push("security find-generic-password -w -s ")
+        out.push(quote_arg(service))
+        if !account.is_empty() {
+            out.push(" -a ")
+            out.push(quote_arg(account))
+        }
+    }
+    out
+}
+
+priv fn quote_arg(s: str) -> str {
+    let out = "\""
+    let escaped = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    out.push(escaped)
+    out.push("\"")
+    out
+}
+
+/// Split a `cmd:` command into program and arguments without invoking a shell.
+/// Double and single quotes and backslash escapes are honored. `None` means an
+/// unbalanced quote.
+priv fn split_command(text: str) -> Option<Vec<str>> {
+    let args: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let active: bool = false
+    let quote: u8 = 0
+    let data: Vec<u8> = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+                active = true
+            } else if b == 92u8 && quote == 34u8 && i + 1 < data.len() {
+                i += 1
+                cur.push_byte(data[i])
+                active = true
+            } else {
+                cur.push_byte(b)
+                active = true
+            }
+        } else if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if active {
+                let token = match try std.text.from_utf8_slice(cur.view_of()) {
+                    .Ok(t) => t,
+                    .Err(_) => return .None,
+                }
+                args.push(token)
+                cur.clear()
+                active = false
+            }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+            active = true
+        } else if b == 92u8 && i + 1 < data.len() {
+            i += 1
+            cur.push_byte(data[i])
+            active = true
+        } else {
+            cur.push_byte(b)
+            active = true
+        }
+        i += 1
+    }
+    if quote != 0 {
+        return .None
+    }
+    if active {
+        let token = match try std.text.from_utf8_slice(cur.view_of()) {
+            .Ok(t) => t,
+            .Err(_) => return .None,
+        }
+        args.push(token)
+    }
+    .Some(args)
+}
+
+/// Resolve the key for a provider from `env:`, `cmd:` or plain text. Local
+/// providers with no key configured return `None`.
+priv fn resolve_key(p: Provider) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let source = p.source.clone()
+    match source {
+        KeySource.None => .None,
+        KeySource.Plain { value } => {
+            if value.is_empty() {
+                .None
+            } else {
+                .Some(value)
+            }
+        },
+        KeySource.Env { name } => {
+            if name.is_empty() {
+                fail Error.BadKeySource { provider: p.name.clone() }
+            }
+            match std.sys.Env.var(name) {
+                .Some(v) => {
+                    if v.is_empty() {
+                        fail Error.MissingKey { provider: p.name.clone() }
+                    } else {
+                        .Some(v)
+                    }
+                },
+                .None => fail Error.MissingKey { provider: p.name.clone() },
+            }
+        },
+        KeySource.Command { command } => {
+            let argv = match split_command(command) {
+                .Some(a) => a,
+                .None => fail Error.BadKeySource { provider: p.name.clone() },
+            }
+            if argv.len() == 0 {
+                fail Error.BadKeySource { provider: p.name.clone() }
+            }
+            let program = argv[0].clone()
+            let cmd = std.sys.command(program)
+            let i: u64 = 1
+            while i < argv.len() {
+                cmd.args.push(argv[i].clone())
+                i += 1
+            }
+            cmd.timeout_ns = KEY_COMMAND_TIMEOUT_NS
+            let out = try {
+                std.sys.Process.run(cmd)?
+            } catch {
+                std.sys.IoError { .. } => fail Error.KeyCommandFailed { provider: p.name.clone(), program: program.clone() },
+                std.sys.Nonzero { .. } => fail Error.KeyCommandFailed { provider: p.name.clone(), program: program.clone() },
+            }
+            let key = out.stdout.trim()
+            if key.is_empty() {
+                fail Error.KeyCommandFailed { provider: p.name.clone(), program }
+            }
+            .Some(key.clone())
+        },
+    }
+}
+
+/// Resolve the key and require one unless the URL is a loopback address.
+priv fn resolve_auth(p: Provider) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let local = is_local_url(p.url)
+    let key = resolve_key(p)?
+    if key is .None && !local {
+        fail Error.MissingKey { provider: p.name.clone() }
+    }
+    key
+}
+
+/// True for loopback URLs (localhost, 127.0.0.0/8, ::1), where a key is optional.
+pub fn is_local_url(url: str) -> bool {
+    let host = url_host(url)
+    if host == "localhost" || host == "::1" {
+        return true
+    }
+    if host.starts_with("127.") {
+        return true
+    }
+    false
+}
+
+priv fn url_host(url: str) -> str {
+    let marker = match try url.find("://") {
+        .Ok(pos) => pos,
+        .Err(_) => return "",
+    }
+    let start = marker + 3
+    if start >= url.len() {
+        return ""
+    }
+    let rest = url[start..url.len()]
+    let slash = rest.find("/") ?? rest.len()
+    let query = rest.find("?") ?? rest.len()
+    let hash = rest.find("#") ?? rest.len()
+    let end = slash
+    if query < end {
+        end = query
+    }
+    if hash < end {
+        end = hash
+    }
+    let authority = rest[0..end].clone()
+    if authority.contains("@") {
+        let parts = authority.split("@")
+        if parts.len() > 0 {
+            authority = parts[parts.len() - 1].clone()
+        }
+    }
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? authority.len()
+        if close > 1 {
+            return authority[1..close].clone()
+        }
+        return ""
+    }
+    let colon = authority.find(":") ?? authority.len()
+    authority[0..colon].clone()
+}
+
+/// The exact wire format identifier for messages and errors.
+pub fn wire_name(w: core.Wire) -> str {
+    match w {
+        core.Wire.AnthropicMessages => "anthropic-messages",
+        core.Wire.OpenAiResponses => "openai-responses",
+        core.Wire.OpenAiChat => "openai-chat",
+        core.Wire.Gemini => "gemini",
+    }
+}
+
+/// Fail unless this wire format is implemented by the wire package today.
+pub fn check_wire(w: core.Wire) fails { Error } {
+    match w {
+        core.Wire.AnthropicMessages => {},
+        core.Wire.OpenAiChat => {},
+        _ => fail Error.UnsupportedWire { wire: wire_name(w) },
+    }
+}
+
+/// The full messages endpoint for a provider base URL and wire format.
+pub fn endpoint(base: str, w: core.Wire) -> str fails { Error } {
+    check_wire(w)?
+    let b = trim_base(base)
+    match w {
+        core.Wire.AnthropicMessages => {
+            if b.ends_with("/messages") {
+                b
+            } else if b.ends_with("/v1") {
+                join_path(b, "/messages")
+            } else {
+                join_path(b, "/v1/messages")
+            }
+        },
+        core.Wire.OpenAiChat => {
+            if b.ends_with("/chat/completions") {
+                b
+            } else if b.ends_with("/v1") {
+                join_path(b, "/chat/completions")
+            } else {
+                join_path(b, "/v1/chat/completions")
+            }
+        },
+        _ => {
+            fail Error.UnsupportedWire { wire: wire_name(w) }
+        },
+    }
+}
+
+priv fn join_path(base: str, suffix: str) -> str {
+    let out = base.clone()
+    out.push(suffix)
+    out
+}
+
+priv fn trim_base(base: str) -> str {
+    let b = base.trim().clone()
+    while b.ends_with("/") && !b.ends_with("://") {
+        let cut = b.len() - 1
+        b = b[0..cut].clone()
+    }
+    b
+}
+
+/// Add the headers for this wire format to a transport request. The key, when
+/// present, goes in `x-api-key` for Anthropic and `Authorization: Bearer` for
+/// OpenAI chat.
+pub fn add_headers(mut req: transport.Request, w: core.Wire, key: Option<str>) {
+    req.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+    req.headers.push(transport.Header { name: "Accept", value: "text/event-stream" })
+    match w {
+        core.Wire.AnthropicMessages => {
+            req.headers.push(transport.Header { name: "anthropic-version", value: "2023-06-01" })
+            match key {
+                .Some(k) => {
+                    if !k.is_empty() {
+                        req.headers.push(transport.Header { name: "x-api-key", value: k.clone() })
+                    }
+                },
+                .None => {},
+            }
+        },
+        core.Wire.OpenAiChat => {
+            match key {
+                .Some(k) => {
+                    if !k.is_empty() {
+                        req.headers.push(transport.Header { name: "Authorization", value: "Bearer ${k}" })
+                    }
+                },
+                .None => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Build the transport request for one provider call, with encoded body.
+pub fn build_request(p: Provider, body: str, key: Option<str>) -> transport.Request fails { Error } {
+    let url = endpoint(p.url, p.wire)?
+    let req = transport.Request.new(url)
+    req.method = "POST"
+    add_headers(mut req, p.wire, key)
+    req.body.push_str(body)
+    req
+}
+
+// --- Error response classification ---
+
+priv struct BodyError {
+    message: str
+    link: Option<str>
+}
+
+/// Turn a non-2xx error body into a balance error or a clear HTTP error.
+/// `key` is scrubbed from any text kept in the error.
+pub fn classify_http(status: u64, body: str, key: Option<str>) -> Error {
+    let parsed = parse_error_body(body, key)
+    let lower_message = std.text.lower(parsed.message)
+    let lower_body = std.text.lower(body)
+    let balance = status == 402
+        || lower_message.contains("balance is too low")
+        || lower_message.contains("balance too low")
+        || lower_message.contains("credit balance")
+        || lower_message.contains("insufficient credit")
+        || lower_message.contains("insufficient balance")
+        || lower_message.contains("out of credit")
+        || lower_message.contains("not enough credit")
+        || lower_body.contains("balance is too low")
+        || lower_body.contains("balance too low")
+        || lower_body.contains("credit balance")
+        || lower_body.contains("insufficient credit")
+        || lower_body.contains("insufficient balance")
+    if balance {
+        Error.BalanceTooLow { message: parsed.message, link: parsed.link }
+    } else {
+        Error.Http { status, message: parsed.message }
+    }
+}
+
+pub fn is_balance_error(e: Error) -> bool {
+    match e {
+        Error.BalanceTooLow { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn parse_error_body(body: str, key: Option<str>) -> BodyError {
+    let raw = body.trim()
+    if raw.is_empty() {
+        return BodyError { message: "", link: .None }
+    }
+    let msg: Option<str> = .None
+    let link: Option<str> = .None
+    match try std.json.Doc.parse_bytes(raw) {
+        .Ok(doc) => {
+            let root = doc.root()
+            if root.is_object() {
+                if root.get("error") is .Some(err) {
+                    if err.is_object() {
+                        if err.get("message") is .Some(v) {
+                            if v.as_str() is .Some(s) {
+                                msg = .Some(s)
+                            }
+                        }
+                        if err.get("link") is .Some(v) {
+                            if v.as_str() is .Some(s) {
+                                link = .Some(s)
+                            }
+                        }
+                        if link.is_none() {
+                            if err.get("url") is .Some(v) {
+                                if v.as_str() is .Some(s) {
+                                    link = .Some(s)
+                                }
+                            }
+                        }
+                    } else if err.as_str() is .Some(s) {
+                        msg = .Some(s)
+                    }
+                }
+                if msg.is_none() {
+                    if root.get("message") is .Some(v) {
+                        if v.as_str() is .Some(s) {
+                            msg = .Some(s)
+                        }
+                    }
+                }
+                if link.is_none() {
+                    if root.get("link") is .Some(v) {
+                        if v.as_str() is .Some(s) {
+                            link = .Some(s)
+                        }
+                    }
+                }
+                if link.is_none() {
+                    if root.get("url") is .Some(v) {
+                        if v.as_str() is .Some(s) {
+                            link = .Some(s)
+                        }
+                    }
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+    let raw_message = match msg {
+        .Some(m) => m,
+        .None => truncate_text(raw, 512),
+    }
+    let message = redact_with(key, raw_message)
+    let clean_link: Option<str> = match link {
+        .Some(l) => .Some(redact_with(key, l)),
+        .None => .None,
+    }
+    BodyError { message, link: clean_link }
+}
+
+priv fn truncate_text(text: str, limit: u64) -> str {
+    if text.len() <= limit {
+        text.clone()
+    } else {
+        let end = text.floor_char_boundary(limit)
+        text[0..end].clone()
+    }
+}
