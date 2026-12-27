@@ -1188,6 +1188,57 @@ def click_until_gone(proc, label, timeout=3.0):
     return proc.screen.find(label) is None
 
 
+def test_first_run_custom_url_validation(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        srv.set_script([("fast", reply("CUSTOM_URL_KEY_KEPT", usage=(1000, 50)))])
+        p = PtyProc([], env, cwd=proj)
+        assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
+        p.send("1")
+        assert p.wait_screen("Enter API key", 4.0), p.screen_text()
+        p.send("sk-custom-keep-777\r")
+        assert p.wait_screen("Enter URL and model ID", 4.0), p.screen_text()
+        p.send("\t")  # Anthropic wire for the fake server
+        assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
+        addr = f"http://127.0.0.1:{srv.port}"
+        p.send(addr + "\r")
+        assert p.wait_screen("Add a model ID", 3.0), f"Missing model ID was not explained:\n{p.screen_text()}"
+        scr = p.screen_text()
+        assert "Enter API key" not in scr, f"Fell back to key screen:\n{scr}"
+        assert addr in scr, f"Address was not kept:\n{scr}"
+        print("PASS 20a-missing-model-stays-on-address-step")
+        p.send(" my-live-model\r")
+        assert p.wait_screen("configured Anthropic/my-live-model", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("hello\r")
+        assert p.read_until("CUSTOM_URL_KEY_KEPT", 8.0, start_pos=m), p.screen_text()
+        assert "sk-custom-keep-777" in srv.seen[-1][0], f"Key was lost after fixing address: {srv.seen[-1][0]!r}"
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 20b-key-kept-while-on-step-and-used-for-address")
+
+        # A bad URL also stays on the step and keeps the address.
+        p2 = PtyProc([], env, cwd=proj)
+        assert p2.wait_screen("Pick how to run models", 5.0), p2.screen_text()
+        p2.send("4")
+        assert p2.wait_screen("Add any other address", 4.0), p2.screen_text()
+        p2.send("not-a-url my-model\r")
+        assert p2.wait_screen("starting with http://", 4.0), p2.screen_text()
+        scr2 = p2.screen_text()
+        assert "Add any other address" in scr2 and "not-a-url my-model" in scr2, scr2
+        p2.send("\x1b")
+        assert p2.wait_screen("Pick how to run models", 3.0), p2.screen_text()
+        p2.send("\x1b")
+        assert p2.wait_screen("Ask, or type", 3.0), p2.screen_text()
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0, f"rc={rc2}"
+        print("PASS 20c-bad-url-stays-and-keeps-address")
+
+
 def test_approval_click_guard(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
@@ -1233,6 +1284,7 @@ def main():
         test_queued_saved_and_restored(srv)
         test_denied_shown_once_in_order(srv)
         test_cli_compat(srv)
+        test_first_run_custom_url_validation(srv)
         test_approval_click_guard(srv)
     finally:
         srv.close()
