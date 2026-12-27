@@ -3,8 +3,9 @@ namespace wire.openai_chat
 // OpenAI Chat Completions wire format: request encoding and incremental SSE
 // response decoding into `core` events and blocks.
 
-/// Encode a request as an OpenAI Chat Completions API JSON body.
-pub fn encode_request(req: wire.Request) -> str fails { wire.Error } {
+/// Encode a request as an OpenAI Chat Completions API JSON body. Media blocks
+/// are resolved through the caller-provided `wire.MediaSource`.
+pub fn encode_request(req: wire.Request) -> str needs { wire.MediaSource } fails { wire.Error } {
     try {
         encode_inner(req)?
     } catch {
@@ -13,7 +14,7 @@ pub fn encode_request(req: wire.Request) -> str fails { wire.Error } {
     }
 }
 
-priv fn encode_inner(req: wire.Request) -> str fails { wire.Error, std.json.Bad } {
+priv fn encode_inner(req: wire.Request) -> str needs { wire.MediaSource } fails { wire.Error, std.json.Bad } {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("model", req.model)
@@ -81,14 +82,10 @@ priv fn write_tool_choice(mut w: std.json.Writer, choice: wire.ToolChoice) {
     }
 }
 
-priv fn write_message(mut w: std.json.Writer, msg: wire.Message) fails { wire.Error } {
+priv fn write_message(mut w: std.json.Writer, msg: wire.Message) needs { wire.MediaSource } fails { wire.Error } {
     match msg.role {
         wire.Role.User => {
-            let text = collect_text(msg.blocks)?
-            w.begin_object()
-            w.field_str("role", "user")
-            w.field_str("content", text)
-            w.end_object()
+            write_user(mut w, msg.blocks)?
         },
         wire.Role.Assistant => {
             write_assistant(mut w, msg.blocks)?
@@ -119,6 +116,70 @@ priv fn write_message(mut w: std.json.Writer, msg: wire.Message) fails { wire.Er
     }
 }
 
+priv fn has_media(blocks: [core.Block]) -> bool {
+    for block in blocks {
+        if block is core.Block.Media { return true }
+    }
+    false
+}
+
+priv fn resolve_media(blob: str) -> str needs { wire.MediaSource } fails { wire.Error } {
+    let bytes = match wire.MediaSource.bytes(blob) {
+        .Some(b) => b,
+        .None => fail wire.Error.UnsupportedMedia,
+    }
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+priv fn write_user(mut w: std.json.Writer, blocks: Vec<core.Block>) needs { wire.MediaSource } fails { wire.Error } {
+    w.begin_object()
+    w.field_str("role", "user")
+    if !has_media(blocks) {
+        let text = collect_text(blocks)?
+        w.field_str("content", text)
+        w.end_object()
+        return
+    }
+    w.key("content")
+    w.begin_array()
+    for block in blocks {
+        match block {
+            core.Block.Text { text } => {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", text)
+                w.end_object()
+            },
+            core.Block.Media { kind, mime, blob } => {
+                let data = resolve_media(blob)?
+                if kind is core.Modality.Image {
+                    w.begin_object()
+                    w.field_str("type", "image_url")
+                    w.key("image_url")
+                    w.begin_object()
+                    w.field_str("url", "data:$mime;base64,$data")
+                    w.end_object()
+                    w.end_object()
+                } else if kind is core.Modality.Pdf {
+                    w.begin_object()
+                    w.field_str("type", "file")
+                    w.key("file")
+                    w.begin_object()
+                    w.field_str("filename", "document.pdf")
+                    w.field_str("file_data", "data:$mime;base64,$data")
+                    w.end_object()
+                    w.end_object()
+                } else {
+                    fail wire.Error.UnsupportedMedia
+                }
+            },
+            _ => fail wire.Error.UnsupportedBlock,
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
 priv fn collect_text(blocks: Vec<core.Block>) -> str fails { wire.Error } {
     let out = ""
     for block in blocks {
@@ -140,6 +201,7 @@ priv fn write_assistant(mut w: std.json.Writer, blocks: Vec<core.Block>) fails {
         match block {
             core.Block.Text { text: part } => text.push(part),
             core.Block.Thinking { text: _, sig: _ } => {},
+            core.Block.RedactedThinking { data: _ } => {},
             core.Block.ToolUse { id: _, name: _, args: _ } => calls += 1,
             core.Block.ToolResult { id: _, blocks: _, error: _ } => fail wire.Error.BadMessage,
             core.Block.Media { kind: _, mime: _, blob: _ } => fail wire.Error.UnsupportedMedia,
@@ -204,6 +266,7 @@ pub struct Decoder {
     priv tools: Vec<ToolState>
     priv seq: Vec<Tag>
     priv finish_seen: bool
+    priv stop_reason: core.StopReason
     priv terminal: bool
 }
 
@@ -217,6 +280,7 @@ pub fn Decoder.new() -> Decoder {
         tools: Vec.new(),
         seq: Vec.new(),
         finish_seen: false,
+        stop_reason: .Other,
         terminal: false,
     }
 }
@@ -254,7 +318,7 @@ pub fn Decoder.finish(mut d: Decoder) -> Vec<core.Event> fails { wire.Error } {
     if !d.terminal {
         if d.finish_seen {
             close_all_tools(mut d, mut out)
-            out.push(core.Event.Done)
+            out.push(core.Event.Done { reason: d.stop_reason })
             d.terminal = true
         } else {
             fail wire.Error.UnexpectedEof
@@ -289,7 +353,7 @@ pub fn Decoder.blocks(d: Decoder) -> Vec<core.Block> {
 priv fn process_frame(mut d: Decoder, payload: str, mut out: Vec<core.Event>) fails { wire.Error } {
     if payload.trim() == "[DONE]" {
         close_all_tools(mut d, mut out)
-        out.push(core.Event.Done)
+        out.push(core.Event.Done { reason: d.stop_reason })
         d.terminal = true
         return
     }
@@ -335,6 +399,7 @@ priv fn process_choice(mut d: Decoder, choice: std.json.DocNode, mut out: Vec<co
             if !reason.is_empty() {
                 close_choice_tools(mut d, choice_index, mut out)
                 d.finish_seen = true
+                d.stop_reason = stop_reason_from(reason)
             }
         } else if !reason_node.is_null() {
             fail wire.Error.BadEvent
@@ -497,6 +562,20 @@ priv fn process_tool_call(
                 args: d.tools[pos].args.clone(),
             })
         }
+    }
+}
+
+priv fn stop_reason_from(reason: str) -> core.StopReason {
+    if reason == "stop" {
+        core.StopReason.EndTurn
+    } else if reason == "tool_calls" || reason == "function_call" {
+        core.StopReason.ToolUse
+    } else if reason == "length" {
+        core.StopReason.MaxTokens
+    } else if reason == "content_filter" {
+        core.StopReason.Refusal
+    } else {
+        core.StopReason.Other
     }
 }
 

@@ -3,8 +3,9 @@ namespace wire.anthropic
 // Anthropic Messages wire format: request encoding and incremental SSE
 // response decoding into `core` events and blocks.
 
-/// Encode a request as an Anthropic Messages API JSON body.
-pub fn encode_request(req: wire.Request) -> str fails { wire.Error } {
+/// Encode a request as an Anthropic Messages API JSON body. Media blocks are
+/// resolved through the caller-provided `wire.MediaSource`.
+pub fn encode_request(req: wire.Request) -> str needs { wire.MediaSource } fails { wire.Error } {
     try {
         encode_inner(req)?
     } catch {
@@ -13,7 +14,7 @@ pub fn encode_request(req: wire.Request) -> str fails { wire.Error } {
     }
 }
 
-priv fn encode_inner(req: wire.Request) -> str fails { wire.Error, std.json.Bad } {
+priv fn encode_inner(req: wire.Request) -> str needs { wire.MediaSource } fails { wire.Error, std.json.Bad } {
     if req.max_tokens is .None {
         fail wire.Error.MissingMaxTokens
     }
@@ -121,7 +122,7 @@ priv fn write_content(
     msg_index: u64,
     last_msg: bool,
     cache: wire.CachePoints,
-) fails { wire.Error, std.json.Bad } {
+) needs { wire.MediaSource } fails { wire.Error, std.json.Bad } {
     let count = msg.blocks.len()
     if count == 0 {
         w.str("")
@@ -146,7 +147,7 @@ priv fn write_block(
     block: core.Block,
     mark: bool,
     ttl: wire.CacheTtl,
-) fails { wire.Error, std.json.Bad } {
+) needs { wire.MediaSource } fails { wire.Error, std.json.Bad } {
     match block {
         core.Block.Text { text } => {
             w.begin_object()
@@ -163,6 +164,16 @@ priv fn write_block(
             w.field_str("type", "thinking")
             w.field_str("thinking", text)
             w.field_str("signature", sig)
+            if mark {
+                w.key("cache_control")
+                write_cache_control(mut w, ttl)
+            }
+            w.end_object()
+        },
+        core.Block.RedactedThinking { data } => {
+            w.begin_object()
+            w.field_str("type", "redacted_thinking")
+            w.field_str("data", data)
             if mark {
                 w.key("cache_control")
                 write_cache_control(mut w, ttl)
@@ -189,7 +200,7 @@ priv fn write_block(
             w.begin_object()
             w.field_str("type", "tool_result")
             w.field_str("tool_use_id", id)
-            write_tool_result_content(mut w, blocks)?
+            write_tool_result_content(mut w, blocks, ttl)?
             if error {
                 w.field_bool("is_error", true)
             }
@@ -199,16 +210,52 @@ priv fn write_block(
             }
             w.end_object()
         },
-        core.Block.Media { kind: _, mime: _, blob: _ } => {
-            fail wire.Error.UnsupportedMedia
+        core.Block.Media { kind, mime, blob } => {
+            write_media(mut w, kind, mime, blob, mark, ttl)?
         },
     }
+}
+
+priv fn write_media(
+    mut w: std.json.Writer,
+    kind: core.Modality,
+    mime: str,
+    blob: str,
+    mark: bool,
+    ttl: wire.CacheTtl,
+) needs { wire.MediaSource } fails { wire.Error } {
+    let kind_name = if kind is core.Modality.Image {
+        "image"
+    } else if kind is core.Modality.Pdf {
+        "document"
+    } else {
+        fail wire.Error.UnsupportedMedia
+    }
+    let bytes = match wire.MediaSource.bytes(blob) {
+        .Some(b) => b,
+        .None => fail wire.Error.UnsupportedMedia,
+    }
+    let data = std.enc.base64_str(bytes, std.enc.Base64.Standard)
+    w.begin_object()
+    w.field_str("type", kind_name)
+    w.key("source")
+    w.begin_object()
+    w.field_str("type", "base64")
+    w.field_str("media_type", mime)
+    w.field_str("data", data)
+    w.end_object()
+    if mark {
+        w.key("cache_control")
+        write_cache_control(mut w, ttl)
+    }
+    w.end_object()
 }
 
 priv fn write_tool_result_content(
     mut w: std.json.Writer,
     blocks: Vec<core.Block>,
-) fails { wire.Error } {
+    ttl: wire.CacheTtl,
+) needs { wire.MediaSource } fails { wire.Error } {
     let count = blocks.len()
     if count == 0 {
         w.field_str("content", "")
@@ -225,8 +272,8 @@ priv fn write_tool_result_content(
                 w.field_str("text", text)
                 w.end_object()
             },
-            core.Block.Media { kind: _, mime: _, blob: _ } => {
-                fail wire.Error.UnsupportedMedia
+            core.Block.Media { kind, mime, blob } => {
+                write_media(mut w, kind, mime, blob, false, ttl)?
             },
             _ => fail wire.Error.UnsupportedBlock,
         }
@@ -240,6 +287,7 @@ priv fn write_tool_result_content(
 priv enum BlockKind {
     Text
     Thinking
+    Redacted
     ToolUse
     Other
 }
@@ -251,6 +299,7 @@ priv struct BlockState {
     name: str
     text: str
     sig: str
+    data: str
     args: str
     closed: bool,
 }
@@ -263,6 +312,7 @@ pub struct Decoder {
     priv usage: core.Usage
     priv usage_seen: bool
     priv usage_emitted: bool
+    priv stop_reason: core.StopReason
     priv terminal: bool
 }
 
@@ -273,6 +323,7 @@ pub fn Decoder.new() -> Decoder {
         usage: core.Usage { fresh: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 },
         usage_seen: false,
         usage_emitted: false,
+        stop_reason: .Other,
         terminal: false,
     }
 }
@@ -323,6 +374,9 @@ pub fn Decoder.blocks(d: Decoder) -> Vec<core.Block> {
             BlockKind.Thinking => {
                 out.push(core.Block.Thinking { text: state.text.clone(), sig: state.sig.clone() })
             },
+            BlockKind.Redacted => {
+                out.push(core.Block.RedactedThinking { data: state.data.clone() })
+            },
             BlockKind.ToolUse => {
                 let args = if state.args.is_empty() { "{}" } else { state.args.clone() }
                 out.push(core.Block.ToolUse {
@@ -367,6 +421,7 @@ priv fn process_frame(mut d: Decoder, payload: str, mut out: Vec<core.Event>) fa
                 name: "",
                 text: initial.clone(),
                 sig: "",
+                data: "",
                 args: "",
                 closed: false,
             })
@@ -382,12 +437,26 @@ priv fn process_frame(mut d: Decoder, payload: str, mut out: Vec<core.Event>) fa
                 name: "",
                 text: initial.clone(),
                 sig: "",
+                data: "",
                 args: "",
                 closed: false,
             })
             if !initial.is_empty() {
                 out.push(core.Event.ThinkDelta { text: initial })
             }
+        } else if kind_name == "redacted_thinking" {
+            let data = require_str(content, "data")?
+            d.blocks.push(BlockState {
+                index,
+                kind: BlockKind.Redacted,
+                id: "",
+                name: "",
+                text: "",
+                sig: "",
+                data: data.clone(),
+                args: "",
+                closed: false,
+            })
         } else if kind_name == "tool_use" {
             let id = require_str(content, "id")?
             let name = require_str(content, "name")?
@@ -398,6 +467,7 @@ priv fn process_frame(mut d: Decoder, payload: str, mut out: Vec<core.Event>) fa
                 name: name.clone(),
                 text: "",
                 sig: "",
+                data: "",
                 args: "",
                 closed: false,
             })
@@ -410,6 +480,7 @@ priv fn process_frame(mut d: Decoder, payload: str, mut out: Vec<core.Event>) fa
                 name: "",
                 text: "",
                 sig: "",
+                data: "",
                 args: "",
                 closed: false,
             })
@@ -473,6 +544,11 @@ priv fn process_frame(mut d: Decoder, payload: str, mut out: Vec<core.Event>) fa
             out.push(core.Event.ToolEnd { id: d.blocks[pos].id.clone() })
         }
     } else if ty == "message_delta" {
+        if root.get("delta") is .Some(delta_node) {
+            if field_str(delta_node, "stop_reason") is .Some(reason) {
+                d.stop_reason = stop_reason_from(reason)
+            }
+        }
         if root.get("usage") is .Some(usage_node) {
             d.usage = read_usage(usage_node, d.usage)
             d.usage_seen = true
@@ -486,7 +562,7 @@ priv fn process_frame(mut d: Decoder, payload: str, mut out: Vec<core.Event>) fa
             out.push(core.Event.Usage { usage: d.usage })
             d.usage_emitted = true
         }
-        out.push(core.Event.Done)
+        out.push(core.Event.Done { reason: d.stop_reason })
         d.terminal = true
     } else if ty == "error" {
         let message = if root.get("error") is .Some(err) {
@@ -496,6 +572,20 @@ priv fn process_frame(mut d: Decoder, payload: str, mut out: Vec<core.Event>) fa
         }
         out.push(core.Event.Failed { message })
         d.terminal = true
+    }
+}
+
+priv fn stop_reason_from(reason: str) -> core.StopReason {
+    if reason == "end_turn" {
+        core.StopReason.EndTurn
+    } else if reason == "tool_use" {
+        core.StopReason.ToolUse
+    } else if reason == "max_tokens" {
+        core.StopReason.MaxTokens
+    } else if reason == "refusal" {
+        core.StopReason.Refusal
+    } else {
+        core.StopReason.Other
     }
 }
 
