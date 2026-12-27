@@ -1,0 +1,164 @@
+namespace agents
+
+// User-only approvals/limits and token non-leakage tests. Real sockets, no models.
+
+test "handover approvals, permission approvals and limit raises are not commands for any token" {
+    provide { std.sys.Host } {
+        run_user_only_rules_test()?
+    }
+}
+
+fn run_user_only_rules_test() -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { TaskFail } {
+    let d = lt_new_dir("usronly")?
+    defer lt_cleanup_dir(d)
+    let cfg = lt_server_cfg(d, [
+        TaskSpec { id: "hb", brief: "base task", agent: "opencode" },
+        TaskSpec { id: "hd", brief: "dependent task", agent: "opencode", needs: ["hb"] },
+    ])
+    cfg.init.step_approval = .Ask
+    let srv = LeadServer.start(cfg)?
+    defer srv.close()
+    let clk = LtClock { ms: 600_000u64 }
+    let w = lt_world_new()
+    let lt = srv.lead_token()
+
+    for _i in 0..5u64 { lt_pump_all(mut srv, mut clk, mut w)?; clk.ms += 20u64 }
+    let hb_tok = match srv.attempt_token("hb", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "hb did not start" } }
+
+    // Permission request while hb is Working.
+    let _ = srv.runner.apply(GraphRequest {
+        cmd: GraphCmd.PermAsk { id: "p-hb", task_id: "hb", attempt: 1u64, subject: "write outside", why: "needs permission" },
+        now_ms: clk.ms,
+        actor: .Worker { task_id: "hb", attempt: 1u64 },
+        id: "",
+    })?
+
+    // Hostile raw ops with lead token: permission approve, handover approve, raise limits, change approval setting.
+    for bad_op in ["perm_allow", "perm_approve", "approve_perm", "approve_step", "handover_approve", "approve_handover", "topup_spend", "topup_time", "topup_runtime", "set_approval", "set_limits", "set_lead_permission"] {
+        let raw = "{\"token\":\"${lt}\",\"op\":\"${bad_op}\",\"task_id\":\"hb\",\"request_id\":\"u-${bad_op}\",\"allow\":true,\"amount\":99999999}\n"
+        let resp = lt_call_raw_text(mut srv, mut clk, mut w, raw)
+        lt_assert(!resp.ok, "user-only op ${bad_op} must be rejected")?
+    }
+    // Even `answer` with deny=false (a permission-like call? answer is only for questions; hb has permission pending not question)
+    // must NOT approve permissions via any flag combination (deny true only denies, never allows).
+    let deny_hb = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "answer", task_id: "hb", request_id: "deny-hb-1", deny: true, text: "denied by lead" })?
+    lt_assert(deny_hb.ok, "lead can deny pending permission on hb")?
+    for p in srv.graph().perms {
+        lt_assert(p.status != .Allowed, "no permission ever approved via token")?
+    }
+
+    // Finish hb so hd reaches Handover gate (step_approval Ask + needs non-empty).
+    let hd_done = lt_call(mut srv, mut clk, mut w, LeadRequest { token: hb_tok, op: "done", request_id: "done-hb-1", text: "hb done" })?
+    lt_assert(hd_done.ok, "hb done")?
+    for _i in 0..5u64 { lt_pump_all(mut srv, mut clk, mut w)?; clk.ms += 20u64 }
+    let hd_before = match TaskGraph.get(srv.graph(), "hd") { .Some(t) => t, .None => fail TaskFail { reason: "no hd task" } }
+    lt_assert(hd_before.state == .NeedsYou && hd_before.wait == .Handover && !hd_before.handover_ok, "hd waiting on handover approval from user")?
+
+    for bad_op in ["approve_step", "handover_approve", "approve", "topup_time", "topup_spend", "set_approval"] {
+        let raw = "{\"token\":\"${lt}\",\"op\":\"${bad_op}\",\"task_id\":\"hd\",\"request_id\":\"h-${bad_op}\",\"allow\":true}\n"
+        let resp = lt_call_raw_text(mut srv, mut clk, mut w, raw)
+        lt_assert(!resp.ok, "handover/limit op ${bad_op} rejected")?
+    }
+    // Also try lead `start` again on hd, worker tokens etc. None may set handover_ok.
+    let _ = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt, op: "start", task_id: "hd", request_id: "re-hd-start", agent: "opencode", text: "again" })?
+    let hd_after = match TaskGraph.get(srv.graph(), "hd") { .Some(t) => t, .None => fail TaskFail { reason: "no hd task after" } }
+    lt_assert(hd_after.state == .NeedsYou && hd_after.wait == .Handover && !hd_after.handover_ok, "handover remains unapproved after all token commands")?
+    let g_final = srv.graph()
+    lt_assert(g_final.step_approval == .Ask && g_final.total_time_allowance_ms == 0u64, "approval setting and time allowance unchanged")?
+}
+
+fn lt_collect_files_rec(dir: str, mut out_paths: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            lt_collect_files_rec(full, mut out_paths)
+        } else if e.kind == std.sys.FileKind.File {
+            out_paths.push(full)
+        }
+    }
+}
+
+test "no token appears in any saved file, socket name, error or output" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("notokleak")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 700_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+        let tokens: Vec<str> = [lt.clone()]
+        let outputs: Vec<str> = []
+
+        // Lead starts two tasks.
+        let r1 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "tk1", request_id: "tk-req-1", agent: "opencode", text: "brief text" })?
+        let r2 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "tk2", request_id: "tk-req-2", agent: "pi", text: "brief 2" })?
+        outputs.push(r1.text.clone())
+        outputs.push(r2.text.clone())
+        let t1tok = match srv.attempt_token("tk1", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing tk1 token" } }
+        let t2tok = match srv.attempt_token("tk2", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing tk2 token" } }
+        tokens.push(t1tok.clone())
+        tokens.push(t2tok.clone())
+
+        // Worker ask / done with long report; permission ask + deny; wrong-token attempts; malformed JSON embedding tokens.
+        let ra = lt_call(mut srv, mut clk, mut w, LeadRequest { token: t1tok.clone(), op: "ask", request_id: "tk-ask-1", text: "question from worker" })?
+        outputs.push(ra.text.clone())
+        let rb = lt_call(mut srv, mut clk, mut w, LeadRequest { token: t2tok.clone(), op: "done", request_id: "tk-done-2", text: "worker report body", changed: ["a.txt"] })?
+        outputs.push(rb.text.clone())
+        // Malformed JSON lines containing tokens (decode fails; error reply must not echo input).
+        for tok in [t1tok.clone(), t2tok.clone(), lt.clone()] {
+            let raw_bad = "{\"token\":\"${tok}\", broken-json-not-closed\n"
+            let rr = lt_call_raw_text(mut srv, mut clk, mut w, raw_bad)
+            outputs.push(rr.text.clone())
+            // Wrong-token requests where token placed in various string fields to see if echoed into errors/files.
+            let r_bad2 = lt_call_raw_text(mut srv, mut clk, mut w, "{\"token\":\"deadbeefdeadbeefdeadbeefdeadbeef\",\"op\":\"${tok}\",\"task_id\":\"${tok}\",\"request_id\":\"${tok}\",\"text\":\"${tok}\"}\n")
+            outputs.push(r_bad2.text.clone())
+        }
+        let r_full = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "show", task_id: "tk2", full: true })?
+        let r_json = std.json.encode(r_full)
+        outputs.push(r_full.text.clone())
+        outputs.push(r_json.clone())
+        outputs.push(lead_worker_brief_note("tk1"))
+        outputs.push(lead_guide("orchestrate") ?? "")
+        outputs.push(lead_guide("mcp") ?? "")
+
+        // Wake messages from notices.
+        for _i in 0..3u64 { let _ = srv.step(clk.ms)? }
+        while srv.next_lead_wake() is .Some(_) {
+            let wk = srv.next_lead_wake()
+            match wk {
+                .Some(x) => {
+                    outputs.push(x.text.clone())
+                    let _ = srv.lead_wake_delivered(x.batch_id, clk.ms)?
+                }
+                .None => break,
+            }
+        }
+
+        // 1) Check every collected output string for every token.
+        for tok in tokens {
+            lt_assert(!tok.is_empty(), "token non-empty")?
+            lt_assert(!srv.socket_path().contains(tok), "socket path does not contain token")?
+            for out in outputs {
+                lt_assert(!out.contains(tok), "token leaked into an output string")?
+            }
+        }
+
+        // 2) Scan EVERY regular file in the temp run area (graph json, requests.log, lock files, etc.).
+        let all_files: Vec<str> = []
+        lt_collect_files_rec(d.root, mut all_files)
+        lt_assert(all_files.len() >= 2u64, "graph snapshot and log files exist to scan (found ${all_files.len()})")?
+        let leaks: Vec<str> = []
+        for fpath in all_files {
+            let fb = std.sys.Fs.read(fpath)?
+            for tok in tokens {
+                let tb = std.bytes.of_str(tok)
+                if lt_bytes_contain(fb.view_of(), tb.view_of()) {
+                    leaks.push(fpath.clone())
+                }
+            }
+        }
+        lt_assert(leaks.is_empty(), "tokens found inside files: ${std.text.join(leaks, ", ")}")?
+    }
+}

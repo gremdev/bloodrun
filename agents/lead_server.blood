@@ -1,0 +1,1714 @@
+namespace agents
+
+// Private Unix socket server, attempt tokens, request loop, and lead wake batching.
+// `LeadServer.step` is non-blocking: main loop / screen calls it from its event
+// loop and it never waits on any client. Socket is 0600 inside a 0700 directory.
+
+@derive(Eq, Show, std.Json)
+pub struct LeadAgentInfo {
+    pub id: str
+    pub name: str = ""
+    pub enabled: bool = true
+    pub accounts: Vec<str> = []
+    pub models: Vec<str> = []
+    pub busy: bool = false
+    pub available: bool = true
+    pub note: str = ""
+}
+
+pub struct LeadServerConfig {
+    pub dir: str
+    pub sock_dir: str
+    pub sock_path: str = ""
+    pub init: GraphInit
+    pub lead_token: str = ""
+    pub conn_timeout_ms: u64 = 5000
+    pub wait_timeout_ms: u64 = 300_000
+    pub agents: Vec<LeadAgentInfo> = []
+}
+
+pub struct LeadWake {
+    pub batch_id: u64
+    pub through_seq: u64
+    pub text: str
+}
+
+struct LeadTokenEntry {
+    token: str
+    task_id: str
+    attempt: u64
+}
+
+@derive(std.Json)
+struct LeadRequestRecord {
+    owner: str
+    request_id: str
+    content_hash: str
+    graph_id: str
+    response: LeadResponse
+    task_id: str = ""
+    created_ms: u64 = 0
+}
+
+@derive(std.Json)
+struct LeadRequestStore {
+    schema: u64 = 2
+    records: Vec<LeadRequestRecord> = []
+}
+
+struct LeadDedup {
+    owner: str
+    request_id: str
+    content_hash: str
+    graph_id: str
+    prefix: str
+    task_id: str
+    created_ms: u64
+}
+
+pub linear struct LeadConn {
+    fd: std.os.Fd
+    in_buf: std.bytes.Bytes
+    out_buf: std.bytes.Bytes
+    out_sent: u64
+    opened_ms: u64
+    request_done: bool
+    refused: bool
+    reply_started_ms: u64
+    scan_from: u64
+    nl_seen: bool
+    nl_idx: u64
+    close_after_flush: bool
+    close_now: bool
+    eof_seen: bool
+    parked_task: str
+    wait_started_ms: u64
+    wait_timeout_ms: u64
+    wait_full: bool
+}
+
+pub linear struct LeadServer {
+    pub runner: GraphRunner
+    listener: Option<std.os.Fd>
+    conns: Vec<LeadConn>
+    conn_cursor: u64
+    sock_dir: str
+    sock_path: str
+    sock_dev: u64
+    sock_ino: u64
+    lead_token_str: str
+    tokens: Vec<LeadTokenEntry>
+    conn_timeout_ms: u64
+    wait_timeout_ms: u64
+    lead_busy: bool
+    wake_batch_seq: u64
+    wake_inflight_id: u64
+    wake_inflight_through: u64
+    request_store_path: str
+    request_records: Vec<LeadRequestRecord>
+    startup_notice: str
+    wake_startup_inflight: bool
+    applied_request_ids: Vec<str>
+    agents_list: Vec<LeadAgentInfo>
+    last_tick_ms: u64
+    /// Fault-injection hook for tests: when > 0, drops that many replies after
+    /// the change has been applied and persisted (simulates a lost reply).
+    pub drop_next_replies: u64
+    step_effects: Vec<PendingEffect>
+}
+
+fn ls_io_msg(e: std.sys.IoError) -> str {
+    "io error at ${e.path}: ${std.sys.IoKind.message(e.kind)}"
+}
+
+fn ls_hex_digest(digest: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in digest {
+        let n: u64 = b.to_u64()
+        out.push(digits[(n / 16u64)..((n / 16u64) + 1u64)].clone())
+        out.push(digits[(n % 16u64)..((n % 16u64) + 1u64)].clone())
+    }
+    out
+}
+
+fn ls_hash_text(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    ls_hex_digest(std.hash.blake3(bytes.view_of()))
+}
+
+fn ls_receipt_note_plain(text: str) -> str {
+    lead_cap_text(lead_sanitize_worker_text(text), 2000u64)
+}
+
+/// Moves a damaged disposable receipt cache aside, or unlinks a link at the
+/// cache path without following it. Never deletes a directory or other
+/// non-plain entry, and never touches a link target.
+fn ls_quarantine_receipt_file(mut s: LeadServer, reason: str) -> () needs { std.sys.Fs } fails { TaskFail } {
+    let path = s.request_store_path.clone()
+    let st = std.sys.Fs.lstat(path.clone()) catch {
+        e => fail TaskFail { reason: ls_io_msg(e) },
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        std.sys.Fs.remove(path.clone()) catch {
+            e => fail TaskFail { reason: "could not remove linked request receipt path: ${ls_io_msg(e)}" },
+        }
+        s.startup_notice = ls_receipt_note_plain("saved request receipt list at ${path} was a link, not a plain file; removed the link without following it; work continues using the durable request ledger")
+        return
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail TaskFail { reason: "refusing to replace non-regular entry at ${path}" }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(path.clone())
+    let backup = "${path}.corrupt.${pid}.${nonce}"
+    let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename_os(std.path.OsPath.from_str(path.clone()), std.path.OsPath.from_str(backup.clone()))
+    match move renamed {
+        .Ok(_) => {},
+        .Err(e) => fail TaskFail { reason: "could not move damaged request receipt list aside: ${ls_io_msg(e)}" },
+    }
+    s.startup_notice = ls_receipt_note_plain("saved request receipt list at ${path} was damaged (${reason}); moved the old file to ${backup}; work continues using the durable request ledger")
+}
+
+fn ls_receipt_parse(raw_bytes: Vec<u8>) -> Result<Vec<LeadRequestRecord>, str> {
+    if raw_bytes.len() > lead_max_request_store_bytes() {
+        return .Err("it is too large")
+    }
+    let raw = std.text.from_utf8_slice(raw_bytes.view_of()) catch {
+        std.Malformed { .. } => return .Err("it is not valid UTF-8"),
+    }
+    let store = std.json.decode<LeadRequestStore>(raw) catch {
+        std.json.Bad { .. } => return .Err("it is not valid receipt JSON"),
+    }
+    if (store.schema != 1u64 && store.schema != 2u64) || store.records.len() > lead_max_request_records() {
+        return .Err("its schema or record count is invalid")
+    }
+    for i in 0..store.records.len() {
+        let record = store.records[i]
+        if record.owner.is_empty() || !lead_valid_request_id(record.request_id) || record.content_hash.len() != 64u64 {
+            return .Err("a saved record is malformed")
+        }
+        let owner_key = ls_hash_text("${record.owner}\n${record.request_id}")
+        let expected_id = "lr${owner_key[0..32]}${record.content_hash[0..32]}"
+        if record.graph_id != expected_id {
+            return .Err("a saved record fingerprint does not match")
+        }
+        for j in 0..i {
+            let other = store.records[j]
+            if other.owner == record.owner && other.request_id == record.request_id {
+                return .Err("it has a repeated request record")
+            }
+        }
+    }
+    .Ok(store.records)
+}
+
+fn ls_load_receipt_file(mut s: LeadServer) -> () needs { std.sys.Fs } fails { TaskFail } {
+    let path = s.request_store_path.clone()
+    // lstat directly so a dangling symlink is still seen as a link and removed.
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path.clone())
+    let st = match move st_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound { return }
+            fail TaskFail { reason: ls_io_msg(e) }
+        },
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        ls_quarantine_receipt_file(mut s, "it is a link")?
+        return
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail TaskFail { reason: "refusing to replace non-regular entry at ${path}" }
+    }
+    if (st.mode & 0o077u16) != 0u16 {
+        ls_quarantine_receipt_file(mut s, "its permissions are too open")?
+        return
+    }
+    let read_out: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path.clone())
+    let raw_bytes: Vec<u8> = match move read_out {
+        .Ok(v) => v,
+        .Err(_) => {
+            ls_quarantine_receipt_file(mut s, "it could not be read")?
+            return
+        },
+    }
+    let parsed = ls_receipt_parse(raw_bytes)
+    match parsed {
+        .Ok(records) => { s.request_records = records },
+        .Err(reason) => ls_quarantine_receipt_file(mut s, reason)?,
+    }
+}
+
+fn ls_sweep_receipt_temps(dir: str) -> () needs { std.sys.Fs } fails { TaskFail } {
+    let prefix = "lead-requests.json.tmp."
+    let entries = std.sys.Fs.list(dir) catch {
+        e => fail TaskFail { reason: ls_io_msg(e) },
+    }
+    for e in entries {
+        if !e.name.starts_with(prefix) { continue }
+        let p = std.path.join(dir, e.name.clone())
+        let st_opt: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(p.clone())
+        match move st_opt {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.File {
+                    std.sys.Fs.remove(p.clone()) catch {
+                        rem_e => fail TaskFail { reason: "could not remove stale receipt temp file ${p}: ${ls_io_msg(rem_e)}" },
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+fn ls_load_request_state(mut s: LeadServer) -> () needs { std.sys.Fs } fails { TaskFail } {
+    // A damaged disposable cache never prevents startup: it is moved aside (or
+    // a link is removed as a link) and a plain notice is queued for the lead.
+    let graph_dir = s.runner.dir_path()
+    ls_sweep_receipt_temps(graph_dir)?
+    ls_load_receipt_file(mut s)?
+    let ids = s.runner.graph.requests.clone()
+    let log_path = std.path.join(s.runner.dir_path(), "requests.log")
+    let log_exists = std.sys.Fs.exists(log_path) catch {
+        e => fail TaskFail { reason: ls_io_msg(e) }
+    }
+    if log_exists {
+        let raw_log_bytes = std.sys.Fs.read(log_path) catch {
+            e => fail TaskFail { reason: ls_io_msg(e) }
+        }
+        let raw_log = std.text.from_utf8_lossy(raw_log_bytes.view_of())
+        for line in raw_log.lines() {
+            if !line.is_empty() && !ids.contains(line) { ids.push(line.clone()) }
+        }
+    }
+    s.applied_request_ids = ids
+}
+
+/// The one plain startup notice about a damaged receipt list, if any.
+pub fn LeadServer.startup_notice(s: LeadServer) -> Option<str> {
+    if s.startup_notice.is_empty() { .None } else { .Some(s.startup_notice.clone()) }
+}
+
+/// Creates missing directories with 0700. Only when `tighten_leaf` is true does
+/// it also tighten an already-existing `path` (the exact leaf private socket
+/// directory) to 0700 — parent directories are never chmodded or touched.
+fn ls_make_dir_0700(path: str, tighten_leaf: bool) -> () needs { std.sys.Fs } fails { TaskFail } {
+    if path.is_empty() || path == "/" || path == "." { return }
+    let exists = std.sys.Fs.exists(path) catch { e => fail TaskFail { reason: ls_io_msg(e) } }
+    if exists {
+        let st = std.sys.Fs.lstat(path) catch { e => fail TaskFail { reason: ls_io_msg(e) } }
+        if st.kind != std.sys.FileKind.Dir {
+            fail TaskFail { reason: "socket directory ${path} is not a real directory (refusing symlinks or files)" }
+        }
+        if tighten_leaf && (st.mode & 0o777u16) != 0o700u16 {
+            ls_chmod_dir(path, 0o700u32)?
+        }
+        return
+    }
+    let parent = path_dirname(path)
+    if parent != path {
+        ls_make_dir_0700(parent, false)?
+    }
+    std.sys.Fs.create_dir_mode(path, 0o700u32) catch {
+        e => {
+            if e.kind != std.sys.IoKind.Exists { fail TaskFail { reason: ls_io_msg(e) } }
+        }
+    }
+    ls_chmod_dir(path, 0o700u32)?
+}
+
+fn ls_chmod_dir(path: str, mode: u32) -> () needs { std.sys.Fs } fails { TaskFail } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+    match opened {
+        .Ok(fd) => {
+            let sr: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, mode)
+            std.sys.Fs.close_quiet(move fd)
+            match move sr {
+                .Ok(_) => {}
+                .Err(e) => fail TaskFail { reason: ls_io_msg(e) },
+            }
+        }
+        .Err(e) => fail TaskFail { reason: ls_io_msg(e) },
+    }
+}
+
+fn ls_is_socket_stat(st: std.sys.Stat) -> bool {
+    st.kind == std.sys.FileKind.Other && (st.mode & 0o170000u16) == 0o140000u16
+}
+
+/// Removes only the exact socket inode we created. A path replaced by a file,
+/// link, directory, or another socket is left untouched.
+fn ls_remove_own_socket(sock_path: str, dev: u64, ino: u64) -> () needs { std.sys.Fs } {
+    let current: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(sock_path)
+    match current {
+        .Ok(st) => {
+            if ls_is_socket_stat(st) && st.dev == dev && st.inode == ino {
+                std.sys.Fs.remove(sock_path) ?? ()
+            }
+        }
+        .Err(_) => {},
+    }
+}
+
+/// Handles an old socket sitting at `sock_path`. Every non-socket entry,
+/// including a symlink or regular file, is refused rather than unlinked.
+fn ls_clear_stale_socket(sock_path: str) -> () needs { std.sys.Fs, std.sys.Unix } fails { TaskFail } {
+    let lres: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(sock_path)
+    let st = match lres {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound { return }
+            fail TaskFail { reason: ls_io_msg(e) }
+        },
+    }
+    if !ls_is_socket_stat(st) {
+        fail TaskFail { reason: "refusing to replace non-socket entry at ${sock_path}" }
+    }
+    let live_probe: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(sock_path)
+    match live_probe {
+        .Ok(pfd) => {
+            std.sys.Fs.close_quiet(move pfd)
+            fail TaskFail { reason: "socket ${sock_path} is already served by a running process; refusing to replace a live socket" }
+        }
+        .Err(_) => {}
+    }
+    let current: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(sock_path)
+    match current {
+        .Ok(now) => {
+            if !ls_is_socket_stat(now) || now.dev != st.dev || now.inode != st.inode {
+                fail TaskFail { reason: "socket path ${sock_path} changed during startup; refusing to remove it" }
+            }
+        }
+        .Err(e) => fail TaskFail { reason: ls_io_msg(e) },
+    }
+    std.sys.Fs.remove(sock_path) catch { e => fail TaskFail { reason: ls_io_msg(e) } }
+}
+
+pub fn LeadServer.start(cfg: LeadServerConfig) -> LeadServer needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Random } fails { TaskFail } {
+    ls_make_dir_0700(cfg.sock_dir, true)?
+    let sp = if cfg.sock_path.is_empty() { std.path.join(cfg.sock_dir, "lead.sock") } else { cfg.sock_path.clone() }
+    if path_dirname(sp) != cfg.sock_dir {
+        ls_make_dir_0700(path_dirname(sp), true)?
+    }
+    ls_clear_stale_socket(sp)?
+
+    let lfd = std.sys.Unix.listen_with_mode(sp, 64, 0o600u32) catch {
+        std.sys.IoError { .. } => fail TaskFail { reason: "could not bind private socket ${sp}" },
+    }
+    let st_after: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(sp)
+    let (dev, ino) = match st_after {
+        .Ok(st) => {
+            if (st.mode & 0o777u16) != 0o600u16 || !ls_is_socket_stat(st) {
+                std.sys.Fs.close_quiet(move lfd)
+                ls_remove_own_socket(sp, st.dev, st.inode)
+                fail TaskFail { reason: "socket ${sp} failed 0600 socket verification" }
+            }
+            (st.dev, st.inode)
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move lfd)
+            fail TaskFail { reason: ls_io_msg(e) }
+        },
+    }
+    let nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(lfd, true)
+    match move nb {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move lfd)
+            ls_remove_own_socket(sp, dev, ino)
+            fail TaskFail { reason: ls_io_msg(e) }
+        },
+    }
+
+    let runner_res: Result<GraphRunner, TaskFail> = try GraphRunner.open(cfg.dir, cfg.init)
+    match move runner_res {
+        .Ok(runner) => {
+            let lt = cfg.lead_token.clone()
+            let use_lt: str = if lt.len() == 32u64 { lt } else { lead_random_token() }
+            let srv = LeadServer {
+                runner: runner,
+                listener: .Some(lfd),
+                conns: [],
+                conn_cursor: 0,
+                sock_dir: cfg.sock_dir.clone(),
+                sock_path: sp,
+                sock_dev: dev,
+                sock_ino: ino,
+                lead_token_str: use_lt,
+                tokens: [],
+                conn_timeout_ms: if cfg.conn_timeout_ms < 50 { 50u64 } else { cfg.conn_timeout_ms },
+                wait_timeout_ms: if cfg.wait_timeout_ms < 1000 { 1000u64 } else if cfg.wait_timeout_ms > lead_max_wait_timeout_ms() { lead_max_wait_timeout_ms() } else { cfg.wait_timeout_ms },
+                lead_busy: false,
+                wake_batch_seq: 0,
+                wake_inflight_id: 0,
+                wake_inflight_through: 0,
+                request_store_path: std.path.join(cfg.dir, "lead-requests.json"),
+                request_records: [],
+                startup_notice: "",
+                wake_startup_inflight: false,
+                applied_request_ids: [],
+                agents_list: cfg.agents.clone(),
+                last_tick_ms: 0,
+                drop_next_replies: 0,
+                step_effects: [],
+            }
+            let loaded: Result<(), TaskFail> = try ls_load_request_state(mut srv)
+            match loaded {
+                .Ok(_) => {
+                    ls_sync_tokens(mut srv)
+                    return srv
+                }
+                .Err(e) => {
+                    LeadServer.close(move srv)
+                    fail e
+                },
+            }
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move lfd)
+            ls_remove_own_socket(sp, dev, ino)
+            fail e
+        },
+    }
+}
+
+pub fn LeadServer.socket_path(s: LeadServer) -> str { s.sock_path.clone() }
+pub fn LeadServer.lead_token(s: LeadServer) -> str { s.lead_token_str.clone() }
+pub fn LeadServer.graph(s: LeadServer) -> TaskGraph { s.runner.graph.clone() }
+
+pub fn LeadServer.lead_env(s: LeadServer) -> Vec<(str, str)> {
+    [(lead_env_sock_key(), s.sock_path.clone()), (lead_env_token_key(), s.lead_token_str.clone())]
+}
+
+pub fn LeadServer.attempt_token(s: LeadServer, task_id: str, attempt: u64) -> Option<str> {
+    if attempt == 0u64 { return .None }
+    for e in s.tokens {
+        if e.task_id == task_id && e.attempt == attempt && lead_token_ct_eq(e.token, e.token) {
+            return .Some(e.token.clone())
+        }
+    }
+    .None
+}
+
+/// Environment pairs for a worker attempt (`BLOODRUN_SOCK`, `BLOODRUN_TOKEN`).
+/// Only `BLOODRUN_SOCK` when the attempt is no longer live.
+pub fn LeadServer.worker_env(s: LeadServer, task_id: str, attempt: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [(lead_env_sock_key(), s.sock_path.clone())]
+    if s.attempt_token(task_id, attempt) is .Some(tok) {
+        out.push((lead_env_token_key(), tok))
+    }
+    return out
+}
+
+pub fn LeadServer.set_agents(mut s: LeadServer, agents: Vec<LeadAgentInfo>) {
+    s.agents_list = agents.clone()
+}
+
+pub fn LeadServer.set_lead_busy(mut s: LeadServer, busy: bool) {
+    s.lead_busy = busy
+}
+
+pub fn LeadServer.lead_is_busy(s: LeadServer) -> bool { s.lead_busy }
+
+pub fn LeadServer.outstanding_effects(s: LeadServer) -> Vec<PendingEffect> {
+    let out: Vec<PendingEffect> = []
+    for pe in s.runner.pending_effects() {
+        match pe.effect {
+            TaskEffect.LeadMessage { .. } => {}
+            _ => out.push(pe.clone()),
+        }
+    }
+    out
+}
+
+pub fn LeadServer.confirm_effect(mut s: LeadServer, effect_id: u64) -> bool needs { std.sys.Fs } fails { TaskFail } {
+    s.runner.confirm_effect(effect_id)?
+}
+
+/// On restart, reconcile interrupted attempts (`GraphRunner.recover`), revoke
+/// dead attempt tokens and hand back outstanding worker effects to run first.
+pub fn LeadServer.recover_after_restart(mut s: LeadServer, now_ms: u64) -> Vec<PendingEffect> needs { std.sys.Fs, std.sys.Random } fails { TaskFail } {
+    let _ = s.runner.recover(now_ms)?
+    ls_sync_tokens(mut s)
+    return s.outstanding_effects()
+}
+
+/// Reports a worker process exit to the graph (called by part 2 on child exit).
+pub fn LeadServer.report_worker_exit(mut s: LeadServer, task_id: str, attempt: u64, reason: str, now_ms: u64) -> Vec<PendingEffect> needs { std.sys.Fs, std.sys.Random } fails { TaskFail } {
+    ls_apply(mut s, GraphRequest {
+        cmd: GraphCmd.Exited { task_id: task_id.clone(), attempt: attempt, reason: lead_cap_text(lead_sanitize_worker_text(reason), 500u64) },
+        now_ms: now_ms,
+        actor: .Worker { task_id: task_id.clone(), attempt: attempt },
+        id: "",
+    })?
+}
+
+pub fn LeadServer.step_tick(mut s: LeadServer, now_ms: u64) -> Vec<PendingEffect> needs { std.sys.Fs, std.sys.Random } fails { TaskFail } {
+    if now_ms == s.last_tick_ms { return Vec.new<PendingEffect>() }
+    s.last_tick_ms = now_ms
+    let before_seq = s.runner.graph.effect_seq
+    let _ = s.runner.tick(now_ms)?
+    ls_sync_tokens(mut s)
+    return ls_new_effects_since(s, before_seq)
+}
+
+/// Returns one joined wake message for all waiting notices when the lead is not
+/// busy and nothing is already handed out awaiting confirmation. Given out once.
+pub fn LeadServer.next_lead_wake(mut s: LeadServer) -> Option<LeadWake> {
+    if s.lead_busy { return .None }
+    if s.wake_inflight_id != 0u64 { return .None }
+    let notices = s.runner.pending_notices()
+    let has_startup = !s.startup_notice.is_empty()
+    if notices.is_empty() && !has_startup { return .None }
+    let chosen: Vec<LeadNotice> = []
+    let acc_len: u64 = 0u64
+    if has_startup {
+        let txt = s.startup_notice.clone()
+        acc_len += txt.len()
+        chosen.push(LeadNotice { seq: 0u64, kind: "notice", task_id: "", text: txt })
+    }
+    for n in notices {
+        if chosen.len() >= 64u64 || (chosen.len() > 0u64 && acc_len + n.text.len() > 24_576u64) {
+            break
+        }
+        acc_len += n.text.len()
+        chosen.push(n.clone())
+    }
+    if chosen.is_empty() { return .None }
+    s.wake_batch_seq += 1u64
+    let last_i = chosen.len() - 1u64
+    let through = chosen[last_i].seq
+    s.wake_inflight_id = s.wake_batch_seq
+    s.wake_inflight_through = through
+    s.wake_startup_inflight = has_startup
+    return .Some(LeadWake { batch_id: s.wake_batch_seq, through_seq: through, text: lead_wake_message_for(chosen) })
+}
+
+/// Call ONLY AFTER the wake message was actually handed over to the lead
+/// process (stdin write succeeded or resumed lead accepted the prompt).
+/// Durably acknowledges graph notices first, then releases the in-flight batch.
+pub fn LeadServer.lead_wake_delivered(mut s: LeadServer, batch_id: u64, now_ms: u64) -> bool needs { std.sys.Fs } fails { TaskFail } {
+    if s.wake_inflight_id == 0u64 || batch_id != s.wake_inflight_id { return false }
+    if s.wake_inflight_through > 0u64 || !s.wake_startup_inflight {
+        s.runner.ack_notices(s.wake_inflight_through, now_ms)?
+    }
+    if s.wake_startup_inflight { s.startup_notice = "" }
+    s.wake_startup_inflight = false
+    s.wake_inflight_id = 0u64
+    s.wake_inflight_through = 0u64
+    return true
+}
+
+/// Call when handover to the lead did NOT happen (lead spawn/write failed):
+/// releases the batch WITHOUT acknowledging notices so it is given out again.
+pub fn LeadServer.lead_wake_failed(mut s: LeadServer, batch_id: u64) -> bool {
+    if s.wake_inflight_id == 0u64 || batch_id != s.wake_inflight_id { return false }
+    s.wake_inflight_id = 0u64
+    s.wake_inflight_through = 0u64
+    s.wake_startup_inflight = false
+    return true
+}
+
+pub fn LeadServer.close(move b: LeadServer) needs { std.sys.Fs } {
+    let LeadServer {
+        runner: _, listener, conns, conn_cursor: _, sock_dir: _, sock_path, sock_dev, sock_ino,
+        lead_token_str: _, tokens: _, conn_timeout_ms: _, wait_timeout_ms: _,
+        lead_busy: _, wake_batch_seq: _, wake_inflight_id: _, wake_inflight_through: _, wake_startup_inflight: _,
+        request_store_path: _, request_records: _, startup_notice: _, applied_request_ids: _,
+        agents_list: _, last_tick_ms: _, drop_next_replies: _, step_effects: _,
+    } = move b
+    for c in move conns {
+        let LeadConn { fd, in_buf: _, out_buf: _, out_sent: _, opened_ms: _, request_done: _, refused: _, reply_started_ms: _, scan_from: _, nl_seen: _, nl_idx: _, close_after_flush: _, close_now: _, eof_seen: _, parked_task: _, wait_started_ms: _, wait_timeout_ms: _, wait_full: _ } = move c
+        std.sys.Fs.close_quiet(move fd)
+    }
+    match move listener {
+        .Some(lfd) => std.sys.Fs.close_quiet(move lfd),
+        .None => {},
+    }
+    ls_remove_own_socket(sock_path, sock_dev, sock_ino)
+}
+
+fn ls_new_effects_since(s: LeadServer, before_seq: u64) -> Vec<PendingEffect> {
+    let out: Vec<PendingEffect> = []
+    for pe in s.runner.graph.pending_effects {
+        if pe.effect_id <= before_seq { continue }
+        match pe.effect {
+            TaskEffect.LeadMessage { .. } => {}
+            _ => out.push(pe.clone()),
+        }
+    }
+    out
+}
+
+fn ls_is_live_attempt_token_valid(s: LeadServer, task_id: str, attempt: u64) -> bool {
+    if attempt == 0u64 { return false }
+    match TaskGraph.get(s.runner.graph, task_id) {
+        .Some(t) => t.active_attempt == attempt && !lead_task_is_finished(t),
+        .None => false,
+    }
+}
+
+/// Keeps one live token per active attempt; revokes every token whose attempt
+/// is no longer the task's active live attempt.
+fn ls_sync_tokens(mut s: LeadServer) needs { std.sys.Random } {
+    let clean: Vec<LeadTokenEntry> = []
+    for e in s.tokens {
+        if !ls_is_live_attempt_token_valid(s, e.task_id, e.attempt) { continue }
+        let dup = false
+        for c in clean {
+            if c.task_id == e.task_id && c.attempt == e.attempt { dup = true }
+        }
+        if !dup { clean.push(e.clone()) }
+    }
+    for t in s.runner.graph.tasks {
+        if t.active_attempt == 0u64 || lead_task_is_finished(t) { continue }
+        let att = t.active_attempt
+        let has = false
+        for c in clean {
+            if c.task_id == t.id && c.attempt == att { has = true }
+        }
+        if !has {
+            let tok = lead_random_token()
+            let coll = lead_token_ct_eq(tok, s.lead_token_str)
+            if coll { continue }
+            clean.push(LeadTokenEntry { token: tok, task_id: t.id.clone(), attempt: att })
+        }
+    }
+    s.tokens = clean
+}
+
+fn ls_prune_lead_message_effects(mut s: LeadServer) {
+    // LeadMessage effects are delivered through graph.notices + next_lead_wake,
+    // never handed to main program as worker effects. Keep them out of pending_effects.
+    let kept: Vec<PendingEffect> = []
+    for pe in s.runner.graph.pending_effects {
+        match pe.effect {
+            TaskEffect.LeadMessage { .. } => {},
+            _ => kept.push(pe.clone()),
+        }
+    }
+    s.runner.graph.pending_effects = kept
+}
+
+fn ls_apply(mut s: LeadServer, req: GraphRequest) -> Vec<PendingEffect> needs { std.sys.Fs, std.sys.Random } fails { TaskFail } {
+    let before_seq = s.runner.graph.effect_seq
+    let _ = s.runner.apply(req)?
+    if !req.id.is_empty() && !s.applied_request_ids.contains(req.id) {
+        s.applied_request_ids.push(req.id.clone())
+    }
+    ls_sync_tokens(mut s)
+    let fresh = ls_new_effects_since(s, before_seq)
+    ls_prune_lead_message_effects(mut s)
+    for pe in fresh {
+        s.step_effects.push(pe.clone())
+    }
+    return fresh
+}
+
+fn ls_auth_token(s: LeadServer, token: str) -> Option<LeadRole> {
+    if token.is_empty() || token.len() > 128u64 { return .None }
+    // Constant-time comparisons across the table; no early exit on byte compare.
+    let found_lead = lead_token_ct_eq(token, s.lead_token_str)
+    let found_idx: i64 = -1
+    for i in 0..s.tokens.len() {
+        if lead_token_ct_eq(token, s.tokens[i].token) {
+            if found_idx < 0 { found_idx = i.to_i64() }
+        }
+    }
+    if found_lead { return .Some(.Lead) }
+    if found_idx >= 0 {
+        let idx = found_idx.to_u64()
+        let e = s.tokens[idx]
+        if ls_is_live_attempt_token_valid(s, e.task_id, e.attempt) {
+            return .Some(.Worker { task_id: e.task_id.clone(), attempt: e.attempt })
+        }
+    }
+    .None
+}
+
+fn ls_dedup_for(role: LeadRole, req: LeadRequest, now_ms: u64) -> LeadDedup {
+    let owner = match role {
+        .Lead => "lead",
+        .Worker { task_id, attempt } => "worker:${task_id}:${attempt}",
+    }
+    let task_id = match role {
+        .Lead => req.task_id.clone(),
+        .Worker { task_id, .. } => task_id.clone(),
+    }
+    let content = req.clone()
+    content.token = ""
+    content.request_id = ""
+    let content_hash = ls_hash_text(std.json.encode(content))
+    let owner_key = ls_hash_text("${owner}\n${req.request_id}")
+    let prefix = "lr${owner_key[0..32]}"
+    LeadDedup {
+        owner: owner,
+        request_id: req.request_id.clone(),
+        content_hash: content_hash.clone(),
+        graph_id: "${prefix}${content_hash[0..32]}",
+        prefix: prefix,
+        task_id: task_id,
+        created_ms: now_ms,
+    }
+}
+
+fn ls_record_index(s: LeadServer, dedup: LeadDedup) -> Option<u64> {
+    for i in 0..s.request_records.len() {
+        let r = s.request_records[i]
+        if r.owner == dedup.owner && r.request_id == dedup.request_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Atomically replaces a receipt file. The temporary inode is 0600 before any
+/// bytes are written, and crash_point is a test hook: 1=open, 2=first chunk,
+/// 3=all chunks, 4=sync, 5=rename. Injected failures leave the old name in place
+/// until rename and the new name afterwards, just like a process crash.
+fn ls_atomic_receipt_write(path: str, bytes: [u8], crash_point: u64) -> () needs { std.sys.Fs } fails { TaskFail } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp = "${path}.tmp.${pid}.${nonce}"
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600u32)
+    let fd = match move opened {
+        .Ok(v) => v,
+        .Err(e) => fail TaskFail { reason: "could not create private receipt temp file: ${ls_io_msg(e)}" },
+    }
+    if crash_point == 1u64 {
+        std.sys.Fs.close_quiet(move fd)
+        fail TaskFail { reason: "injected receipt crash" }
+    }
+    let offset = 0u64
+    while offset < bytes.len {
+        let end = std.num.min<u64>(bytes.len, offset + 4096u64)
+        let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes[offset..end])
+        match move written {
+            .Ok(_) => { offset = end }
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.remove_os(std.path.OsPath.from_str(temp)) ?? ()
+                fail TaskFail { reason: "could not write receipt temp file: ${ls_io_msg(e)}" }
+            },
+        }
+        if crash_point == 2u64 {
+            std.sys.Fs.close_quiet(move fd)
+            fail TaskFail { reason: "injected receipt crash" }
+        }
+    }
+    if crash_point == 3u64 {
+        std.sys.Fs.close_quiet(move fd)
+        fail TaskFail { reason: "injected receipt crash" }
+    }
+    let synced: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)
+    std.sys.Fs.close_quiet(move fd)
+    match move synced {
+        .Ok(_) => {},
+        .Err(e) => {
+            std.sys.Fs.remove_os(std.path.OsPath.from_str(temp)) ?? ()
+            fail TaskFail { reason: "could not sync receipt temp file: ${ls_io_msg(e)}" }
+        },
+    }
+    if crash_point == 4u64 { fail TaskFail { reason: "injected receipt crash" } }
+    let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path))
+    match move renamed {
+        .Ok(_) => {},
+        .Err(e) => {
+            std.sys.Fs.remove_os(std.path.OsPath.from_str(temp)) ?? ()
+            fail TaskFail { reason: "could not publish receipt file: ${ls_io_msg(e)}" }
+        },
+    }
+    if crash_point == 5u64 { fail TaskFail { reason: "injected receipt crash" } }
+    let dir = path_dirname(path)
+    let sync_dir = if dir.is_empty() { "." } else { dir }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sync_dir)) catch {
+        e => fail TaskFail { reason: "could not sync receipt directory: ${ls_io_msg(e)}" }
+    }
+}
+
+fn ls_save_records(s: LeadServer) -> () needs { std.sys.Fs } fails { TaskFail } {
+    if s.request_records.len() > lead_max_request_records() {
+        fail TaskFail { reason: "request receipt cache exceeds its record limit" }
+    }
+    let encoded = std.json.encode(LeadRequestStore { schema: 2u64, records: s.request_records.clone() })
+    let bytes = std.bytes.of_str(encoded)
+    if bytes.len() > lead_max_request_store_bytes() {
+        fail TaskFail { reason: "request receipt cache exceeds its byte limit" }
+    }
+    ls_atomic_receipt_write(s.request_store_path, bytes.view_of(), 0u64)?
+}
+
+fn ls_store_encoded_bytes(records: Vec<LeadRequestRecord>) -> u64 {
+    let encoded = std.json.encode(LeadRequestStore { schema: 2u64, records: records.clone() })
+    encoded.len()
+}
+
+/// Stores only non-secret ownership and content fingerprints plus a bounded
+/// response cache. The durable graph ledger remains the final duplicate barrier.
+/// When the count or byte cap is reached, the oldest saved answer is dropped:
+/// a later retry still cannot repeat the change because its request id remains
+/// in the graph ledger, and it returns an idempotent repeated reply.
+fn ls_recent_add(mut s: LeadServer, dedup: LeadDedup, resp: LeadResponse) -> LeadResponse needs { std.sys.Fs } {
+    let previous_records = s.request_records.clone()
+    let stored = resp.clone()
+    stored.repeated = false
+    stored.text = lead_cap_text(stored.text, 2048u64)
+    stored.task_id = lead_cap_text(stored.task_id, 128u64)
+    let record = LeadRequestRecord {
+        owner: dedup.owner.clone(),
+        request_id: dedup.request_id.clone(),
+        content_hash: dedup.content_hash.clone(),
+        graph_id: dedup.graph_id.clone(),
+        response: stored,
+        task_id: dedup.task_id.clone(),
+        created_ms: dedup.created_ms,
+    }
+    match ls_record_index(s, dedup) {
+        .Some(i) => { s.request_records[i] = record }
+        .None => { s.request_records.push(record) },
+    }
+    // Evict oldest saved answers until both storage limits are satisfied.
+    loop {
+        if s.request_records.len() > lead_max_request_records() {
+            let _ = s.request_records.try_remove(0u64)
+            continue
+        }
+        let encoded_len = ls_store_encoded_bytes(s.request_records.clone())
+        if encoded_len > lead_max_request_store_bytes() && s.request_records.len() > 0u64 {
+            let _ = s.request_records.try_remove(0u64)
+            continue
+        }
+        break
+    }
+    let save_res: Result<(), TaskFail> = try ls_save_records(s)
+    match move save_res {
+        .Ok(_) => resp,
+        .Err(e) => {
+            // The graph change already committed durably. Put the cache back in
+            // memory to match the file, and tell the caller plainly not to
+            // repeat the request blindly.
+            s.request_records = previous_records
+            let warned = resp.clone()
+            let lead_txt = if warned.text.is_empty() { "request applied" } else { warned.text.clone() }
+            warned.text = lead_cap_text("${lead_txt}; note: the change was made, but its request record could not be saved (${e.reason}); do not repeat this request id", 4096u64)
+            warned
+        },
+    }
+}
+
+fn ls_err(code: i64, msg: str) -> LeadResponse {
+    LeadResponse { ok: false, code: code, text: lead_sanitize_worker_text(msg) }
+}
+
+fn ls_ok(text: str, task_id: str) -> LeadResponse {
+    LeadResponse { ok: true, code: 0, text: text.clone(), task_id: task_id.clone() }
+}
+
+fn ls_agents_text(list: Vec<LeadAgentInfo>) -> str {
+    if list.is_empty() { return "no agents reported yet" }
+    let lines: Vec<str> = []
+    for a in list {
+        let state = if !a.enabled { "disabled" } else if !a.available { "unavailable" } else if a.busy { "busy" } else { "free" }
+        let accts = if a.accounts.is_empty() { "-" } else { std.text.join(a.accounts, ",") }
+        let models = if a.models.is_empty() { "-" } else { std.text.join(a.models, ",") }
+        let nm = if a.name.is_empty() { a.id.clone() } else { a.name.clone() }
+        lines.push("${a.id} (${nm}) ${state} accounts=${accts} models=${models}")
+    }
+    std.text.join(lines, "\n")
+}
+
+fn ls_validate_start(g: TaskGraph, req: LeadRequest, task_id: str) -> Option<str> {
+    if !valid_task_id(task_id) {
+        return .Some("invalid task id '${task_id}': use 1-128 letters, digits, '-' or '_'")
+    }
+    if req.agent.is_empty() { return .Some("--agent is required") }
+    if req.text.trim().is_empty() { return .Some("brief must not be empty (pass --file brief.md, text or stdin)") }
+    if TaskGraph.index_of(g, task_id).is_some() { return .None }
+    let item = TaskItem.from_spec(TaskSpec {
+        id: task_id.clone(),
+        title: if req.title.is_empty() { task_id.clone() } else { req.title.clone() },
+        brief: req.text.clone(),
+        agent: req.agent.clone(),
+        model: opt_non_empty(req.model),
+        account: opt_non_empty(req.account),
+        needs: req.needs.clone(),
+        read_only: req.read_only,
+        perm_level: if req.read_only { .Some(.ReadOnly) } else { .None },
+    })
+    match item.perm_level {
+        .Some(want) => {
+            if perm_level_rank(want) > perm_level_rank(g.lead_permission) {
+                return .Some("worker permission level '${perm_level_name(want)}' exceeds lead's permission level '${perm_level_name(g.lead_permission)}'")
+            }
+        }
+        .None => {},
+    }
+    let combined = g.tasks.clone()
+    combined.push(item)
+    match try validate_task_items(combined) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.reason),
+    }
+}
+
+struct LeadHandled {
+    resp: LeadResponse
+    park_wait: bool
+    wait_ms: u64
+}
+
+fn lh_reply(resp: LeadResponse) -> LeadHandled {
+    LeadHandled { resp: resp.clone(), park_wait: false, wait_ms: 0 }
+}
+
+fn ls_wait_text_and_code(t: TaskItem, full: bool) -> (i64, str) {
+    let code: i64 = if t.state == .Done { 0i64 } else { 1i64 }
+    (code, lead_task_show_text(t, full))
+}
+
+/// Executes one authorized request against the graph (persisting to disk before
+/// returning effects), or returns instructions to park a `wait` connection.
+fn ls_exec_request(mut s: LeadServer, role: LeadRole, req: LeadRequest, now_ms: u64) -> LeadHandled needs { std.sys.Fs, std.sys.Random } {
+    let auth = lead_authorize(role, req)
+    if !auth.allowed {
+        return lh_reply(ls_err(1, "error: ${auth.reason}"))
+    }
+    let dedup = ls_dedup_for(role, req, now_ms)
+    if lead_op_is_mutating(req.op) {
+        if !lead_valid_request_id(req.request_id) {
+            return lh_reply(ls_err(2, "error: changing commands require a valid request_id (1-128 letters, digits, '-', '_' or '.')"))
+        }
+        match ls_record_index(s, dedup) {
+            .Some(i) => {
+                let previous = s.request_records[i]
+                if previous.content_hash != dedup.content_hash {
+                    return lh_reply(ls_err(1, "error: request_id '${req.request_id}' was already used with different content"))
+                }
+                let prev = previous.response.clone()
+                prev.repeated = true
+                return lh_reply(prev)
+            }
+            .None => {},
+        }
+        // The graph ledger survives a crash even if the receipt sidecar does
+        // not. Its owner/request prefix also detects changed content after a
+        // restart without persisting any token.
+        for i in 0..s.applied_request_ids.len() {
+            let id = s.applied_request_ids[i]
+            if id.starts_with(dedup.prefix) {
+                if id != dedup.graph_id {
+                    return lh_reply(ls_err(1, "error: request_id '${req.request_id}' was already used with different content"))
+                }
+                let prev = LeadResponse {
+                    ok: true,
+                    code: 0,
+                    text: "repeated request '${req.request_id}'; its change is already recorded",
+                    task_id: req.task_id.clone(),
+                    repeated: true,
+                }
+                return lh_reply(prev)
+            }
+        }
+    }
+
+    match req.op {
+        "agents" => {
+            return lh_reply(ls_ok(ls_agents_text(s.agents_list), ""))
+        }
+        "list" => {
+            let lines = s.runner.graph.list_lines()
+            if lines.is_empty() { return lh_reply(ls_ok("no tasks yet", "")) }
+            let clean: Vec<str> = []
+            for ln in lines {
+                clean.push(lead_sanitize_worker_text(ln))
+            }
+            return lh_reply(ls_ok(std.text.join(clean, "\n"), ""))
+        }
+        "show" => {
+            let tid = if req.task_id.is_empty() { match role { .Worker { task_id, .. } => task_id, .Lead => "" } } else { req.task_id }
+            match TaskGraph.get(s.runner.graph, tid) {
+                .Some(t) => return lh_reply(ls_ok(lead_task_show_text(t, req.full), tid)),
+                .None => return lh_reply(ls_err(1, "error: unknown task '${tid}'")),
+            }
+        }
+        "wait" => {
+            match TaskGraph.get(s.runner.graph, req.task_id) {
+                .None => return lh_reply(ls_err(1, "error: unknown task '${req.task_id}'")),
+                .Some(t) => {
+                    if lead_task_is_finished(t) {
+                        let (code, txt) = ls_wait_text_and_code(t, req.full)
+                        return lh_reply(LeadResponse { ok: code == 0, code: code, text: txt, task_id: t.id.clone() })
+                    }
+                    let max_t = lead_max_wait_timeout_ms()
+                    let want = if req.timeout_ms == 0u64 { s.wait_timeout_ms } else if req.timeout_ms < 1000u64 { 1000u64 } else if req.timeout_ms > max_t { max_t } else { req.timeout_ms }
+                    return LeadHandled { resp: ls_ok("", t.id), park_wait: true, wait_ms: want }
+                },
+            }
+        }
+        "start" => {
+            let tid = if req.task_id.is_empty() { "" } else { req.task_id }
+            if tid.is_empty() { return lh_reply(ls_err(2, "error: start needs a task_id")) }
+            match TaskGraph.get(s.runner.graph, tid) {
+                .Some(existing) => {
+                    let resp = LeadResponse {
+                        ok: true,
+                        code: 0,
+                        text: "task ${tid} already exists (state=${lead_state_str(existing.state)}); not started again",
+                        task_id: tid.clone(),
+                        repeated: true,
+                    }
+                    let answered = ls_recent_add(mut s, dedup, resp)
+                    return lh_reply(answered)
+                }
+                .None => {},
+            }
+            if ls_validate_start(s.runner.graph, req, tid) is .Some(why) {
+                return lh_reply(ls_err(1, "error: ${why}"))
+            }
+            let item = TaskItem.from_spec(TaskSpec {
+                id: tid.clone(),
+                title: if req.title.is_empty() { tid.clone() } else { req.title.clone() },
+                brief: req.text.clone(),
+                agent: req.agent.clone(),
+                model: opt_non_empty(req.model),
+                account: opt_non_empty(req.account),
+                needs: req.needs.clone(),
+                read_only: req.read_only,
+                perm_level: if req.read_only { .Some(.ReadOnly) } else { .None },
+            })
+            // Add the new task to the runner's public task list, then apply
+            // GraphCmd.Start with the request id so `GraphRunner` persists task +
+            // request id + pending effects atomically before we reply.
+            s.runner.graph.tasks.push(item.clone())
+            let applied: Result<Vec<PendingEffect>, TaskFail> = try ls_apply(mut s, GraphRequest {
+                cmd: GraphCmd.Start { task_id: tid.clone() },
+                now_ms: now_ms,
+                actor: .Lead,
+                id: dedup.graph_id.clone(),
+            })
+            match applied {
+                .Ok(_) => {
+                    let cur = TaskGraph.get(s.runner.graph, tid) ?? item
+                    let desc = if cur.state == .Working {
+                        "started ${tid} attempt=${cur.active_attempt} agent=${req.agent}"
+                    } else if cur.state == .NeedsYou && cur.wait == .Handover {
+                        "task ${tid} waiting for step approval from the user (state=needs_you)"
+                    } else {
+                        "queued task ${tid} agent=${req.agent} (${lead_state_str(cur.state)})"
+                    }
+                    let resp = ls_ok(desc, tid)
+                    let answered = ls_recent_add(mut s, dedup, resp)
+                    return lh_reply(answered)
+                }
+                .Err(e) => {
+                    // Roll back our unpersisted push so memory matches disk.
+                    if s.runner.graph.tasks.len() > 0u64 {
+                        let last_idx = s.runner.graph.tasks.len() - 1u64
+                        if s.runner.graph.tasks[last_idx].id == tid {
+                            let _ = s.runner.graph.tasks.try_remove(last_idx)
+                        }
+                    }
+                    return lh_reply(ls_err(1, "error: ${e.reason}"))
+                },
+            }
+        }
+        "send" => {
+            let res = try ls_apply(mut s, GraphRequest {
+                cmd: GraphCmd.Send { task_id: req.task_id.clone(), text: lead_cap_text(lead_sanitize_worker_text(req.text), 8192u64) },
+                now_ms: now_ms,
+                actor: .Lead,
+                id: dedup.graph_id.clone(),
+            })
+            return match res {
+                .Ok(_) => {
+                    let r = ls_ok("sent message to ${req.task_id}", req.task_id)
+                    let answered = ls_recent_add(mut s, dedup, r)
+                    lh_reply(answered)
+                },
+                .Err(e) => lh_reply(ls_err(1, "error: ${e.reason}")),
+            }
+        }
+        "answer" => {
+            if req.deny {
+                return ls_deny_permission(mut s, dedup, req, now_ms)
+            }
+            match TaskGraph.get(s.runner.graph, req.task_id) {
+                .None => return lh_reply(ls_err(1, "error: unknown task '${req.task_id}'")),
+                .Some(t) => {
+                    if t.state != .NeedsYou || t.wait != .Question || t.question.is_none() || t.question_id.is_empty() {
+                        return lh_reply(ls_err(1, "error: task ${t.id} has no open question (already answered or none asked); first answer stands"))
+                    }
+                    let qid = t.question_id.clone()
+                    let res = try ls_apply(mut s, GraphRequest {
+                        cmd: GraphCmd.Answer { task_id: t.id.clone(), question_id: qid, text: lead_cap_text(lead_sanitize_worker_text(req.text), 8192u64) },
+                        now_ms: now_ms,
+                        actor: .Lead,
+                        id: dedup.graph_id.clone(),
+                    })
+                    return match res {
+                        .Ok(_) => {
+                            let r = ls_ok("answered ${t.id}; waking worker attempt", t.id)
+                            let answered = ls_recent_add(mut s, dedup, r)
+                            lh_reply(answered)
+                        },
+                        .Err(e) => lh_reply(ls_err(1, "error: ${e.reason}")),
+                    }
+                },
+            }
+        }
+        "stop" => {
+            let why = if req.text.trim().is_empty() { "stopped by lead" } else { lead_cap_text(lead_sanitize_worker_text(req.text), 500u64) }
+            let res = try ls_apply(mut s, GraphRequest {
+                cmd: GraphCmd.Stop { task_id: req.task_id.clone(), reason: why },
+                now_ms: now_ms,
+                actor: .Lead,
+                id: dedup.graph_id.clone(),
+            })
+            return match res {
+                .Ok(_) => {
+                    let r = ls_ok("stopped ${req.task_id} (and dependent tasks); its attempt token no longer works", req.task_id)
+                    let answered = ls_recent_add(mut s, dedup, r)
+                    lh_reply(answered)
+                },
+                .Err(e) => lh_reply(ls_err(1, "error: ${e.reason}")),
+            }
+        }
+        "ask" => {
+            match auth.actor {
+                .Worker { task_id, attempt } => {
+                    let before_q = match TaskGraph.get(s.runner.graph, task_id) { .Some(t) => t.question_id, .None => "" }
+                    let res = try ls_apply(mut s, GraphRequest {
+                        cmd: GraphCmd.Ask { task_id: task_id.clone(), attempt: attempt, question: lead_cap_text(lead_sanitize_worker_text(req.text), 8192u64) },
+                        now_ms: now_ms,
+                        actor: auth.actor.clone(),
+                        id: dedup.graph_id.clone(),
+                    })
+                    return match res {
+                        .Ok(_) => {
+                            let after_q = match TaskGraph.get(s.runner.graph, task_id) { .Some(t) => t.question_id, .None => "" }
+                            if after_q.is_empty() || after_q == before_q {
+                                lh_reply(ls_err(1, "error: question not recorded (task is not running or is already waiting)"))
+                            } else {
+                                let r = ls_ok("question recorded for ${task_id}; end your turn now and the answer will wake you", task_id)
+                                let answered = ls_recent_add(mut s, dedup, r)
+                                lh_reply(answered)
+                            }
+                        },
+                        .Err(e) => lh_reply(ls_err(1, "error: ${e.reason}")),
+                    }
+                }
+                _ => lh_reply(ls_err(1, "error: only a worker can ask")),
+            }
+        }
+        "done" => {
+            match auth.actor {
+                .Worker { task_id, attempt } => {
+                    if req.text.trim().is_empty() && !req.failed {
+                        return lh_reply(ls_err(1, "error: report must not be empty (pass --file report.md or text)"))
+                    }
+                    let report = lead_sanitize_worker_text(req.text)
+                    let changed: Vec<str> = []
+                    for name in req.changed {
+                        changed.push(lead_sanitize_worker_text(name))
+                    }
+                    let res = try ls_apply(mut s, GraphRequest {
+                        cmd: GraphCmd.Done { task_id: task_id.clone(), attempt: attempt, ok: !req.failed, report: report.clone(), changed: changed },
+                        now_ms: now_ms,
+                        actor: auth.actor.clone(),
+                        id: dedup.graph_id.clone(),
+                    })
+                    return match res {
+                        .Ok(_) => {
+                            // Token for this attempt was already revoked by ls_sync_tokens.
+                            let cur = TaskGraph.get(s.runner.graph, task_id) ?? (TaskItem.from_spec(TaskSpec { id: task_id.clone(), brief: "", agent: "" }))
+                            let msg = if !req.failed {
+                                if cur.state == .Done { "report recorded for ${task_id}; your task is done, you can exit now" } else { "report ignored (attempt already finished); task state is ${lead_state_str(cur.state)}" }
+                            } else if cur.state == .NeedsYou {
+                                "failure recorded for ${task_id}; attempts exhausted — the user has been asked to retry, reassign or stop"
+                            } else {
+                                "failure recorded for ${task_id}; attempt failed and task is back in queue (${lead_state_str(cur.state)})"
+                            }
+                            let r = ls_ok(msg, task_id)
+                            let answered = ls_recent_add(mut s, dedup, r)
+                            lh_reply(answered)
+                        },
+                        .Err(e) => lh_reply(ls_err(1, "error: ${e.reason}")),
+                    }
+                }
+                _ => lh_reply(ls_err(1, "error: only a worker can report done")),
+            }
+        }
+        _ => lh_reply(ls_err(2, "error: unsupported command '${req.op}'")),
+    }
+}
+
+fn ls_deny_permission(mut s: LeadServer, dedup: LeadDedup, req: LeadRequest, now_ms: u64) -> LeadHandled needs { std.sys.Fs, std.sys.Random } {
+    let g = s.runner.graph
+    let chosen_id = ""
+    if !req.perm_id.is_empty() {
+        for p in g.perms {
+            if p.id == req.perm_id {
+                if p.task_id != req.task_id {
+                    return lh_reply(ls_err(1, "error: permission ${req.perm_id} does not belong to task ${req.task_id}"))
+                }
+                if p.status != .Pending {
+                    return lh_reply(ls_err(1, "error: permission ${req.perm_id} is already answered"))
+                }
+                chosen_id = p.id.clone()
+            }
+        }
+    } else {
+        for p in g.perms {
+            if p.task_id == req.task_id && p.status == .Pending && chosen_id.is_empty() {
+                chosen_id = p.id.clone()
+            }
+        }
+    }
+    if chosen_id.is_empty() {
+        return lh_reply(ls_err(1, "error: no pending permission request found on task ${req.task_id} to deny"))
+    }
+    let why = if req.text.trim().is_empty() { "denied by lead" } else { lead_cap_text(lead_sanitize_worker_text(req.text), 500u64) }
+    let res = try ls_apply(mut s, GraphRequest {
+        cmd: GraphCmd.PermAnswer { id: chosen_id.clone(), allow: false, why: why },
+        now_ms: now_ms,
+        actor: .Lead,
+        id: dedup.graph_id.clone(),
+    })
+    match res {
+        .Ok(_) => {
+            let r = ls_ok("denied permission ${chosen_id} on ${req.task_id}", req.task_id)
+            let answered = ls_recent_add(mut s, dedup, r)
+            lh_reply(answered)
+        },
+        .Err(e) => lh_reply(ls_err(1, "error: ${e.reason}")),
+    }
+}
+
+// --- Non-blocking socket loop -----------------------------------------------
+
+priv fn ls_queue_json_resp(mut s: LeadServer, i: u64, resp: LeadResponse) {
+    let line = std.json.encode(resp)
+    s.conns[i].out_buf.push_bytes(std.bytes.of_str(line).view_of())
+    s.conns[i].out_buf.push_byte(10u8)
+}
+
+priv fn ls_close_conn_slot(mut s: LeadServer, idx: u64) needs { std.sys.Fs } {
+    if idx >= s.conns.len() { return }
+    let taken = s.conns.try_remove(idx)
+    match move taken {
+        .Some(c) => {
+            let LeadConn { fd, in_buf: _, out_buf: _, out_sent: _, opened_ms: _, request_done: _, refused: _, reply_started_ms: _, scan_from: _, nl_seen: _, nl_idx: _, close_after_flush: _, close_now: _, eof_seen: _, parked_task: _, wait_started_ms: _, wait_timeout_ms: _, wait_full: _ } = move c
+            std.sys.Fs.close_quiet(move fd)
+        }
+        .None => {},
+    }
+}
+
+@derive(Copy)
+struct LsStepBudget {
+    requests: u64
+    read_bytes: u64
+    read_calls: u64
+    scan_bytes: u64
+    parked_polls: u64
+    flush_bytes: u64
+    flush_calls: u64
+}
+
+fn ls_expired(now_ms: u64, started_ms: u64, timeout_ms: u64) -> bool {
+    now_ms > started_ms && now_ms - started_ms >= timeout_ms
+}
+
+/// A parked wait still reads one byte so a departed client is noticed. It never
+/// waits for the peer and never lets a wait connection occupy a slot forever.
+fn ls_poll_parked(mut s: LeadServer, i: u64) -> () needs { std.sys.Net } {
+    if s.conns[i].close_now { return }
+    let tmp = std.bytes.Bytes.with_capacity(1u64)
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(s.conns[i].fd, mut tmp, 1u64)
+    match move r {
+        .Ok(n) => {
+            if n == 0u64 { s.conns[i].close_now = true }
+        }
+        .Err(e) => {
+            if e.kind != std.sys.IoKind.WouldBlock { s.conns[i].close_now = true }
+        },
+    }
+}
+
+fn ls_handle_parked_wait(mut s: LeadServer, i: u64, now_ms: u64) {
+    if s.conns[i].close_now { return }
+    let tid = s.conns[i].parked_task.clone()
+    let done = false
+    let resp = ls_err(1, "wait cancelled")
+    match TaskGraph.get(s.runner.graph, tid) {
+        .None => {
+            done = true
+            resp = ls_err(1, "error: task ${tid} no longer exists")
+        }
+        .Some(t) => {
+            if lead_task_is_finished(t) {
+                let (code, txt) = ls_wait_text_and_code(t, s.conns[i].wait_full)
+                resp = LeadResponse { ok: code == 0, code: code, text: txt, task_id: tid.clone() }
+                done = true
+            } else {
+                let started = s.conns[i].wait_started_ms
+                let tmo = s.conns[i].wait_timeout_ms
+                if now_ms > started && now_ms - started >= tmo {
+                    resp = ls_err(1, "task ${tid} not finished after ${tmo} ms wait (still ${lead_state_str(t.state)})")
+                    done = true
+                }
+            }
+        },
+    }
+    if done {
+        ls_queue_json_resp(mut s, i, resp)
+        s.conns[i].parked_task = ""
+        s.conns[i].request_done = true
+        s.conns[i].close_after_flush = true
+    }
+}
+
+fn ls_process_conn_read(mut s: LeadServer, i: u64, now_ms: u64, mut budget: LsStepBudget) -> LsStepBudget needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+    if s.conns[i].close_now { return budget }
+    if s.conns[i].refused {
+        if !s.conns[i].eof_seen && budget.read_bytes > 0u64 && budget.read_calls > 0u64 {
+            let want = std.num.min<u64>(4096u64, budget.read_bytes)
+            budget.read_calls -= 1u64
+            let tmp = std.bytes.Bytes.with_capacity(want)
+            let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(s.conns[i].fd, mut tmp, want)
+            match move r {
+                .Ok(n) => {
+                    budget.read_bytes -= n
+                    if n == 0u64 { s.conns[i].eof_seen = true }
+                }
+                .Err(e) => { if e.kind != std.sys.IoKind.WouldBlock { s.conns[i].close_now = true } },
+            }
+        }
+        return budget
+    }
+    if !s.conns[i].parked_task.is_empty() {
+        if budget.parked_polls > 0u64 {
+            budget.parked_polls -= 1u64
+            ls_poll_parked(mut s, i)
+        }
+        return budget
+    }
+    if s.conns[i].close_after_flush || s.conns[i].request_done { return budget }
+    if ls_expired(now_ms, s.conns[i].opened_ms, s.conn_timeout_ms) {
+        s.conns[i].close_now = true
+        return budget
+    }
+
+    // Both reading and scanning have independent, small per-step budgets. The
+    // scan resumes at scan_from instead of rescanning the whole partial line.
+    if !s.conns[i].eof_seen && budget.read_bytes > 0u64 && budget.read_calls > 0u64 {
+        let want = std.num.min<u64>(lead_read_chunk_bytes(), budget.read_bytes)
+        budget.read_calls -= 1u64
+        let tmp = std.bytes.Bytes.with_capacity(want)
+        let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(s.conns[i].fd, mut tmp, want)
+        match move r {
+            .Ok(n) => {
+                budget.read_bytes -= n
+                if n > 0u64 { s.conns[i].in_buf.push_bytes(tmp.view_of()[0..n]) }
+                if n == 0u64 { s.conns[i].eof_seen = true }
+            }
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.WouldBlock { s.conns[i].close_now = true }
+            },
+        }
+    }
+
+    if !s.conns[i].nl_seen && s.conns[i].scan_from < s.conns[i].in_buf.len() && budget.scan_bytes > 0u64 {
+        let start = s.conns[i].scan_from
+        let end = std.num.min<u64>(s.conns[i].in_buf.len(), start + budget.scan_bytes)
+        budget.scan_bytes -= end - start
+        let view = s.conns[i].in_buf.view_of()
+        let found = std.u64.MAX
+        for j in start..end {
+            if view[j] == 10u8 { found = j; break }
+        }
+        s.conns[i].scan_from = if found == std.u64.MAX { end } else { found + 1u64 }
+        if found != std.u64.MAX {
+            s.conns[i].nl_seen = true
+            s.conns[i].nl_idx = found
+        }
+    }
+
+    let too_large = if s.conns[i].nl_seen {
+        s.conns[i].nl_idx > lead_max_line_bytes()
+    } else {
+        s.conns[i].in_buf.len() > lead_max_line_bytes() && s.conns[i].scan_from > lead_max_line_bytes()
+    }
+    if too_large {
+        ls_queue_json_resp(mut s, i, ls_err(1, "error: request line exceeds maximum size"))
+        s.conns[i].request_done = true
+        s.conns[i].close_after_flush = true
+        return budget
+    }
+
+    if s.conns[i].nl_seen && budget.requests > 0u64 {
+        budget.requests -= 1u64
+        let nl_idx = s.conns[i].nl_idx
+        s.conns[i].request_done = true
+        let view = s.conns[i].in_buf.view_of()
+        let raw: str = std.text.from_utf8_lossy(view[0..nl_idx])
+        s.conns[i].in_buf.clear()
+        s.conns[i].scan_from = 0u64
+        s.conns[i].nl_seen = false
+        s.conns[i].nl_idx = 0u64
+        let req: Result<LeadRequest, std.json.Bad> = try std.json.decode<LeadRequest>(raw)
+        match req {
+            .Err(_) => {
+                // Never echo `raw`: it may contain a token.
+                ls_queue_json_resp(mut s, i, ls_err(2, "error: invalid JSON request"))
+                s.conns[i].close_after_flush = true
+            }
+            .Ok(parsed) => {
+                let role_opt = ls_auth_token(s, parsed.token)
+                match role_opt {
+                    .None => {
+                        ls_queue_json_resp(mut s, i, ls_err(1, "error: unauthorized or expired token"))
+                        s.conns[i].close_after_flush = true
+                    }
+                    .Some(role) => {
+                        let handled = ls_exec_request(mut s, role, parsed, now_ms)
+                        if handled.park_wait {
+                            s.conns[i].parked_task = parsed.task_id.clone()
+                            s.conns[i].wait_started_ms = now_ms
+                            s.conns[i].wait_timeout_ms = handled.wait_ms
+                            s.conns[i].wait_full = parsed.full
+                            ls_handle_parked_wait(mut s, i, now_ms)
+                        } else {
+                            if s.drop_next_replies > 0u64 {
+                                // Test fault injection: change already persisted, drop reply.
+                                s.drop_next_replies -= 1u64
+                                s.conns[i].close_now = true
+                            } else {
+                                ls_queue_json_resp(mut s, i, handled.resp)
+                                s.conns[i].close_after_flush = true
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    } else if s.conns[i].eof_seen {
+        if s.conns[i].in_buf.len() > lead_max_line_bytes() {
+            ls_queue_json_resp(mut s, i, ls_err(1, "error: request line exceeds maximum size"))
+            s.conns[i].request_done = true
+            s.conns[i].close_after_flush = true
+        } else {
+            s.conns[i].close_now = true
+        }
+    }
+    return budget
+}
+
+/// One bounded, non-blocking flush pass. A peer that never reads gets the same
+/// finite reply deadline as a peer that never finishes its request.
+fn ls_flush_conn(mut s: LeadServer, i: u64, now_ms: u64, mut budget: LsStepBudget) -> (bool, LsStepBudget) needs { std.sys.Net } {
+    if s.conns[i].close_now { return (true, budget) }
+    if s.conns[i].refused && s.conns[i].eof_seen && s.conns[i].out_sent >= s.conns[i].out_buf.len() {
+        return (true, budget)
+    }
+    if s.conns[i].close_after_flush || s.conns[i].out_buf.len() > 0u64 {
+        if s.conns[i].reply_started_ms == std.u64.MAX {
+            s.conns[i].reply_started_ms = now_ms
+        } else if ls_expired(now_ms, s.conns[i].reply_started_ms, s.conn_timeout_ms) {
+            return (true, budget)
+        }
+    }
+    if s.conns[i].out_sent < s.conns[i].out_buf.len() && budget.flush_bytes > 0u64 && budget.flush_calls > 0u64 {
+        let from = s.conns[i].out_sent
+        let remain = s.conns[i].out_buf.len() - from
+        let take = std.num.min<u64>(remain, budget.flush_bytes)
+        budget.flush_calls -= 1u64
+        let chunk = std.bytes.Bytes.from_vec(s.conns[i].out_buf.view_of()[from..(from + take)].to_vec())
+        let sent_res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(s.conns[i].fd, chunk, 0u64)
+        match move sent_res {
+            .Ok(n) => {
+                s.conns[i].out_sent += n
+                budget.flush_bytes -= n
+            }
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.WouldBlock { return (true, budget) }
+            },
+        }
+    }
+    if s.conns[i].out_buf.len() > lead_max_out_bytes() { return (true, budget) }
+    if s.conns[i].close_after_flush && s.conns[i].out_sent >= s.conns[i].out_buf.len() { return (true, budget) }
+    (false, budget)
+}
+
+fn ls_push_refusal(mut s: LeadServer, move fd: std.os.Fd, now_ms: u64) -> () needs { std.sys.Net, std.sys.Fs } {
+    let nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    match move nb {
+        .Ok(_) => {},
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            return
+        },
+    }
+    let line = "${std.json.encode(ls_err(1, "error: server busy; try again shortly"))}\n"
+    s.conns.push(LeadConn {
+        fd: fd,
+        in_buf: std.bytes.Bytes.new(),
+        out_buf: std.bytes.Bytes.from_vec(std.bytes.of_str(line)),
+        out_sent: 0,
+        opened_ms: now_ms,
+        request_done: true,
+        refused: true,
+        reply_started_ms: std.u64.MAX,
+        scan_from: 0,
+        nl_seen: false,
+        nl_idx: 0,
+        close_after_flush: false,
+        close_now: false,
+        eof_seen: false,
+        parked_task: "",
+        wait_started_ms: 0,
+        wait_timeout_ms: 0,
+        wait_full: false,
+    })
+}
+
+fn ls_refuse_fd(move fd: std.os.Fd) -> () needs { std.sys.Net, std.sys.Fs } {
+    let nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    match move nb {
+        .Ok(_) => {},
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            return
+        },
+    }
+    let line = "${std.json.encode(ls_err(1, "error: server busy; try again shortly"))}\n"
+    let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(line))
+    let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, bytes, 0u64)
+    let _ = sent
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// One non-blocking server step: ticks scheduler timers, accepts new clients
+/// (bounded), reads partial/complete lines (bounded), applies requests (state
+/// persisted before replies are queued), flushes replies without blocking, and
+/// closes finished connections. Returns worker-directed effects produced in
+/// this step (excluding `LeadMessage`, which are delivered via `next_lead_wake`).
+pub fn LeadServer.step(mut s: LeadServer, now_ms: u64) -> Vec<PendingEffect> needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { TaskFail } {
+    s.step_effects.clear()
+    if now_ms != s.last_tick_ms {
+        s.last_tick_ms = now_ms
+        let before_seq = s.runner.graph.effect_seq
+        let _ = s.runner.tick(now_ms)?
+        ls_sync_tokens(mut s)
+        let fresh_tick = ls_new_effects_since(s, before_seq)
+        ls_prune_lead_message_effects(mut s)
+        for pe in fresh_tick {
+            s.step_effects.push(pe.clone())
+        }
+    }
+
+    match s.listener {
+        .Some(lfd) => {
+            loop (nacc: u64 = 0) {
+                if nacc >= lead_max_accept_per_step() { break }
+                let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(lfd)
+                match move acc {
+                    .Ok(afd) => {
+                        if s.conns.len() >= lead_max_connections() {
+                            if s.conns.len() < lead_max_connections() + lead_max_accept_per_step() {
+                                ls_push_refusal(mut s, move afd, now_ms)
+                            } else {
+                                ls_refuse_fd(move afd)
+                            }
+                            continue(nacc + 1)
+                        }
+                        let setnb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(afd, true)
+                        match move setnb {
+                            .Ok(_) => {
+                                s.conns.push(LeadConn {
+                                    fd: afd,
+                                    in_buf: std.bytes.Bytes.new(),
+                                    out_buf: std.bytes.Bytes.new(),
+                                    out_sent: 0,
+                                    opened_ms: now_ms,
+                                    request_done: false,
+                                    refused: false,
+                                    reply_started_ms: std.u64.MAX,
+                                    scan_from: 0,
+                                    nl_seen: false,
+                                    nl_idx: 0,
+                                    close_after_flush: false,
+                                    close_now: false,
+                                    eof_seen: false,
+                                    parked_task: "",
+                                    wait_started_ms: 0,
+                                    wait_timeout_ms: 0,
+                                    wait_full: false,
+                                })
+                                continue(nacc + 1)
+                            }
+                            .Err(_) => {
+                                std.sys.Fs.close_quiet(move afd)
+                                continue(nacc + 1)
+                            },
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+        }
+        .None => {},
+    }
+
+    let mut_budget = LsStepBudget {
+        requests: lead_max_requests_per_step(),
+        read_bytes: lead_max_read_bytes_per_step(),
+        read_calls: lead_max_read_calls_per_step(),
+        scan_bytes: lead_max_scan_bytes_per_step(),
+        parked_polls: lead_max_parked_polls_per_step(),
+        flush_bytes: lead_max_flush_bytes_per_step(),
+        flush_calls: lead_max_flush_calls_per_step(),
+    }
+    let n = s.conns.len()
+    if n > 0u64 {
+        let start = s.conn_cursor % n
+        for offset in 0..n {
+            let i = (start + offset) % n
+            if !s.conns[i].parked_task.is_empty() {
+                mut_budget = ls_process_conn_read(mut s, i, now_ms, mut mut_budget)
+                if !s.conns[i].close_now { ls_handle_parked_wait(mut s, i, now_ms) }
+            } else {
+                mut_budget = ls_process_conn_read(mut s, i, now_ms, mut mut_budget)
+            }
+        }
+        s.conn_cursor = (start + 1u64) % n
+    } else {
+        s.conn_cursor = 0u64
+    }
+
+    // Flush and close in the same rotating order, then remove from the back so
+    // indices never shift while close flags are applied.
+    let close_flags = Vec.filled<bool>(n, false)
+    if n > 0u64 {
+        let flush_start = s.conn_cursor % n
+        for offset in 0..n {
+            let i = (flush_start + offset) % n
+            let (close, left) = ls_flush_conn(mut s, i, now_ms, mut mut_budget)
+            close_flags[i] = close
+            mut_budget = left
+        }
+        s.conn_cursor = (flush_start + 1u64) % n
+    }
+    loop (back: u64 = 0) {
+        if back >= n { break }
+        let idx = n - 1u64 - back
+        if close_flags[idx] {
+            ls_close_conn_slot(mut s, idx)
+        }
+        continue(back + 1)
+    }
+
+    let out_effects: Vec<PendingEffect> = []
+    for pe in s.step_effects {
+        out_effects.push(pe.clone())
+    }
+    s.step_effects.clear()
+    return out_effects
+}

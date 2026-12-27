@@ -1,0 +1,305 @@
+namespace agents
+
+// Shared helpers for lead_*_tests.blood: fresh private temp dirs in /tmp, real
+// Unix socket clients driven non-blockingly against LeadServer.step, and a fake
+// worker world that carries out (and confirms) TaskEffects without any model.
+
+pub struct LtDir {
+    pub root: str
+    pub sock_dir: str
+    pub graph_dir: str
+}
+
+pub fn lt_new_dir(prefix: str) -> LtDir needs { std.sys.Fs, std.sys.Random } fails { TaskFail } {
+    let hex = lead_random_token()
+    let root = "/tmp/brl-${prefix}-${hex[0..12]}"
+    std.sys.Fs.create_dir_mode(root, 0o700u32) catch {
+        e => fail TaskFail { reason: "cannot create temp dir ${root}: ${std.text.show(e.kind)}" },
+    }
+    let sd = std.path.join(root, "s")
+    let gd = std.path.join(root, "g")
+    std.sys.Fs.create_dir_mode(sd, 0o700u32) catch { std.sys.IoError { .. } => fail TaskFail { reason: "mkdir s failed" } }
+    std.sys.Fs.create_dir_mode(gd, 0o700u32) catch { std.sys.IoError { .. } => fail TaskFail { reason: "mkdir g failed" } }
+    LtDir { root: root, sock_dir: sd, graph_dir: gd }
+}
+
+pub fn lt_cleanup_dir(d: LtDir) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(d.root) ?? ()
+}
+
+pub fn lt_default_tasks() -> Vec<TaskSpec> {
+    [
+        TaskSpec { id: "t1", title: "first", brief: "work one", agent: "opencode" },
+        TaskSpec { id: "t2", title: "second", brief: "work two", agent: "pi", needs: ["t1"] },
+    ]
+}
+
+pub fn lt_init_for(tasks: Vec<TaskSpec>) -> GraphInit {
+    GraphInit {
+        tasks: tasks.clone(),
+        limits: GraphLimits { max_workers: 4 },
+        now_ms: 1_000u64,
+        step_approval: .Run,
+        lead_agent: "any-agent",
+    }
+}
+
+pub fn lt_server_cfg(d: LtDir, tasks: Vec<TaskSpec>) -> LeadServerConfig {
+    LeadServerConfig {
+        dir: d.graph_dir.clone(),
+        sock_dir: d.sock_dir.clone(),
+        sock_path: "",
+        init: lt_init_for(tasks),
+        lead_token: "",
+        conn_timeout_ms: 5_000u64,
+        wait_timeout_ms: 30_000u64,
+        agents: [
+            LeadAgentInfo { id: "opencode", name: "OpenCode", accounts: ["default"], models: ["m1"], busy: false, available: true },
+            LeadAgentInfo { id: "pi", name: "Pi", accounts: ["default"], models: [], busy: true, available: true },
+        ],
+    }
+}
+
+pub fn lt_open_server(d: LtDir, tasks: Vec<TaskSpec>) -> LeadServer needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Random } fails { TaskFail } {
+    LeadServer.start(lt_server_cfg(d, tasks))?
+}
+
+// --- Plain-fd test client handles ---------------------------------------------
+
+pub struct LtClient {
+    pub raw_fd: i32
+    pub out: std.bytes.Bytes
+    pub out_sent: u64
+    pub input: std.bytes.Bytes
+    pub closed: bool
+    pub done: bool
+    pub parse_ok: bool
+    pub reply: LeadResponse
+}
+
+fn lt_close_raw_slot(mut c: LtClient) needs { std.sys.Fs } {
+    if c.raw_fd >= 0 {
+        let fd = std.os.from_raw(c.raw_fd)
+        std.sys.Fs.close_quiet(move fd)
+        c.raw_fd = -1
+    }
+    c.closed = true
+}
+
+pub fn lt_client_close_one(mut c: LtClient) needs { std.sys.Fs } {
+    lt_close_raw_slot(mut c)
+}
+
+pub fn lt_destroy_client(move c: LtClient) needs { std.sys.Fs } {
+    let mut_c = c
+    lt_close_raw_slot(mut mut_c)
+    let LtClient { raw_fd: _, out: _, out_sent: _, input: _, closed: _, done: _, parse_ok: _, reply: _ } = move mut_c
+}
+
+pub fn lt_open_client(sock_path: str, bytes_to_send: std.bytes.Bytes) -> LtClient needs { std.sys.Unix, std.sys.Net } {
+    let dummy_r = LeadResponse { ok: false, code: 1, text: "" }
+    let fd = std.sys.Unix.connect(sock_path) catch {
+        std.sys.IoError { .. } => return LtClient { raw_fd: -1, out: std.bytes.Bytes.new(), out_sent: 0, input: std.bytes.Bytes.new(), closed: true, done: false, parse_ok: false, reply: dummy_r },
+    }
+    let sb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    match move sb {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    let raw = std.os.into_raw(move fd)
+    LtClient { raw_fd: raw, out: bytes_to_send.clone(), out_sent: 0, input: std.bytes.Bytes.new(), closed: false, done: false, parse_ok: false, reply: dummy_r }
+}
+
+pub fn lt_client_for_req(sock_path: str, req: LeadRequest) -> LtClient needs { std.sys.Unix, std.sys.Net } {
+    let line = "${std.json.encode(req)}\n"
+    let b = std.bytes.Bytes.from_vec(std.bytes.of_str(line))
+    lt_open_client(sock_path, b)
+}
+
+fn lt_has_nl(view: [u8]) -> Option<u64> {
+    for i in 0..view.len {
+        if view[i] == 10u8 { return .Some(i) }
+    }
+    .None
+}
+
+fn lt_try_finish_reply(mut c: LtClient) {
+    if lt_has_nl(c.input.view_of()) is .Some(nl) {
+        let line: str = std.text.from_utf8_lossy(c.input.view_of()[0..nl])
+        match try std.json.decode<LeadResponse>(line) {
+            .Ok(r) => {
+                c.parse_ok = true
+                c.reply = r
+                c.done = true
+            }
+            .Err(_) => {
+                c.done = true
+            },
+        }
+    }
+}
+
+/// Sends without reading, for clients that deliberately abandon their reply.
+pub fn lt_client_send_only(mut c: LtClient) needs { std.sys.Net, std.sys.Fs } {
+    if c.raw_fd < 0 || c.out_sent >= c.out.len() { return }
+    let fd = std.os.from_raw(c.raw_fd)
+    let sr: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, c.out, c.out_sent)
+    let _ = std.os.into_raw(move fd)
+    match move sr {
+        .Ok(n) => { c.out_sent += n }
+        .Err(e) => {
+            if e.kind != std.sys.IoKind.WouldBlock { lt_close_raw_slot(mut c) }
+        },
+    }
+}
+
+/// One non-blocking pump step on a test client handle.
+pub fn lt_client_pump(mut c: LtClient) needs { std.sys.Net, std.sys.Fs } {
+    if c.done { lt_try_finish_reply(mut c); return }
+    if c.raw_fd < 0 {
+        c.closed = true
+        lt_try_finish_reply(mut c)
+        return
+    }
+    if c.out_sent < c.out.len() {
+        let fd1 = std.os.from_raw(c.raw_fd)
+        let sr: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd1, c.out, c.out_sent)
+        let _ = std.os.into_raw(move fd1)
+        match move sr {
+            .Ok(n) => { c.out_sent += n }
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.WouldBlock {
+                    lt_close_raw_slot(mut c)
+                    c.done = true
+                    lt_try_finish_reply(mut c)
+                    return
+                }
+            },
+        }
+    }
+    if c.raw_fd < 0 { c.done = true; return }
+    let fd2 = std.os.from_raw(c.raw_fd)
+    let rr: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd2, mut c.input, 65_536u64)
+    let _ = std.os.into_raw(move fd2)
+    match move rr {
+        .Ok(n) => {
+            lt_try_finish_reply(mut c)
+            if n == 0u64 {
+                lt_close_raw_slot(mut c)
+                c.done = true
+            }
+        }
+        .Err(e) => {
+            if e.kind != std.sys.IoKind.WouldBlock {
+                lt_close_raw_slot(mut c)
+                c.done = true
+            }
+        },
+    }
+}
+
+// --- Clock and fake worker world ----------------------------------------------
+
+@derive(Copy)
+pub struct LtClock {
+    pub ms: u64
+}
+
+pub struct LtWorld {
+    pub seen_effect_ids: Vec<u64>
+    pub starts: Vec<(str, u64, str)> // (task_id, attempt, agent)
+    pub stops: Vec<(str, u64)>
+    pub sends: Vec<(str, str)>
+    pub wakes: Vec<(str, str)> // (task_id, text)
+    pub perm_replies: Vec<(str, bool)>
+}
+
+pub fn lt_world_new() -> LtWorld {
+    LtWorld { seen_effect_ids: [], starts: [], stops: [], sends: [], wakes: [], perm_replies: [] }
+}
+
+fn lt_world_seen(mut w: LtWorld, id: u64) -> bool {
+    for x in w.seen_effect_ids {
+        if x == id { return true }
+    }
+    w.seen_effect_ids.push(id)
+    false
+}
+
+pub fn lt_world_handle_effects(mut srv: LeadServer, mut world: LtWorld, effs: Vec<PendingEffect>) needs { std.sys.Fs } fails { TaskFail } {
+    for pe in effs {
+        if lt_world_seen(mut world, pe.effect_id) { continue }
+        match pe.effect {
+            TaskEffect.StartWorker { task_id, attempt, agent, .. } => {
+                world.starts.push((task_id.clone(), attempt, agent.clone()))
+            }
+            TaskEffect.StopWorker { task_id, attempt, .. } => {
+                world.stops.push((task_id.clone(), attempt))
+            }
+            TaskEffect.SendToWorker { task_id, text, .. } => {
+                world.sends.push((task_id.clone(), text.clone()))
+            }
+            TaskEffect.WakeWorker { task_id, text, .. } => {
+                world.wakes.push((task_id.clone(), text.clone()))
+            }
+            TaskEffect.PermissionReply { request_id, allow, .. } => {
+                world.perm_replies.push((request_id.clone(), allow))
+            }
+            TaskEffect.LeadMessage { .. } => {},
+        }
+        let _ = srv.confirm_effect(pe.effect_id)?
+    }
+}
+
+pub fn lt_pump_all(mut srv: LeadServer, mut clk: LtClock, mut world: LtWorld) needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { TaskFail } {
+    clk.ms += 10u64
+    let effs = srv.step(clk.ms)?
+    lt_world_handle_effects(mut srv, mut world, effs)?
+}
+
+/// Drives `srv` and a non-blocking client concurrently until one reply arrives
+/// (or connection closes). Fake worker world executes produced effects.
+pub fn lt_assert(ok: bool, msg: str) needs { std.sys.Stdio } fails { TaskFail } {
+    if !ok { std.sys.Stdio.eprintln("ASSERT FAILED: ${msg}"); fail TaskFail { reason: msg.clone() } }
+}
+
+pub fn lt_bytes_contain(hay: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 || hay.len < needle.len { return false }
+    for i in 0..(hay.len - needle.len + 1) {
+        let match_all = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] { match_all = false; break }
+        }
+        if match_all { return true }
+    }
+    false
+}
+
+pub fn lt_raw_roundtrip(mut srv: LeadServer, mut clk: LtClock, mut world: LtWorld, bytes_to_send: std.bytes.Bytes, max_rounds: u64) -> LtClient needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { TaskFail } {
+    let sock = srv.socket_path()
+    let c0 = lt_open_client(sock, bytes_to_send)
+    let c = c0
+    for _r in 0..max_rounds {
+        lt_pump_all(mut srv, mut clk, mut world)?
+        lt_client_pump(mut c)
+        if c.done { break }
+        std.time.sleep(std.time.millis(1))
+    }
+    lt_close_raw_slot(mut c)
+    return c
+}
+
+pub fn lt_call(mut srv: LeadServer, mut clk: LtClock, mut world: LtWorld, req: LeadRequest) -> LeadResponse needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { TaskFail } {
+    let line = "${std.json.encode(req)}\n"
+    let b = std.bytes.Bytes.from_vec(std.bytes.of_str(line))
+    let c = lt_raw_roundtrip(mut srv, mut clk, mut world, b, 600u64)?
+    let ok_p = c.parse_ok
+    let rep = c.reply.clone()
+    lt_destroy_client(move c)
+    if ok_p { return rep }
+    return LeadResponse { ok: false, code: 99, text: "client closed without a valid reply (dropped reply or rejected)" }
+}
+
+pub fn lt_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}

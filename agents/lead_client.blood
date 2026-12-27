@@ -1,0 +1,622 @@
+namespace agents
+
+// Client half for `bloodrun agents`, `bloodrun task ...` and `bloodrun guide ...`.
+// Arguments in -> text + exit code out. Tokens come only from `env`
+// (`BLOODRUN_SOCK`, `BLOODRUN_TOKEN`) and are never accepted on the command line.
+// `--file` reads on the client side as the calling OS user.
+
+@derive(Eq, Show)
+pub struct LeadArgError {
+    pub reason: str
+}
+
+pub struct LeadCliResult {
+    pub text: str
+    pub code: u8
+}
+
+pub fn lead_no_server_message() -> str {
+    "bloodrun: no Bloodrun is running (cannot reach socket)"
+}
+
+fn lc_code_u8(code: i64) -> u8 {
+    if code < 0 || code > 255 { return 1u8 }
+    code.to_u8()
+}
+
+fn lc_env_lookup(env: Vec<(str, str)>, key: str) -> str {
+    for kv in env {
+        if kv.0 == key { return kv.1.clone() }
+    }
+    ""
+}
+
+fn lc_find_nl_local(view: [u8]) -> Option<u64> {
+    for i in 0..view.len {
+        if view[i] == 10u8 { return .Some(i) }
+    }
+    .None
+}
+
+fn lc_send_all_nonblock(fd: std.os.Fd, buf: std.bytes.Bytes, deadline_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let sent: u64 = 0u64
+    loop (guard: u64 = 0u64) {
+        if guard > 200_000u64 { return false }
+        if sent >= buf.len() { return true }
+        let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, buf, sent)
+        match move r {
+            .Ok(n) => {
+                sent += n
+                if n == 0u64 { std.time.sleep(std.time.millis(1)) }
+            }
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.WouldBlock { return false }
+                std.time.sleep(std.time.millis(1))
+            }
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        if now_ms > deadline_ms { return false }
+        continue(guard + 1u64)
+    }
+    false
+}
+
+pub struct LeadSocketCall {
+    pub transport_ok: bool
+    pub server_gone: bool
+    pub resp: LeadResponse
+}
+
+fn lc_transport_fail() -> LeadSocketCall {
+    LeadSocketCall {
+        transport_ok: false,
+        server_gone: false,
+        resp: LeadResponse { ok: false, code: 4, text: lead_no_server_message() },
+    }
+}
+
+/// Inner exchange on an already-connected socket (borrowed; caller closes fd).
+/// `block_mode == true` keeps socket blocking so `recv_upto` sleeps in the kernel
+/// until the server replies: zero busy polling for `task wait`.
+fn lc_exchange_on_fd(cfd: std.os.Fd, req: LeadRequest, timeout_ms: u64, block_mode: bool) -> LeadSocketCall needs { std.sys.Net, std.sys.Clock } {
+    let nb_res: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(cfd, !block_mode)
+    match move nb_res {
+        .Ok(_) => {},
+        .Err(_) => return lc_transport_fail(),
+    }
+    let line = "${std.json.encode(req)}\n"
+    let payload = std.bytes.Bytes.from_vec(std.bytes.of_str(line))
+    let start_ms = std.sys.Clock.now() / 1_000_000u64
+    let deadline_ms = start_ms + timeout_ms
+
+    if block_mode {
+        let sr: Result<(), std.sys.IoError> = try std.sys.Net.send(cfd, payload.view_of())
+        match move sr {
+            .Ok(_) => {},
+            .Err(_) => return lc_transport_fail(),
+        }
+    } else {
+        if !lc_send_all_nonblock(cfd, payload, deadline_ms) { return lc_transport_fail() }
+    }
+
+    let acc = std.bytes.Bytes.new()
+    loop (guard: u64 = 0u64) {
+        if guard > 100_000u64 || acc.len() > lead_max_out_bytes() { return lc_transport_fail() }
+        if lc_find_nl_local(acc.view_of()) is .Some(nl_idx) {
+            let text: str = std.text.from_utf8_lossy(acc.view_of()[0..nl_idx])
+            match try std.json.decode<LeadResponse>(text) {
+                .Ok(r) => return LeadSocketCall { transport_ok: true, server_gone: false, resp: r },
+                .Err(_) => return lc_transport_fail(),
+            }
+        }
+        if !block_mode {
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            if now_ms > deadline_ms { return lc_transport_fail() }
+        }
+        let rr: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(cfd, mut acc, 65_536u64)
+        match move rr {
+            .Ok(n) => {
+                if lc_find_nl_local(acc.view_of()) is .Some(_) { continue(guard + 1u64) }
+                if n == 0u64 { return lc_transport_fail() }
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    std.time.sleep(std.time.millis(2))
+                    continue(guard + 1u64)
+                }
+                return lc_transport_fail()
+            },
+        }
+        continue(guard + 1u64)
+    }
+    lc_transport_fail()
+}
+
+fn lc_socket_reachable_now(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Fs } {
+    let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(sock_path)
+    match move r {
+        .Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            return true
+        }
+        .Err(_) => return false,
+    }
+}
+
+/// Sends `req` to Bloodrun. `req.request_id` is identical on the internal retry
+/// (one retry when the reply is lost after connect), so a lost reply never
+/// applies a changing command twice.
+pub fn lead_socket_roundtrip(sock_path: str, req: LeadRequest, timeout_ms: u64, block_mode: bool) -> LeadSocketCall needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let r1 = lc_roundtrip_once(sock_path, req, timeout_ms, block_mode)
+    if r1.transport_ok { return r1 }
+    std.time.sleep(std.time.millis(5))
+    let r2 = lc_roundtrip_once(sock_path, req, timeout_ms, block_mode)
+    if r2.transport_ok { return r2 }
+    let still_there = lc_socket_reachable_now(sock_path)
+    LeadSocketCall { transport_ok: false, server_gone: !still_there, resp: lc_transport_fail().resp }
+}
+
+fn lc_roundtrip_once(sock_path: str, req: LeadRequest, timeout_ms: u64, block_mode: bool) -> LeadSocketCall needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(sock_path)
+    match move r {
+        .Ok(cfd) => {
+            let out = lc_exchange_on_fd(cfd, req, timeout_ms, block_mode)
+            std.sys.Fs.close_quiet(move cfd)
+            return out
+        }
+        .Err(_) => return lc_transport_fail(),
+    }
+}
+
+// --- Argument flag parser ----------------------------------------------------
+
+pub struct LeadParsedArgs {
+    pub values: Vec<(str, str)>
+    pub flags: Vec<str>
+    pub pos: Vec<str>
+}
+
+fn lp_bool_flag(name: str) -> bool {
+    name == "--read-only" || name == "--failed" || name == "--full" || name == "--json" || name == "--deny" || name == "--help"
+}
+
+fn lp_value_flag(name: str) -> bool {
+    name == "--agent" || name == "--needs" || name == "--file" || name == "--account"
+        || name == "--model" || name == "--id" || name == "--title" || name == "--request-id"
+        || name == "--timeout" || name == "--report" || name == "--changed"
+        || name == "--perm-id" || name == "--reason" || name == "--text"
+}
+
+pub fn lead_parse_args(args: Vec<str>) -> Result<LeadParsedArgs, str> {
+    let values: Vec<(str, str)> = []
+    let flags: Vec<str> = []
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" {
+            flags.push("--help")
+        } else if a.starts_with("--") {
+            if a == "--token" || a.starts_with("--token=") {
+                return .Err("tokens must come from BLOODRUN_TOKEN in the environment, never on the command line")
+            }
+            let eq: Result<u64, std.NotFound> = try a.find("=")
+            match eq {
+                .Ok(at) => {
+                    let key: str = a[0..at].clone()
+                    let val: str = a[at + 1u64..].clone()
+                    if lp_bool_flag(key) {
+                        return .Err("option ${key} does not take a value")
+                    }
+                    if !lp_value_flag(key) { return .Err("unknown option ${key}") }
+                    values.push((key, val))
+                }
+                .Err(_) => {
+                    if lp_bool_flag(a) {
+                        flags.push(a.clone())
+                    } else if lp_value_flag(a) {
+                        if i + 1u64 >= args.len() { return .Err("option ${a} needs a value") }
+                        values.push((a.clone(), args[i + 1u64].clone()))
+                        i += 2u64
+                        continue
+                    } else {
+                        return .Err("unknown option ${a}")
+                    }
+                }
+            }
+        } else {
+            pos.push(a.clone())
+        }
+        i += 1u64
+    }
+    .Ok(LeadParsedArgs { values: values, flags: flags, pos: pos })
+}
+
+pub fn lead_cf_has(p: LeadParsedArgs, name: str) -> bool {
+    for f in p.flags {
+        if f == name { return true }
+    }
+    false
+}
+
+pub fn lead_cf_get(p: LeadParsedArgs, name: str) -> str {
+    for kv in p.values {
+        if kv.0 == name { return kv.1.clone() }
+    }
+    ""
+}
+
+fn lc_cf_all(p: LeadParsedArgs, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for kv in p.values {
+        if kv.0 == name { out.push(kv.1.clone()) }
+    }
+    out
+}
+
+fn lc_split_commas(vals: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in vals {
+        for part in v.split(",") {
+            let t = part.trim()
+            if !t.is_empty() { out.push(t) }
+        }
+    }
+    out
+}
+
+fn lc_pos_slice(pos: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if from >= pos.len() { return out }
+    for i in from..pos.len() {
+        out.push(pos[i].clone())
+    }
+    out
+}
+
+fn lc_ok_text(t: str) -> LeadCliResult { LeadCliResult { text: "${t}\n", code: 0u8 } }
+
+fn lc_body_deny_res(p: LeadParsedArgs, stdin_text: Option<str>, deny: bool) -> Result<str, LeadArgError> needs { std.sys.Fs } {
+    return try lc_body(p, 1u64, "--text", if deny { .None } else { stdin_text }, !deny)
+}
+
+fn lc_err_text(code: u8, t: str) -> LeadCliResult { LeadCliResult { text: "${t}\n", code: code } }
+
+fn lc_finish(resp: LeadResponse, json: bool) -> LeadCliResult {
+    let code = lc_code_u8(resp.code)
+    if json {
+        return LeadCliResult { text: "${std.json.encode(resp)}\n", code: code }
+    }
+    return LeadCliResult { text: "${resp.text}\n", code: code }
+}
+
+/// Resolves a free-text body: `--file PATH` (`-` for stdin) first, then `inline_flag`,
+/// then positional args from `pos_from`, then supplied `stdin_text` when `use_stdin`.
+fn lc_read_file_body(path: str) -> str needs { std.sys.Fs } fails { LeadArgError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, 131_072u64) catch {
+        std.sys.IoError { .. } => fail LeadArgError { reason: "cannot read --file ${path} (missing, unreadable or larger than 128 KiB)" },
+    }
+    return bytes.to_str() catch {
+        std.Malformed { .. } => fail LeadArgError { reason: "--file ${path} is not valid UTF-8" },
+    }
+}
+
+fn lc_body(p: LeadParsedArgs, pos_from: u64, inline_flag: str, stdin_text: Option<str>, use_stdin: bool) -> str needs { std.sys.Fs } fails { LeadArgError } {
+    let fpath = lead_cf_get(p, "--file")
+    if !fpath.is_empty() {
+        if fpath == "-" {
+            match stdin_text {
+                .Some(s) => {
+                    if s.len() > 131_072u64 { fail LeadArgError { reason: "standard input body exceeds 128 KiB limit" } }
+                    return s.clone()
+                }
+                .None => fail LeadArgError { reason: "--file - asked for standard input, but no input was provided" },
+            }
+        }
+        return lc_read_file_body(fpath)?
+    }
+    if !inline_flag.is_empty() {
+        let v = lead_cf_get(p, inline_flag)
+        if !v.is_empty() { return v }
+    }
+    let rest = lc_pos_slice(p.pos, pos_from)
+    if !rest.is_empty() {
+        return std.text.join(rest, " ")
+    }
+    if use_stdin {
+        if stdin_text is .Some(s) {
+            if !s.is_empty() {
+                if s.len() > 131_072u64 { fail LeadArgError { reason: "standard input body exceeds 128 KiB limit" } }
+                return s.clone()
+            }
+        }
+    }
+    fail LeadArgError { reason: "missing text body (pass --file PATH, --file - for stdin, or a text argument)" }
+}
+
+priv fn lc_send_socket_req(sock: str, req: LeadRequest, json: bool, block_mode: bool, timeout_ms: u64) -> LeadCliResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    if sock.is_empty() {
+        return LeadCliResult { text: "${lead_no_server_message()}\n", code: 4u8 }
+    }
+    let res = lead_socket_roundtrip(sock, req, timeout_ms, block_mode)
+    if !res.transport_ok {
+        // Socket unreachable or server gone: one plain line and exit 4.
+        return LeadCliResult { text: "${lead_no_server_message()}\n", code: 4u8 }
+    }
+    lc_finish(res.resp, json)
+}
+
+/// Runs `bloodrun` client arguments (`args` excludes the program name, e.g.
+/// `["task", "list", "--json"]`) with explicit `env` pairs and optional stdin text.
+pub fn lead_cli_with(args: Vec<str>, env: Vec<(str, str)>, stdin_text: Option<str>) -> LeadCliResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if args.is_empty() {
+        return lc_err_text(2u8, "usage: bloodrun <agents|guide|task> ... (run bloodrun guide orchestrate for help)")
+    }
+    let cmd0_first = args[0].clone()
+    if cmd0_first == "task" && args.len() < 2u64 {
+        return lc_err_text(2u8, "error: usage bloodrun task <start|list|show|send|answer|stop|ask|done|wait> ...")
+    }
+    let flag_args: Vec<str> = if cmd0_first == "task" {
+        if args.len() > 2u64 { args[2..].to_vec() } else { Vec.new<str>() }
+    } else {
+        args[1..].to_vec()
+    }
+    let parsed_res = lead_parse_args(flag_args)
+    let p: LeadParsedArgs = match parsed_res {
+        .Ok(v) => v,
+        .Err(msg) => return lc_err_text(2u8, "error: ${msg}"),
+    }
+    let json = lead_cf_has(p, "--json")
+    let cmd0 = args[0].clone()
+
+    if cmd0 == "guide" {
+        if p.pos.len() > 1u64 {
+            return lc_err_text(2u8, "error: usage bloodrun guide [orchestrate|mcp]")
+        }
+        let topic = if p.pos.len() == 1u64 { p.pos[0].clone() } else { "orchestrate" }
+        match lead_guide(topic) {
+            .Some(g) => {
+                if json {
+                    let r = LeadResponse { ok: true, code: 0, text: g, task_id: "", repeated: false }
+                    return lc_finish(r, true)
+                }
+                return lc_ok_text(g)
+            }
+            .None => return lc_err_text(2u8, "error: unknown guide topic '${topic}' (available: orchestrate, mcp)"),
+        }
+    }
+
+    if cmd0 == "agents" {
+        if !p.pos.is_empty() { return lc_err_text(2u8, "error: usage bloodrun agents [--json]") }
+        let sock = lc_env_lookup(env, lead_env_sock_key())
+        let tok = lc_env_lookup(env, lead_env_token_key())
+        if sock.is_empty() || tok.is_empty() {
+            return LeadCliResult { text: "${lead_no_server_message()}\n", code: 4u8 }
+        }
+        let req = LeadRequest { token: tok, op: "agents" }
+        return lc_send_socket_req(sock, req, json, false, lead_client_timeout_ms())
+    }
+
+    if cmd0 != "task" {
+        return lc_err_text(2u8, "error: unknown command '${cmd0}' (expected agents, task or guide)")
+    }
+    if args.len() < 2u64 {
+        return lc_err_text(2u8, "error: usage bloodrun task <start|list|show|send|answer|stop|ask|done|wait> ...")
+    }
+    let sub = args[1].clone()
+    let sock = lc_env_lookup(env, lead_env_sock_key())
+    let tok = lc_env_lookup(env, lead_env_token_key())
+
+    // Usage validation for subcommands runs before socket lookup so bad flags
+    // get exit 2 cleanly; valid commands with no Bloodrun get exit 4 in one line.
+    let req_id = {
+        let explicit = lead_cf_get(p, "--request-id")
+        if explicit.is_empty() { lead_new_request_id() } else { explicit }
+    }
+
+    match sub {
+        "list" => {
+            if !p.pos.is_empty() { return lc_err_text(2u8, "error: usage bloodrun task list [--json]") }
+            return lc_send_socket_req(sock, LeadRequest { token: tok, op: "list" }, json, false, lead_client_timeout_ms())
+        }
+        "show" => {
+            if p.pos.len() != 1u64 { return lc_err_text(2u8, "error: usage bloodrun task show TASK_ID [--full] [--json]") }
+            let req = LeadRequest { token: tok, op: "show", task_id: p.pos[0].clone(), full: lead_cf_has(p, "--full") }
+            return lc_send_socket_req(sock, req, json, false, lead_client_timeout_ms())
+        }
+        "wait" => {
+            if p.pos.len() != 1u64 { return lc_err_text(2u8, "error: usage bloodrun task wait TASK_ID [--timeout SECONDS] [--full] [--json]") }
+            let tsec_raw = lead_cf_get(p, "--timeout")
+            let timeout_ms: u64 = if tsec_raw.is_empty() { lead_default_wait_timeout_ms() } else {
+                match lc_parse_timeout_sec(tsec_raw) {
+                    .Some(n) => {
+                        if n == 0u64 { 1000u64 } else if n > 1800u64 { lead_max_wait_timeout_ms() } else { n * 1000u64 }
+                    }
+                    .None => return lc_err_text(2u8, "error: --timeout must be a whole number of seconds"),
+                }
+            }
+            // Give the client socket a little slack beyond server timeout so a
+            // slow but alive server can deliver the timeout reply.
+            let client_tmo = timeout_ms + 15_000u64
+            let req = LeadRequest { token: tok, op: "wait", task_id: p.pos[0].clone(), timeout_ms: timeout_ms, full: lead_cf_has(p, "--full") }
+            return lc_send_socket_req(sock, req, json, true, client_tmo)
+        }
+        "start" => {
+            let agent = lead_cf_get(p, "--agent")
+            if agent.is_empty() { return lc_err_text(2u8, "error: task start needs --agent AGENT") }
+            let bres: Result<str, LeadArgError> = try lc_body(p, 0u64, "--text", stdin_text, true)
+            let body = match bres { .Ok(b) => b, .Err(e) => return lc_err_text(2u8, "error: ${e.reason}") }
+            if body.trim().is_empty() { return lc_err_text(2u8, "error: task start brief must not be empty") }
+            let task_id = {
+                let by_id = lead_cf_get(p, "--id")
+                if !by_id.is_empty() { by_id } else {
+                    let h = lead_random_token()
+                    "t${h[0..12]}"
+                }
+            }
+            let req = LeadRequest {
+                token: tok,
+                op: "start",
+                task_id: task_id,
+                request_id: req_id,
+                agent: agent,
+                account: lead_cf_get(p, "--account"),
+                model: lead_cf_get(p, "--model"),
+                title: lead_cf_get(p, "--title"),
+                text: body,
+                needs: lc_split_commas(lc_cf_all(p, "--needs")),
+                read_only: lead_cf_has(p, "--read-only"),
+            }
+            return lc_send_socket_req(sock, req, json, false, lead_client_timeout_ms())
+        }
+        "send" => {
+            if p.pos.is_empty() { return lc_err_text(2u8, "error: usage bloodrun task send TASK_ID (\"message\" | --file msg.md)") }
+            let bres: Result<str, LeadArgError> = try lc_body(p, 1u64, "--text", stdin_text, true)
+            let body = match bres { .Ok(b) => b, .Err(e) => return lc_err_text(2u8, "error: ${e.reason}") }
+            let req = LeadRequest { token: tok, op: "send", task_id: p.pos[0].clone(), request_id: req_id, text: body }
+            return lc_send_socket_req(sock, req, json, false, lead_client_timeout_ms())
+        }
+        "answer" => {
+            if p.pos.is_empty() { return lc_err_text(2u8, "error: usage bloodrun task answer TASK_ID (\"answer\" | --file a.md | --deny [reason])") }
+            let deny = lead_cf_has(p, "--deny")
+            let reason_flag = lead_cf_get(p, "--reason")
+            let body: str = if !reason_flag.is_empty() {
+                reason_flag
+            } else if deny && p.pos.len() == 1u64 && lead_cf_get(p, "--file").is_empty() {
+                match stdin_text { .Some(s) => s.clone(), .None => "" }
+            } else {
+                (match (lc_body_deny_res(p, stdin_text, deny)) {
+                    .Ok(b) => b,
+                    .Err(_) => "",
+                })
+            }
+            let req = LeadRequest {
+                token: tok,
+                op: "answer",
+                task_id: p.pos[0].clone(),
+                request_id: req_id,
+                text: body,
+                deny: deny,
+                perm_id: lead_cf_get(p, "--perm-id"),
+            }
+            return lc_send_socket_req(sock, req, json, false, lead_client_timeout_ms())
+        }
+        "stop" => {
+            if p.pos.len() != 1u64 { return lc_err_text(2u8, "error: usage bloodrun task stop TASK_ID") }
+            let why = lead_cf_get(p, "--reason")
+            let req = LeadRequest { token: tok, op: "stop", task_id: p.pos[0].clone(), request_id: req_id, text: why }
+            return lc_send_socket_req(sock, req, json, false, lead_client_timeout_ms())
+        }
+        "ask" => {
+            // `task ask "question"` (own task from token) or `task ask t1 "question"`.
+            let fpath = lead_cf_get(p, "--file")
+            let use_stdin = stdin_text.is_some()
+            let (tid, body) = if p.pos.len() >= 2u64 && fpath.is_empty() {
+                (p.pos[0].clone(), std.text.join(lc_pos_slice(p.pos, 1u64), " "))
+            } else {
+                let t0 = if p.pos.len() == 1u64 && !fpath.is_empty() { p.pos[0].clone() } else { lead_cf_get(p, "--id") }
+                let bres: Result<str, LeadArgError> = try lc_body(p, 0u64, "--text", stdin_text, use_stdin)
+                match bres {
+                    .Ok(b) => (t0, b),
+                    .Err(e) => return lc_err_text(2u8, "error: ${e.reason}"),
+                }
+            }
+            let req = LeadRequest { token: tok, op: "ask", task_id: tid, request_id: req_id, text: body }
+            return lc_send_socket_req(sock, req, json, false, lead_client_timeout_ms())
+        }
+        "done" => {
+            // `task done --file report.md`, `task done "report"`, `task done t1 "report"`, `--failed`.
+            let has_body_flag = !lead_cf_get(p, "--file").is_empty() || !lead_cf_get(p, "--report").is_empty() || !lead_cf_get(p, "--text").is_empty()
+            let (tid, bpos, iflag, ustdin) = if has_body_flag {
+                (if !p.pos.is_empty() { p.pos[0].clone() } else { lead_cf_get(p, "--id") }, p.pos.len(), if !lead_cf_get(p, "--report").is_empty() { "--report" } else { "--text" }, false)
+            } else if p.pos.len() >= 2u64 {
+                (p.pos[0].clone(), 1u64, "--text", stdin_text.is_some())
+            } else {
+                ("", 0u64, "--text", stdin_text.is_some())
+            }
+            let bres: Result<str, LeadArgError> = try lc_body(p, bpos, iflag, stdin_text, ustdin)
+            let body = match bres {
+                .Ok(b) => b,
+                .Err(e) => {
+                    if lead_cf_has(p, "--failed") { "" } else { return lc_err_text(2u8, "error: ${e.reason}") }
+                },
+            }
+            let req = LeadRequest {
+                token: tok,
+                op: "done",
+                task_id: tid,
+                request_id: req_id,
+                text: body,
+                failed: lead_cf_has(p, "--failed"),
+                full: lead_cf_has(p, "--full"),
+                changed: lc_split_commas(lc_cf_all(p, "--changed")),
+            }
+            return lc_send_socket_req(sock, req, json, false, lead_client_timeout_ms())
+        }
+        _ => {
+            return lc_err_text(2u8, "error: unknown task subcommand '${sub}' (allowed: start, list, show, send, answer, stop, ask, done, wait)")
+        }
+    }
+}
+
+/// Convenience wrapper reading `BLOODRUN_SOCK` / `BLOODRUN_TOKEN` and (when needed)
+/// stdin from the real process environment. `args` excludes the program name.
+pub fn lead_cli_env_run(args: Vec<str>) -> LeadCliResult needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let env: Vec<(str, str)> = [
+        (lead_env_sock_key(), std.sys.Env.var(lead_env_sock_key()) ?? ""),
+        (lead_env_token_key(), std.sys.Env.var(lead_env_token_key()) ?? ""),
+    ]
+    // Read stdin only when explicitly requested (`--file -`) or piped (non-tty)
+    // with no inline body present, so interactive shells never block on stdin.
+    let stdin_opt: Option<str> = .None
+    let wants_dash_stdin = false
+    for a in args {
+        if a == "-" || a == "--file=-" {
+            // Only treat `--file -` / `--file=-` as stdin request (bare '-' positional ignored).
+            if a == "--file=-" { wants_dash_stdin = true }
+        }
+    }
+    let has_file_dash_pair = false
+    for i in 0..args.len() {
+        if args[i] == "--file" && i + 1u64 < args.len() && args[i + 1u64] == "-" {
+            has_file_dash_pair = true
+        }
+    }
+    if wants_dash_stdin || has_file_dash_pair {
+        stdin_opt = .Some(lc_read_stdin_env())
+    } else if args.len() > 0 && args[0] == "task" && args.len() > 1 {
+        let sub = args[1].clone()
+        let body_sub = sub == "ask" || sub == "done" || sub == "send" || sub == "answer" || sub == "start"
+        if body_sub && !std.sys.Stdio.is_tty(0) {
+            let has_inline_or_file = args.contains("--file") || args.contains("--report") || args.contains("--text")
+            if !has_inline_or_file {
+                // Piped stdin without an inline body/file: read it as body.
+                let t = lc_read_stdin_env()
+                if !t.is_empty() { stdin_opt = .Some(t) }
+            }
+        }
+    }
+    lead_cli_with(args, env, stdin_opt)
+}
+
+fn lc_read_stdin_env() -> str needs { std.sys.Stdio } {
+    let acc = std.bytes.Bytes.new()
+    loop (guard: u64 = 0u64) {
+        if guard >= 64u64 || acc.len() >= 131_072u64 { break }
+        let n = std.sys.Stdio.read_in_max(mut acc, 65_536u64) ?? 0u64
+        if n == 0u64 { break }
+        continue(guard + 1u64)
+    }
+    return acc.to_str() ?? ""
+}
+
+fn lc_parse_timeout_sec(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 9u64 { return .None }
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        n = n * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(n)
+}

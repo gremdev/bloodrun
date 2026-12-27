@@ -1,0 +1,814 @@
+namespace agents
+
+// Regressions for the safety rules of the lead commands. All workers are fake and all sockets
+// are private temporary Unix sockets; no model or real bloodrun is started.
+
+test "cross-token request id collisions are independent" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("safe-owner")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 1_000_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+        let a = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "d1", request_id: "owner-start-1", agent: "opencode", text: "one" })?
+        let b = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "d2", request_id: "owner-start-2", agent: "opencode", text: "two" })?
+        assert a.ok && b.ok
+        let t1 = match srv.attempt_token("d1", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing d1 token" } }
+        let t2 = match srv.attempt_token("d2", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing d2 token" } }
+        let q1 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: t1, op: "ask", task_id: "d1", request_id: "shared-rid", text: "question for d1" })?
+        let q2 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: t2, op: "ask", task_id: "d2", request_id: "shared-rid", text: "question for d2" })?
+        assert q1.ok && q2.ok && !q2.repeated
+        let stopped = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt, op: "stop", task_id: "d2", request_id: "shared-rid" })?
+        assert stopped.ok && !stopped.repeated
+        let g = srv.graph()
+        let d2 = TaskGraph.get(g, "d2") ?? fail TaskFail { reason: "missing d2" }
+        assert d2.state == .Stopped
+    }
+}
+
+test "same owner request id with different content is refused" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("safe-mismatch")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 1_100_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+        let first = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "d3", request_id: "reuse-diff", agent: "opencode", text: "first brief" })?
+        assert first.ok
+        let second = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt, op: "start", task_id: "d4", request_id: "reuse-diff", agent: "opencode", text: "second brief" })?
+        assert !second.ok && second.text.contains("different content")
+        assert TaskGraph.get(srv.graph(), "d4").is_none()
+        let d3 = TaskGraph.get(srv.graph(), "d3") ?? fail TaskFail { reason: "missing d3" }
+        assert d3.brief == "first brief"
+        assert w.starts.len() == 1u64
+    }
+}
+
+test "non-reading clients time out and release every connection slot" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("safe-readers")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 1_200_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+        let started = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "big-report", request_id: "reader-start", agent: "opencode", text: "report" })?
+        assert started.ok
+        let worker = match srv.attempt_token("big-report", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing report token" } }
+        let chunk_bytes = std.bytes.Bytes.new()
+        for _i in 0..4096u64 { chunk_bytes.push_byte(82u8) }
+        let chunk = std.text.from_utf8_lossy(chunk_bytes.view_of())
+        let report = ""
+        for _i in 0..16u64 { report.push(chunk) }
+        let done = lt_call(mut srv, mut clk, mut w, LeadRequest { token: worker, op: "done", request_id: "reader-done", text: report })?
+        assert done.ok
+        let clients: Vec<LtClient> = []
+        for _i in 0..64u64 {
+            clients.push(lt_client_for_req(srv.socket_path(), LeadRequest { token: lt.clone(), op: "show", task_id: "big-report", full: true }))
+        }
+        for i in 0..clients.len() { lt_client_send_only(mut clients[i]) }
+        for _i in 0..12u64 {
+            clk.ms += 5_000u64
+            let _ = srv.step(clk.ms)?
+        }
+        let answer = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt, op: "list" })?
+        assert answer.ok
+        for i in 0..clients.len() { lt_client_close_one(mut clients[i]) }
+    }
+}
+
+test "parked wait clients that disconnect release their slots" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("safe-waiters")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 1_300_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+        let started = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "wait-gone", request_id: "wait-start", agent: "opencode", text: "wait" })?
+        assert started.ok
+        let clients: Vec<LtClient> = []
+        for _i in 0..64u64 {
+            clients.push(lt_client_for_req(srv.socket_path(), LeadRequest { token: lt.clone(), op: "wait", task_id: "wait-gone", timeout_ms: 120_000u64 }))
+        }
+        for i in 0..clients.len() { lt_client_send_only(mut clients[i]) }
+        let _ = srv.step(clk.ms)?
+        let _ = srv.step(clk.ms)?
+        let busy = lt_raw_roundtrip(mut srv, mut clk, mut w, std.bytes.Bytes.from_vec(std.bytes.of_str("${std.json.encode(LeadRequest { token: lt.clone(), op: "list" })}\n")), 2u64)?
+        lt_assert(busy.parse_ok && !busy.reply.ok && busy.reply.text.contains("busy"), "full waiter refusal parse=${busy.parse_ok} code=${busy.reply.code} text=${busy.reply.text}")?
+        lt_destroy_client(move busy)
+        for i in 0..clients.len() { lt_client_close_one(mut clients[i]) }
+        for _i in 0..10u64 {
+            clk.ms += 20u64
+            let _ = srv.step(clk.ms)?
+        }
+        let answer = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt, op: "list" })?
+        assert answer.ok
+    }
+}
+
+test "worker filenames are cleaned before storage and display" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("safe-files")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 1_400_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+        let started = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "files", request_id: "files-start", agent: "opencode", text: "files" })?
+        assert started.ok
+        let worker = match srv.attempt_token("files", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing files token" } }
+        let hostile = "src/a.rs\u{1b}]52;c;ZXZpbA==\u{7}\r\nFAKE"
+        let done = lt_call(mut srv, mut clk, mut w, LeadRequest { token: worker, op: "done", request_id: "files-done", text: "done", changed: [hostile] })?
+        assert done.ok
+        let shown = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt, op: "show", task_id: "files", full: true })?
+        assert shown.ok
+        assert !shown.text.contains("\u{1b}") && !shown.text.contains("\u{7}") && !shown.text.contains("\r")
+        let saved = TaskGraph.get(srv.graph(), "files") ?? fail TaskFail { reason: "missing files task" }
+        assert saved.changed_files.len() == 1u64
+        assert !saved.changed_files[0].contains("\u{1b}") && !saved.changed_files[0].contains("\r")
+    }
+}
+
+test "start refuses regular files and symlinks at the socket path" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("safe-sockpath")?
+        defer lt_cleanup_dir(d)
+        let path = std.path.join(d.sock_dir, "lead.sock")
+        std.sys.Fs.write(path, std.bytes.of_str("IMPORTANT USER DATA"))?
+        let regular: Result<LeadServer, TaskFail> = try LeadServer.start(lt_server_cfg(d, []))
+        match move regular {
+            .Ok(s) => { LeadServer.close(move s); fail TaskFail { reason: "regular file was replaced" } }
+            .Err(_) => {},
+        }
+        assert std.sys.Fs.read_text(path)? == "IMPORTANT USER DATA"
+        std.sys.Fs.remove(path)?
+        let victim = std.path.join(d.root, "victim")
+        std.sys.Fs.write(victim, std.bytes.of_str("VICTIM"))?
+        std.sys.Fs.symlink(victim, path)?
+        let linked: Result<LeadServer, TaskFail> = try LeadServer.start(lt_server_cfg(d, []))
+        match move linked {
+            .Ok(s) => { LeadServer.close(move s); fail TaskFail { reason: "symlink was replaced" } }
+            .Err(_) => {},
+        }
+        assert std.sys.Fs.read_text(victim)? == "VICTIM"
+        assert std.sys.Fs.lstat(path)?.kind == std.sys.FileKind.Symlink
+    }
+}
+
+test "partial line scans are bounded per step with twenty clients" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("safe-latency")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 1_500_000u64 }
+        let chunk = std.bytes.Bytes.new()
+        for _i in 0..4096u64 { chunk.push_byte(65u8) }
+        let input = std.bytes.Bytes.new()
+        for _i in 0..220u64 { input.push_bytes(chunk.view_of()) }
+        let clients: Vec<LtClient> = []
+        for _i in 0..20u64 { clients.push(lt_open_client(srv.socket_path(), input)) }
+        for _round in 0..120u64 {
+            clk.ms += 1u64
+            let _ = srv.step(clk.ms)?
+            for i in 0..clients.len() { lt_client_send_only(mut clients[i]) }
+        }
+        let started_ns = std.sys.Clock.now()
+        for _i in 0..10u64 {
+            clk.ms += 1u64
+            let _ = srv.step(clk.ms)?
+        }
+        let elapsed_ns = std.sys.Clock.now() - started_ns
+        assert elapsed_ns / 10u64 < 5_000_000u64
+        for i in 0..clients.len() { lt_client_close_one(mut clients[i]) }
+    }
+}
+
+test "newline crossing the request line cap is rejected" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("safe-line-cap")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 1_600_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+        let text = ""
+        let chunk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        for _i in 0..16_400u64 { text.push(chunk) }
+        let req = LeadRequest { token: lt, op: "start", task_id: "huge-line", request_id: "huge-line-req", agent: "opencode", text: text }
+        let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str("${std.json.encode(req)}\n"))
+        let answer = lt_raw_roundtrip(mut srv, mut clk, mut w, bytes, 600u64)?
+        assert answer.parse_ok && !answer.reply.ok && answer.reply.text.contains("maximum size")
+        assert TaskGraph.get(srv.graph(), "huge-line").is_none()
+        lt_destroy_client(move answer)
+    }
+}
+
+test "sanitizer strips unicode bidi overrides from worker text and wakes" {
+    provide { std.sys.Host } {
+        let dirty = "left\u{202e}right\u{2066}hidden\u{2069}"
+        let clean = lead_sanitize_worker_text(dirty)
+        assert !clean.contains("\u{202e}") && !clean.contains("\u{2066}") && !clean.contains("\u{2069}")
+        let d = lt_new_dir("safe-bidi")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 1_700_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+        let started = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "bidi", request_id: "bidi-start", agent: "opencode", text: "bidi" })?
+        assert started.ok
+        let worker = match srv.attempt_token("bidi", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing bidi token" } }
+        let done = lt_call(mut srv, mut clk, mut w, LeadRequest { token: worker, op: "done", request_id: "bidi-done", text: dirty })?
+        assert done.ok
+        let wake = srv.next_lead_wake() ?? fail TaskFail { reason: "missing wake" }
+        assert !wake.text.contains("\u{202e}") && !wake.text.contains("\u{2066}")
+    }
+}
+
+fn lsafe_restart_first(cfg: LeadServerConfig) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { TaskFail } {
+    let s1 = LeadServer.start(cfg)?
+    defer s1.close()
+    let clk = LtClock { ms: 1_800_000u64 }
+    let w = lt_world_new()
+    let token = cfg.lead_token.clone()
+    let first = lt_call(mut s1, mut clk, mut w, LeadRequest { token: token.clone(), op: "start", task_id: "rs1", request_id: "rs-start-1", agent: "opencode", text: "first" })?
+    assert first.ok
+    let sent = lt_call(mut s1, mut clk, mut w, LeadRequest { token: token, op: "send", task_id: "rs1", request_id: "rs-send-1", text: "once" })?
+    assert sent.ok
+}
+
+test "request receipts survive restart without saving tokens" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("safe-restart")?
+        defer lt_cleanup_dir(d)
+        let cfg = lt_server_cfg(d, [])
+        cfg.lead_token = "0123456789abcdef0123456789abcdef"
+        let fixed_token = cfg.lead_token.clone()
+        lsafe_restart_first(cfg)?
+
+        let s2 = LeadServer.start(cfg)?
+        defer s2.close()
+        let clk2 = LtClock { ms: 1_900_000u64 }
+        let w2 = lt_world_new()
+        let sent2 = lt_call(mut s2, mut clk2, mut w2, LeadRequest { token: fixed_token.clone(), op: "send", task_id: "rs1", request_id: "rs-send-1", text: "once" })?
+        assert sent2.ok && sent2.repeated
+        assert w2.sends.is_empty()
+        let mismatch = lt_call(mut s2, mut clk2, mut w2, LeadRequest { token: fixed_token.clone(), op: "start", task_id: "rs2", request_id: "rs-start-1", agent: "opencode", text: "different" })?
+        assert !mismatch.ok && mismatch.text.contains("different content")
+        assert TaskGraph.get(s2.graph(), "rs2").is_none()
+        let receipt_bytes = std.sys.Fs.read(std.path.join(d.graph_dir, "lead-requests.json"))?
+        assert !lt_bytes_contain(receipt_bytes.view_of(), std.bytes.of_str(fixed_token).view_of())
+    }
+}
+
+test "idle clients do not consume read bytes or starve an honest client" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("rev2-idle")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 2_000_000u64 }
+        let idle: Vec<LtClient> = []
+        for _i in 0..4u64 {
+            idle.push(lt_open_client(srv.socket_path(), std.bytes.Bytes.new()))
+        }
+        let honest0 = lt_client_for_req(srv.socket_path(), LeadRequest { token: srv.lead_token(), op: "list" })
+        let honest = honest0
+        for _round in 0..50u64 {
+            clk.ms += 10u64
+            let _ = srv.step(clk.ms)?
+            lt_client_pump(mut honest)
+            if honest.done { break }
+        }
+        lt_assert(honest.done && honest.parse_ok && honest.reply.ok, "honest client starved by idle connections")?
+        lt_client_close_one(mut honest)
+        for i in 0..idle.len() { lt_client_close_one(mut idle[i]) }
+    }
+}
+
+test "round robin reaps disconnected waiters behind live waiters" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("rev2-waiters")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 2_100_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+        let started = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "fair-wait", request_id: "fair-wait-start", agent: "opencode", text: "wait" })?
+        assert started.ok
+        let live: Vec<LtClient> = []
+        let gone: Vec<LtClient> = []
+        for _i in 0..8u64 {
+            live.push(lt_client_for_req(srv.socket_path(), LeadRequest { token: lt.clone(), op: "wait", task_id: "fair-wait", timeout_ms: 120_000u64 }))
+        }
+        for _i in 0..56u64 {
+            gone.push(lt_client_for_req(srv.socket_path(), LeadRequest { token: lt.clone(), op: "wait", task_id: "fair-wait", timeout_ms: 120_000u64 }))
+        }
+        for i in 0..live.len() { lt_client_send_only(mut live[i]) }
+        for i in 0..gone.len() { lt_client_send_only(mut gone[i]) }
+        let _ = srv.step(clk.ms)?
+        let _ = srv.step(clk.ms)?
+        for i in 0..gone.len() { lt_client_close_one(mut gone[i]) }
+        for _round in 0..100u64 {
+            clk.ms += 10u64
+            let _ = srv.step(clk.ms)?
+        }
+        let answer = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt, op: "list" })?
+        lt_assert(answer.ok, "disconnected waiters were not reaped: ${answer.text}")?
+        for i in 0..live.len() { lt_client_close_one(mut live[i]) }
+    }
+}
+
+test "receipt writes preserve old or new contents at every crash point" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("rev2-atomic")?
+        defer lt_cleanup_dir(d)
+        let path = std.path.join(d.graph_dir, "receipts.json")
+        let old_text = "old-receipt-list"
+        let chunk = "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"
+        let new_text = ""
+        for _i in 0..128u64 { new_text.push(chunk) }
+        let new_bytes = std.bytes.of_str(new_text)
+        for point in 1u64..6u64 {
+            std.sys.Fs.write(path, std.bytes.of_str(old_text))?
+            let written: Result<(), TaskFail> = try ls_atomic_receipt_write(path, new_bytes.view_of(), point)
+            assert written.is_err()
+            let expected = if point < 5u64 { old_text } else { new_text }
+            assert std.sys.Fs.read_text(path)? == expected
+            let st = std.sys.Fs.lstat(path)?
+            assert st.kind == std.sys.FileKind.File && (st.mode & 0o077u16) == 0u16
+        }
+    }
+}
+
+fn lsafe_proof_phase(cfg: LeadServerConfig) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { TaskFail } {
+    let srv = LeadServer.start(cfg)?
+    defer LeadServer.close(move srv)
+    let clk = LtClock { ms: 2_200_000u64 }
+    let w = lt_world_new()
+    let lt = srv.lead_token()
+    let r1 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "d-start", request_id: "proof-start", agent: "opencode", text: "start proof" })?
+    assert r1.ok
+    let r2 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "d-start", request_id: "proof-send", text: "send proof" })?
+    assert r2.ok
+    let tok = match srv.attempt_token("d-start", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing proof token" } }
+    let r3 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok.clone(), op: "ask", task_id: "d-start", request_id: "proof-ask", text: "ask proof" })?
+    assert r3.ok
+    let r4 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "answer", task_id: "d-start", request_id: "proof-answer", text: "answer proof" })?
+    assert r4.ok
+    let r5 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "d-stop", request_id: "proof-stop-start", agent: "opencode", text: "stop proof" })?
+    assert r5.ok
+    let r6 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "stop", task_id: "d-stop", request_id: "proof-stop", text: "stop proof" })?
+    assert r6.ok
+    let r7 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok.clone(), op: "done", task_id: "d-start", request_id: "proof-done", text: "done proof", changed: ["a.txt"] })?
+    assert r7.ok
+    // A separate task stays parked at its question so its worker token is live.
+    let r8 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "d-asklive", request_id: "proof-asklive-start", agent: "opencode", text: "ask live" })?
+    assert r8.ok
+    let atok = match srv.attempt_token("d-asklive", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing live ask token" } }
+    let r9 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: atok, op: "ask", task_id: "d-asklive", request_id: "proof-asklive", text: "ask live proof" })?
+    assert r9.ok
+}
+
+/// Repeat a request with the same content or changed content and assert the
+/// durable graph ledger refuses duplicate effects and detects changed content.
+fn lsafe_assert_graph_dedup(
+    mut srv: LeadServer,
+    mut clk: LtClock,
+    mut w: LtWorld,
+    lt: str,
+    phase: str,
+) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { TaskFail } {
+    let starts0 = w.starts.len()
+    let sends0 = w.sends.len()
+    let stops0 = w.stops.len()
+    let wakes0 = w.wakes.len()
+
+    let start_same = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "d-start", request_id: "proof-start", agent: "opencode", text: "start proof" })?
+    lt_assert(start_same.ok && start_same.repeated, "${phase} start repeat: ok=${start_same.ok} rep=${start_same.repeated} text=${start_same.text}")?
+    let start_diff = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "d-other", request_id: "proof-start", agent: "opencode", text: "changed" })?
+    lt_assert(!start_diff.ok && start_diff.text.contains("different content"), "${phase} start diff: ${start_diff.text}")?
+
+    let send_same = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "d-start", request_id: "proof-send", text: "send proof" })?
+    lt_assert(send_same.ok && send_same.repeated, "${phase} send repeat: ok=${send_same.ok} rep=${send_same.repeated} text=${send_same.text}")?
+    let send_diff = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "d-start", request_id: "proof-send", text: "changed" })?
+    lt_assert(!send_diff.ok && send_diff.text.contains("different content"), "${phase} send diff: ${send_diff.text}")?
+
+    let answer_same = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "answer", task_id: "d-start", request_id: "proof-answer", text: "answer proof" })?
+    lt_assert(answer_same.ok && answer_same.repeated, "${phase} answer repeat: ok=${answer_same.ok} rep=${answer_same.repeated} text=${answer_same.text}")?
+    let answer_diff = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "answer", task_id: "d-start", request_id: "proof-answer", text: "changed" })?
+    lt_assert(!answer_diff.ok && answer_diff.text.contains("different content"), "${phase} answer diff: ${answer_diff.text}")?
+
+    let stop_same = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "stop", task_id: "d-stop", request_id: "proof-stop", text: "stop proof" })?
+    lt_assert(stop_same.ok && stop_same.repeated, "${phase} stop repeat: ok=${stop_same.ok} rep=${stop_same.repeated} text=${stop_same.text}")?
+    let stop_diff = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "stop", task_id: "d-start", request_id: "proof-stop", text: "stop proof" })?
+    lt_assert(!stop_diff.ok && stop_diff.text.contains("different content"), "${phase} stop diff: ${stop_diff.text}")?
+
+    // Ask: the parked task's worker token is live in this process; after a
+    // restart worker tokens are intentionally gone, so the graph ledger itself
+    // is checked directly with the same owner/attempt role.
+    if phase == "process" {
+        let tok = match srv.attempt_token("d-asklive", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing live ask token" } }
+        let ask_same = lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok.clone(), op: "ask", task_id: "d-asklive", request_id: "proof-asklive", text: "ask live proof" })?
+        lt_assert(ask_same.ok && ask_same.repeated, "${phase} ask repeat: ok=${ask_same.ok} rep=${ask_same.repeated} text=${ask_same.text}")?
+        let ask_diff = lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok, op: "ask", task_id: "d-asklive", request_id: "proof-asklive", text: "changed" })?
+        lt_assert(!ask_diff.ok && ask_diff.text.contains("different content"), "${phase} ask diff: ${ask_diff.text}")?
+    } else {
+        let ask_same_h = ls_exec_request(mut srv, .Worker { task_id: "d-asklive", attempt: 1u64 }, LeadRequest { token: "", op: "ask", task_id: "d-asklive", request_id: "proof-asklive", text: "ask live proof" }, clk.ms)
+        lt_assert(ask_same_h.resp.ok && ask_same_h.resp.repeated, "${phase} ask direct repeat: ${ask_same_h.resp.text}")?
+        let ask_diff_h = ls_exec_request(mut srv, .Worker { task_id: "d-asklive", attempt: 1u64 }, LeadRequest { token: "", op: "ask", task_id: "d-asklive", request_id: "proof-asklive", text: "changed" }, clk.ms)
+        lt_assert(!ask_diff_h.resp.ok && ask_diff_h.resp.text.contains("different content"), "${phase} ask direct diff: ${ask_diff_h.resp.text}")?
+    }
+    // Done: the socket token is revoked on done by design; the graph ledger's
+    // own refusal is checked directly for the done owner/attempt.
+    let done_same_h = ls_exec_request(mut srv, .Worker { task_id: "d-start", attempt: 1u64 }, LeadRequest { token: "", op: "done", task_id: "d-start", request_id: "proof-done", text: "done proof", changed: ["a.txt"] }, clk.ms)
+    lt_assert(done_same_h.resp.ok && done_same_h.resp.repeated, "${phase} done direct repeat: ${done_same_h.resp.text}")?
+    let done_diff_h = ls_exec_request(mut srv, .Worker { task_id: "d-start", attempt: 1u64 }, LeadRequest { token: "", op: "done", task_id: "d-start", request_id: "proof-done", text: "changed" }, clk.ms)
+    lt_assert(!done_diff_h.resp.ok && done_diff_h.resp.text.contains("different content"), "${phase} done direct diff: ${done_diff_h.resp.text}")?
+
+    lt_assert(w.starts.len() == starts0, "${phase}: repeated start produced a new start effect")?
+    lt_assert(w.sends.len() == sends0, "${phase}: repeated send produced a new send effect")?
+    lt_assert(w.stops.len() == stops0, "${phase}: repeated stop produced a new stop effect")?
+    lt_assert(w.wakes.len() == wakes0, "${phase}: repeated mutations produced new wakes")?
+}
+
+fn lsafe_process_dedup_phase(cfg: LeadServerConfig, fixed: str) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { TaskFail } {
+    let s1 = LeadServer.start(cfg)?
+    defer LeadServer.close(move s1)
+    let clk1 = LtClock { ms: 2_250_000u64 }
+    let w1 = lt_world_new()
+    // Clear the disposable saved-answer list in memory, as a full cache
+    // eviction does, and verify all six mutations are still refused.
+    s1.request_records = []
+    lsafe_assert_graph_dedup(mut s1, mut clk1, mut w1, fixed, "process")?
+}
+
+test "dropped saved answers still refuse repeats for all six mutations and after restart" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("proof-dedup")?
+        defer lt_cleanup_dir(d)
+        let cfg = lt_server_cfg(d, [])
+        cfg.lead_token = "0123456789abcdef0123456789abcdef"
+        let fixed = cfg.lead_token.clone()
+        lsafe_proof_phase(cfg)?
+        lsafe_process_dedup_phase(cfg, fixed.clone())?
+
+        // Restart with no saved-answer list at all.
+        let cache = std.path.join(d.graph_dir, "lead-requests.json")
+        std.sys.Fs.remove(cache) ?? ()
+        let s2 = LeadServer.start(cfg)?
+        defer s2.close()
+        let clk2 = LtClock { ms: 2_260_000u64 }
+        let w2 = lt_world_new()
+        lsafe_assert_graph_dedup(mut s2, mut clk2, mut w2, fixed, "restart")?
+        assert w2.starts.is_empty() && w2.sends.is_empty() && w2.stops.is_empty()
+    }
+}
+
+test "hundreds of daily mutations never lock out and evict oldest saved answers" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("day-fifo")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 2_400_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+        let started = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "day", request_id: "day-start", agent: "opencode", text: "long day" })?
+        assert started.ok
+        for i in 0..100u64 {
+            let ans = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "day", request_id: "day-send-${i}", text: "message-${i}" })?
+            lt_assert(ans.ok, "mutation ${i} was locked out: ${ans.text}")?
+        }
+        assert w.sends.len() == 100u64
+        assert srv.request_records.len() <= lead_max_request_records()
+        let path = std.path.join(d.graph_dir, "lead-requests.json")
+        let raw = std.sys.Fs.read(path)?
+        assert raw.len() <= lead_max_request_store_bytes()
+        let store = std.json.decode<LeadRequestStore>(std.text.from_utf8_lossy(raw.view_of()))?
+        assert store.records.len() <= lead_max_request_records()
+        let oldest_present = false
+        for rec in store.records {
+            if rec.request_id == "day-send-0" { oldest_present = true }
+        }
+        assert !oldest_present
+        // The oldest answer was dropped, but the graph ledger still refuses its repeat.
+        let sends_before = w.sends.len()
+        let old_same = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "day", request_id: "day-send-0", text: "message-0" })?
+        assert old_same.ok && old_same.repeated && old_same.text.contains("repeated request")
+        let old_diff = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "day", request_id: "day-send-0", text: "other message" })?
+        assert !old_diff.ok && old_diff.text.contains("different content")
+        let new_same = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "day", request_id: "day-send-99", text: "message-99" })?
+        assert new_same.ok && new_same.repeated
+        assert w.sends.len() == sends_before
+
+        // Every mutating command still works after the cap was crossed.
+        let t2 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "day2", request_id: "day2-start", agent: "opencode", text: "second" })?
+        assert t2.ok
+        let tok = match srv.attempt_token("day2", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing day2 token" } }
+        assert lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok.clone(), op: "ask", task_id: "day2", request_id: "day2-ask", text: "q?" })?.ok
+        assert lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "answer", task_id: "day2", request_id: "day2-answer", text: "yes" })?.ok
+        assert lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok.clone(), op: "done", task_id: "day2", request_id: "day2-done", text: "done" })?.ok
+        let t3 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt, op: "start", task_id: "day3", request_id: "day3-start", agent: "opencode", text: "third" })?
+        assert t3.ok
+        let stop3 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: srv.lead_token(), op: "stop", task_id: "day3", request_id: "day3-stop" })?
+        assert stop3.ok
+    }
+}
+
+fn lsafe_byte_cap_phase(d: LtDir) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { TaskFail, std.sys.IoError } {
+    let srv = lt_open_server(d, [])?
+    defer srv.close()
+    let clk = LtClock { ms: 2_450_000u64 }
+    let w = lt_world_new()
+    let lt = srv.lead_token()
+    assert lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "bytes", request_id: "bytes-start", agent: "opencode", text: "bytes" })?.ok
+    for i in 0..40u64 {
+        assert lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "bytes", request_id: "bytes-send-${i}", text: "b${i}" })?.ok
+    }
+    // Inflate saved responses so the byte cap, not the count cap, is what is full.
+    let big = ""
+    for _i in 0..9000u64 { big.push("x") }
+    for i in 0..srv.request_records.len() {
+        srv.request_records[i].response.text = big.clone()
+    }
+    let before_count = srv.request_records.len()
+    let over = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "bytes", request_id: "bytes-over", text: "over" })?
+    lt_assert(over.ok, "byte-capped receipt list locked out a mutation: ${over.text}")?
+    assert srv.request_records.len() < before_count
+    assert srv.request_records.len() > 0u64
+    let path = std.path.join(d.graph_dir, "lead-requests.json")
+    let raw = std.sys.Fs.read(path)?
+    assert raw.len() <= lead_max_request_store_bytes()
+    let mut_has_old = false
+    let mut_has_new = false
+    for rec in srv.request_records {
+        if rec.request_id == "bytes-start" { mut_has_old = true }
+        if rec.request_id == "bytes-over" { mut_has_new = true }
+    }
+    assert !mut_has_old && mut_has_new
+}
+
+test "receipt byte cap also evicts oldest saved answers without lockout" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("byte-fifo")?
+        defer lt_cleanup_dir(d)
+        lsafe_byte_cap_phase(d)?
+        // The trimmed list is still a valid receipt store on restart.
+        let s2 = LeadServer.start(lt_server_cfg(d, []))?
+        defer s2.close()
+        let clk2 = LtClock { ms: 2_460_000u64 }
+        let w2 = lt_world_new()
+        let list = lt_call(mut s2, mut clk2, mut w2, LeadRequest { token: s2.lead_token(), op: "list" })?
+        assert list.ok
+        let old_again = lt_call(mut s2, mut clk2, mut w2, LeadRequest { token: s2.lead_token(), op: "start", task_id: "bytes", request_id: "bytes-start", agent: "opencode", text: "bytes" })?
+        assert old_again.ok && old_again.repeated
+        assert w2.starts.is_empty()
+    }
+}
+
+fn lsafe_write_file_mode(path: str, bytes: [u8], mode: u32) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .CreateNew, mode)
+    let fd = match move opened {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    match move w { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+fn lsafe_corrupt_backups(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.name.starts_with("lead-requests.json.corrupt.") {
+            out.push(e.name.clone())
+        }
+    }
+    out
+}
+
+fn lsafe_check_damaged_quarantine_dirkind(d: LtDir, cfg: LeadServerConfig, damaged: [u8], mode: u32) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { TaskFail, std.sys.IoError } {
+    let path = std.path.join(d.graph_dir, "lead-requests.json")
+    std.sys.Fs.remove(path.clone()) ?? ()
+    lsafe_write_file_mode(path.clone(), damaged, mode)?
+    let srv = LeadServer.start(cfg)?
+    defer LeadServer.close(move srv)
+    let clk = LtClock { ms: 2_600_000u64 }
+    let w = lt_world_new()
+    let token = cfg.lead_token.clone()
+    let backups = lsafe_corrupt_backups(d.graph_dir)
+    assert backups.len() == 1u64
+    let backup = std.path.join(d.graph_dir, backups[0].clone())
+    let kept = std.sys.Fs.read(backup.clone())?
+    lt_assert(kept == damaged.to_vec(), "old damaged receipt bytes changed in ${backup}")?
+    let wake = match srv.next_lead_wake() { .Some(x) => x, .None => fail TaskFail { reason: "damaged receipt list produced no notice" } }
+    lt_assert(wake.text.contains(path.clone()) && wake.text.contains(backup.clone()) && wake.text.contains("damaged"), "wake notice missing paths/reason: ${wake.text}")?
+    assert srv.lead_wake_delivered(wake.batch_id, clk.ms)?
+    assert srv.next_lead_wake() is .None
+
+    let list = lt_call(mut srv, mut clk, mut w, LeadRequest { token: token.clone(), op: "list" })?
+    assert list.ok
+    // The durable graph ledger refuses the old repeat and changed content.
+    let old_same = lt_call(mut srv, mut clk, mut w, LeadRequest { token: token.clone(), op: "start", task_id: "rs1", request_id: "rs-start-1", agent: "opencode", text: "first" })?
+    assert old_same.ok && old_same.repeated && old_same.text.contains("repeated request")
+    let old_diff = lt_call(mut srv, mut clk, mut w, LeadRequest { token: token.clone(), op: "start", task_id: "rs2", request_id: "rs-start-1", agent: "opencode", text: "different" })?
+    assert !old_diff.ok && old_diff.text.contains("different content")
+    assert w.starts.is_empty()
+    // Work goes on and writes a fresh private receipt list.
+    let fresh = lt_call(mut srv, mut clk, mut w, LeadRequest { token: token, op: "start", task_id: "after-damage", request_id: "after-damage-start", agent: "opencode", text: "fresh" })?
+    assert fresh.ok
+    let st = std.sys.Fs.lstat(path.clone())?
+    assert st.kind == std.sys.FileKind.File && (st.mode & 0o077u16) == 0u16
+}
+
+test "damaged receipt lists are moved aside with one plain notice and work continues" {
+    provide { std.sys.Host } {
+        // Truncated (crash-mid-write) variants, a bad open mode, and invalid UTF-8.
+        let base = lt_new_dir("dmg-base")?
+        defer lt_cleanup_dir(base)
+        let base_cfg = lt_server_cfg(base, [])
+        base_cfg.lead_token = "0123456789abcdef0123456789abcdef"
+        lsafe_restart_first(base_cfg)?
+        let valid = std.sys.Fs.read(std.path.join(base.graph_dir, "lead-requests.json"))?
+        let points: Vec<u64> = [0u64, 1u64, 5u64, 17u64, valid.len() / 2u64, valid.len() - 1u64]
+        for point in points {
+            let d = lt_new_dir("dmg-trunc")?
+            defer lt_cleanup_dir(d)
+            let cfg = lt_server_cfg(d, [])
+            cfg.lead_token = "0123456789abcdef0123456789abcdef"
+            lsafe_restart_first(cfg)?
+            let truncated = valid.view_of()[0..point].to_vec()
+            lsafe_check_damaged_quarantine_dirkind(d, cfg, truncated, 0o600u32)?
+        }
+        let dmode = lt_new_dir("dmg-mode")?
+        defer lt_cleanup_dir(dmode)
+        let cfg_mode = lt_server_cfg(dmode, [])
+        cfg_mode.lead_token = "0123456789abcdef0123456789abcdef"
+        lsafe_restart_first(cfg_mode)?
+        lsafe_check_damaged_quarantine_dirkind(dmode, cfg_mode, valid.view_of(), 0o644u32)?
+        let dutf = lt_new_dir("dmg-utf8")?
+        defer lt_cleanup_dir(dutf)
+        let cfg_utf = lt_server_cfg(dutf, [])
+        cfg_utf.lead_token = "0123456789abcdef0123456789abcdef"
+        lsafe_restart_first(cfg_utf)?
+        let bad: Vec<u8> = [255u8, 254u8, 253u8]
+        lsafe_check_damaged_quarantine_dirkind(dutf, cfg_utf, bad.view_of(), 0o600u32)?
+    }
+}
+
+test "a linked receipt path is removed as a link without following it" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("dmg-link")?
+        defer lt_cleanup_dir(d)
+        let cfg = lt_server_cfg(d, [])
+        cfg.lead_token = "0123456789abcdef0123456789abcdef"
+        let token = cfg.lead_token.clone()
+        let path = std.path.join(d.graph_dir, "lead-requests.json")
+        let target = std.path.join(d.root, "victim.json")
+        std.sys.Fs.write(target.clone(), std.bytes.of_str("VICTIM KEEP"))?
+        std.sys.Fs.symlink(target.clone(), path.clone())?
+        let srv = LeadServer.start(cfg)?
+        defer LeadServer.close(move srv)
+        assert std.sys.Fs.read_text(target.clone())? == "VICTIM KEEP"
+        let exists = std.sys.Fs.exists(path.clone())?
+        assert !exists
+        let link_gone = match try std.sys.Fs.lstat(path.clone()) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        assert link_gone
+        let wake = match srv.next_lead_wake() { .Some(x) => x, .None => fail TaskFail { reason: "link removal produced no notice" } }
+        lt_assert(wake.text.contains("link") && wake.text.contains(path.clone()), "link notice unclear: ${wake.text}")?
+        let clk = LtClock { ms: 2_700_000u64 }
+        let w = lt_world_new()
+        let started = lt_call(mut srv, mut clk, mut w, LeadRequest { token: token, op: "start", task_id: "after-link", request_id: "after-link-start", agent: "opencode", text: "work" })?
+        assert started.ok
+        assert std.sys.Fs.read_text(target)? == "VICTIM KEEP"
+        let st = std.sys.Fs.lstat(path)?
+        assert st.kind == std.sys.FileKind.File && (st.mode & 0o077u16) == 0u16
+    }
+}
+
+test "failed receipt save after a change says it was made and does not repeat blindly" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("save-fail")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 2_800_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+        let started = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "save-fail", request_id: "save-fail-start", agent: "opencode", text: "work" })?
+        assert started.ok
+        let path = std.path.join(d.graph_dir, "lead-requests.json")
+        std.sys.Fs.remove(path.clone()) ?? ()
+        std.sys.Fs.make_dir_all(path.clone())?
+        let sends_before = w.sends.len()
+        let sent = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "save-fail", request_id: "fail-save", text: "important message" })?
+        lt_assert(sent.ok, "change should still report success: ${sent.text}")?
+        lt_assert(sent.text.contains("change was made") && sent.text.contains("record could not be saved") && sent.text.contains("do not repeat"), "answer must say change made, record unsaved, and not to repeat: ${sent.text}")?
+        lt_assert(w.sends.len() == sends_before + 1u64, "change effect was not delivered")?
+        // The receipt was rolled back; the graph ledger still makes retries safe.
+        let retry = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "save-fail", request_id: "fail-save", text: "important message" })?
+        lt_assert(retry.ok && retry.repeated && retry.text.contains("repeated request"), "retry after failed save must be idempotent from the graph ledger (cache rolled back): ${retry.text}")?
+        lt_assert(w.sends.len() == sends_before + 1u64, "retry after failed save repeated the change")?
+        let diff = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "save-fail", request_id: "fail-save", text: "other message" })?
+        lt_assert(!diff.ok && diff.text.contains("different content"), "changed retry must be refused: ${diff.text}")?
+        lt_assert(w.sends.len() == sends_before + 1u64, "changed retry repeated the change")?
+    }
+}
+
+test "leftover receipt temp files are swept at start without touching links or other files" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("sweep-tmp")?
+        defer lt_cleanup_dir(d)
+        let path = std.path.join(d.graph_dir, "lead-requests.json")
+        // Simulated crash leftovers from our atomic writer (several crash points).
+        let big = std.bytes.of_str("some temp bytes")
+        for point in 1u64..5u64 {
+            let r: Result<(), TaskFail> = try ls_atomic_receipt_write(path, big.view_of(), point)
+            assert r.is_err()
+        }
+        std.sys.Fs.write(std.path.join(d.graph_dir, "lead-requests.json.tmp.123.456"), std.bytes.of_str("old leftover"))?
+        let victim = std.path.join(d.root, "victim-tmp")
+        std.sys.Fs.write(victim.clone(), std.bytes.of_str("VICTIM"))?
+        std.sys.Fs.symlink(victim.clone(), std.path.join(d.graph_dir, "lead-requests.json.tmp.999.1"))?
+        std.sys.Fs.write(std.path.join(d.graph_dir, "unrelated.tmp.1"), std.bytes.of_str("KEEP"))?
+        let before = std.sys.Fs.list(d.graph_dir)?
+        let mut_tmp_before = 0u64
+        for e in before {
+            if e.name.starts_with("lead-requests.json.tmp.") && e.kind == std.sys.FileKind.File { mut_tmp_before += 1u64 }
+        }
+        assert mut_tmp_before >= 2u64
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let after = std.sys.Fs.list(d.graph_dir)?
+        let mut_tmp_after = 0u64
+        for e in after {
+            if e.name.starts_with("lead-requests.json.tmp.") && e.kind == std.sys.FileKind.File { mut_tmp_after += 1u64 }
+        }
+        assert mut_tmp_after == 0u64
+        assert std.sys.Fs.read_text(victim)? == "VICTIM"
+        assert std.sys.Fs.read_text(std.path.join(d.graph_dir, "unrelated.tmp.1"))? == "KEEP"
+        let clk = LtClock { ms: 2_900_000u64 }
+        let w = lt_world_new()
+        let list = lt_call(mut srv, mut clk, mut w, LeadRequest { token: srv.lead_token(), op: "list" })?
+        assert list.ok
+    }
+}
+
+
+test "a dangling linked receipt path is also removed as a link without following it" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("dmg-dangling")?
+        defer lt_cleanup_dir(d)
+        let cfg = lt_server_cfg(d, [])
+        cfg.lead_token = "0123456789abcdef0123456789abcdef"
+        let path = std.path.join(d.graph_dir, "lead-requests.json")
+        let missing = std.path.join(d.root, "nothing-here.json")
+        std.sys.Fs.symlink(missing.clone(), path.clone())?
+        let srv = LeadServer.start(cfg)?
+        defer LeadServer.close(move srv)
+        let link_gone = match try std.sys.Fs.lstat(path.clone()) {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        assert link_gone
+        let wake = match srv.next_lead_wake() { .Some(x) => x, .None => fail TaskFail { reason: "dangling link removal produced no notice" } }
+        lt_assert(wake.text.contains("link") && wake.text.contains(path.clone()), "dangling link notice unclear: ${wake.text}")?
+        let clk = LtClock { ms: 2_750_000u64 }
+        let w = lt_world_new()
+        let list = lt_call(mut srv, mut clk, mut w, LeadRequest { token: srv.lead_token(), op: "list" })?
+        assert list.ok
+    }
+}
+
+test "a directory at the receipt path is refused and never moved aside as a damaged file" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("dmg-dir")?
+        defer lt_cleanup_dir(d)
+        let path = std.path.join(d.graph_dir, "lead-requests.json")
+        std.sys.Fs.create_dir_mode(path.clone(), 0o700u32) catch { e => fail TaskFail { reason: "mkdir receipt dir failed: ${std.sys.IoKind.message(e.kind)}" } }
+        let res: Result<LeadServer, TaskFail> = try LeadServer.start(lt_server_cfg(d, []))
+        match move res {
+            .Ok(s) => { LeadServer.close(move s); fail TaskFail { reason: "directory receipt path was accepted" } }
+            .Err(_) => {},
+        }
+        let st = std.sys.Fs.lstat(path.clone())?
+        assert st.kind == std.sys.FileKind.Dir
+        assert lsafe_corrupt_backups(d.graph_dir).is_empty()
+    }
+}

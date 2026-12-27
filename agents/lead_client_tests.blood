@@ -1,0 +1,237 @@
+namespace agents
+
+// End-to-end tests for lead_client (the `bloodrun agents`, `bloodrun task ...`,
+// `bloodrun guide ...` client entry) and lead_mcp (MCP on stdio) talking to a real
+// LeadServer running in a background thread over real Unix sockets.
+// Workers are fake (we connect and report via client/socket as workers). No models.
+
+fn lc_bg_publish_tokens(srv: LeadServer, tokens_sh: Shared<Mutex<Vec<(str, u64, str)>>>) {
+    let g = srv.graph()
+    let snapshot: Vec<(str, u64, str)> = []
+    for t in g.tasks {
+        if t.active_attempt != 0u64 {
+            if srv.attempt_token(t.id, t.active_attempt) is .Some(tok) {
+                snapshot.push((t.id.clone(), t.active_attempt, tok.clone()))
+            }
+        }
+    }
+    tokens_sh.with_mutex { mut v =>
+        v.clear()
+        for row in snapshot {
+            v.push(row.clone())
+        }
+    }
+}
+
+fn lc_bg_server_main(cfg: LeadServerConfig, move tokens_sh: Shared<Mutex<Vec<(str, u64, str)>>>, stop: Atomic<bool>, drops: Atomic<u64>, starts: Atomic<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } {
+    defer tokens_sh.release_mutex()
+    let start_res: Result<LeadServer, TaskFail> = try LeadServer.start(cfg)
+    match start_res {
+        .Err(_) => return,
+        .Ok(srv) => {
+            defer srv.close()
+            loop {
+                if stop.load(std.sync.Ordering.Relaxed) { break }
+                let d = drops.load(std.sync.Ordering.Relaxed)
+                if d > 0u64 {
+                    drops.store(0u64, std.sync.Ordering.Relaxed)
+                    srv.drop_next_replies += d
+                }
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                let effs = srv.step(now_ms) catch { TaskFail { .. } => Vec.new<PendingEffect>() }
+                for pe in effs {
+                    if pe.effect is TaskEffect.StartWorker {
+                        let _ = starts.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    }
+                    let _ = srv.confirm_effect(pe.effect_id) catch { TaskFail { .. } => false }
+                }
+                // Also confirm any leftover effects from before (safe idempotently skipped by confirm_effect returning false).
+                lc_bg_publish_tokens(srv, tokens_sh)
+                std.time.sleep(std.time.millis(2))
+            }
+        },
+    }
+}
+
+fn lc_bg_shared_tokens(sh: Shared<Mutex<Vec<(str, u64, str)>>>, task_id: str, attempt: u64) -> str {
+    sh.with_mutex { mut v =>
+        let found = ""
+        for row in v {
+            if row.0 == task_id && row.1 == attempt { found = row.2.clone() }
+        }
+        found.clone()
+    }
+}
+
+fn lc_wait_server_ready(sock_path: str, lt: str, sh: Shared<Mutex<Vec<(str, u64, str)>>>) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    for _i in 0..400u64 {
+        let sock_exists = std.sys.Fs.exists(sock_path) ?? false
+        if sock_exists {
+            let r = lead_socket_roundtrip(sock_path, LeadRequest { token: lt.clone(), op: "list" }, 2_000u64, false)
+            if r.transport_ok && r.resp.ok { return true }
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+    false
+}
+
+fn lc_lead_env(sock_path: str, tok: str) -> Vec<(str, str)> {
+    [(lead_env_sock_key(), sock_path.clone()), (lead_env_token_key(), tok.clone())]
+}
+
+fn lc_worker_env_for(sock_path: str, tok: str) -> Vec<(str, str)> {
+    [(lead_env_sock_key(), sock_path.clone()), (lead_env_token_key(), tok.clone())]
+}
+
+fn lc_saved_task(gd: str, tid: str) -> Option<TaskItem> needs { std.sys.Fs } {
+    let lr: Result<Option<TaskGraph>, TaskFail> = try load_saved_graph(gd)
+    match lr {
+        .Ok(g_opt) => {
+            match g_opt {
+                .Some(g) => TaskGraph.get(g, tid),
+                .None => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+test "CLI rows over lead_cli_with with --file, stdin, --json, report cap and token rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = lt_new_dir("clirows")?
+        defer lt_cleanup_dir(d)
+        let lt = lead_random_token()
+        let cfg = lt_server_cfg(d, lt_default_tasks())
+        cfg.lead_token = lt.clone()
+        let sock_path = std.path.join(d.sock_dir, "lead.sock")
+        let sh = Shared.new_mutex(Vec.new<(str, u64, str)>())
+        let stop = Atomic.new<bool>(false)
+        let drops = Atomic.new<u64>(0u64)
+        let starts = Atomic.new<u64>(0u64)
+        scope(max_concurrency = 2) {
+            let th = fork {
+                lc_bg_server_main(cfg, sh.share(), stop, drops, starts)
+            }
+            let body_res: Result<(), TaskFail> = try lc_cli_rows_body(d, sock_path, lt, sh)
+            stop.store(true, std.sync.Ordering.Relaxed)
+            let _ = th.join()
+            sh.release_mutex()
+            match move body_res {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+fn lc_cli_rows_body(d: LtDir, sock_path: str, lt: str, sh: Shared<Mutex<Vec<(str, u64, str)>>>) -> () needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { TaskFail } {
+            let ready = lc_wait_server_ready(sock_path, lt, sh)
+            lt_assert(ready, "background server socket became ready")?
+
+            let lenv = lc_lead_env(sock_path, lt)
+            // Guide works locally even with empty env.
+            let g_res = lead_cli_with(["guide", "orchestrate"], [], .None)
+            lt_assert(g_res.code == 0u8 && g_res.text.contains("bloodrun task start"), "guide orchestrate offline")?
+
+            // `agents` row (lead ok, JSON valid; worker forbidden later).
+            let a_res = lead_cli_with(["agents"], lenv, .None)
+            lt_assert(a_res.code == 0u8 && a_res.text.contains("opencode"), "CLI agents row: ${a_res.text}")?
+            let a_json = lead_cli_with(["agents", "--json"], lenv, .None)
+            let aj = std.json.decode<LeadResponse>(a_json.text.trim()) catch { std.json.Bad { .. } => fail TaskFail { reason: "decode agents json" } }
+            lt_assert(a_json.code == 0u8 && aj.ok, "CLI agents --json valid")?
+
+            // `task start` from --file with tricky multi-line content never needing shell quoting.
+            let brief_text = "Do the thing.\nLine with \"quotes\" and 'single' and $$HOME and $$(echo hi) and `backtick`.\nEnd."
+            let brief_path = std.path.join(d.root, "brief.md")
+            std.sys.Fs.write(brief_path, std.bytes.of_str(brief_text)) catch { std.sys.IoError { .. } => fail TaskFail { reason: "write brief file failed" } }
+            let s1 = lead_cli_with(["task", "start", "--agent", "opencode", "--id", "cli1", "--account", "acct2", "--model", "model-z", "--title", "Custom title", "--file", brief_path.clone()], lenv, .None)
+            lt_assert(s1.code == 0u8, "CLI task start --file failed: ${s1.text}")?
+            // Wait briefly for saved graph to include brief (already persisted before reply, so immediate read works).
+            let it1 = match lc_saved_task(d.graph_dir, "cli1") { .Some(t) => t, .None => fail TaskFail { reason: "cli1 not in saved graph" } }
+            lt_assert(it1.brief == brief_text, "task brief matches --file bytes verbatim")?
+            lt_assert(it1.account == .Some("acct2") && it1.model == .Some("model-z") && it1.title == "Custom title", "start --account/--model/--title stored")?
+
+            // Repeat task start --id cli1 never duplicates.
+            let s1b = lead_cli_with(["task", "start", "--agent", "opencode", "--id", "cli1", "--file", brief_path.clone()], lenv, .None)
+            lt_assert(s1b.code == 0u8 && s1b.text.contains("already exists"), "repeat --id start is idempotent: ${s1b.text}")?
+
+            // Read-only task start with --needs and stdin body via --file -.
+            let s_ro = lead_cli_with(["task", "start", "--agent", "pi", "--id", "ro1", "--read-only", "--needs", "cli1", "--file", "-"], lenv, .Some("read only stdin brief\n"))
+            lt_assert(s_ro.code == 0u8, "start --read-only --file - failed: ${s_ro.text}")?
+            let ro_item = match lc_saved_task(d.graph_dir, "ro1") { .Some(t) => t, .None => fail TaskFail { reason: "ro1 missing" } }
+            lt_assert(ro_item.read_only && ro_item.needs == ["cli1"] && ro_item.brief.contains("read only stdin brief"), "read-only task flags and needs stored")?
+
+            // Worker token via shared memory (workers started asynchronously by graph pump -> poll shared list).
+            let wtok1 = lc_poll_worker_token(sh, "cli1", 1u64)?
+            let wenv1 = lc_worker_env_for(sock_path, wtok1)
+
+            // `task list` and `task show`: worker list forbidden, worker show own ok, show other forbidden.
+            let wl = lead_cli_with(["task", "list"], wenv1, .None)
+            lt_assert(wl.code == 1u8, "worker task list forbidden: got code=${wl.code} text=${wl.text}")?
+            let ws_own = lead_cli_with(["task", "show", "cli1"], wenv1, .None)
+            lt_assert(ws_own.code == 0u8, "worker task show own allowed")?
+            let ws_other = lead_cli_with(["task", "show", "t1"], wenv1, .None)
+            lt_assert(ws_other.code == 1u8, "worker task show other forbidden")?
+
+            // Worker `task ask` from stdin, lead `task answer` (first answer counts).
+            let ask_r = lead_cli_with(["task", "ask", "--file", "-"], wenv1, .Some("Should I use approach A?")) 
+            lt_assert(ask_r.code == 0u8 && ask_r.text.contains("end your turn"), "worker task ask from stdin: ${ask_r.text}")?
+            let ans_r = lead_cli_with(["task", "answer", "cli1", "Use approach B"], lenv, .None)
+            lt_assert(ans_r.code == 0u8, "lead task answer: ${ans_r.text}")?
+            let ans2_r = lead_cli_with(["task", "answer", "cli1", "Different second answer"], lenv, .None)
+            lt_assert(ans2_r.code == 1u8, "second task answer must fail")?
+
+            // `task send` lead row.
+            let send_r = lead_cli_with(["task", "send", "cli1", "extra note"], lenv, .None)
+            lt_assert(send_r.code == 0u8, "lead task send")?
+            // Worker cannot `task send` or `task stop` or `task answer`.
+            lt_assert(lead_cli_with(["task", "send", "ro1", "x"], wenv1, .None).code == 1u8, "worker send denied")?
+            lt_assert(lead_cli_with(["task", "stop", "ro1"], wenv1, .None).code == 1u8, "worker stop denied")?
+
+            // Large report -> default show previews to ~500 tokens, --full returns all; control chars stripped.
+            let rep_tail = "TAIL-MARKER-998877"
+            let pad_s = rep_pad_text(12_000u64)
+            let rep_body = "Summary start.\u{1b}[2J\n${pad_s}\n${rep_tail}"
+            let rep_path = std.path.join(d.root, "report.md")
+            std.sys.Fs.write(rep_path, std.bytes.of_str(rep_body)) catch { std.sys.IoError { .. } => fail TaskFail { reason: "write report file failed" } }
+            let done_r = lead_cli_with(["task", "done", "--file", rep_path, "--changed", "src/a.blood", "--changed", "src/b.blood"], wenv1, .None)
+            lt_assert(done_r.code == 0u8, "worker task done --file failed: ${done_r.text}")?
+            let short_show = lead_cli_with(["task", "show", "cli1"], lenv, .None)
+            lt_assert(short_show.code == 0u8, "lead show done task")?
+            lt_assert(short_show.text.len() < 5_000u64, "default show report is bounded to about 500 tokens (len=${short_show.text.len()})")?
+            lt_assert(!short_show.text.contains(rep_tail), "short preview omits report tail")?
+            lt_assert(!short_show.text.contains("\u{1b}"), "escape chars removed from report")?
+            let full_show = lead_cli_with(["task", "show", "cli1", "--full"], lenv, .None)
+            lt_assert(full_show.text.contains(rep_tail) && full_show.text.contains("src/a.blood") && full_show.text.contains("src/b.blood"), "--full shows entire report and changed files")?
+            lt_assert(!full_show.text.contains("\u{1b}"), "escape chars removed from full report too")?
+
+            // Worker token ended when task done -> subsequent worker command fails.
+            lt_assert(lead_cli_with(["task", "show", "cli1"], wenv1, .None).code == 1u8, "worker token stops working after done")?
+
+            // JSON output format check.
+            let lj = lead_cli_with(["task", "list", "--json"], lenv, .None)
+            lt_assert(lj.code == 0u8, "task list --json exit 0")?
+            let ljd = std.json.decode<LeadResponse>(lj.text.trim()) catch { std.json.Bad { .. } => fail TaskFail { reason: "decode list json" } }
+            lt_assert(ljd.ok && ljd.text.contains("cli1"), "--json fields parse correctly")?
+
+            // `task stop` row on t1 (initial task running or another).
+            let _ = lead_cli_with(["task", "stop", "t1"], lenv, .None)
+}
+
+fn rep_pad_text(target_len: u64) -> str {
+    let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n" // 65 bytes
+    let out = ""
+    while out.len() < target_len {
+        out.push(line)
+    }
+    out
+}
+
+fn lc_poll_worker_token(sh: Shared<Mutex<Vec<(str, u64, str)>>>, task_id: str, attempt: u64) -> str needs { std.sys.Clock } fails { TaskFail } {
+    for _i in 0..300u64 {
+        let t = lc_bg_shared_tokens(sh, task_id, attempt)
+        if !t.is_empty() { return t }
+        std.time.sleep(std.time.millis(5))
+    }
+    fail TaskFail { reason: "worker token never appeared for ${task_id}#${attempt}" }
+}

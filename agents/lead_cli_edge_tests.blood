@@ -1,0 +1,175 @@
+namespace agents
+
+// Client edge cases: no Bloodrun (exit 4 one line), usage errors (exit 2),
+// `task wait` blocking until worker finishes, and automatic lost-reply retry.
+
+test "with no Bloodrun running every command says so in one line and exits 4" {
+    provide { std.sys.Host } {
+        let lt = lead_random_token()
+        let envs: Vec<Vec<(str, str)>> = [
+            [],
+            [("BLOODRUN_SOCK", "/tmp/brl-nonexistent-server-test-42/s.sock"), ("BLOODRUN_TOKEN", lt.clone())],
+        ]
+        let cmds: Vec<Vec<str>> = [
+            ["agents"],
+            ["agents", "--json"],
+            ["task", "start", "--agent", "opencode", "--text", "brief"],
+            ["task", "list"],
+            ["task", "list", "--json"],
+            ["task", "show", "t1"],
+            ["task", "send", "t1", "hello"],
+            ["task", "answer", "t1", "yes"],
+            ["task", "stop", "t1"],
+            ["task", "ask", "question?"],
+            ["task", "done", "--text", "report"],
+            ["task", "wait", "t1", "--timeout", "1"],
+        ]
+        for env in envs {
+            for cargs in cmds {
+                let r = lead_cli_with(cargs, env, .None)
+                lt_assert(r.code == 4u8, "expected exit 4 for ${std.text.join(cargs, " ")}, got ${r.code}: ${r.text}")?
+                let trimmed = r.text.trim()
+                lt_assert(!trimmed.contains("\n") && trimmed.contains("no Bloodrun"), "one-line no-Bloodrun message: '${trimmed}'")?
+            }
+        }
+        // Guide works offline with no Bloodrun and no token.
+        let g = lead_cli_with(["guide"], [], .None)
+        lt_assert(g.code == 0u8 && g.text.contains("ORCHESTRATION GUIDE"), "guide works with no server")?
+
+        // Usage errors are exit 2 and never echo token values passed by mistake.
+        let bad_uses: Vec<Vec<str>> = [
+            ["unknowncmd"],
+            ["task"],
+            ["task", "nope"],
+            ["task", "show"],
+            ["task", "start", "--text", "no agent"],
+            ["task", "list", "--bogus-option"],
+            ["task", "list", "--token", "tok_value_should_never_echo_123"],
+            ["guide", "nonexistent-topic"],
+            ["task", "wait", "t1", "--timeout", "notanumber"],
+        ]
+        for bu in bad_uses {
+            let r = lead_cli_with(bu, [], .None)
+            lt_assert(r.code == 2u8, "usage error must exit 2 for ${std.text.join(bu, " ")}: got ${r.code}")?
+            lt_assert(!r.text.contains("tok_value_should_never_echo_123"), "token flag value never echoed")?
+        }
+    }
+}
+
+fn lc_delayed_done(sock_path: str, wtok: str, delay_ms: u64) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    std.time.sleep(std.time.millis(delay_ms.to_i64()))
+    if wtok.is_empty() { return false }
+    let req = LeadRequest { token: wtok.clone(), op: "done", request_id: lead_new_request_id(), text: "finished by delayed helper worker" }
+    let r = lead_socket_roundtrip(sock_path, req, 5_000u64, false)
+    r.transport_ok && r.resp.ok
+}
+
+test "task wait blocks without busy loop until worker finishes and times out on slow task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = lt_new_dir("cliwait")?
+        defer lt_cleanup_dir(d)
+        let lt = lead_random_token()
+        let cfg = lt_server_cfg(d, [])
+        cfg.lead_token = lt.clone()
+        let sock_path = std.path.join(d.sock_dir, "lead.sock")
+        let sh = Shared.new_mutex(Vec.new<(str, u64, str)>())
+        let stop = Atomic.new<bool>(false)
+        let drops = Atomic.new<u64>(0u64)
+        let starts = Atomic.new<u64>(0u64)
+        let res_wait = LeadCliResult { text: "not run", code: 99u8 }
+        let res_tmo = LeadCliResult { text: "not run", code: 99u8 }
+        let elapsed_ms: u64 = 0u64
+        let prep_failed = false
+        let lenv = lc_lead_env(sock_path, lt)
+
+        scope(max_concurrency = 4) {
+            let th_srv = fork {
+                lc_bg_server_main(cfg, sh.share(), stop, drops, starts)
+            }
+            // Non-throwing readiness + setup inside `try` block so joins always run.
+            let setup_ok = lc_setup_wait_tasks_sync(sock_path, lt, lenv, sh)
+            if !setup_ok { prep_failed = true }
+            let wtok = lc_bg_shared_tokens(sh, "slowa", 1u64)
+            let th_done = fork {
+                lc_delayed_done(sock_path, wtok, 200u64)
+            }
+            let t0 = std.sys.Clock.now() / 1_000_000u64
+            res_wait = lead_cli_with(["task", "wait", "slowa"], lenv, .None)
+            let t1 = std.sys.Clock.now() / 1_000_000u64
+            elapsed_ms = if t1 >= t0 { t1 - t0 } else { 0u64 }
+            // slowb is never completed -> server-side 1s timeout returns code 1.
+            res_tmo = lead_cli_with(["task", "wait", "slowb", "--timeout", "1"], lenv, .None)
+            stop.store(true, std.sync.Ordering.Relaxed)
+            let _ = th_done.join()
+            let _ = th_srv.join()
+            sh.release_mutex()
+        }
+        lt_assert(!prep_failed, "setup of wait tasks succeeded")?
+        lt_assert(res_wait.code == 0u8 && res_wait.text.contains("finished by delayed helper worker"), "task wait returned done result: code=${res_wait.code} text=${res_wait.text}")?
+        lt_assert(elapsed_ms >= 100u64 && elapsed_ms < 8_000u64, "task wait actually slept until worker finished (elapsed ${elapsed_ms} ms)")?
+        lt_assert(res_tmo.code == 1u8 && res_tmo.text.contains("not finished"), "task wait timeout exit code 1: ${res_tmo.text}")?
+    }
+}
+
+fn lc_setup_wait_tasks_sync(sock_path: str, lt: str, lenv: Vec<(str, str)>, sh: Shared<Mutex<Vec<(str, u64, str)>>>) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    if !lc_wait_server_ready(sock_path, lt, sh) { return false }
+    let a = lead_cli_with(["task", "start", "--agent", "opencode", "--id", "slowa", "--text", "slow task A"], lenv, .None)
+    let b = lead_cli_with(["task", "start", "--agent", "opencode", "--id", "slowb", "--text", "slow task B"], lenv, .None)
+    if a.code != 0u8 || b.code != 0u8 { return false }
+    let wa = lc_bg_shared_tokens_wait(sh, "slowa")
+    return !wa.is_empty()
+}
+
+fn lc_bg_shared_tokens_wait(sh: Shared<Mutex<Vec<(str, u64, str)>>>, task_id: str) -> str needs { std.sys.Clock } {
+    for _i in 0..200u64 {
+        let t = lc_bg_shared_tokens(sh, task_id, 1u64)
+        if !t.is_empty() { return t }
+        std.time.sleep(std.time.millis(5))
+    }
+    ""
+}
+
+test "client automatic retry reuses request id after a lost reply and starts one worker" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = lt_new_dir("autoret")?
+        defer lt_cleanup_dir(d)
+        let lt = lead_random_token()
+        let cfg = lt_server_cfg(d, [])
+        cfg.lead_token = lt.clone()
+        let sock_path = std.path.join(d.sock_dir, "lead.sock")
+        let sh = Shared.new_mutex(Vec.new<(str, u64, str)>())
+        let stop = Atomic.new<bool>(false)
+        let drops = Atomic.new<u64>(0u64)
+        let starts = Atomic.new<u64>(0u64)
+        let call_ok = false
+        let starts_delta: u64 = 999u64
+        let saved_count: u64 = 99u64
+        let saved_attempt: u64 = 99u64
+
+        scope(max_concurrency = 2) {
+            let th_srv = fork {
+                lc_bg_server_main(cfg, sh.share(), stop, drops, starts)
+            }
+            if lc_wait_server_ready(sock_path, lt, sh) {
+                let before_starts = starts.load(std.sync.Ordering.Relaxed)
+                drops.store(1u64, std.sync.Ordering.Relaxed)
+                let req = LeadRequest { token: lt, op: "start", task_id: "autoret1", request_id: "req-autoret-fixed-1", agent: "opencode", text: "retry once" }
+                let res = lead_socket_roundtrip(sock_path, req, 4_000u64, false)
+                call_ok = res.transport_ok && res.resp.ok
+                lt_sleep_ms(30)
+                starts_delta = starts.load(std.sync.Ordering.Relaxed) - before_starts
+                let gopt = load_saved_graph(d.graph_dir) ?? .None
+                if gopt is .Some(g) {
+                    saved_count = g.tasks.len()
+                    if g.tasks.len() == 1u64 { saved_attempt = g.tasks[0].attempt_seq }
+                }
+            }
+            stop.store(true, std.sync.Ordering.Relaxed)
+            let _ = th_srv.join()
+            sh.release_mutex()
+        }
+        lt_assert(call_ok, "lead_socket_roundtrip transparently retried after dropped reply")?
+        lt_assert(saved_count == 1u64 && saved_attempt == 1u64, "exactly one task and one attempt in durable graph: count=${saved_count} att=${saved_attempt}")?
+        lt_assert(starts_delta == 1u64, "StartWorker effect produced exactly once across retry (delta=${starts_delta})")?
+    }
+}

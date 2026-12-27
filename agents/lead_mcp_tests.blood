@@ -1,0 +1,287 @@
+namespace agents
+
+// MCP tests for lead_mcp.blood: JSON-RPC initialize/tools/list/tools/call, all
+// nine tools by role, token spoofing via tool args refused, and stdio framing.
+
+fn mt_rpc_call_line(req_id: i64, method: str, params: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("jsonrpc", std.json.Value.Str { value: "2.0" })
+    o.push("id", std.json.Value.Number { value: std.json.Number { text: std.text.show(req_id) } })
+    o.push("method", std.json.Value.Str { value: method.clone() })
+    o.push("params", params)
+    std.json.encode(o.finish())
+}
+
+fn mt_tool_params(name: str, args_json: str) -> std.json.Value {
+    let av: std.json.Value = std.json.decode<std.json.Value>(args_json) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let o = std.json.object()
+    o.push("name", std.json.Value.Str { value: name.clone() })
+    o.push("arguments", av)
+    o.finish()
+}
+
+fn mt_decode_val(s: str) -> std.json.Value fails { TaskFail } {
+    std.json.decode<std.json.Value>(s) catch {
+        std.json.Bad { .. } => fail TaskFail { reason: "expected valid JSON but got: ${s}" },
+    }
+}
+
+fn mt_get(v: std.json.Value, k: str) -> std.json.Value {
+    v.get(k) ?? std.json.Value.Null
+}
+
+fn mt_str(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+fn mt_bool(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Bool { value } => value,
+        _ => false,
+    }
+}
+
+fn mt_call_tool_text(name: str, args_json: str, env: Vec<(str, str)>) -> (bool, str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { TaskFail } {
+    let line = mt_rpc_call_line(77, "tools/call", mt_tool_params(name, args_json))
+    let resp = match lead_mcp_handle_json(line, env) {
+        .Some(s) => s,
+        .None => fail TaskFail { reason: "tools/call unexpectedly produced no reply" },
+    }
+    let rv = mt_decode_val(resp)?
+    let result = mt_get(rv, "result")
+    if mt_field_bool_is_missing(result) {
+        // Error object returned instead of tool result.
+        return (true, std.text.show(rv))
+    }
+    let is_err = mt_bool(mt_get(result, "isError"))
+    let content = mt_get(result, "content")
+    let text_first = match content {
+        std.json.Value.List { items } => {
+            if items.len() > 0u64 { mt_str(mt_get(items[0].clone(), "text")) } else { "" }
+        }
+        _ => "",
+    }
+    return (is_err, text_first)
+}
+
+fn mt_field_bool_is_missing(result: std.json.Value) -> bool {
+    let r: Result<std.json.Value, std.NotFound> = try result.get("isError")
+    match r {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+test "MCP initialize, tools/list and all nine tools over socket with token rules" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = lt_new_dir("mcptools")?
+        defer lt_cleanup_dir(d)
+        let lt = lead_random_token()
+        let cfg = lt_server_cfg(d, [])
+        cfg.lead_token = lt.clone()
+        let sock_path = std.path.join(d.sock_dir, "lead.sock")
+        let sh = Shared.new_mutex(Vec.new<(str, u64, str)>())
+        let stop = Atomic.new<bool>(false)
+        let drops = Atomic.new<u64>(0u64)
+        let starts = Atomic.new<u64>(0u64)
+        let body_res: Result<(), TaskFail> = .Ok(())
+
+        scope(max_concurrency = 2) {
+            let th = fork {
+                lc_bg_server_main(cfg, sh.share(), stop, drops, starts)
+            }
+            let r_box: Result<(), TaskFail> = try mt_run_mcp_checks(d, sock_path, lt, sh)
+            stop.store(true, std.sync.Ordering.Relaxed)
+            let _ = th.join()
+            sh.release_mutex()
+            let _ = body_res
+            match move r_box {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+fn mt_run_mcp_checks(d: LtDir, sock_path: str, lt: str, sh: Shared<Mutex<Vec<(str, u64, str)>>>) -> () needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { TaskFail } {
+    let lenv = lc_lead_env(sock_path, lt)
+    lt_assert(lc_wait_server_ready(sock_path, lt, sh), "MCP background server ready")?
+
+    // initialize and ping
+    let init_params = mt_decode_val("{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}")?
+    let init_rep = match lead_mcp_handle_json(mt_rpc_call_line(1, "initialize", init_params), lenv) {
+        .Some(s) => s,
+        .None => fail TaskFail { reason: "initialize must get a response" },
+    }
+    let init_v = mt_decode_val(init_rep)?
+    lt_assert(mt_str(mt_get(mt_get(init_v, "result"), "protocolVersion")) == "2025-06-18", "initialize protocolVersion")?
+    lt_assert(mt_str(mt_get(mt_get(mt_get(init_v, "result"), "serverInfo"), "name")) == "bloodrun", "serverInfo.name bloodrun")?
+
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    lt_assert(lead_mcp_handle_json(note, lenv).is_none(), "notification gets no reply")?
+    lt_assert(lead_mcp_handle_json("ping-line-bad-json", lenv) is .Some(_), "malformed line gets parse error reply")?
+
+    // tools/list has exactly nine tools with inputSchema objects.
+    let tl_rep = match lead_mcp_handle_json(mt_rpc_call_line(2, "tools/list", std.json.Value.Null), lenv) {
+        .Some(s) => s,
+        .None => fail TaskFail { reason: "tools/list no reply" },
+    }
+    let tl_v = mt_decode_val(tl_rep)?
+    let tools = mt_get(mt_get(tl_v, "result"), "tools")
+    match tools {
+        std.json.Value.List { items } => {
+            lt_assert(items.len() == 9u64, "tools/list returns exactly 9 tools, got ${items.len()}")?
+        }
+        _ => fail TaskFail { reason: "tools not a list" },
+    }
+    let tool_defs = lead_mcp_tools()
+    lt_assert(tool_defs.len() == 9u64, "lead_mcp_tools count is 9")?
+
+    // 1) agents (lead ok).
+    let (e_agents, txt_agents) = mt_call_tool_text("agents", "{}", lenv)?
+    lt_assert(!e_agents && txt_agents.contains("opencode"), "MCP agents tool works")?
+
+    // 2) task_start with multiline inline brief (no quoting or file needed).
+    let start_args = "{\"agent\":\"opencode\",\"id\":\"m1\",\"brief\":\"line1\\n\\\"q\\\" literal\"}"
+    let (e_st, t_st) = mt_call_tool_text("task_start", start_args, lenv)?
+    lt_assert(!e_st, "MCP task_start failed: ${t_st}")?
+    let m1_saved = match lc_saved_task(d.graph_dir, "m1") { .Some(t) => t, .None => fail TaskFail { reason: "m1 missing in graph" } }
+    lt_assert(m1_saved.brief == "line1\n\"q\" literal", "MCP brief preserved verbatim")?
+
+    // Worker token for m1 attempt 1.
+    let wtok1 = lc_poll_worker_token(sh, "m1", 1u64)?
+    let wenv1 = lc_worker_env_for(sock_path, wtok1)
+
+    // Worker cannot call task_start even if model puts spoofed token argument into tool arguments.
+    let spoof_args = "{\"agent\":\"opencode\",\"id\":\"spoofed\",\"brief\":\"bad\",\"token\":\"${lt}\"}"
+    let (e_spoof, _) = mt_call_tool_text("task_start", spoof_args, wenv1)?
+    lt_assert(e_spoof, "MCP ignores spoofed token argument; worker env token still forbids start")?
+    lt_assert(lc_saved_task(d.graph_dir, "spoofed").is_none(), "spoofed task was not created")?
+
+    // 3) task_list and task_list with task_id (plus task_show alias).
+    let (e_l1, tl_txt) = mt_call_tool_text("task_list", "{}", lenv)?
+    lt_assert(!e_l1 && tl_txt.contains("m1"), "MCP task_list lists m1")?
+    let (e_l2, t_show) = mt_call_tool_text("task_list", "{\"task_id\":\"m1\"}", lenv)?
+    lt_assert(!e_l2 && t_show.contains("m1"), "MCP task_list with task_id shows task")?
+    let (e_l3, _) = mt_call_tool_text("task_show", "{\"task_id\":\"m1\"}", lenv)?
+    lt_assert(!e_l3, "MCP task_show alias works")?
+
+    // 4) task_send (lead ok on running worker, worker denied).
+    let (e_send, t_send) = mt_call_tool_text("task_send", "{\"task_id\":\"m1\",\"text\":\"mcp hello\"}", lenv)?
+    lt_assert(!e_send, "MCP task_send ok: ${t_send}")?
+    let (e_send_w, _) = mt_call_tool_text("task_send", "{\"task_id\":\"m1\",\"text\":\"bad\"}", wenv1)?
+    lt_assert(e_send_w, "worker MCP task_send forbidden")?
+
+    // 7) task_ask via worker MCP env, then 5) task_answer via lead env (first answer).
+    let (e_ask, t_ask) = mt_call_tool_text("task_ask", "{\"text\":\"mcp question here\"}", wenv1)?
+    lt_assert(!e_ask, "MCP worker task_ask ok: ${t_ask}")?
+    let (e_ans_w, _) = mt_call_tool_text("task_answer", "{\"task_id\":\"m1\",\"text\":\"self answer\"}", wenv1)?
+    lt_assert(e_ans_w, "worker MCP cannot answer")?
+    let (e_ans, t_ans) = mt_call_tool_text("task_answer", "{\"task_id\":\"m1\",\"text\":\"mcp answer\"}", lenv)?
+    lt_assert(!e_ans, "lead MCP task_answer ok: ${t_ans}")?
+    let (e_ans2, _) = mt_call_tool_text("task_answer", "{\"task_id\":\"m1\",\"text\":\"second\"}", lenv)?
+    lt_assert(e_ans2, "second MCP answer fails")?
+
+    // task_answer deny=true with no permission open returns clean isError (deny path wired, never approves).
+    let (e_deny_empty, t_deny_empty) = mt_call_tool_text("task_answer", "{\"task_id\":\"m1\",\"deny\":true,\"text\":\"no\"}", lenv)?
+    lt_assert(e_deny_empty && t_deny_empty.contains("permission"), "MCP deny branch reaches permission handler: ${t_deny_empty}")?
+
+    // 8) task_done via worker env, then 9) task_wait returns immediately on done.
+    let (e_done, t_done) = mt_call_tool_text("task_done", "{\"report\":\"mcp report\",\"changed\":[\"m.txt\"]}", wenv1)?
+    lt_assert(!e_done, "MCP task_done failed: ${t_done}")?
+    let m1_done_item = match lc_saved_task(d.graph_dir, "m1") { .Some(t) => t, .None => fail TaskFail { reason: "m1 missing after done" } }
+    lt_assert(m1_done_item.state == .Done && m1_done_item.report == .Some("mcp report"), "MCP task_done recorded report in graph")?
+
+    let (e_wait, _) = mt_call_tool_text("task_wait", "{\"task_id\":\"m1\",\"timeout_ms\":2000}", lenv)?
+    lt_assert(!e_wait, "MCP task_wait on done task ok")?
+
+    // Lead token cannot task_done or task_ask over MCP either.
+    let (e_ldone, _) = mt_call_tool_text("task_done", "{\"report\":\"lead report\"}", lenv)?
+    lt_assert(e_ldone, "lead MCP task_done refused")?
+
+    // 6) task_stop on another started task m2.
+    let (e_st2, _) = mt_call_tool_text("task_start", "{\"agent\":\"pi\",\"id\":\"m2\",\"brief\":\"second mcp task\"}", lenv)?
+    lt_assert(!e_st2, "MCP start m2 ok")?
+    let (e_stop, t_stop) = mt_call_tool_text("task_stop", "{\"task_id\":\"m2\"}", lenv)?
+    lt_assert(!e_stop, "MCP task_stop ok: ${t_stop}")?
+    lt_assert(!lead_mcp_tools().is_empty(), "tools still list")?
+
+    // Wrong token in MCP env and old token after done are isError=true.
+    let wrong_env = lc_worker_env_for(sock_path, lead_random_token())
+    let (e_wrong, _) = mt_call_tool_text("task_show", "{\"task_id\":\"m1\"}", wrong_env)?
+    lt_assert(e_wrong, "wrong token in MCP env is an error tool result")?
+    let old_env = lc_worker_env_for(sock_path, wtok1) // wtok1 attempt 1 already ended on done
+    let (e_old, _) = mt_call_tool_text("task_show", "{\"task_id\":\"m1\"}", old_env)?
+    lt_assert(e_old, "old ended-attempt token in MCP env is an error")?
+
+    // Unknown tool / method / bad JSON errors never echo tokens.
+    let unknown_tool = lead_mcp_handle_json(mt_rpc_call_line(90, "tools/call", mt_tool_params("approve_permission", "{}")), lenv) ?? ""
+    lt_assert(unknown_tool.contains("32602") || unknown_tool.contains("-32602"), "unknown tool returns JSON-RPC error")?
+    let unknown_m = lead_mcp_handle_json(mt_rpc_call_line(91, "approve/userOnly", mt_decode_val("{}")?), lenv) ?? ""
+    lt_assert(unknown_m.contains("32601"), "unknown method returns -32601")?
+    let bad_json_rep = lead_mcp_handle_json("{\"broken\":\"${wtok1}", lenv) ?? ""
+    lt_assert(!bad_json_rep.contains(wtok1) && !bad_json_rep.contains(lt), "parse error never leaks token")?
+}
+
+fn mt_stdio_with_capture(input_text: str, env: Vec<(str, str)>) -> (str, str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    std.sys.Stdio.Capture.feed_text(input_text)
+    lead_mcp_stdio_serve(env)
+    let out_s = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "<non-utf8 stdout>" }
+    let err_s = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "<non-utf8 stderr>" }
+    (out_s, err_s)
+}
+
+test "MCP stdio serve reads stdin lines and writes only JSON-RPC to stdout without tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = lt_new_dir("mcpstdio")?
+        defer lt_cleanup_dir(d)
+        let lt = lead_random_token()
+        let cfg = lt_server_cfg(d, [])
+        cfg.lead_token = lt.clone()
+        let sock_path = std.path.join(d.sock_dir, "lead.sock")
+        let sh = Shared.new_mutex(Vec.new<(str, u64, str)>())
+        let stop = Atomic.new<bool>(false)
+        let drops = Atomic.new<u64>(0u64)
+        let starts = Atomic.new<u64>(0u64)
+
+        scope(max_concurrency = 2) {
+            let th = fork {
+                lc_bg_server_main(cfg, sh.share(), stop, drops, starts)
+            }
+            if lc_wait_server_ready(sock_path, lt, sh) {
+                let l1 = mt_rpc_call_line(1, "initialize", mt_decode_val("{\"protocolVersion\":\"2025-06-18\"}") ?? std.json.Value.Null)
+                let l2 = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+                let l3 = mt_rpc_call_line(2, "tools/list", std.json.Value.Null)
+                let l4 = mt_rpc_call_line(3, "tools/call", mt_tool_params("agents", "{}"))
+                let l5 = "{\"broken json with token ${lt}"
+                let feed = "${l1}\n${l2}\n${l3}\n${l4}\n${l5}\n"
+                let env = lc_lead_env(sock_path, lt)
+                let out_pair = provide { std.sys.Stdio.Capture } {
+                    mt_stdio_with_capture(feed, env)
+                }
+                stop.store(true, std.sync.Ordering.Relaxed)
+                let _ = th.join()
+                sh.release_mutex()
+
+                let out_text = out_pair.0
+                let err_text = out_pair.1
+                let lines = out_text.trim().lines()
+                lt_assert(lines.len() == 4u64, "expected 4 JSON responses on stdout (notification produced none), got ${lines.len()}: ${out_text}")?
+                for ln in lines {
+                    let parsed_ok = match try std.json.decode<std.json.Value>(ln) { .Ok(_) => true, .Err(_) => false }
+                    lt_assert(parsed_ok, "every stdout line is valid JSON")?
+                }
+                lt_assert(!out_text.contains(lt), "lead token never written to MCP stdout")?
+                lt_assert(err_text.is_empty(), "nothing written to MCP stderr")?
+            } else {
+                stop.store(true, std.sync.Ordering.Relaxed)
+                let _ = th.join()
+                sh.release_mutex()
+                fail TaskFail { reason: "server not ready for stdio MCP test" }
+            }
+        }
+    }
+}

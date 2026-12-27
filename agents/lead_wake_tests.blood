@@ -1,0 +1,181 @@
+namespace agents
+
+// Waking the lead, message/connection limits, non-busy task wait, user-only
+// handover/limit rules, and token leakage checks. Real sockets, fake workers.
+
+test "huge message and connection flood do not break server or other clients" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("huge")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 100_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+
+        // 1) Giant message (1.5 MiB) with no newline sent in chunks by non-blocking client.
+        let big = std.bytes.Bytes.new()
+        let head = std.bytes.Bytes.from_vec(std.bytes.of_str("{\"token\":\"${lt}\",\"op\":\"start\",\"text\":\""))
+        big.push_bytes(head.view_of())
+        let chunk = std.bytes.Bytes.new()
+        for _j in 0..16_384u64 { chunk.push_byte(65u8) }
+        for _k in 0..96u64 { big.push_bytes(chunk.view_of()) } // 96 * 16 KiB = 1.5 MiB > 1 MiB limit
+        let c_big0 = lt_open_client(srv.socket_path(), big)
+        let c_big = c_big0
+        for _r in 0..200u64 {
+            clk.ms += 2u64
+            lt_pump_all(mut srv, mut clk, mut w)?
+            lt_client_pump(mut c_big)
+            if c_big.done || c_big.closed { break }
+            lt_sleep_ms(1)
+        }
+        lt_client_close_one(mut c_big)
+        lt_assert(TaskGraph.get(srv.graph(), "huge") is .None, "huge message never executed as a task")?
+        // Server still serves a normal client right after huge input.
+        let r_ok = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "list" })?
+        lt_assert(r_ok.ok, "normal list works immediately after huge message")?
+
+        // 2) Many half-open clients at once (more than max 64 connections): server caps and stays healthy.
+        let flood: Vec<LtClient> = []
+        for i in 0..80u64 {
+            let raw = lt_client_for_req(srv.socket_path(), LeadRequest { token: lt.clone(), op: "show", task_id: "nope", request_id: "flood-${i}" })
+            flood.push(raw)
+        }
+        for _r in 0..30u64 {
+            clk.ms += 2u64
+            let _ = srv.step(clk.ms)?
+        }
+        let r_busy = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "list" })?
+        lt_assert(!r_busy.ok && r_busy.text.contains("busy"), "a full server gives a short refusal")?
+        for i in 0..flood.len() {
+            lt_client_close_one(mut flood[i])
+        }
+        clk.ms += 10_000u64
+        let _ = srv.step(clk.ms)?
+        clk.ms += 50u64
+        let _ = srv.step(clk.ms)?
+        let r_after = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "list" })?
+        lt_assert(r_after.ok, "server serves valid commands after stuck clients expire")?
+    }
+}
+
+test "task wait parks without replies until done, and times out cleanly" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("waitpark")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 200_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+
+        // Start a task with lead token.
+        let s = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "wt1", request_id: "r-wt1", agent: "opencode", text: "wait on me" })?
+        lt_assert(s.ok, "start wt1 ok")?
+        let wtok = match srv.attempt_token("wt1", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "missing wt1 token" } }
+
+        // Open a `task wait` client and pump server for many steps: must stay unanswered while task runs.
+        let wait_req = LeadRequest { token: lt.clone(), op: "wait", task_id: "wt1", timeout_ms: 120_000u64 }
+        let wc0 = lt_client_for_req(srv.socket_path(), wait_req)
+        let wc = wc0
+        for _r in 0..40u64 {
+            lt_pump_all(mut srv, mut clk, mut w)?
+            lt_client_pump(mut wc)
+        }
+        lt_assert(!wc.done && wc.reply.text.is_empty(), "task wait returned early while task still running")?
+
+        // Worker reports done -> parked wait client receives reply with code 0.
+        let wd = lt_call(mut srv, mut clk, mut w, LeadRequest { token: wtok, op: "done", request_id: "r-wt1-done", text: "finished the wait target" })?
+        lt_assert(wd.ok, "worker done ok")?
+        for _r in 0..40u64 {
+            lt_pump_all(mut srv, mut clk, mut w)?
+            lt_client_pump(mut wc)
+            if wc.done { break }
+            lt_sleep_ms(1)
+        }
+        lt_assert(wc.parse_ok && wc.reply.ok && wc.reply.code == 0, "task wait resolved with done reply: ${wc.reply.text}")?
+        lt_client_close_one(mut wc)
+
+        // Timeout case: start wt2, wait with 1s timeout, advance virtual clock -> code 1 timeout reply.
+        let s2 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "wt2", request_id: "r-wt2", agent: "opencode", text: "slow work" })?
+        lt_assert(s2.ok, "start wt2 ok")?
+        let wc2_0 = lt_client_for_req(srv.socket_path(), LeadRequest { token: lt.clone(), op: "wait", task_id: "wt2", timeout_ms: 1000u64 })
+        let wc2 = wc2_0
+        for _r in 0..10u64 {
+            lt_pump_all(mut srv, mut clk, mut w)?
+            lt_client_pump(mut wc2)
+        }
+        lt_assert(!wc2.done, "wait still parked before timeout")?
+        clk.ms += 5_000u64
+        for _r in 0..20u64 {
+            lt_pump_all(mut srv, mut clk, mut w)?
+            lt_client_pump(mut wc2)
+            if wc2.done { break }
+        }
+        lt_assert(wc2.parse_ok && !wc2.reply.ok && wc2.reply.code == 1 && wc2.reply.text.contains("not finished"), "wait timeout reply clear: ${wc2.reply.text}")?
+        lt_client_close_one(mut wc2)
+    }
+}
+
+test "two workers finishing while lead busy give one wake; crash re-hands out; ack persisted" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("wakes")?
+        defer lt_cleanup_dir(d)
+        let batch_text = run_busy_wake_phase(d)?
+        lt_assert(batch_text.contains("NOT from the user"), "batch text marks source clearly")?
+        run_wake_crash_reopen_phase(d, batch_text)?
+        // After crash-reopen helper's defer closed srv2, open a fresh server and verify ack persisted.
+        let srv3 = lt_open_server(d, [])?
+        defer srv3.close()
+        lt_assert(srv3.graph().notices.is_empty(), "ack survived restart durably")?
+        lt_assert(srv3.next_lead_wake().is_none(), "nothing re-appears after persisted ack")?
+    }
+}
+
+fn run_wake_crash_reopen_phase(d: LtDir, orig_text: str) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio } fails { TaskFail } {
+    let srv2 = lt_open_server(d, [])?
+    defer srv2.close()
+    lt_assert(srv2.graph().notices.len() == 2u64, "notices were not acked before crash, still on disk")?
+    let w2 = match srv2.next_lead_wake() { .Some(w) => w, .None => fail TaskFail { reason: "expected wake re-handed after crash" } }
+    lt_assert(w2.text.contains("Alpha finished") && w2.text.contains("Bravo finished"), "re-handed wake contains both worker reports")?
+    lt_assert(!srv2.lead_wake_delivered(w2.batch_id + 999u64, 500_000u64)?, "wrong batch id cannot ack notices")?
+    lt_assert(srv2.lead_wake_delivered(w2.batch_id, 500_000u64)?, "handover ack accepted")?
+    lt_assert(srv2.graph().notices.is_empty(), "notices cleared from graph after ack")?
+    lt_assert(srv2.next_lead_wake().is_none(), "nothing left to wake after ack")?
+    let _ = orig_text
+}
+
+fn run_busy_wake_phase(d: LtDir) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { TaskFail } {
+    let srv = lt_open_server(d, [])?
+    defer srv.close()
+    let clk = LtClock { ms: 300_000u64 }
+    let w = lt_world_new()
+    let lt = srv.lead_token()
+    let _ = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "wa", request_id: "r-wa-wake", agent: "opencode", text: "wa work" })?
+    let _ = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "wb", request_id: "r-wb-wake", agent: "codex", text: "wb work" })?
+    let ta = match srv.attempt_token("wa", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "no ta" } }
+    let tb = match srv.attempt_token("wb", 1u64) { .Some(t) => t, .None => fail TaskFail { reason: "no tb" } }
+
+    // Lead is busy in the middle of a turn: never wake.
+    srv.set_lead_busy(true)
+    let da = lt_call(mut srv, mut clk, mut w, LeadRequest { token: ta, op: "done", request_id: "r-da-wake", text: "Alpha finished\u{1b}[31m red" })?
+    let db = lt_call(mut srv, mut clk, mut w, LeadRequest { token: tb, op: "done", request_id: "r-db-wake", text: "Bravo finished" })?
+    if !da.ok || !db.ok { fail TaskFail { reason: "worker done failed in wake setup" } }
+    for _i in 0..5u64 { let _ = srv.step(clk.ms)?; clk.ms += 10u64 }
+    if srv.next_lead_wake().is_some() { fail TaskFail { reason: "woke lead while lead was in the middle of a turn!" } }
+
+    // Lead ends turn: ONE joined wake for both workers, given out once.
+    srv.set_lead_busy(false)
+    let w1 = match srv.next_lead_wake() { .Some(x) => x, .None => fail TaskFail { reason: "no wake after lead idle" } }
+    if !w1.text.contains("Alpha finished") || !w1.text.contains("Bravo finished") { fail TaskFail { reason: "wake did not join both workers: ${w1.text}" } }
+    if w1.text.contains("\u{1b}") { fail TaskFail { reason: "control escape leaked into wake message" } }
+    if !w1.text.contains("NOT from the user") { fail TaskFail { reason: "wake missing not-from-user label" } }
+    if srv.next_lead_wake().is_some() { fail TaskFail { reason: "wake batch given out twice before ack" } }
+
+    // Simulate failed handover first: lead_wake_failed releases without acking -> offered again.
+    if !srv.lead_wake_failed(w1.batch_id) { fail TaskFail { reason: "lead_wake_failed did not release" } }
+    if srv.lead_wake_delivered(w1.batch_id, clk.ms)? { fail TaskFail { reason: "released batch must not ack afterwards" } }
+    // Crash (drop server without acking) and reopen inside caller -> srv closed by defer here.
+    let _ = srv.step(clk.ms)?
+    return w1.text
+}

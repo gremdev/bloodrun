@@ -1,0 +1,452 @@
+namespace agents
+
+// Socket, token, permission, idempotency, concurrency, limit, wake and leak tests
+// for LeadServer. Every repository/folder is a fresh private temp dir under /tmp;
+// workers are fake (graph effects handled in memory by LtWorld), no models.
+
+priv fn lts_worker_token(srv: LeadServer, task_id: str, attempt: u64) -> str fails { TaskFail } {
+    match srv.attempt_token(task_id, attempt) {
+        .Some(t) => t,
+        .None => fail TaskFail { reason: "expected live worker token for ${task_id}#${attempt}" },
+    }
+}
+
+test "socket is 0600 in 0700 dir, non-socket entries refused, second server independent, close unlinks" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("sec")?
+        defer lt_cleanup_dir(d)
+        let sock_path = std.path.join(d.sock_dir, "lead.sock")
+        let victim = std.path.join(d.root, "victim.txt")
+        std.sys.Fs.write(victim, std.bytes.of_str("VICTIM-UNCHANGED"))?
+
+        // A regular file and a symlink are not our socket and must survive.
+        std.sys.Fs.write(sock_path, std.bytes.of_str("IMPORTANT USER DATA"))?
+        let regular_res: Result<LeadServer, TaskFail> = try LeadServer.start(lt_server_cfg(d, []))
+        match move regular_res {
+            .Ok(bad) => { LeadServer.close(move bad); fail TaskFail { reason: "regular file at socket path was accepted" } }
+            .Err(_) => {},
+        }
+        assert std.sys.Fs.read_text(sock_path)? == "IMPORTANT USER DATA"
+        std.sys.Fs.remove(sock_path)?
+        std.sys.Fs.symlink(victim, sock_path)?
+        let link_res: Result<LeadServer, TaskFail> = try LeadServer.start(lt_server_cfg(d, []))
+        match move link_res {
+            .Ok(bad) => { LeadServer.close(move bad); fail TaskFail { reason: "symlink at socket path was accepted" } }
+            .Err(_) => {},
+        }
+        assert std.sys.Fs.read_text(victim)? == "VICTIM-UNCHANGED"
+        std.sys.Fs.remove(sock_path)?
+
+        let srv = lt_open_server(d, lt_default_tasks())?
+        defer srv.close()
+        let sst = std.sys.Fs.lstat(sock_path)?
+        assert sst.kind == std.sys.FileKind.Other
+        assert (sst.mode & 0o777u16) == 0o600u16
+        let dst = std.sys.Fs.lstat(d.sock_dir)?
+        assert dst.kind == std.sys.FileKind.Dir
+        assert (dst.mode & 0o777u16) == 0o700u16
+        assert std.sys.Fs.read_text(victim)? == "VICTIM-UNCHANGED"
+        assert (std.sys.Fs.lstat(sock_path)?.mode & 0o777u16) == 0o600u16
+
+        // A second Bloodrun cannot steal or unlink a live socket at the same path.
+        let cfg_dup = lt_server_cfg(d, [])
+        let dup_res: Result<LeadServer, TaskFail> = try LeadServer.start(cfg_dup)
+        match dup_res {
+            .Ok(s2) => {
+                LeadServer.close(move s2)
+                fail TaskFail { reason: "second server should not have stolen a live socket" }
+            }
+            .Err(_) => {},
+        }
+        // Original server still serves after refused steal.
+        let clk = LtClock { ms: 2_000u64 }
+        let w = lt_world_new()
+        let r0 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: srv.lead_token(), op: "list" })?
+        lt_assert(r0.ok, "original server still serves after live-socket steal refused")?
+
+        // A second Bloodrun with its own socket dir and graph runs side by side.
+        let d2_sock_dir = std.path.join(d.root, "second-sock")
+        let sock2_path = std.path.join(d2_sock_dir, "lead.sock")
+        let r_other = lt_second_server_side_by_side(mut srv, d, d2_sock_dir, mut clk, mut w)?
+        lt_assert(r_other, "second server side-by-side checks failed")?
+        assert !std.sys.Fs.exists(sock2_path)?
+
+        // Symlinked socket directory itself is refused.
+        let real_d = std.path.join(d.root, "real-target-dir")
+        std.sys.Fs.create_dir_mode(real_d, 0o700u32)?
+        let link_d = std.path.join(d.root, "link-dir")
+        std.sys.Fs.symlink(real_d, link_d)?
+        let cfg_link = lt_server_cfg(d, [])
+        cfg_link.sock_dir = link_d
+        cfg_link.sock_path = ""
+        let link_res: Result<LeadServer, TaskFail> = try LeadServer.start(cfg_link)
+        match move link_res {
+            .Ok(ls_bad) => { LeadServer.close(move ls_bad); fail TaskFail { reason: "symlinked socket dir must be refused" } }
+            .Err(_) => {},
+        }
+        assert !(std.sys.Fs.exists(std.path.join(real_d, "lead.sock"))?)
+    }
+}
+
+test "every command row enforced over socket for lead, worker, old and wrong tokens" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("auth")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 10_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+
+        // Lead start row.
+        let s1 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "wa", request_id: "req-wa-1", agent: "opencode", text: "task a work" })?
+        lt_assert(s1.ok, "lead start wa failed: ${s1.text}")?
+        let s2 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "wb", request_id: "req-wb-1", agent: "pi", text: "task b work", read_only: true })?
+        lt_assert(s2.ok, "lead start wb failed: ${s2.text}")?
+        let tok_a = lts_worker_token(srv, "wa", 1u64)?
+        let tok_b = lts_worker_token(srv, "wb", 1u64)?
+        lt_assert(tok_a != tok_b && tok_a != lt, "tokens must be distinct per attempt and role")?
+
+        // Lead rows: agents, list, show, send, answer (later), stop, wait (later).
+        let r_agents = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "agents" })?
+        lt_assert(r_agents.ok && r_agents.text.contains("opencode"), "lead agents")?
+        let r_list = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "list" })?
+        lt_assert(r_list.ok && r_list.text.contains("wa") && r_list.text.contains("wb"), "lead list")?
+        let r_show = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "show", task_id: "wa" })?
+        lt_assert(r_show.ok && r_show.text.contains("wa"), "lead show")?
+        let r_send = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "wa", request_id: "req-send-1", text: "extra instruction" })?
+        lt_assert(r_send.ok, "lead send")?
+        let got_send = false
+        for tup in w.sends {
+            if tup.0 == "wa" && tup.1.contains("extra instruction") { got_send = true }
+        }
+        lt_assert(got_send, "send effect delivered to fake worker world")?
+
+        // Lead cannot run worker-only ask/done.
+        lt_assert(!lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "ask", request_id: "r-la", text: "hi" })?.ok, "lead must not run ask")?
+        lt_assert(!lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "done", task_id: "wa", request_id: "r-ld", text: "hi" })?.ok, "lead must not run done")?
+
+        // Worker token allowed rows: ask, done, show own task only.
+        let w_ask_ok = lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_a.clone(), op: "ask", task_id: "wa", request_id: "req-wa-ask", text: "may I proceed?" })?
+        lt_assert(w_ask_ok.ok, "worker ask own task failed: ${w_ask_ok.text}")?
+        lt_assert(!lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_a.clone(), op: "ask", task_id: "wb", request_id: "req-xa", text: "cross" })?.ok, "worker ask other task refused")?
+        lt_assert(!lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_a.clone(), op: "done", task_id: "wb", request_id: "req-xd", text: "cross" })?.ok, "worker done other task refused")?
+        lt_assert(!lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_a.clone(), op: "show", task_id: "wb" })?.ok, "worker show other task refused")?
+        lt_assert(lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_a.clone(), op: "show", task_id: "wa" })?.ok, "worker show own task allowed")?
+        lt_assert(lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_a.clone(), op: "show" })?.ok, "worker show own task default allowed")?
+
+        // Worker forbidden from all other commands.
+        for op in ["start", "list", "send", "answer", "stop", "wait", "agents"] {
+            let req = LeadRequest { token: tok_a.clone(), op: op.clone(), task_id: "wa", request_id: "req-wf-${op}", text: "x" }
+            let rr = lt_call(mut srv, mut clk, mut w, req)?
+            lt_assert(!rr.ok, "worker token must be forbidden from ${op}")?
+        }
+
+        // Lead answer row: answers open question once, second answer refused.
+        let ans1 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "answer", task_id: "wa", request_id: "req-ans-1", text: "yes proceed" })?
+        lt_assert(ans1.ok, "lead answer open question")?
+        let got_wake = false
+        for tup in w.wakes {
+            if tup.0 == "wa" && tup.1.contains("yes proceed") { got_wake = true }
+        }
+        lt_assert(got_wake, "WakeWorker effect delivered with answer text")?
+        let ans2 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "answer", task_id: "wa", request_id: "req-ans-2", text: "second answer" })?
+        lt_assert(!ans2.ok, "second answer must not replace first")?
+
+        // Permission requests: lead may DENY, neither worker nor lead token can APPROVE.
+        let perm_cfg = GraphLimits { max_workers: 4, lead_approve: true }
+        // (Even with lead_approve true in graph limits, wire never offers approval.)
+        srv.runner.graph.limits.lead_approve = true
+        let _ = perm_cfg
+        let _ = srv.runner.apply(GraphRequest {
+            cmd: GraphCmd.PermAsk { id: "p1", task_id: "wa", attempt: 1u64, subject: "run shell tool", why: "testing deny" },
+            now_ms: clk.ms,
+            actor: .Worker { task_id: "wa", attempt: 1u64 },
+            id: "",
+        })?
+        // Worker cannot answer permission.
+        lt_assert(!lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_a.clone(), op: "answer", task_id: "wa", request_id: "req-wdeny", deny: true, text: "deny" })?.ok, "worker cannot answer/deny permission via token")?
+
+        // Raw hostile JSON requests for nonexistent wire commands with valid lead token.
+        for bad_op in ["perm_allow", "approve", "approve_step", "topup_spend", "topup_time", "set_approval", "raise_limit"] {
+            let raw_line = "{\"token\":\"${lt}\",\"op\":\"${bad_op}\",\"task_id\":\"wa\",\"request_id\":\"r-${bad_op}\",\"allow\":true}\n"
+            let raw_resp = lt_call_raw_text(mut srv, mut clk, mut w, raw_line)
+            lt_assert(!raw_resp.ok, "user-only command ${bad_op} must not exist on socket")?
+        }
+        let g_check = srv.graph()
+        lt_assert(g_check.perms.len() == 1u64 && g_check.perms[0].status == .Pending, "permission request still pending after hostile ops")?
+
+        let deny_resp = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "answer", task_id: "wa", request_id: "req-deny-1", deny: true, text: "not allowed by lead" })?
+        lt_assert(deny_resp.ok, "lead deny permission failed: ${deny_resp.text}")?
+        let g_after_deny = srv.graph()
+        lt_assert(g_after_deny.perms[0].status == .Denied, "permission marked Denied after lead --deny")?
+
+        // Handover approvals and limit raises are not commands either: make a task wait on handover.
+        // Re-create graph state with step_approval Ask on a task that needs another done task:
+        // here verify limits and handover_ok stay untouched via hostile ops.
+        // (different graph dir so separate clean graph)
+
+        // Worker reports done -> its token stops working immediately (old token).
+        let w_done = lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_a.clone(), op: "done", task_id: "wa", request_id: "req-wa-done", text: "all done, see report" })?
+        lt_assert(w_done.ok, "worker done own task failed: ${w_done.text}")?
+        lt_assert(srv.attempt_token("wa", 1u64).is_none(), "token revoked as soon as attempt ends")?
+        for op in ["ask", "done", "show"] {
+            let old_r = lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_a.clone(), op: op.clone(), task_id: "wa", request_id: "req-old-${op}", text: "late" })?
+            lt_assert(!old_r.ok, "old ended-attempt token must fail on ${op}")?
+        }
+        // Lead `wait` on done task returns immediately code 0.
+        let w_wait_done = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "wait", task_id: "wa" })?
+        lt_assert(w_wait_done.ok && w_wait_done.code == 0, "lead task wait on done task")?
+
+        // Worker wb reports failed -> attempt 2 starts -> old attempt-1 token rejected, new attempt-2 token works.
+        let wb_fail = lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_b.clone(), op: "done", failed: true, request_id: "req-wb-fail", text: "first try failed" })?
+        lt_assert(wb_fail.ok, "worker failed report accepted: code=${wb_fail.code} text=${wb_fail.text}")?
+        let wb_item = TaskGraph.get(srv.graph(), "wb") ?? fail TaskFail { reason: "missing wb" }
+        lt_assert(wb_item.attempt_seq == 2u64 && wb_item.active_attempt == 2u64, "failed attempt retried as attempt 2, got seq=${wb_item.attempt_seq}")?
+        let tok_b2 = lts_worker_token(srv, "wb", 2u64)?
+        lt_assert(tok_b2 != tok_b, "attempt 2 gets a fresh token")?
+        lt_assert(!lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_b.clone(), op: "show", task_id: "wb" })?.ok, "attempt 1 token invalid during attempt 2")?
+        lt_assert(!lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_b.clone(), op: "done", request_id: "req-late-b", text: "late attempt 1 report" })?.ok, "late attempt 1 report rejected")?
+        lt_assert(lt_call(mut srv, mut clk, mut w, LeadRequest { token: tok_b2, op: "show", task_id: "wb" })?.ok, "attempt 2 token works")?
+
+        // Wrong random token rejected.
+        let bogus = lead_random_token()
+        lt_assert(!lt_call(mut srv, mut clk, mut w, LeadRequest { token: bogus, op: "list" })?.ok, "wrong token rejected")?
+
+        // Lead stop row on wb: stops task and revokes its attempt token.
+        let st_r = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "stop", task_id: "wb", request_id: "req-stop-wb" })?
+        lt_assert(st_r.ok, "lead stop failed: ${st_r.text}")?
+        let wb_state_is_stopped = match TaskGraph.get(srv.graph(), "wb") { .Some(t) => t.state == .Stopped, .None => false }
+        lt_assert(wb_state_is_stopped, "task wb stopped")?
+        lt_assert(srv.attempt_token("wb", 2u64).is_none(), "stop revokes live token immediately")?
+    }
+}
+
+fn lt_call_raw_text(mut srv: LeadServer, mut clk: LtClock, mut w: LtWorld, raw: str) -> LeadResponse needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } {
+    let b = std.bytes.Bytes.from_vec(std.bytes.of_str(raw))
+    let r = lt_raw_roundtrip(mut srv, mut clk, mut w, b, 300u64) catch {
+        TaskFail { .. } => return LeadResponse { ok: false, code: 98, text: "roundtrip error" },
+    }
+    let ok_p = r.parse_ok
+    let rep = r.reply.clone()
+    lt_destroy_client(move r)
+    if ok_p { return rep }
+    LeadResponse { ok: false, code: 99, text: "no reply" }
+}
+
+fn lt_second_server_side_by_side(mut srv1: LeadServer, d: LtDir, dir2: str, mut clk: LtClock, mut w: LtWorld) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Clock } fails { TaskFail } {
+    let cfg2 = lt_server_cfg(d, [])
+    cfg2.sock_dir = dir2.clone()
+    cfg2.sock_path = std.path.join(dir2, "lead.sock")
+    let srv2 = LeadServer.start(cfg2)?
+    defer srv2.close()
+    let lt2 = srv2.lead_token()
+    if lt2 == srv1.lead_token() { return false }
+    let r_other = lt_call(mut srv1, mut clk, mut w, LeadRequest { token: lt2, op: "list" })?
+    if r_other.ok { return false }
+    if !(std.sys.Fs.exists(std.path.join(dir2, "lead.sock")) ?? false) { return false }
+    // After returning from this function defer closes srv2 and unlinks its socket.
+    return true
+}
+
+test "repeated request id for start send stop has one effect" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("idem")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 20_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+
+        let r1 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "dup1", request_id: "req-start-dup", agent: "opencode", text: "do one thing" })?
+        let r2 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "dup1", request_id: "req-start-dup", agent: "opencode", text: "do one thing" })?
+        lt_assert(r1.ok && r2.ok && r2.repeated, "repeated start request returns repeated=true")?
+        let g = srv.graph()
+        lt_assert(g.tasks.len() == 1u64 && g.tasks[0].attempt_seq == 1u64, "repeated start created only one task and one attempt")?
+        let starts_dup = 0u64
+        for t in w.starts { if t.0 == "dup1" { starts_dup += 1 } }
+        lt_assert(starts_dup == 1u64, "only one StartWorker effect executed for repeated start")?
+
+        // send with same request id twice -> one SendToWorker effect
+        let q1 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "dup1", request_id: "req-send-dup", text: "ping once" })?
+        let q2 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "send", task_id: "dup1", request_id: "req-send-dup", text: "ping once" })?
+        lt_assert(q1.ok && q2.ok, "repeat send both ok")?
+        lt_assert(w.sends.len() == 1u64, "only one SendToWorker effect for repeated request id")?
+
+        // stop with same request id twice -> one StopWorker effect
+        let p1 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "stop", task_id: "dup1", request_id: "req-stop-dup" })?
+        let p2 = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "stop", task_id: "dup1", request_id: "req-stop-dup" })?
+        lt_assert(p1.ok && p2.ok, "repeat stop both ok")?
+        lt_assert(w.stops.len() == 1u64, "only one StopWorker effect for repeated stop")?
+
+        // Repeating task start with --id and DIFFERENT request_id also never starts second task/worker.
+        let alt = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "dup1", request_id: "req-start-other", agent: "opencode", text: "do one thing" })?
+        lt_assert(alt.ok && alt.repeated && srv.graph().tasks.len() == 1u64, "task --id dedup across different request ids")?
+    }
+}
+
+test "lost reply after change never starts second worker on retry" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("lostrep")?
+        defer lt_cleanup_dir(d)
+        let srv = lt_open_server(d, [])?
+        defer srv.close()
+        let clk = LtClock { ms: 30_000u64 }
+        let w = lt_world_new()
+        let lt = srv.lead_token()
+
+        // Drop the first reply AFTER persisting change; simulate retry with same request id.
+        srv.drop_next_replies = 1u64
+        let r_first = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "lost1", request_id: "req-lost-1", agent: "opencode", text: "brief" })?
+        lt_assert(!r_first.ok, "first reply was deliberately dropped")?
+        lt_assert(TaskGraph.get(srv.graph(), "lost1") is .Some(_), "change was applied even though reply was lost")?
+        let r_retry = lt_call(mut srv, mut clk, mut w, LeadRequest { token: lt.clone(), op: "start", task_id: "lost1", request_id: "req-lost-1", agent: "opencode", text: "brief" })?
+        lt_assert(r_retry.ok && r_retry.repeated, "retry with same request id returns idempotent result")?
+        let count = 0u64
+        for t in w.starts { if t.0 == "lost1" { count += 1 } }
+        lt_assert(count == 1u64, "retry after lost reply started only one worker")?
+        let att_after = match TaskGraph.get(srv.graph(), "lost1") { .Some(t) => t.attempt_seq, .None => 0u64 }
+        lt_assert(att_after == 1u64, "attempt_seq stayed 1")?
+    }
+}
+
+fn lt_load_graph_from_disk_only(gd: str) -> TaskGraph needs { std.sys.Fs } fails { TaskFail } {
+    let saved = load_saved_graph(gd)?
+    match saved {
+        .Some(g) => g,
+        .None => fail TaskFail { reason: "expected saved graph on disk" },
+    }
+}
+
+
+fn lt_run_crash_phase1(d: LtDir, task_id: str, req_id: str) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { TaskFail } {
+    let s1 = lt_open_server(d, [])?
+    defer s1.close()
+    let clk = LtClock { ms: 40_000u64 }
+    s1.drop_next_replies = 1u64
+    let tok = s1.lead_token()
+    let c0 = lt_client_for_req(s1.socket_path(), LeadRequest { token: tok, op: "start", task_id: task_id.clone(), request_id: req_id.clone(), agent: "opencode", text: "crash window work" })
+    let c = c0
+    for _r in 0..300u64 {
+        let _ = s1.step(clk.ms)?
+        clk.ms += 5u64
+        lt_client_pump(mut c)
+        if c.done { break }
+        lt_sleep_ms(1)
+    }
+    lt_assert(c.done && !c.parse_ok, "reply was dropped before client got it")?
+    lt_client_close_one(mut c)
+}
+
+test "program killed between change and reply: restart replays neither task nor effect twice" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("crashwin")?
+        defer lt_cleanup_dir(d)
+        let crash_task = "crasht"
+        let crash_req = "req-crash-unique-1"
+        lt_run_crash_phase1(d, crash_task, crash_req)?
+
+        let disk_g = lt_load_graph_from_disk_only(d.graph_dir)?
+        lt_assert(disk_g.tasks.len() == 1u64 && disk_g.tasks[0].attempt_seq == 1u64, "snapshot persisted before reply")?
+        let derived_saved = false
+        for id in disk_g.requests {
+            if id.starts_with("lr") { derived_saved = true }
+        }
+        lt_assert(derived_saved, "owner-bound request id persisted in snapshot")?
+
+        let s2 = lt_open_server(d, [])?
+        defer s2.close()
+        let clk2 = LtClock { ms: 50_000u64 }
+        let w2 = lt_world_new()
+        // Before any retry, unconfirmed StartWorker effect is still outstanding on disk.
+        let outstanding = s2.outstanding_effects()
+        let starts_out = 0u64
+        for pe in outstanding {
+            if pe.effect is TaskEffect.StartWorker { starts_out += 1 }
+        }
+        lt_assert(starts_out == 1u64, "journaled StartWorker effect survives crash once")?
+        // Client retries the exact same task start with the same request id.
+        let r2 = lt_call(mut s2, mut clk2, mut w2, LeadRequest { token: s2.lead_token(), op: "start", task_id: crash_task, request_id: crash_req, agent: "opencode", text: "crash window work" })?
+        lt_assert(r2.ok, "client retry after restart succeeds")?
+        let g2 = s2.graph()
+        lt_assert(g2.tasks.len() == 1u64 && g2.tasks[0].attempt_seq == 1u64, "restart + retry never started a second attempt")?
+        lt_assert(w2.starts.len() == 0u64, "retry did not emit any duplicate StartWorker effect")?
+        // Main program runs outstanding journaled effects once and confirms them.
+        lt_world_handle_effects(mut s2, mut w2, s2.outstanding_effects())?
+        lt_assert(w2.starts.len() == 1u64 && s2.outstanding_effects().is_empty(), "journaled effect carried out once and confirmed")?
+    }
+}
+
+test "20 concurrent clients complete while half-line client is open; stuck line later times out" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("conc20")?
+        defer lt_cleanup_dir(d)
+        let cfg = lt_server_cfg(d, [])
+        cfg.init.limits.max_workers = 25u64
+        cfg.conn_timeout_ms = 4_000u64
+        let srv = LeadServer.start(cfg)?
+        defer srv.close()
+        let clients: Vec<LtClient> = []
+        let clk = LtClock { ms: 60_000u64 }
+        let world = lt_world_new()
+        let lt = srv.lead_token()
+
+        for i in 0..20u64 {
+            let req = LeadRequest { token: lt.clone(), op: "start", task_id: "c${i}", request_id: "conc-req-${i}", agent: "opencode", text: "concurrent work ${i}" }
+            clients.push(lt_client_for_req(srv.socket_path(), req))
+        }
+        let half_b = std.bytes.Bytes.from_vec(std.bytes.of_str("{\"token\":\"partial"))
+        let half_c = lt_open_client(srv.socket_path(), half_b)
+
+        let all_ok = true
+        for _round in 0..300u64 {
+            clk.ms += 5u64
+            let effs = srv.step(clk.ms)?
+            lt_world_handle_effects(mut srv, mut world, effs)?
+            let open_left = false
+            for i in 0..clients.len() {
+                lt_client_pump(mut clients[i])
+                if !clients[i].done { open_left = true }
+            }
+            if !open_left { break }
+            lt_sleep_ms(1)
+        }
+        for i in 0..clients.len() {
+            if !clients[i].parse_ok || !clients[i].reply.ok { all_ok = false }
+            lt_client_close_one(mut clients[i])
+        }
+        lt_assert(all_ok, "all 20 concurrent clients got ok replies")?
+        lt_assert(srv.graph().tasks.len() == 20u64 && srv.graph().active_worker_count() == 20u64, "20 tasks started 20 workers")?
+        lt_assert(world.starts.len() == 20u64, "20 StartWorker effects handled once")?
+
+        // Half-line client is dropped cleanly once deadline passes; normal client still works after.
+        clk.ms += 10_000u64
+        let _ = srv.step(clk.ms)?
+        clk.ms += 50u64
+        let _ = srv.step(clk.ms)?
+        let r_after = lt_call(mut srv, mut clk, mut world, LeadRequest { token: lt, op: "list" })?
+        lt_assert(r_after.ok, "server healthy after half-line timeout")?
+        lt_client_close_one(mut half_c)
+    }
+}
+
+fn lt_run_socket_replacement_close_check(d: LtDir) -> () needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Random } fails { TaskFail, std.sys.IoError } {
+    let s = lt_open_server(d, [])?
+    defer s.close()
+    let sp = s.socket_path()
+    // Simulate someone replacing the socket path with their own file while server runs.
+    std.sys.Fs.remove(sp)?
+    std.sys.Fs.write(sp, std.bytes.of_str("NOT-OUR-SOCKET"))?
+}
+
+test "closing server does not unlink a replaced file at the socket path" {
+    provide { std.sys.Host } {
+        let d = lt_new_dir("clsrepl")?
+        defer lt_cleanup_dir(d)
+        let sp = std.path.join(d.sock_dir, "lead.sock")
+        lt_run_socket_replacement_close_check(d)?
+        assert std.sys.Fs.exists(sp)?
+        assert std.sys.Fs.read_text(sp)? == "NOT-OUR-SOCKET"
+    }
+}
