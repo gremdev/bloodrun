@@ -1,0 +1,323 @@
+namespace agents
+
+// Regression tests for the remaining process, environment, and loader edge cases.
+
+priv fn fx_write_exec(path: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("#!/bin/sh\n")
+    bytes.push_str(body)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0x1ED)?
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match move w {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn fx_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000u64).to_i64() })
+}
+
+priv fn fx_pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    let cmd = std.sys.command("ps")
+    cmd.args.push("-p")
+    cmd.args.push("${pid}")
+    cmd.args.push("-o")
+    cmd.args.push("pid=")
+    let r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match move r {
+        .Ok(o) => o.status == std.sys.Exit.Code { code: 0u8 },
+        .Err(_) => false,
+    }
+}
+
+priv fn fx_wait_dead(pid: u32) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..40u64 {
+        if !fx_pid_alive(pid) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+    }
+    !fx_pid_alive(pid)
+}
+
+priv fn fx_ensure_gone(pid: u32) needs { std.sys.Process, std.sys.Clock } {
+    let dead = fx_wait_dead(pid)
+    if !dead && pid != 0u32 {
+        let _: Result<(), std.os.Errno> = try std.sys.Process.kill(pid.to_u64(), 9)
+        std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
+    }
+    assert dead
+}
+
+priv fn fx_wait_pid_file(path: str) -> u32 needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..100u64 {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        let trimmed = text.trim()
+        if !trimmed.is_empty() {
+            let n = std.num.parse_u64(trimmed) ?? 0u64
+            return n.to_u32()
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+    }
+    0u32
+}
+
+priv fn fx_conn(id: str, program: str, start: Vec<str>) -> Connector {
+    Connector {
+        id: id.clone(),
+        program: program.clone(),
+        speaks: .Screen,
+        start: start.clone(),
+    }
+}
+
+priv fn fx_toml() -> str {
+    let base = "[connector]\n"
+    base.push("id = \"fx\"\nprogram = \"example-cli\"\nspeaks = \"jsonl\"\nstart = [\"run\"]\n\n[account]\nfolder = \"EXAMPLE_HOME\"\nlogin = [\"login\"]\nstatus = [\"login\", \"status\"]\n\n[skills]\noption = [\"--skills\", \"{path}\"]\n")
+    base
+}
+
+// The leader is reaped by is_running; its still-running grandchild must be
+// cleaned up right then instead of keeping a stale pgid until close.
+test "fresh 1 is_running cleans the group when it reaps the leader" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brfx1a")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "leader-quick-exit")
+        fx_write_exec(script, r#"D="$1"
+/bin/sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! > "$D/gc.pid"
+exit 0
+"#)?
+        let c = fx_conn("fx-ir", script, [tmp.path()])
+        let m = Managed.spawn(ProcessSpec { connector: c }, SpawnArgs {})?
+        let gc_pid = fx_wait_pid_file(std.path.join(tmp.path(), "gc.pid"))
+        assert gc_pid > 0u32
+        let exited = false
+        for _ in 0..100u64 {
+            if !m.is_running() {
+                exited = true
+                break
+            }
+            fx_sleep_ms(20u64)
+        }
+        assert exited
+        fx_ensure_gone(gc_pid)
+        let _ = Managed.close(move m, 200u64)
+    }
+}
+
+// The leader is reaped by read_lines; its grandchild inherits stdout and must
+// be cleaned up in the same call.
+test "fresh 1 read_lines cleans the group when it reaps the leader" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brfx1b")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "leader-hold-stdout")
+        fx_write_exec(script, r#"D="$1"
+/bin/sleep 30 &
+echo $! > "$D/gc.pid"
+exit 0
+"#)?
+        let c = fx_conn("fx-rl", script, [tmp.path()])
+        let m = Managed.spawn(ProcessSpec { connector: c }, SpawnArgs {})?
+        let gc_pid = fx_wait_pid_file(std.path.join(tmp.path(), "gc.pid"))
+        assert gc_pid > 0u32
+        let reaped = false
+        for _ in 0..60u64 {
+            let _: Vec<str> = m.read_lines(100u64) ?? []
+            if !m.meta.alive {
+                reaped = true
+                break
+            }
+        }
+        assert reaped
+        fx_ensure_gone(gc_pid)
+        let _ = Managed.close(move m, 200u64)
+    }
+}
+
+// The live entry has exited on its own; resume must treat it as dead and start
+// a replacement using the saved session id and account folder.
+test "fresh 2 resume restarts an exited live entry keeping session and account" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brfx2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log_dir = std.path.join(tmp.path(), "logs")
+        let acct_dir = std.path.join(tmp.path(), "acct-work")
+        std.sys.Fs.make_dir_all(log_dir)?
+        std.sys.Fs.make_dir_all(acct_dir)?
+        let script = std.path.join(tmp.path(), "exits-agent")
+        fx_write_exec(script, r#"D="$1"
+shift
+printf 'RUN args:%s\n' "$*" >> "$D/argv.log"
+printf 'ACCT=%s\n' "$EXAMPLE_HOME" >> "$D/env.log"
+echo "READY"
+while IFS= read -r line; do
+    case "$line" in
+        *quit*) exit 0 ;;
+    esac
+done
+exit 0
+"#)?
+        let connector = Connector {
+            id: "fx-exits",
+            program: script.clone(),
+            speaks: .Jsonl,
+            start: [log_dir.clone(), "serve"],
+            resume: [log_dir.clone(), "resume", "--session", "{session}"],
+            account: Account { folder: "EXAMPLE_HOME" },
+        }
+        let spec = ProcessSpec {
+            connector: connector,
+            cwd: tmp.path(),
+            account_dir: .Some(acct_dir.clone()),
+        }
+        let mgr = Manager.new(default_idle_ms(), 500u64)
+        defer Manager.close(move mgr)
+        let old_pid = mgr.start("k1", spec, false)?
+        mgr.set_session_id("k1", "dead-sid-77")
+        mgr.send("k1", "quit")?
+        fx_sleep_ms(300u64)
+        let _: Vec<str> = mgr.read_lines("k1", 100u64) ?? []
+
+        let rr = mgr.resume("k1", false)?
+        assert !rr.already_running
+        assert rr.resumed
+        assert rr.pid != old_pid
+        assert mgr.is_live("k1")
+        assert mgr.session_id("k1") == .Some("dead-sid-77")
+        let saw_ready = false
+        for _ in 0..30u64 {
+            let ls: Vec<str> = mgr.read_lines("k1", 200u64) ?? []
+            for l in ls {
+                if l.contains("READY") {
+                    saw_ready = true
+                }
+            }
+            if saw_ready {
+                break
+            }
+        }
+        assert saw_ready
+
+        let argv_log = std.sys.Fs.read_text(std.path.join(log_dir, "argv.log"))?
+        assert argv_log.contains("resume --session dead-sid-77")
+        let env_log = std.sys.Fs.read_text(std.path.join(log_dir, "env.log"))?
+        let env_lines = env_log.lines()
+        assert env_lines.len() >= 2u64
+        for line in env_lines {
+            assert line == "ACCT=${acct_dir}"
+        }
+    }
+}
+
+// close must clamp the grace wait so the stdlib's buffering wait_within never
+// runs for a caller-supplied large grace period.
+test "fresh 4 close bounds the graceful wait to a small limit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brfx4")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        assert max_close_grace_ms() <= 2_000u64
+        let script = std.path.join(tmp.path(), "never-exits")
+        fx_write_exec(script, "sleep 30\n")?
+        let c = fx_conn("fx-slow", script, [])
+        let m = Managed.spawn(ProcessSpec { connector: c }, SpawnArgs {})?
+        let t0 = std.perf.now_ns()
+        let info = Managed.close(move m, 6_000u64)
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        assert !info.clean
+        assert elapsed_ms < 3_000u64
+    }
+}
+
+// The stderr limit is cumulative over the child's lifetime, not reset on each
+// read_lines call.
+test "fresh 5 stderr limit is cumulative across read_lines calls" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brfx5")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "stderr-rounds")
+        fx_write_exec(script, r#"while IFS= read -r line; do
+    head -c 300000 /dev/zero | LC_ALL=C tr '\000' 'E' 1>&2
+    printf 'ROUND\n'
+done
+exit 0
+"#)?
+        let c = fx_conn("fx-stderr", script, [])
+        let m = Managed.spawn(ProcessSpec { connector: c }, SpawnArgs {})?
+        defer { Managed.kill(move m) }
+        let got_limit = false
+        for _ in 0..4u64 {
+            m.send_line("go")?
+            let round_done = false
+            for _ in 0..30u64 {
+                let r: Result<Vec<str>, Error> = try m.read_lines(1_000u64)
+                match move r {
+                    .Err(e) => {
+                        assert e.kind == Error.Kind.StderrLimit
+                        got_limit = true
+                        round_done = true
+                    },
+                    .Ok(lines) => {
+                        for l in lines {
+                            if l.contains("ROUND") {
+                                round_done = true
+                            }
+                        }
+                    },
+                }
+                if round_done {
+                    break
+                }
+            }
+            if got_limit {
+                break
+            }
+        }
+        assert got_limit
+    }
+}
+
+// Launch/trust environment variables are never accepted from a connector or
+// from extra_env.
+test "fresh 6 loader and exec environment variables are refused" {
+    let vars = [
+        "GIT_SSH_COMMAND", "NODE_PATH", "PROMPT_COMMAND", "SSL_CERT_FILE",
+        "ZDOTDIR", "IFS", "GIT_EXEC_PATH", "GIT_ASKPASS", "SSH_ASKPASS",
+        "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+        "NODE_TLS_REJECT_UNAUTHORIZED", "JAVA_TOOL_OPTIONS",
+    ]
+    for v in vars {
+        assert is_loader_or_exec_var(v)
+        assert !allowed_extra_key(v, true)
+        let t = fx_toml().replace("folder = \"EXAMPLE_HOME\"", "folder = \"${v}\"")
+        assert (try parse(t, false)).is_err()
+    }
+}
+
+// A symlinked parent directory must not let load read a connector through the
+// link, while the same connector at its real path still loads.
+test "fresh 7 load refuses symlinked parent directories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brfx7")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let real_parent = std.path.join(tmp.path(), "real-parent")
+        let conn = std.path.join(real_parent, "conn")
+        std.sys.Fs.make_dir_all(conn)?
+        std.sys.write_text(std.path.join(conn, "connector.toml"), fx_toml())?
+        let link_parent = std.path.join(tmp.path(), "link-parent")
+        let ln = std.sys.command("ln")
+        ln.args = ["-s", real_parent, link_parent.clone()]
+        let _ = std.sys.Process.run(ln)?
+
+        assert (try load(std.path.join(link_parent, "conn"), false)) is .Err(Error { kind: .ReadFailed, .. })
+        assert (try load(std.path.join(std.path.join(link_parent, "conn"), "connector.toml"), false)) is .Err(Error { kind: .ReadFailed, .. })
+        assert (try load(conn, false)).is_ok()
+    }
+}

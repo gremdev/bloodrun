@@ -1,0 +1,915 @@
+namespace agents
+
+/// Default idle limit: five idle minutes.
+pub fn default_idle_ms() -> u64 {
+    300_000u64
+}
+
+/// Maximum bytes buffered for one partial stdout line before `read_lines`
+/// fails with `Error.Kind.LineTooLong` (4 MiB).
+pub fn max_line_bytes() -> u64 {
+    4_194_304u64
+}
+
+/// Maximum total stderr bytes drained from one managed child over its
+/// lifetime before `read_lines` fails with `Error.Kind.StderrLimit` (1 MiB).
+/// Retained `stderr_tail` is separately ring-capped at 32 KiB at all times.
+pub fn max_stderr_bytes() -> u64 {
+    1_048_576u64
+}
+
+/// Upper bound on the graceful close wait (`close_grace_ms` is clamped to
+/// this). Blood 0.0.23's `IoChild.wait_within` drains stdout/stderr into
+/// unbounded internal buffers until the leader exits or the deadline passes,
+/// so the grace window must stay small and bounded.
+pub fn max_close_grace_ms() -> u64 {
+    1_000u64
+}
+
+/// Bounded deadline for a single `send_line` write before failing with
+/// `Error.Kind.WriteTimeout` (10 s).
+pub fn write_timeout_ms() -> u64 {
+    10_000u64
+}
+
+/// Everything one child spawn needs. Plain data, so a stopped process can be
+/// started again later with the same account, folder, and options.
+@derive(Eq, Show)
+pub struct ProcessSpec {
+    pub connector: Connector
+    pub cwd: str = ""
+    pub account_dir: Option<str> = .None
+    pub skill_dir: Option<str> = .None
+    pub extra_env: Vec<(str, str)> = []
+    /// Allow `extra_env` to contain key/token variables (never loader vars).
+    /// Must be set by trusted caller code when an account uses an API key.
+    pub allow_secret_extra: bool = false
+    pub session_id: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Meta {
+    pub pid: u32
+    pub session_id: Option<str>
+    pub started_ms: u64
+    pub last_active_ms: u64
+    pub busy: bool
+    pub alive: bool
+}
+
+/// How a child finished when asked to stop. `clean` is true when the leader
+/// exited on its own within the grace period (its process group is still
+/// always cleaned up before returning). `code` is -1 and `signal` 9 when the
+/// group had to be killed.
+@derive(Copy, Eq, Show)
+pub struct CloseInfo {
+    pub clean: bool
+    pub code: i32
+    pub signal: i32
+}
+
+/// Outcome of asking a manager to resume a key.
+@derive(Copy, Eq, Show)
+pub struct ResumeResult {
+    pub pid: u32
+    pub resumed: bool
+    pub already_running: bool
+}
+
+/// Per-spawn options for `Managed.spawn` (`resume` mode and explicit consent).
+@derive(Copy, Eq, Show)
+pub struct SpawnArgs {
+    pub resume: bool = false
+    pub allow_risky: bool = false
+}
+
+/// A process stopped by idle timeout, `stop`, or `kill`, kept with its last
+/// known agent session id so `Manager.resume` can start it again.
+@derive(Eq, Show)
+pub struct Parked {
+    pub key: str
+    pub spec: ProcessSpec
+    pub session_id: Option<str>
+    pub last_active_ms: u64
+    pub reason: str
+    pub pid: u32
+}
+
+pub fn clock_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn exit_status_parts(e: std.sys.Exit) -> (i32, i32) {
+    match e {
+        std.sys.Exit.Code { code } => (code.to_i32(), 0),
+        std.sys.Exit.Signal { number } => (-1, number.to_i32()),
+        std.sys.Exit.Unknown => (-1, 0),
+    }
+}
+
+priv fn consume_proc(move proc: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move proc is .Some(c) {
+        c.abort()
+    }
+}
+
+// Close stdin, wait at most `grace_ms` for leader exit, then ALWAYS close all
+// pipe handles without blocking on EOF and kill the whole process group via
+// `abort()` (which signals `-pgid` even when the leader was already reaped).
+// Never calls `c.close()`, which would drain until EOF and hang on pipes held
+// open by surviving grandchildren.
+fn close_managed_child(mut m: Managed, grace_ms: u64) -> CloseInfo needs { std.sys.Process } {
+    let taken = std.Option.take(mut m.proc)
+    if move taken is .Some(c) {
+        c.close_stdin()
+        // `wait_within` lives in the standard library and buffers captured
+        // stdout/stderr without a cap while it waits, so clamp the grace
+        // period to a small fixed bound instead of reworking the stdlib.
+        let max_grace = max_close_grace_ms()
+        let bounded_grace = if grace_ms > max_grace { max_grace } else { grace_ms }
+        let w: Result<std.Option<std.sys.Exit>, std.sys.IoError> = try c.wait_within(bounded_grace * 1_000_000u64)
+        let got: Option<std.sys.Exit> = match move w {
+            .Ok(opt) => opt,
+            .Err(_) => .None,
+        }
+        c.abort()
+        m.meta.alive = false
+        return match move got {
+            .Some(exit) => {
+                let parts = exit_status_parts(exit)
+                CloseInfo { clean: true, code: parts.0, signal: parts.1 }
+            },
+            .None => CloseInfo { clean: false, code: -1, signal: 9 },
+        }
+    }
+    m.meta.alive = false
+    CloseInfo { clean: false, code: -1, signal: 0 }
+}
+
+fn abort_managed_child(mut m: Managed) needs { std.sys.Process } {
+    let taken = std.Option.take(mut m.proc)
+    if move taken is .Some(c) {
+        c.abort()
+    }
+    m.meta.alive = false
+}
+
+// Split complete LF-delimited lines out of `pending`. Allocates and copies
+// the remaining tail only when at least one complete line was consumed; when
+// there is no newline yet, returns `pending` with zero allocation and zero
+// copying (avoiding O(n^2) copying across many partial chunks).
+priv fn drain_pending(move pending: std.bytes.Bytes, mut out: Vec<str>) -> std.bytes.Bytes fails { Error } {
+    let view = pending.view_of()
+    let n = view.len
+    let cap = max_line_bytes()
+    let i: u64 = 0u64
+    let last_start: u64 = 0u64
+    while i < n {
+        if view[i] == 10u8 {
+            let end = if i > last_start && view[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            if end - last_start > cap {
+                fail err(.LineTooLong, "stdout line of ${end - last_start} bytes exceeds ${cap}-byte limit")
+            }
+            out.push(std.text.from_utf8_lossy(view[last_start..end]))
+            last_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n - last_start > cap {
+        fail err(.LineTooLong, "partial stdout line exceeded ${cap}-byte limit without a newline")
+    }
+    if last_start == 0u64 {
+        return pending
+    }
+    let rest = std.bytes.Bytes.with_capacity(n - last_start)
+    if last_start < n {
+        rest.push_bytes(view[last_start..n])
+    }
+    rest
+}
+
+priv fn keep_stderr_tail(s: str) -> str {
+    if s.len() <= 32_768u64 {
+        return s.clone()
+    }
+    let bytes = std.bytes.of_str(s)
+    std.text.from_utf8_lossy(bytes.view_of()[bytes.len() - 16_384u64..bytes.len()])
+}
+
+// Drain up to `max_chunks` stderr reads without blocking on empty pipes;
+// ring-caps `m.err_text` after every chunk and updates `last_active_ms`.
+fn drain_stderr_into(mut child: std.sys.IoChild, mut m: Managed, max_chunks: u64) -> u64 needs { std.sys.Clock } {
+    let seen: u64 = 0u64
+    for _ in 0..max_chunks {
+        let echunk = std.bytes.Bytes.with_capacity(16_384u64)
+        let r: Result<u64, std.sys.IoError> = try child.read_stderr_within(mut echunk, 0u64)
+        match move r {
+            .Ok(en) => {
+                if en == 0u64 {
+                    break
+                }
+                seen += en
+                m.stderr_total += en
+                m.err_text.push(std.text.from_utf8_lossy(echunk.view_of()[0..en]))
+                m.err_text = keep_stderr_tail(m.err_text)
+                m.meta.last_active_ms = clock_ms()
+            },
+            .Err(_) => break,
+        }
+    }
+    seen
+}
+
+/// A running connector process with pipes, metadata, and idle tracking.
+/// Linear: consume with `close`, `kill`, or via its owning `Manager`.
+pub linear struct Managed {
+    pub key: str
+    pub spec: ProcessSpec
+    pub meta: Meta
+    priv proc: Option<std.sys.IoChild>
+    priv pending: std.bytes.Bytes
+    priv err_text: str
+    priv stderr_total: u64
+}
+
+/// Spawn a process for `spec` with a cleaned environment and its own process
+/// group (`own_group: true`), so stopping it also stops grandchildren.
+/// `launch.allow_risky` is explicit caller consent for approval-skipping arguments
+/// and shell/interpreter/launcher programs (resolved through symlinks); it
+/// never comes from `connector.risky`. When `resume` is true and
+/// `spec.session_id` is set, uses `resume` arguments.
+pub fn Managed.spawn(spec: ProcessSpec, launch: SpawnArgs) -> Managed needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    let resume = launch.resume
+    let allow_risky = launch.allow_risky
+    validate(spec.connector, allow_risky)?
+    check_program_risk(spec.connector.program, allow_risky)?
+    if !spec.connector.enabled {
+        fail err(.Disabled, "connector ${spec.connector.id} is switched off")
+    }
+    let env_list = build_env(spec.connector, std.sys.Env.vars(), spec.account_dir, spec.extra_env, spec.allow_secret_extra)
+    for item in env_list {
+        let eq = item.find("=") ?? 0u64
+        if !valid_env_key(item[0..eq]) || item.contains("\u{0}") {
+            fail err(.BadValue, "child environment contains an invalid variable name or NUL byte")
+        }
+    }
+    let sid: Option<str> = if resume { spec.session_id.clone() } else { .None }
+    let argv = args_for(spec.connector, sid, spec.skill_dir)
+    let cmd = std.sys.command(spec.connector.program)
+    cmd.args = argv
+    if !spec.cwd.is_empty() {
+        cmd.cwd = spec.cwd.clone()
+    }
+    cmd.env = .Some(env_list)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = 0u64
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let sp: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    match move sp {
+        .Ok(c) => {
+            let now = clock_ms()
+            let pid = c.pid()
+            let mut_spec = spec.clone()
+            mut_spec.session_id = sid.clone()
+            Managed {
+                key: "",
+                meta: Meta {
+                    pid: pid,
+                    session_id: sid.clone(),
+                    started_ms: now,
+                    last_active_ms: now,
+                    busy: false,
+                    alive: true,
+                },
+                proc: .Some(c),
+                pending: std.bytes.Bytes.new(),
+                err_text: "",
+                stderr_total: 0u64,
+                spec: mut_spec,
+            }
+        },
+        .Err(e) => fail err(.SpawnFailed, "cannot start ${spec.connector.program} (${e.path})"),
+    }
+}
+
+pub fn Managed.is_running(mut m: Managed) -> bool needs { std.sys.Process } {
+    if !m.meta.alive {
+        return false
+    }
+    let taken = std.Option.take(mut m.proc)
+    if move taken is .Some(child) {
+        let w: Result<std.Option<std.sys.Exit>, std.sys.IoError> = try child.try_wait()
+        let alive = match move w {
+            .Ok(.Some(_)) => false,
+            _ => true,
+        }
+        if !alive {
+            // The leader was just reaped. Deal with its process group now and
+            // drop the handle, so a retained pgid can never be signalled later
+            // after PID reuse.
+            m.meta.alive = false
+            child.abort()
+            return false
+        }
+        let old = std.mem.replace(mut m.proc, .Some(child))
+        consume_proc(move old)
+        return alive
+    }
+    false
+}
+
+/// Write `line` plus LF to child stdin using non-blocking `write_some` with a
+/// bounded deadline (`write_timeout_ms()`), so a child that stops reading its
+/// stdin can never block the caller forever. Callers driving agents from a UI
+/// thread should still call this from a worker task so the UI stays smooth.
+pub fn Managed.send_line(mut m: Managed, line: str) -> () needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    m.send_line_within(line, write_timeout_ms())?
+}
+
+/// Like `send_line`, with an explicit write deadline `timeout_ms` in
+/// milliseconds so callers can bound writes to a per-turn timeout.
+pub fn Managed.send_line_within(mut m: Managed, line: str, timeout_ms: u64) -> () needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if !m.meta.alive {
+        fail err(.NotFound, "process is not running")
+    }
+    let taken = std.Option.take(mut m.proc)
+    if move taken is .Some(child) {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(line)
+        bytes.push_byte(10u8)
+        let total = bytes.len()
+        let eff_ms = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
+        let deadline = std.perf.now_ns() + eff_ms * 1_000_000u64
+        let offset: u64 = 0u64
+        let write_err: Option<Error> = .None
+        while offset < total {
+            let r: Result<u64, std.sys.IoError> = try child.write_some(bytes.view_of()[offset..total])
+            match move r {
+                .Ok(n) => {
+                    if n > 0u64 {
+                        offset += n
+                    }
+                },
+                .Err(e) => {
+                    if !(e.kind is std.sys.IoKind.WouldBlock) {
+                        write_err = .Some(err(.Io, "write to child stdin failed"))
+                        break
+                    }
+                },
+            }
+            if write_err.is_some() {
+                break
+            }
+            if offset < total {
+                if std.perf.now_ns() >= deadline {
+                    write_err = .Some(err(.WriteTimeout, "write to child stdin timed out after ${eff_ms} ms (child is not reading)"))
+                    break
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+            }
+        }
+        let old = std.mem.replace(mut m.proc, .Some(child))
+        consume_proc(move old)
+        if move write_err is .Some(we) {
+            fail we
+        }
+        m.meta.last_active_ms = clock_ms()
+    } else {
+        fail err(.NotFound, "process handle is closed")
+    }
+}
+
+/// Read newly arrived complete stdout lines (split on LF), waiting up to
+/// `wait_ms` milliseconds for at least one line or EOF. At EOF a non-empty
+/// trailing partial line is also returned.
+/// Memory is bounded: a single partial line larger than `max_line_bytes()`
+/// fails `LineTooLong` (clearing the partial buffer so later reads recover),
+/// and more than `max_stderr_bytes()` total stderr bytes over the child's
+/// lifetime fails `StderrLimit` (`stderr_tail` itself is always ring-capped at
+/// 32 KiB).
+pub fn Managed.read_lines(mut m: Managed, wait_ms: u64) -> Vec<str> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let out = Vec.new<str>()
+    let failed: Option<Error> = .None
+    let taken = std.Option.take(mut m.proc)
+    if move taken is .Some(child) {
+        let budget_ms = if wait_ms > 60_000u64 { 60_000u64 } else { wait_ms }
+        let deadline = std.perf.now_ns() + budget_ms * 1_000_000u64
+        let first = true
+        let saw_eof = false
+        let reaped = false
+        loop {
+            let now = std.perf.now_ns()
+            if !first && now >= deadline {
+                break
+            }
+            first = false
+            let remain_ns = if deadline > now { deadline - now } else { 0u64 }
+            let slice_ns = if remain_ns > 50_000_000u64 { 50_000_000u64 } else { remain_ns }
+
+            if !saw_eof {
+                let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+                let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut chunk, slice_ns)
+                match move r {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            saw_eof = true
+                        } else {
+                            m.pending.push_bytes(chunk.view_of()[0..n])
+                            m.meta.last_active_ms = clock_ms()
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+
+            let _ = drain_stderr_into(mut child, mut m, 16u64)
+            if m.stderr_total > max_stderr_bytes() {
+                failed = .Some(err(.StderrLimit, "child wrote more than ${max_stderr_bytes()} bytes of stderr in total"))
+                break
+            }
+
+            let old_p = std.mem.replace(mut m.pending, std.bytes.Bytes.new())
+            let dr: Result<std.bytes.Bytes, Error> = try drain_pending(move old_p, mut out)
+            match move dr {
+                .Ok(rest) => m.pending = rest,
+                .Err(e) => {
+                    m.pending = std.bytes.Bytes.new()
+                    failed = .Some(e)
+                    break
+                },
+            }
+
+            if saw_eof {
+                if m.pending.len() > 0u64 {
+                    out.push(std.text.from_utf8_lossy(m.pending.view_of()))
+                    m.pending = std.bytes.Bytes.new()
+                }
+                m.meta.alive = false
+                break
+            }
+
+            if out.len() > 0u64 {
+                break
+            }
+
+            let w: Result<std.Option<std.sys.Exit>, std.sys.IoError> = try child.try_wait()
+            match move w {
+                .Ok(.Some(_)) => {
+                    m.meta.alive = false
+                    reaped = true
+                    // Drain all ready stdout after exit (bounded iterations so a
+                    // producer that never stops cannot keep us spinning).
+                    let tail_eof = false
+                    for _ in 0..256u64 {
+                        let tail_chunk = std.bytes.Bytes.with_capacity(65_536u64)
+                        let tr: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut tail_chunk, 20_000_000u64)
+                        match move tr {
+                            .Ok(tn) => {
+                                if tn == 0u64 {
+                                    tail_eof = true
+                                    break
+                                }
+                                m.pending.push_bytes(tail_chunk.view_of()[0..tn])
+                                m.meta.last_active_ms = clock_ms()
+                                let old_t = std.mem.replace(mut m.pending, std.bytes.Bytes.new())
+                                let dtr: Result<std.bytes.Bytes, Error> = try drain_pending(move old_t, mut out)
+                                match move dtr {
+                                    .Ok(rest) => m.pending = rest,
+                                    .Err(e) => {
+                                        m.pending = std.bytes.Bytes.new()
+                                        failed = .Some(e)
+                                        break
+                                    },
+                                }
+                                if failed.is_some() {
+                                    break
+                                }
+                            },
+                            .Err(_) => break,
+                        }
+                    }
+                    if failed.is_none() && tail_eof && m.pending.len() > 0u64 {
+                        out.push(std.text.from_utf8_lossy(m.pending.view_of()))
+                        m.pending = std.bytes.Bytes.new()
+                    }
+                    break
+                },
+                _ => {},
+            }
+        }
+        let _ = drain_stderr_into(mut child, mut m, 16u64)
+        m.err_text = keep_stderr_tail(m.err_text)
+        if failed.is_none() && m.stderr_total > max_stderr_bytes() {
+            failed = .Some(err(.StderrLimit, "child wrote more than ${max_stderr_bytes()} bytes of stderr in total"))
+        }
+        if reaped {
+            // The leader was reaped inside this call: clean up its process
+            // group now and drop the handle, so no retained pgid can be
+            // signalled later after PID reuse.
+            child.abort()
+        } else {
+            let old_proc = std.mem.replace(mut m.proc, .Some(child))
+            consume_proc(move old_proc)
+        }
+    }
+    if move failed is .Some(e) {
+        fail e
+    }
+    out
+}
+
+pub fn Managed.set_busy(mut m: Managed, busy: bool) needs { std.sys.Clock } {
+    m.meta.busy = busy
+    m.meta.last_active_ms = clock_ms()
+}
+
+pub fn Managed.touch(mut m: Managed) needs { std.sys.Clock } {
+    m.meta.last_active_ms = clock_ms()
+}
+
+pub fn Managed.set_session_id(mut m: Managed, sid: str) {
+    m.meta.session_id = .Some(sid.clone())
+    m.spec.session_id = .Some(sid.clone())
+}
+
+/// Gracefully close stdin and give the child `grace_ms` to exit, then kill
+/// the whole process group (even after a clean leader exit) and close pipe
+/// handles without blocking on surviving grandchildren. The `Managed`
+/// remains reusable metadata with no child.
+pub fn Managed.stop(mut m: Managed, grace_ms: u64) -> CloseInfo needs { std.sys.Process } {
+    close_managed_child(mut m, grace_ms)
+}
+
+/// Immediately SIGKILL the child's process group.
+pub fn Managed.abort(mut m: Managed) needs { std.sys.Process } {
+    abort_managed_child(mut m)
+}
+
+/// Buffered stderr tail from the child (always bounded to the last 16-32 KiB).
+pub fn Managed.stderr_tail(mut m: Managed) -> str needs { std.sys.Process, std.sys.Clock } {
+    let taken = std.Option.take(mut m.proc)
+    if move taken is .Some(child) {
+        let _ = drain_stderr_into(mut child, mut m, 16u64)
+        let old = std.mem.replace(mut m.proc, .Some(child))
+        consume_proc(move old)
+    }
+    m.err_text = keep_stderr_tail(m.err_text)
+    m.err_text.clone()
+}
+
+/// Consume a `Managed` after stopping it cleanly (and always cleaning up its
+/// process group, even if the leader had already exited).
+pub fn Managed.close(move m: Managed, grace_ms: u64) -> CloseInfo needs { std.sys.Process } {
+    let local = m
+    let info = close_managed_child(mut local, grace_ms)
+    let Managed { key: _, spec: _, meta: _, proc, pending: _, err_text: _, stderr_total: _ } = move local
+    consume_proc(move proc)
+    info
+}
+
+/// Consume a `Managed` after killing its process group immediately.
+pub fn Managed.kill(move m: Managed) needs { std.sys.Process } {
+    let local = m
+    abort_managed_child(mut local)
+    let Managed { key: _, spec: _, meta: _, proc, pending: _, err_text: _, stderr_total: _ } = move local
+    consume_proc(move proc)
+}
+
+/// Registry of live and parked processes, keyed by caller-chosen ids (task ids
+/// or session ids). Stops idle processes and resumes them by session id.
+/// Linear: consume with `Manager.close`.
+pub linear struct Manager {
+    pub idle_limit_ms: u64
+    pub close_grace_ms: u64
+    priv live: Vec<Managed>
+    priv parked: Vec<Parked>
+}
+
+pub fn Manager.new(idle_limit_ms: u64, close_grace_ms: u64) -> Manager {
+    Manager {
+        idle_limit_ms: if idle_limit_ms == 0u64 { default_idle_ms() } else { idle_limit_ms },
+        close_grace_ms: if close_grace_ms == 0u64 { 1_000u64 } else { close_grace_ms },
+        live: Vec.new<Managed>(),
+        parked: Vec.new<Parked>(),
+    }
+}
+
+priv fn find_live_index(m: Manager, key: str) -> Option<u64> {
+    for i in 0..m.live.len() {
+        if m.live[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_parked_index(m: Manager, key: str) -> Option<u64> {
+    for i in 0..m.parked.len() {
+        if m.parked[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn park_one(mut m: Manager, move item: Managed, reason: str, graceful: bool) needs { std.sys.Process } {
+    if find_parked_index(m, item.key) is .Some(old_i) {
+        let _ = m.parked.try_remove(old_i)
+    }
+    let key = item.key.clone()
+    let spec = item.spec.clone()
+    let sid = item.meta.session_id.clone()
+    let last_active = item.meta.last_active_ms
+    let pid = item.meta.pid
+    if graceful {
+        let _ = Managed.close(move item, m.close_grace_ms)
+    } else {
+        Managed.kill(move item)
+    }
+    m.parked.push(Parked {
+        key: key,
+        spec: spec,
+        session_id: sid,
+        last_active_ms: last_active,
+        reason: reason.clone(),
+        pid: pid,
+    })
+}
+
+/// Start `spec` under `key` (fresh session). Idempotent: returns the running
+/// pid when `key` is already live and running. `allow_risky` is explicit user
+/// consent from the caller; passing false refuses risky args and risky
+/// programs even when `spec.connector.risky` was set to a non-empty list.
+pub fn Manager.start(mut m: Manager, key: str, spec: ProcessSpec, allow_risky: bool) -> u32 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    if find_live_index(m, key) is .Some(i) {
+        if m.live[i].is_running() {
+            return m.live[i].meta.pid
+        }
+        let got_stale = m.live.try_remove(i)
+        match move got_stale {
+            .Some(stale) => Managed.kill(move stale),
+            .None => {},
+        }
+    }
+    let item = Managed.spawn(spec, SpawnArgs { resume: false, allow_risky: allow_risky })?
+    item.key = key.clone()
+    m.live.push(move item)
+    m.pid(key)
+}
+
+/// Spawn using `spec.session_id` with `resume` arguments (crash recovery or
+/// reopening a saved session whose process is not currently parked here).
+/// The replacement is spawned before any existing live process is killed,
+/// so a failed spawn never destroys a working live process.
+pub fn Manager.restore(mut m: Manager, key: str, spec: ProcessSpec, allow_risky: bool) -> u32 needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    let item = Managed.spawn(spec, SpawnArgs { resume: true, allow_risky: allow_risky })?
+    if find_live_index(m, key) is .Some(i) {
+        let old = m.live.try_remove(i)
+        match move old {
+            .Some(prev) => Managed.kill(move prev),
+            .None => {},
+        }
+    }
+    item.key = key.clone()
+    m.live.push(move item)
+    m.pid(key)
+}
+
+pub fn Manager.is_live(m: Manager, key: str) -> bool {
+    find_live_index(m, key).is_some()
+}
+
+pub fn Manager.is_parked(m: Manager, key: str) -> bool {
+    find_parked_index(m, key).is_some()
+}
+
+pub fn Manager.live_count(m: Manager) -> u64 {
+    m.live.len()
+}
+
+pub fn Manager.parked_count(m: Manager) -> u64 {
+    m.parked.len()
+}
+
+/// Pid of a live process under `key`, or 0 when not running.
+pub fn Manager.pid(m: Manager, key: str) -> u32 {
+    if find_live_index(m, key) is .Some(i) {
+        return m.live[i].meta.pid
+    }
+    0u32
+}
+
+pub fn Manager.session_id(m: Manager, key: str) -> Option<str> {
+    if find_live_index(m, key) is .Some(i) {
+        return m.live[i].meta.session_id.clone()
+    }
+    if find_parked_index(m, key) is .Some(j) {
+        return m.parked[j].session_id.clone()
+    }
+    .None
+}
+
+pub fn Manager.parked_reason(m: Manager, key: str) -> str {
+    if find_parked_index(m, key) is .Some(i) {
+        return m.parked[i].reason.clone()
+    }
+    ""
+}
+
+pub fn Manager.set_busy(mut m: Manager, key: str, busy: bool) needs { std.sys.Clock } {
+    if find_live_index(m, key) is .Some(i) {
+        m.live[i].set_busy(busy)
+    }
+}
+
+pub fn Manager.touch(mut m: Manager, key: str) needs { std.sys.Clock } {
+    if find_live_index(m, key) is .Some(i) {
+        m.live[i].touch()
+    }
+}
+
+/// Record the agent's own session id (for resume) on a live or parked entry.
+pub fn Manager.set_session_id(mut m: Manager, key: str, sid: str) {
+    if find_live_index(m, key) is .Some(i) {
+        m.live[i].set_session_id(sid)
+    } else if find_parked_index(m, key) is .Some(j) {
+        m.parked[j].session_id = .Some(sid.clone())
+        m.parked[j].spec.session_id = .Some(sid.clone())
+    }
+}
+
+pub fn Manager.send(mut m: Manager, key: str, line: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if find_live_index(m, key) is .Some(i) {
+        m.live[i].send_line(line)?
+        return
+    }
+    fail err(.NotFound, "no live process for ${key}")
+}
+
+pub fn Manager.read_lines(mut m: Manager, key: str, wait_ms: u64) -> Vec<str> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if find_live_index(m, key) is .Some(i) {
+        return m.live[i].read_lines(wait_ms)?
+    }
+    []
+}
+
+pub fn Manager.stderr_tail(mut m: Manager, key: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    if find_live_index(m, key) is .Some(i) {
+        return m.live[i].stderr_tail()
+    }
+    ""
+}
+
+/// Keys of live processes that are not busy and have had no input, output, or
+/// explicit touch for at least `idle_limit_ms`.
+pub fn Manager.idle_keys(m: Manager, now_ms: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for item in m.live {
+        if !item.meta.busy && now_ms >= item.meta.last_active_ms {
+            if now_ms - item.meta.last_active_ms >= m.idle_limit_ms {
+                out.push(item.key.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Stop and park every idle process (using the `Clock` service, so tests with a
+/// test clock drive it without real sleeps). Returns the stopped keys.
+pub fn Manager.sweep_idle(mut m: Manager) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
+    let now_ms = clock_ms()
+    let stopped = Vec.new<str>()
+    let i: u64 = m.live.len()
+    while i > 0u64 {
+        i -= 1u64
+        let idle = !m.live[i].meta.busy && now_ms >= m.live[i].meta.last_active_ms && (now_ms - m.live[i].meta.last_active_ms) >= m.idle_limit_ms
+        if idle {
+            let key = m.live[i].key.clone()
+            let got = m.live.try_remove(i)
+            match move got {
+                .Some(item) => {
+                    park_one(mut m, move item, "idle", true)
+                    stopped.push(move key)
+                },
+                .None => {},
+            }
+        }
+    }
+    stopped
+}
+
+/// Gracefully stop a live process and keep it parked for `resume`.
+pub fn Manager.stop(mut m: Manager, key: str, reason: str) needs { std.sys.Process } {
+    if find_live_index(m, key) is .Some(i) {
+        let got = m.live.try_remove(i)
+        match move got {
+            .Some(item) => park_one(mut m, move item, reason, true),
+            .None => {},
+        }
+    }
+}
+
+/// Immediately kill a live process group and keep it parked for `resume`.
+pub fn Manager.kill(mut m: Manager, key: str, reason: str) needs { std.sys.Process } {
+    if find_live_index(m, key) is .Some(i) {
+        let got = m.live.try_remove(i)
+        match move got {
+            .Some(item) => park_one(mut m, move item, reason, false),
+            .None => {},
+        }
+    }
+}
+
+/// Resume `key`. If a live entry is still running, returns its pid unchanged.
+/// A live entry whose process has exited is treated as dead: its group is
+/// cleaned up and it is resumed from its saved spec/session id/account. If
+/// parked with an agent session id, starts a fresh process with `resume`
+/// arguments and `{session}` expanded; without a saved id it starts fresh
+/// with `start`. Spawn runs BEFORE any dead live entry or parked entry is
+/// removed, so a failed resume (missing binary, permissions, connector
+/// disabled, or missing `allow_risky` consent) keeps `session_id`,
+/// `account_dir`, and the spec intact for retry.
+pub fn Manager.resume(mut m: Manager, key: str, allow_risky: bool) -> ResumeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    let src_spec: Option<ProcessSpec> = .None
+    let src_sid: Option<str> = .None
+    let src_live: Option<u64> = .None
+    let src_parked: Option<u64> = .None
+    if find_live_index(m, key) is .Some(i) {
+        if m.live[i].is_running() {
+            return ResumeResult { pid: m.live[i].meta.pid, resumed: false, already_running: true }
+        }
+        src_spec = .Some(m.live[i].spec.clone())
+        src_sid = m.live[i].meta.session_id.clone()
+        src_live = .Some(i)
+        src_parked = find_parked_index(m, key)
+    } else if find_parked_index(m, key) is .Some(i) {
+        src_spec = .Some(m.parked[i].spec.clone())
+        src_sid = m.parked[i].session_id.clone()
+        src_parked = .Some(i)
+    }
+    let p_spec = match move src_spec {
+        .Some(s) => s,
+        .None => fail err(.NotFound, "no session to resume for ${key}"),
+    }
+    let p_sid = src_sid
+    let used_resume = p_sid is .Some(s0) && !s0.is_empty() && !p_spec.connector.resume.is_empty()
+    let spawn_spec = ProcessSpec {
+        connector: p_spec.connector,
+        cwd: p_spec.cwd,
+        account_dir: p_spec.account_dir,
+        skill_dir: p_spec.skill_dir,
+        extra_env: p_spec.extra_env,
+        allow_secret_extra: p_spec.allow_secret_extra,
+        session_id: p_sid,
+    }
+    let sp: Result<Managed, Error> = try Managed.spawn(spawn_spec, SpawnArgs { resume: true, allow_risky: allow_risky })
+    match move sp {
+        .Err(e) => fail e,
+        .Ok(item) => {
+            if move src_live is .Some(li) {
+                let old_live = m.live.try_remove(li)
+                match move old_live {
+                    .Some(dead) => Managed.kill(move dead),
+                    .None => {},
+                }
+            }
+            if move src_parked is .Some(pi) {
+                let _ = m.parked.try_remove(pi)
+            }
+            let new_pid = item.meta.pid
+            item.key = key.clone()
+            m.live.push(move item)
+            ResumeResult { pid: new_pid, resumed: used_resume, already_running: false }
+        },
+    }
+}
+
+/// Stop any live process and drop any parked resume state for `key`.
+pub fn Manager.forget(mut m: Manager, key: str) needs { std.sys.Process } {
+    if find_live_index(m, key) is .Some(i) {
+        let got = m.live.try_remove(i)
+        match move got {
+            .Some(item) => Managed.kill(move item),
+            .None => {},
+        }
+    }
+    if find_parked_index(m, key) is .Some(j) {
+        let _ = m.parked.try_remove(j)
+    }
+}
+
+/// Consume the manager, killing every still-live child process group.
+pub fn Manager.close(move m: Manager) needs { std.sys.Process } {
+    let Manager { live, parked: _, idle_limit_ms: _, close_grace_ms: _ } = move m
+    for item in move live {
+        Managed.kill(move item)
+    }
+}

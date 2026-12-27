@@ -1,0 +1,719 @@
+namespace agents
+
+// Regression tests for each review finding. Every test here fails against the
+// pre-review implementation (or the corresponding check was absent from it).
+
+priv fn write_exec_r(path: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("#!/bin/sh\n")
+    bytes.push_str(body)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0x1ED)?
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match move w {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn ps_pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    let cmd = std.sys.command("ps")
+    cmd.args.push("-p")
+    cmd.args.push("${pid}")
+    cmd.args.push("-o")
+    cmd.args.push("pid=")
+    let r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    match move r {
+        .Ok(o) => o.status == std.sys.Exit.Code { code: 0u8 },
+        .Err(_) => false,
+    }
+}
+
+// Polls without interfering; never kills, so callers can assert on the true result.
+priv fn check_pid_gone(pid: u32) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if pid == 0u32 {
+        return true
+    }
+    for _ in 0..40u64 {
+        if !ps_pid_alive(pid) {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+    }
+    !ps_pid_alive(pid)
+}
+
+// Assert a pid is really gone on its own (group was cleaned up). Only if it
+// leaked do we kill it afterwards for hygiene, still failing the assertion.
+priv fn ensure_pid_gone(pid: u32) needs { std.sys.Process, std.sys.Clock } {
+    let dead = check_pid_gone(pid)
+    if !dead && pid != 0u32 {
+        let _: Result<(), std.os.Errno> = try std.sys.Process.kill(pid.to_u64(), 9)
+        std.sys.Clock.sleep(std.time.Duration { ns: 30_000_000 })
+    }
+    assert dead
+}
+
+priv fn read_small_file(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn wait_file_nonempty(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..100u64 {
+        let t = read_small_file(path).trim()
+        if !t.is_empty() {
+            return t
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+    }
+    ""
+}
+
+fn fake_conn(id: str, program: str, start: Vec<str>) -> Connector {
+    Connector {
+        id: id.clone(),
+        program: program.clone(),
+        speaks: .Screen,
+        start: start.clone(),
+    }
+}
+
+// --- Finding 1a: clean leader exit still kills background grandchildren ---
+test "review 1 clean leader exit kills background grandchildren" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev1a")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "leader-clean-exit")
+        write_exec_r(script, r#"D="$1"
+/bin/sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! > "$D/gc.pid"
+echo "LEADER_DONE"
+exit 0
+"#)?
+        let c = fake_conn("leader-clean", script, [tmp.path()])
+        let m = Managed.spawn(ProcessSpec { connector: c }, SpawnArgs {})?
+        let t0 = std.perf.now_ns()
+        let info = Managed.close(move m, 1_000u64)
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        assert elapsed_ms < 4_000u64
+        assert info.clean
+        let bg_pid = (std.num.parse_u64(wait_file_nonempty(std.path.join(tmp.path(), "gc.pid"))) ?? 0u64).to_u32()
+        assert bg_pid > 0u32
+        ensure_pid_gone(bg_pid)
+    }
+}
+
+// --- Finding 1b: pipe held open by grandchild never blocks close/stop ---
+test "review 1 grandchild holding stdout open never blocks close" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev1b")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "leader-open-pipe")
+        // Grandchild inherits stdout/stderr pipes and lives 12s; leader exits 0 at once.
+        write_exec_r(script, r#"D="$1"
+/bin/sleep 12 &
+echo $! > "$D/gc.pid"
+echo "PARENT_EXIT"
+exit 0
+"#)?
+        let c = fake_conn("leader-open-pipe", script, [tmp.path()])
+        let m = Managed.spawn(ProcessSpec { connector: c }, SpawnArgs {})?
+        let bg_pid = (std.num.parse_u64(wait_file_nonempty(std.path.join(tmp.path(), "gc.pid"))) ?? 0u64).to_u32()
+        assert bg_pid > 0u32
+
+        let t0 = std.perf.now_ns()
+        let info = Managed.close(move m, 500u64)
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        ensure_pid_gone(bg_pid)
+        assert elapsed_ms < 3_000u64
+        assert info.clean
+    }
+}
+
+// --- Finding 2: pending line and stderr caps return clear errors ---
+test "review 2 overlong pending stdout line fails with LineTooLong and recovers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev2a")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "huge-line")
+        // Emit 4.5 MiB without newline, then wait for a line before printing RECOVERED_OK.
+        write_exec_r(script, r#"head -c 5000000 /dev/zero | LC_ALL=C tr '\000' 'A'
+printf '\n'
+/bin/sleep 1
+IFS= read -r go
+printf 'RECOVERED_OK\n'
+exit 0
+"#)?
+        let c = fake_conn("huge-line", script, [])
+        let m = Managed.spawn(ProcessSpec { connector: c }, SpawnArgs {})?
+        defer { let _ = Managed.close(move m, 200u64) }
+
+        let t0 = std.perf.now_ns()
+        let r1: Result<Vec<str>, Error> = try m.read_lines(8_000u64)
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        assert elapsed_ms < 7_500u64
+        match move r1 {
+            .Err(e) => assert e.kind == Error.Kind.LineTooLong,
+            .Ok(_) => {
+                assert m.pending.len() > max_line_bytes()
+                assert false
+            },
+        }
+        assert m.pending.len() == 0u64
+
+        // Partial buffer was cleared: a normal line afterwards is read cleanly.
+        m.send_line("go")?
+        let recovered_ok = false
+        for _ in 0..25u64 {
+            let ls = m.read_lines(200u64)?
+            for l in ls {
+                if l.contains("RECOVERED_OK") && l.len() < 64u64 {
+                    recovered_ok = true
+                }
+            }
+            if recovered_ok {
+                break
+            }
+        }
+        assert recovered_ok
+    }
+}
+
+test "review 2 stderr flood is ring-capped and fails with StderrLimit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev2b")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "stderr-flood")
+        write_exec_r(script, r#"head -c 4000000 /dev/zero | LC_ALL=C tr '\000' 'E' 1>&2
+/bin/sleep 2
+exit 0
+"#)?
+        let c = fake_conn("stderr-flood", script, [])
+        let m = Managed.spawn(ProcessSpec { connector: c }, SpawnArgs {})?
+        defer { let _ = Managed.close(move m, 100u64) }
+
+        let t0 = std.perf.now_ns()
+        let r: Result<Vec<str>, Error> = try m.read_lines(2_000u64)
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        assert elapsed_ms < 5_000u64
+        match move r {
+            .Err(e) => assert e.kind == Error.Kind.StderrLimit,
+            .Ok(_) => assert false,
+        }
+        let tail = m.stderr_tail()
+        assert tail.len() <= 32_768u64
+    }
+}
+
+// --- Finding 3: risky flags across all arg lists and explicit spawn consent ---
+test "review 3 skills login status risky flags need explicit consent" {
+    let sk_bad = sample_toml_for_r().replace("[skills]\noption = [\"--skills\", \"{path}\"]", "[skills]\noption = [\"--yolo\", \"--dangerously-skip-permissions\"]")
+    assert (try parse(sk_bad, false)) is .Err(Error { kind: .RiskyOption, .. })
+    let sk_ok = parse(sk_bad, true)?
+    assert sk_ok.risky.len() >= 2u64
+    let all_risky = sk_ok.risky_args()
+    assert all_risky.len() >= 2u64
+    assert args_for(sk_ok, .None, .Some("/sk")).contains("--yolo")
+
+    let login_bad = sample_toml_for_r().replace("login = [\"login\"]", "login = [\"login\", \"--auto-approve\"]")
+    assert (try parse(login_bad, false)) is .Err(Error { kind: .RiskyOption, .. })
+    assert parse(login_bad, true)?.account.login.len() == 2u64
+
+    let status_bad = sample_toml_for_r().replace("status = [\"login\", \"status\"]", "status = [\"login\", \"status\", \"--trust-all\"]")
+    assert (try parse(status_bad, false)) is .Err(Error { kind: .RiskyOption, .. })
+
+    // Mutating connector.risky or populating it never bypasses explicit consent at spawn.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "fake-yolo")
+        write_exec_r(script, "exit 0\n")?
+        let c = Connector {
+            id: "fake-yolo",
+            program: script.clone(),
+            speaks: .Screen,
+            start: ["--yolo"],
+            risky: ["--yolo"],
+        }
+        let spec = ProcessSpec { connector: c }
+        let sp: Result<Managed, Error> = try Managed.spawn(spec, SpawnArgs {})
+        match move sp {
+            .Ok(m) => {
+                Managed.kill(move m)
+                assert false
+            },
+            .Err(e) => assert e.kind == Error.Kind.RiskyOption,
+        }
+
+        // And an irrelevant non-empty `risky` cache field never blocks clean args.
+        let clean = Connector {
+            id: "clean",
+            program: script,
+            speaks: .Screen,
+            start: [],
+            risky: ["stale-cache-entry"],
+        }
+        let mc = Managed.spawn(ProcessSpec { connector: clean }, SpawnArgs {})?
+        let _ = Managed.close(move mc, 1_000u64)
+    }
+}
+
+fn sample_toml_for_r() -> str {
+    parse_free_sample()
+}
+
+fn parse_free_sample() -> str {
+    let base = "[connector]\n"
+    base.push("id = \"example\"\nprogram = \"example-cli\"\nspeaks = \"jsonl\"\nstart = [\"run\"]\n\n[account]\nfolder = \"EXAMPLE_HOME\"\nlogin = [\"login\"]\nstatus = [\"login\", \"status\"]\n\n[skills]\noption = [\"--skills\", \"{path}\"]\n")
+    base
+}
+
+// --- Finding 4: real keychain service name and credential database forbidden ---
+test "review 4 keychain service name and credential db are guarded" {
+    let keychain_name = join2("Claude ", "Code-credentials")
+    let db_name = join2("opencode", ".db")
+    assert has_login_ref(keychain_name)
+    assert has_login_ref("/some/path/${keychain_name}")
+    assert has_login_ref(db_name)
+    assert has_login_ref("/Users/x/.local/share/${db_name}")
+    assert (try guard_path("/Users/x/.local/share/${db_name}")) is .Err(Error { kind: .LoginFile, .. })
+    assert (try guard_path("/tmp/${keychain_name}")) is .Err(Error { kind: .LoginFile, .. })
+}
+
+// --- Finding 5: env cleaner prefixes, secrets, folder var, extra_env ---
+test "review 5 env cleaner covers agent prefixes secrets and extra_env guards" {
+    let base: Vec<(str, str)> = [
+        ("USER", "keepme"),
+        ("PATH", "/usr/bin:/bin"),
+        ("AGY_HOME", "/tmp/agy"),
+        ("GEMINI_API_KEY", "g-key"),
+        ("PI_CUSTOM_DIR", "/tmp/pi"),
+        ("XDG_DATA_HOME", "/custom/xdg"),
+        ("OPENAI_BASE_URL", "https://other.example/v1"),
+        ("GOOGLE_GEMINI_BASE_URL", "https://other.example"),
+        ("AWS_ACCESS_KEY_ID", "AKIAFAKE"),
+        ("ANTHROPIC_APIKEY", "sk-ant-no-underscore"),
+        ("DB_PASS", "hunter2"),
+        ("PASSWD", "pw"),
+        ("SESSION_COOKIE", "c=1"),
+        ("AUTH_BEARER", "bearer-val"),
+        ("AUTHORIZATION", "Bearer xyz"),
+    ]
+    let cleaned = clean_pairs(base)
+    assert lookup_env_r(cleaned, "USER") == .Some("keepme")
+    assert lookup_env_r(cleaned, "PATH") == .Some("/usr/bin:/bin")
+    for kv in base {
+        if kv.0 != "USER" && kv.0 != "PATH" {
+            assert lookup_env_r(cleaned, kv.0).is_none()
+        }
+    }
+
+    // account.folder must reject loader, base-url, HOME, PATH variables.
+    for bad_folder in ["LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "OPENAI_BASE_URL", "HOME", "PATH", "PYTHONPATH"] {
+        let t = sample_toml_for_r().replace("folder = \"EXAMPLE_HOME\"", "folder = \"${bad_folder}\"")
+        assert (try parse(t, false)).is_err()
+    }
+
+    // extra_env cannot inject secrets by default or loader vars ever.
+    let c = parse(sample_toml_for_r(), false)?
+    let extra: Vec<(str, str)> = [("ANTHROPIC_API_KEY", "sk-via-extra"), ("LD_PRELOAD", "/evil.so"), ("OPENCODE_CONFIG_CONTENT", "{\"ok\":1}")]
+    let env_default = build_env(c, base, .None, extra, false)
+    assert lookup_env_r(env_default, "ANTHROPIC_API_KEY").is_none()
+    assert lookup_env_r(env_default, "LD_PRELOAD").is_none()
+    assert lookup_env_r(env_default, "OPENCODE_CONFIG_CONTENT") == .Some("{\"ok\":1}")
+
+    let env_secret_ok = build_env(c, base, .None, extra, true)
+    assert lookup_env_r(env_secret_ok, "ANTHROPIC_API_KEY") == .Some("sk-via-extra")
+    assert lookup_env_r(env_secret_ok, "LD_PRELOAD").is_none()
+
+    // put_env deduplicates case-insensitively.
+    let one = put_env(put_env([], "Path", "/first"), "PATH", "/second")
+    assert one.len() == 1u64
+}
+
+fn lookup_env_r(pairs: Vec<str>, key: str) -> Option<str> {
+    let want = key
+    for item in pairs {
+        let eq = item.find("=") ?? item.len()
+        if upper_ascii_for_r(item[0..eq]) == upper_ascii_for_r(want) {
+            return .Some(item[eq + 1u64..item.len()].clone())
+        }
+    }
+    .None
+}
+
+fn upper_ascii_for_r(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+// --- Finding 6: symlinked directory refused, size caps enforced ---
+test "review 6 load refuses symlinked dir and oversized files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev6")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let realdir = std.path.join(tmp.path(), "real")
+        std.sys.Fs.make_dir_all(realdir)?
+        std.sys.write_text(std.path.join(realdir, "connector.toml"), sample_toml_for_r())?
+
+        let linkdir = std.path.join(tmp.path(), "linkdir")
+        let ln = std.sys.command("ln")
+        ln.args = ["-s", realdir.clone(), linkdir.clone()]
+        let _ = std.sys.Process.run(ln)?
+
+        assert (try load(linkdir, false)) is .Err(Error { kind: .ReadFailed, .. })
+        assert (try load(std.path.join(linkdir, "connector.toml"), false)) is .Err(Error { kind: .ReadFailed, .. })
+
+        // Symlinked map.lua is refused too.
+        let real_map = std.path.join(tmp.path(), "outside.lua")
+        std.sys.write_text(real_map, "return 1\n")?
+        let lnm = std.sys.command("ln")
+        lnm.args = ["-s", real_map, std.path.join(realdir, "map.lua")]
+        let _ = std.sys.Process.run(lnm)?
+        assert (try load(realdir, false)) is .Err(Error { kind: .ReadFailed, .. })
+
+        // Oversized connector.toml is refused before reading.
+        let bigdir = std.path.join(tmp.path(), "big")
+        std.sys.Fs.make_dir_all(bigdir)?
+        let big = std.bytes.Bytes.with_capacity(1_100_000u64)
+        for _ in 0..1_100_000u64 {
+            big.push_byte(35u8) // '#'
+        }
+        let s_big = big.to_str()?
+        std.sys.write_text(std.path.join(bigdir, "connector.toml"), s_big)?
+        assert (try load(bigdir, false)) is .Err(Error { kind: .ReadFailed, .. })
+    }
+}
+
+// --- Finding 7: failed resume keeps parked session/account; failed restore keeps live ---
+test "review 7 failed resume preserves parked session and account" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev7")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let acct = std.path.join(tmp.path(), "acct")
+        std.sys.Fs.make_dir_all(acct)?
+        let script = std.path.join(tmp.path(), "worker")
+        write_exec_r(script, "echo READY\nsleep 30\n")?
+        let connector = Connector {
+            id: "resume-keeper",
+            program: script.clone(),
+            speaks: .Jsonl,
+            start: [],
+            resume: ["--session", "{session}"],
+            account: Account { folder: "EXAMPLE_HOME" },
+        }
+        let spec = ProcessSpec { connector: connector, account_dir: .Some(acct.clone()) }
+        let mgr = Manager.new(default_idle_ms(), 300u64)
+        defer Manager.close(move mgr)
+        let _ = mgr.start("t1", spec, false)?
+        mgr.set_session_id("t1", "keep-me-123")
+        mgr.stop("t1", "parked")
+        assert mgr.is_parked("t1")
+
+        // Remove executable so resume spawn fails.
+        std.sys.Fs.remove(script)?
+        let failed: Result<ResumeResult, Error> = try mgr.resume("t1", false)
+        assert failed.is_err()
+        assert mgr.is_parked("t1")
+        assert mgr.session_id("t1") == .Some("keep-me-123")
+
+        // Restore executable and retry: parked entry was preserved intact and now resumes.
+        write_exec_r(script, "echo RESUMED\nsleep 30\n")?
+        let rr = mgr.resume("t1", false)?
+        assert rr.resumed
+        assert mgr.is_live("t1")
+
+        // Also failed `restore` must not kill a working live process.
+        let live_pid = mgr.pid("t1")
+        let bad_spec = ProcessSpec { connector: fake_conn("bad-restore", "/no/such/binary-anywhere", []), session_id: .Some("x") }
+        assert (try mgr.restore("t1", bad_spec, false)).is_err()
+        assert mgr.is_live("t1")
+        assert mgr.pid("t1") == live_pid
+        assert ps_pid_alive(live_pid)
+    }
+}
+
+// --- Finding 8: set_busy(false) resets last_active_ms ---
+test "review 8 finishing a long busy turn does not get stopped immediately as idle" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+            let tmp = std.r#test.TempDir.new_in("/tmp", "brrev8")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let script = std.path.join(tmp.path(), "long-busy")
+            write_exec_r(script, "echo READY\nsleep 30\n")?
+            let spec = ProcessSpec { connector: fake_conn("busy-proc", script, []) }
+            let mgr = Manager.new(default_idle_ms(), 300u64)
+            defer Manager.close(move mgr)
+            let _ = mgr.start("b1", spec, false)?
+            mgr.set_busy("b1", true)
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 301_000_000_000 })
+            assert mgr.sweep_idle().is_empty()
+
+            mgr.set_busy("b1", false)
+            // Zero seconds of real idle time elapsed: must not be stopped now.
+            assert mgr.sweep_idle().is_empty()
+            assert mgr.is_live("b1")
+
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 299_000_000_000 })
+            assert mgr.sweep_idle().is_empty()
+
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 2_000_000_000 })
+            let stopped = mgr.sweep_idle()
+            assert stopped.len() == 1u64 && stopped[0] == "b1"
+        }
+    }
+}
+
+// --- Finding 9: hash_bundle NUL-shift collisions and missing vs empty ---
+test "review 9 bundle hash resists NUL shifts and distinguishes missing from empty" {
+    let h1 = hash_bundle("a\u{0}b", "c", "d")
+    let h2 = hash_bundle("a", "b\u{0}c", "d")
+    let h3 = hash_bundle("a", "b", "c\u{0}d")
+    assert h1 != h2
+    assert h2 != h3
+    assert h1 != h3
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev9")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d_missing = std.path.join(tmp.path(), "missing")
+        let d_empty = std.path.join(tmp.path(), "empty")
+        std.sys.Fs.make_dir_all(d_missing)?
+        std.sys.Fs.make_dir_all(d_empty)?
+        std.sys.write_text(std.path.join(d_missing, "connector.toml"), sample_toml_for_r())?
+        std.sys.write_text(std.path.join(d_empty, "connector.toml"), sample_toml_for_r())?
+        std.sys.write_text(std.path.join(d_empty, "map.lua"), "")?
+        std.sys.write_text(std.path.join(d_empty, "test.jsonl"), "")?
+
+        let lm = load(d_missing, false)?
+        let le = load(d_empty, false)?
+        assert lm.hash != le.hash
+        assert !lm.hash_matches(le.hash)
+    }
+}
+
+// --- Finding 10 (per note): interpreters are risky, symlinks resolved, --api-key/--token rejected ---
+test "review 10 interpreters need consent symlink resolved and secret flags refused" {
+    for prog in ["python3", "node", "perl", "ruby", "osascript", "deno", "bun", "sh", "/bin/bash"] {
+        let t = sample_toml_for_r().replace("program = \"example-cli\"", "program = \"${prog}\"")
+        assert (try parse(t, false)) is .Err(Error { kind: .RiskyProgram, .. })
+        assert parse(t, true)?.program == prog
+    }
+
+    // --api-key=... and --token=... rejected even with allow_risky = true.
+    for flag in ["--api-key=sk-secretvalue", "--token=secretvalue", "--api-key", "--auth-token=abc"] {
+        let t = sample_toml_for_r().replace("start = [\"run\"]", "start = [\"run\", \"${flag}\"]")
+        assert (try parse(t, true)) is .Err(Error { kind: .SecretVariable, .. })
+        let ts = sample_toml_for_r().replace("option = [\"--skills\", \"{path}\"]", "option = [\"${flag}\"]")
+        assert (try parse(ts, true)) is .Err(Error { kind: .SecretVariable, .. })
+    }
+
+    // Symlink named mycli -> /bin/sh must be resolved before judging the program.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev10")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let link_prog = std.path.join(tmp.path(), "mycli")
+        let ln = std.sys.command("ln")
+        ln.args = ["-s", "/bin/sh", link_prog.clone()]
+        let _ = std.sys.Process.run(ln)?
+
+        let c = Connector {
+            id: "link-shell",
+            program: link_prog,
+            speaks: .Screen,
+            start: ["-c", "exit 0"],
+        }
+        let spec = ProcessSpec { connector: c }
+        let denied: Result<Managed, Error> = try Managed.spawn(spec, SpawnArgs {})
+        match move denied {
+            .Ok(m) => {
+                Managed.kill(move m)
+                assert false
+            },
+            .Err(e) => assert e.kind == Error.Kind.RiskyProgram,
+        }
+
+        let allowed = Managed.spawn(spec, SpawnArgs { allow_risky: true })?
+        let _ = Managed.close(move allowed, 2_000u64)
+    }
+}
+
+// --- Finding 11: fresh start never inherits stale spec.session_id ---
+test "review 11 fresh start does not inherit stale session id from spec" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev11")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "fresh-agent")
+        write_exec_r(script, "sleep 20\n")?
+        let c = Connector {
+            id: "fresh-check",
+            program: script,
+            speaks: .Jsonl,
+            start: [],
+            resume: ["--session", "{session}"],
+        }
+        let spec = ProcessSpec { connector: c, session_id: .Some("stale-old-id") }
+        let m = Managed.spawn(spec, SpawnArgs {})?
+        assert m.meta.session_id.is_none()
+        assert m.spec.session_id.is_none()
+        let _ = Managed.close(move m, 300u64)
+    }
+}
+
+// --- Finding 12: after child exit all tail output including final non-LF line is drained ---
+test "review 12 read_lines after exit drains full burst and trailing line at EOF" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev12")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "burst-exit")
+        write_exec_r(script, r#"i=1
+while [ "$i" -le 1500 ]; do
+    printf 'LINE_%04d_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\n' "$i"
+    i=$((i + 1))
+done
+printf 'FINAL_LINE_NO_LF_MARKER'
+exit 0
+"#)?
+        let c = fake_conn("burst-exit", script, [])
+        let m = Managed.spawn(ProcessSpec { connector: c }, SpawnArgs {})?
+        defer { let _ = Managed.close(move m, 200u64) }
+
+        let all = Vec.new<str>()
+        let t_end = std.perf.now_ns() + 6_000_000_000u64
+        while std.perf.now_ns() < t_end {
+            let ls = m.read_lines(200u64)?
+            for l in move ls {
+                all.push(move l)
+            }
+            if all.contains("FINAL_LINE_NO_LF_MARKER") {
+                break
+            }
+        }
+        assert all.contains("LINE_1500_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX")
+        assert all.contains("FINAL_LINE_NO_LF_MARKER")
+        assert all.len() == 1501u64
+        assert all[all.len() - 1u64] == "FINAL_LINE_NO_LF_MARKER"
+        assert !m.is_running()
+    }
+}
+
+// --- Finding 13: send_line with full stdin pipe is bounded by a timeout ---
+test "review 13 send_line to non-reading child times out instead of blocking" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev13")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "never-reads")
+        write_exec_r(script, "sleep 20\n")?
+        let c = fake_conn("no-reader", script, [])
+        let m = Managed.spawn(ProcessSpec { connector: c }, SpawnArgs {})?
+        defer { Managed.kill(move m) }
+
+        // 1 MiB line far exceeds pipe buffer (64 KiB on macOS) with a child that never reads.
+        let payload_bytes = std.bytes.Bytes.with_capacity(1_048_576u64)
+        for _ in 0..1_048_576u64 {
+            payload_bytes.push_byte(120u8)
+        }
+        let payload = payload_bytes.to_str()?
+
+        let t0 = std.perf.now_ns()
+        let w: Result<(), Error> = try m.send_line_within(payload, 300u64)
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        assert elapsed_ms < 4_000u64
+        match move w {
+            .Err(e) => assert e.kind == Error.Kind.WriteTimeout,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+// --- Finding 14: alternate approval-skipping flags are detected ---
+test "review 14 risky_args catches alternate approval skipping flags" {
+    let cases: Vec<Vec<str>> = [
+        ["--approval-mode=yolo"],
+        ["--approval-mode", "yolo"],
+        ["--auto-approve"],
+        ["--trust-all"],
+        ["--skip-permissions"],
+        ["--skip-approvals"],
+        ["--permission-mode=dontAsk"],
+        ["--permission-mode", "dontAsk"],
+    ]
+    for args in cases {
+        let found = risky_args(args)
+        assert !found.is_empty()
+let parts = Vec.new<str>()
+        for a in args { parts.push("\"${a}\"") }
+        let inner = std.text.join(parts, ",")
+        let toml_arr = "[${inner}]"
+        let t = sample_toml_for_r().replace("start = [\"run\"]", "start = ${toml_arr}")
+        assert (try parse(t, false)) is .Err(Error { kind: .RiskyOption, .. })
+        assert (try parse(t, true)).is_ok()
+    }
+
+    // Non-risky modes like --approval-mode=suggest or --permission-mode=default pass.
+    assert risky_args(["--approval-mode=suggest", "--permission-mode=default"]).is_empty()
+}
+
+// --- Finding 15: caller trust responsibility documented; symlink entries ignored by list_in ---
+test "review 15 load and list_in document caller trust and ignore symlink entries" {
+    provide { std.sys.Host } {
+        // Confirm the trust-responsibility doc comments are present in source.
+        let src_dir: str = if std.sys.Fs.exists("agents/connector.blood") ?? false { "agents" } else { "." }
+        let text = std.sys.Fs.read_text(std.path.join(src_dir, "connector.blood"))?
+        assert text.contains("Project trust is the caller's responsibility")
+
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev15")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let realdir = std.path.join(tmp.path(), "real")
+        std.sys.Fs.make_dir_all(realdir)?
+        std.sys.write_text(std.path.join(realdir, "connector.toml"), sample_toml_for_r())?
+        let target_dir = std.path.join(tmp.path(), "target")
+        std.sys.Fs.make_dir_all(target_dir)?
+        std.sys.write_text(std.path.join(target_dir, "connector.toml"), sample_toml_for_r())?
+        let sym_sub = std.path.join(realdir, "sym_sub")
+        let ln = std.sys.command("ln")
+        ln.args = ["-s", target_dir, sym_sub.clone()]
+        let _ = std.sys.Process.run(ln)?
+        // list_in on a symlink path returns nothing, and never descends symlinked child dirs.
+        assert list_in(sym_sub).is_empty()
+        let listed = list_in(realdir)
+        assert listed.len() == 1u64
+        assert listed[0] == std.path.join(realdir, "connector.toml")
+    }
+}
+
+test "review 12 final line without trailing newline is returned after child exit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brrev12b")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "nofinal-lf")
+        write_exec_r(script, r#"printf 'FIRST_LINE\n'
+printf 'TAIL_WITHOUT_LF_MARKER'
+exit 0
+"#)?
+        let c = fake_conn("nofinal-lf", script, [])
+        let m = Managed.spawn(ProcessSpec { connector: c }, SpawnArgs {})?
+        defer { let _ = Managed.close(move m, 200u64) }
+
+        let all = Vec.new<str>()
+        let end2 = std.perf.now_ns() + 5_000_000_000u64
+        while std.perf.now_ns() < end2 {
+            let ls = m.read_lines(100u64)?
+            for l in move ls {
+                all.push(move l)
+            }
+            if all.contains("TAIL_WITHOUT_LF_MARKER") {
+                break
+            }
+        }
+        assert all.contains("FIRST_LINE")
+        assert all.contains("TAIL_WITHOUT_LF_MARKER")
+    }
+}

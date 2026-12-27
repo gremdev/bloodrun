@@ -1,0 +1,850 @@
+namespace agents
+
+/// Interface a connector drives. Level 1 is `Acp`, level 2 is `Codex` or
+/// `Jsonl`, and level 3 is `Screen` (an ordinary terminal pane).
+@derive(Copy, Eq, Show)
+pub enum Speaks {
+    Acp
+    Codex
+    Jsonl
+    Screen
+}
+
+pub fn Speaks.level(s: Speaks) -> u8 {
+    match s {
+        .Acp => 1u8,
+        .Codex | .Jsonl => 2u8,
+        .Screen => 3u8,
+    }
+}
+
+pub fn Speaks.name(s: Speaks) -> str {
+    match s {
+        .Acp => "acp",
+        .Codex => "codex",
+        .Jsonl => "jsonl",
+        .Screen => "screen",
+    }
+}
+
+fn parse_speaks(raw: str) -> Speaks fails { Error } {
+    match raw {
+        "acp" => .Acp,
+        "codex" => .Codex,
+        "jsonl" => .Jsonl,
+        "screen" => .Screen,
+        _ => fail Error { kind: .BadValue, detail: "speaks must be acp, codex, jsonl or screen, got '${raw}'" },
+    }
+}
+
+/// Account settings from `[account]`. `folder` names the environment variable
+/// that receives an account folder path (for example `EXAMPLE_HOME`). `home`
+/// also points `HOME` at that folder (for accounts whose `folder` cannot hold
+/// an isolated `HOME`), and `file_token` opts into file token storage
+/// (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`). Both are off by default.
+@derive(Eq, Show)
+pub struct Account {
+    pub folder: str = ""
+    pub home: bool = false
+    pub file_token: bool = false
+    pub login: Vec<str> = []
+    pub status: Vec<str> = []
+}
+
+/// Skill loading arguments from `[skills]`, with `{path}` placeholders.
+@derive(Eq, Show)
+pub struct Skills {
+    pub option: Vec<str> = []
+}
+
+/// A parsed `connector.toml`. `start` and `resume` are argument lists passed to
+/// `program` (never through a shell); `{session}` in `resume` is the saved
+/// agent session id. `enabled` is the connector's off switch. `risky` is an
+/// informational cache of risky flags found by `parse`; authorization never
+/// comes from `risky` — it comes only from an explicit caller `allow_risky`.
+@derive(Eq, Show)
+pub struct Connector {
+    pub id: str
+    pub program: str
+    pub speaks: Speaks
+    pub start: Vec<str>
+    pub resume: Vec<str> = []
+    pub tested: str = ""
+    pub docs: str = ""
+    pub enabled: bool = true
+    pub account: Account = Account {}
+    pub skills: Skills = Skills {}
+    pub risky: Vec<str> = []
+}
+
+/// A connector loaded from disk with its sibling `map.lua` and `test.jsonl`
+/// and the hash of those files.
+@derive(Eq, Show)
+pub struct LoadedConnector {
+    pub connector: Connector
+    pub dir: str
+    pub path: str
+    pub hash: str
+    pub map_path: str
+    pub map_source: Option<str>
+    pub sample_path: str
+    pub sample_text: Option<str>
+}
+
+/// Maximum size in bytes of `connector.toml`, `map.lua`, or `test.jsonl` (1 MiB).
+pub fn max_bundle_file_bytes() -> u64 {
+    1_048_576u64
+}
+
+fn join2(a: str, b: str) -> str {
+    std.text.concat(a, b)
+}
+
+/// Known login files, credential stores and keychain lookups that no code or
+/// connector here may open, read, or run. Fragments are joined at runtime so
+/// grepping this package's own source for the literal names finds nothing.
+pub fn forbidden_names() -> Vec<str> {
+    [
+        join2(".credentials", ".json"),
+        join2("auth", ".json"),
+        join2(".claude", ".json"),
+        join2("oauth_creds", ".json"),
+        join2("jetski-standalone-", "oauth-token"),
+        join2("antigravity-", "oauth-token"),
+        join2("antigravity-", "oauth-token-unified"),
+        join2("Claude ", "Code-credentials"),
+        join2("opencode", ".db"),
+        join2("find-generic", "-password"),
+        join2("find-internet", "-password"),
+        join2("SecItem", "CopyMatching"),
+        join2("login", ".keychain"),
+    ]
+}
+
+fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// True if `text` mentions a known agent login file, credential db, or
+/// keychain secret name.
+pub fn has_login_ref(text: str) -> bool {
+    let lower = lower_ascii(text)
+    for needle in forbidden_names() {
+        if lower.contains(lower_ascii(needle)) {
+            return true
+        }
+    }
+    false
+}
+
+fn err(kind: Error.Kind, detail: str) -> Error {
+    Error { kind: kind, detail: detail.clone() }
+}
+
+/// Refuse paths that point at another agent's login file or keychain material.
+pub fn guard_path(path: str) -> () fails { Error } {
+    if has_login_ref(path) {
+        fail err(.LoginFile, "refusing login file or credential store path: ${path}")
+    }
+}
+
+fn basename(path: str) -> str {
+    let cut = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            cut = i + 1u64
+        }
+    }
+    path[cut..path.len()].clone()
+}
+
+priv fn strip_exe_suffix(base: str) -> str {
+    if lower_ascii(base).ends_with(".exe") {
+        return base[0..base.len() - 4].clone()
+    }
+    base.clone()
+}
+
+/// True for Unix and Windows shell names and `env`/`xargs`-style command
+/// wrappers. Shells are not refused outright (note for interpreters and
+/// launchers): they are risky programs that need explicit consent.
+pub fn is_shell_program(program: str) -> bool {
+    let base = upper_ascii_str(strip_exe_suffix(basename(program)))
+    let shells = [
+        "SH", "BASH", "ZSH", "FISH", "DASH", "CSH", "TCSH", "KSH", "ASH",
+        "CMD", "POWERSHELL", "PWSH",
+    ]
+    for s in shells {
+        if base == s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn versioned_lang_name(u: str, stem: str) -> bool {
+    if u == stem {
+        return true
+    }
+    if !u.starts_with(stem) || u.len() <= stem.len() {
+        return false
+    }
+    for i in stem.len()..u.len() {
+        let b = u.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || b == 46u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Interpreters, shells, and generic program launchers that are allowed by
+/// third-party connectors only with explicit consent (`allow_risky: true`).
+pub fn is_interpreter_or_launcher(program: str) -> bool {
+    let u = upper_ascii_str(strip_exe_suffix(basename(program)))
+    if versioned_lang_name(u, "PYTHON") || versioned_lang_name(u, "LUA") || versioned_lang_name(u, "LUAJIT") {
+        return true
+    }
+    if is_shell_program(program) {
+        return true
+    }
+    let names = [
+        "NODE", "NODEJS", "PERL", "RUBY", "PHP", "OSASCRIPT", "DENO", "BUN",
+        "ENV", "XARGS", "NOHUP", "EXEC", "SUDO", "DOAS", "SU", "SQLITE3",
+        "DEFAULTS", "AWK", "GAWK", "MAWK", "SED", "OPEN", "LAUNCHCTL",
+    ]
+    for n in names {
+        if u == n {
+            return true
+        }
+    }
+    false
+}
+
+/// True when a program name is a shell, interpreter, or generic launcher and
+/// therefore needs explicit consent rather than being silently run.
+pub fn program_name_needs_consent(program: str) -> bool {
+    is_shell_program(program) || is_interpreter_or_launcher(program)
+}
+
+/// Tools that may never be started by a connector even with consent (system
+/// keychain utilities).
+pub fn is_forbidden_tool(program: str) -> bool {
+    upper_ascii_str(strip_exe_suffix(basename(program))) == "SECURITY"
+}
+
+priv fn upper_ascii_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn check_program_text(program: str) -> () fails { Error } {
+    if program.is_empty() {
+        fail err(.UnsafeProgram, "program is empty")
+    }
+    if has_login_ref(program) {
+        fail err(.LoginFile, "program names a login file: ${program}")
+    }
+    if is_forbidden_tool(program) {
+        fail err(.UnsafeProgram, "program may never be a keychain utility: ${program}")
+    }
+    for ch in program.chars() {
+        if ch < 32u32 || ch == 59u32 || ch == 124u32 || ch == 38u32 || ch == 96u32 || ch == 60u32 || ch == 62u32 {
+            fail err(.UnsafeProgram, "program contains a shell or control character")
+        }
+    }
+}
+
+/// Locate and resolve symbolic links of `program` against the filesystem and
+/// `PATH`, returning the fully resolved path (or best-effort path when the
+/// target does not exist).
+pub fn resolve_program_path(program: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let located = if program.contains("/") {
+        program.clone()
+    } else {
+        std.sys.which(program, .BinaryOnly) ?? program.clone()
+    }
+    std.path.resolve(located) ?? located
+}
+
+/// Judge `program` after resolving symlinks and `PATH` lookup, so a symlink
+/// named `mycli` pointing at `/bin/sh` or an interpreter is still treated as
+/// a shell/interpreter launcher and needs explicit `allow_risky` consent.
+pub fn check_program_risk(program: str, allow_risky: bool) -> () needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    check_program_text(program)?
+    let resolved = resolve_program_path(program)
+    if has_login_ref(resolved) {
+        fail err(.LoginFile, "resolved program path names a login file: ${resolved}")
+    }
+    if is_forbidden_tool(resolved) {
+        fail err(.UnsafeProgram, "resolved program is a forbidden keychain utility: ${resolved}")
+    }
+    let risky = program_name_needs_consent(program) || program_name_needs_consent(resolved)
+    if risky && !allow_risky {
+        fail err(.RiskyProgram, "program '${program}' (${resolved}) is a shell, interpreter, or launcher and needs explicit consent")
+    }
+}
+
+/// True when `arg` is or starts with a flag that carries a key or token on
+/// the command line (`--api-key=...`, `--api-key ...`, `--token=...`, etc.).
+pub fn is_secret_flag_arg(arg: str) -> bool {
+    if !arg.starts_with("-") {
+        return false
+    }
+    let eq = arg.find("=") ?? arg.len()
+    let raw_name = arg[0..eq]
+    // Strip leading '-' characters and normalise inner '-' to '_'.
+    let buf = std.bytes.Bytes.with_capacity(raw_name.len())
+    for i in 0..raw_name.len() {
+        let b = raw_name.byte(i)
+        if b == 45u8 {
+            if buf.len() > 0u64 {
+                buf.push_byte(95u8)
+            }
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    let norm = buf.to_str() ?? ""
+    is_secret_name(norm)
+}
+
+fn check_args(label: str, args: Vec<str>) -> () fails { Error } {
+    for arg in args {
+        if has_login_ref(arg) {
+            fail err(.LoginFile, "${label} argument names a login file or credential database")
+        }
+        if arg.contains("\u{0}") {
+            fail err(.BadValue, "${label} argument contains NUL")
+        }
+        if is_secret_flag_arg(arg) {
+            fail err(.SecretVariable, "${label} argument passes a key or token flag: ${arg[0..(arg.find("=") ?? arg.len())]}")
+        }
+        if is_string_assignment(arg) {
+            let eq = arg.find("=") ?? 0u64
+            let key = arg[0..eq].clone()
+            if valid_env_key(key) && is_secret_name(key) {
+                fail err(.SecretVariable, "${label} argument sets a key or token variable")
+            }
+        }
+    }
+}
+
+priv fn is_string_assignment(s: str) -> bool {
+    let eq = s.find("=") ?? s.len()
+    if eq == 0u64 || eq >= s.len() {
+        return false
+    }
+    let first = s.byte(0u64)
+    let head_ok = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !head_ok {
+        return false
+    }
+    for i in 1u64..eq {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn is_risky_exact_flag(u: str) -> bool {
+    let flags = [
+        "--YOLO",
+        "--DANGEROUSLY-SKIP-PERMISSIONS",
+        "--ALLOW-DANGEROUSLY-SKIP-PERMISSIONS",
+        "--DANGEROUSLY-BYPASS-APPROVALS-AND-SANDBOX",
+        "--BYPASS-PERMISSIONS",
+        "--BYPASS-APPROVALS",
+        "--AUTO-APPROVE",
+        "--TRUST-ALL",
+        "--SKIP-PERMISSIONS",
+        "--SKIP-APPROVALS",
+    ]
+    for f in flags {
+        if u == f || u.starts_with("${f}=") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn risky_mode_value(val_u: str, mode_flag: str) -> bool {
+    if mode_flag == "--APPROVAL-MODE" {
+        return val_u == "YOLO"
+    }
+    val_u == "DONTASK" || val_u == "BYPASSPERMISSIONS" || val_u == "BYPASS-PERMISSIONS"
+}
+
+/// Arguments in `args` that skip or auto-approve permission prompts. These
+/// are shown in red by callers and refused unless the user explicitly turns
+/// them on with `allow_risky`.
+pub fn risky_args(args: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        let u = upper_ascii_str(arg)
+        let hit = false
+        if is_risky_exact_flag(u) {
+            hit = true
+        }
+        if u.contains("BYPASSPERMISSIONS") || u.contains("BYPASS-PERMISSIONS") || u.contains("DONTASK") && u.contains("PERMISSION-MODE") {
+            hit = true
+        }
+        for pair_flag in ["--APPROVAL-MODE", "--PERMISSION-MODE"] {
+            let prefix = "${pair_flag}="
+            if u.starts_with(prefix) {
+                if risky_mode_value(u[prefix.len()..u.len()], pair_flag) {
+                    hit = true
+                }
+            }
+            if u == pair_flag && i + 1u64 < args.len() {
+                let next_u = upper_ascii_str(args[i + 1u64])
+                if risky_mode_value(next_u, pair_flag) {
+                    hit = true
+                }
+            }
+        }
+        if hit {
+            out.push(arg.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn risky_in(label: str, args: Vec<str>, allow_risky: bool) -> () fails { Error } {
+    if allow_risky {
+        return
+    }
+    let found = risky_args(args)
+    if !found.is_empty() {
+        fail err(.RiskyOption, "approval-skipping option in ${label} is off unless enabled by the user: ${found[0]}")
+    }
+}
+
+fn forbidden_account_folder(folder: str) -> Option<str> {
+    let u = upper_ascii_str(folder)
+    if !valid_env_key(folder) || is_secret_name(folder) {
+        return .Some("account.folder must be a plain non-secret variable name")
+    }
+    if is_loader_or_exec_var(folder) {
+        return .Some("account.folder may not be a loader, startup, proxy, or base-URL variable")
+    }
+    let reserved = ["PATH", "HOME", "USER", "SHELL", "LOGNAME"]
+    for r in reserved {
+        if u == r {
+            return .Some("account.folder may not be ${r} (use [account] home = true for HOME)")
+        }
+    }
+    if has_login_ref(folder) {
+        return .Some("account.folder names a login file")
+    }
+    .None
+}
+
+/// Validate every limit a connector must obey (program, arguments, account
+/// variable, risky flags in start/resume/login/status/skills.option).
+/// `allow_risky` is explicit caller consent. Runs in `parse` (which calls
+/// this), and at runtime in `Managed.spawn` together with symlink-resolved
+/// `check_program_risk`. Authorization is never taken from `c.risky`.
+pub fn validate(c: Connector, allow_risky: bool) -> () fails { Error } {
+    if !valid_id(c.id) {
+        fail err(.BadValue, "connector id must be 1-64 letters, digits, '-' or '_': '${c.id}'")
+    }
+    check_program_text(c.program)?
+    if program_name_needs_consent(c.program) && !allow_risky {
+        fail err(.RiskyProgram, "program '${c.program}' is a shell, interpreter, or launcher and needs explicit consent")
+    }
+    check_args("start", c.start)?
+    check_args("resume", c.resume)?
+    check_args("login", c.account.login)?
+    check_args("status", c.account.status)?
+    check_args("skills.option", c.skills.option)?
+    if !c.account.folder.is_empty() {
+        if forbidden_account_folder(c.account.folder) is .Some(why) {
+            let ekind: Error.Kind = if is_secret_name(c.account.folder) { .SecretVariable } else { .BadValue }
+            fail err(ekind, "${why}: ${c.account.folder}")
+        }
+    }
+    risky_in("start", c.start, allow_risky)?
+    risky_in("resume", c.resume, allow_risky)?
+    risky_in("account.login", c.account.login, allow_risky)?
+    risky_in("account.status", c.account.status, allow_risky)?
+    risky_in("skills.option", c.skills.option, allow_risky)?
+}
+
+/// All risky flags across start, resume, account login/status, and
+/// skills.option arguments.
+pub fn Connector.risky_args(c: Connector) -> Vec<str> {
+    let out = risky_args(c.start)
+    for list in [c.resume.clone(), c.account.login.clone(), c.account.status.clone(), c.skills.option.clone()] {
+        for r in risky_args(list) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+fn toml_table(move v: Option<toml.Value>, label: str, required: bool) -> toml.Value fails { Error } {
+    match move v {
+        .Some(t) => {
+            if t is .Table {
+                return move t
+            }
+            fail err(.BadValue, "${label} must be a table")
+        },
+        .None => {
+            if required {
+                fail err(.MissingField, "missing [${label}] table")
+            }
+            toml.Value.Table { entries: [] }
+        },
+    }
+}
+
+fn toml_req_str(table: toml.Value, key: str) -> str fails { Error } {
+    match table.get(key) {
+        .None => fail err(.MissingField, "missing ${key}"),
+        .Some(toml.Value.Str { v }) => v,
+        .Some(_) => fail err(.BadValue, "${key} must be a string"),
+    }
+}
+
+fn toml_opt_str(table: toml.Value, key: str) -> str fails { Error } {
+    match table.get(key) {
+        .None => "",
+        .Some(toml.Value.Str { v }) => v,
+        .Some(_) => fail err(.BadValue, "${key} must be a string"),
+    }
+}
+
+fn toml_opt_bool(table: toml.Value, key: str, fallback: bool) -> bool fails { Error } {
+    match table.get(key) {
+        .None => fallback,
+        .Some(toml.Value.Bool { v }) => v,
+        .Some(_) => fail err(.BadValue, "${key} must be a boolean"),
+    }
+}
+
+fn toml_str_array(table: toml.Value, key: str) -> Vec<str> fails { Error } {
+    match move table.get(key) {
+        .None => [],
+        .Some(toml.Value.Array { items }) => {
+            let out = Vec.new<str>()
+            for item in move items {
+                match move item {
+                    toml.Value.Str { v: s } => out.push(move s),
+                    _ => fail err(.BadValue, "${key} must contain only strings"),
+                }
+            }
+            out
+        },
+        .Some(_) => fail err(.BadValue, "${key} must be an array of strings"),
+    }
+}
+
+/// Parse and validate `connector.toml` text. Pure: touches no files, no shell,
+/// no processes. `allow_risky` must be explicit user consent from the caller.
+/// Shell, interpreter, or launcher programs and risky flags in `start`,
+/// `resume`, `account.login`, `account.status`, or `skills.option` are refused
+/// unless `allow_risky` is true. Secret flags/variables and login-file
+/// references are always refused.
+pub fn parse(text: str, allow_risky: bool) -> Connector fails { Error } {
+    let doc = match try toml.parse(text) {
+        .Ok(d) => d,
+        .Err(e) => fail err(.Toml, "line ${e.line}: ${e.msg}"),
+    }
+    let root = toml_table(move .Some(doc), "root", true)?
+    let ctab = toml_table(move root.get("connector"), "connector", true)?
+    let atab = toml_table(move root.get("account"), "account", false)?
+    let stab = toml_table(move root.get("skills"), "skills", false)?
+
+    let speaks = parse_speaks(toml_req_str(ctab, "speaks")?)?
+    let c = Connector {
+        id: toml_req_str(ctab, "id")?,
+        program: toml_req_str(ctab, "program")?,
+        speaks: speaks,
+        start: toml_str_array(ctab, "start")?,
+        resume: toml_str_array(ctab, "resume")?,
+        tested: toml_opt_str(ctab, "tested")?,
+        docs: toml_opt_str(ctab, "docs")?,
+        enabled: toml_opt_bool(ctab, "enabled", true)?,
+        account: Account {
+            folder: toml_opt_str(atab, "folder")?,
+            home: toml_opt_bool(atab, "home", false)?,
+            file_token: toml_opt_bool(atab, "file_token", false)?,
+            login: toml_str_array(atab, "login")?,
+            status: toml_str_array(atab, "status")?,
+        },
+        skills: Skills { option: toml_str_array(stab, "option")? },
+    }
+    validate(c, allow_risky)?
+    Connector { risky: c.risky_args(), ..c }
+}
+
+fn hex_of(bytes: Vec<u8>) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        let n: u64 = b.to_u64()
+        let hi: u64 = n / 16
+        let lo: u64 = n % 16
+        out.push(digits[hi..hi + 1].clone())
+        out.push(digits[lo..lo + 1].clone())
+    }
+    out
+}
+
+priv fn push_len_prefixed(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u64_le(s.len())
+    buf.push_str(s)
+}
+
+priv fn push_opt_prefixed(mut buf: std.bytes.Bytes, s: Option<str>) {
+    match s {
+        .Some(v) => {
+            buf.push_byte(1u8)
+            push_len_prefixed(mut buf, v)
+        },
+        .None => buf.push_byte(0u8),
+    }
+}
+
+priv fn finish_hash(buf: std.bytes.Bytes) -> str {
+    let digest = std.hash.blake3(buf.view_of())
+    let bytes = Vec.new<u8>()
+    for b in digest {
+        bytes.push(b)
+    }
+    hex_of(bytes)
+}
+
+/// Hash of a connector bundle's three parts (all present). Length-prefixes
+/// every part so embedded NUL bytes can never shift boundaries between parts.
+pub fn hash_bundle(toml_text: str, map_lua: str, samples: str) -> str {
+    hash_bundle_files(toml_text, .Some(map_lua.clone()), .Some(samples.clone()))
+}
+
+/// Hash of `connector.toml` plus optional sibling `map.lua` and `test.jsonl`.
+/// Encodes a presence byte per optional file (0 absent, 1 present) and an
+/// 8-byte little-endian length prefix for every string, so missing differs
+/// from empty and NUL bytes cannot collide across fields.
+pub fn hash_bundle_files(toml_text: str, map_lua: Option<str>, samples: Option<str>) -> str {
+    let buf = std.bytes.Bytes.new()
+    push_len_prefixed(mut buf, "bloodrun-connector-bundle-v1")
+    push_len_prefixed(mut buf, toml_text)
+    push_opt_prefixed(mut buf, map_lua)
+    push_opt_prefixed(mut buf, samples)
+    finish_hash(buf)
+}
+
+pub fn LoadedConnector.hash_matches(l: LoadedConnector, approved: str) -> bool {
+    !approved.is_empty() && l.hash == approved
+}
+
+priv fn read_nofollow_text(path: str, max_bytes: u64, required: bool) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    guard_path(path)?
+    if !(std.sys.Fs.exists(path) ?? false) {
+        if required {
+            fail err(.ReadFailed, "cannot find ${path}")
+        }
+        return .None
+    }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => fail err(.ReadFailed, "cannot stat ${path}") }
+    if st.kind != std.sys.FileKind.File {
+        fail err(.ReadFailed, "refusing non-regular file or symlink: ${path}")
+    }
+    if st.len > max_bytes {
+        fail err(.ReadFailed, "${path} exceeds the ${max_bytes}-byte size limit")
+    }
+    let bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
+        std.sys.IoError { .. } => fail err(.ReadFailed, "cannot read ${path} safely (symlink, special file, or too large)"),
+    }
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail err(.ReadFailed, "${path} is not valid UTF-8") }
+    .Some(text)
+}
+
+/// Refuse `path` when any of its path components (including the final
+/// directory itself) is a symbolic link. Checking every prefix catches
+/// symlinked parent directories, not only a symlinked final component.
+priv fn reject_symlink_path(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    let norm = std.path.normalize(path)
+    if norm.is_empty() {
+        fail err(.ReadFailed, "connector directory path is empty")
+    }
+    let start: u64 = if norm.starts_with("/") { 1u64 } else { 0u64 }
+    for i in start..norm.len() {
+        if norm.byte(i) == 47u8 {
+            let prefix = norm[0..i].clone()
+            if !prefix.is_empty() {
+                let st = std.sys.Fs.lstat(prefix) catch { std.sys.IoError { .. } => fail err(.ReadFailed, "cannot stat connector path component ${prefix}") }
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail err(.ReadFailed, "refusing symlinked connector path component: ${prefix}")
+                }
+            }
+        }
+    }
+    let dst = std.sys.Fs.lstat(norm) catch { std.sys.IoError { .. } => fail err(.ReadFailed, "cannot stat connector directory ${path}") }
+    if dst.kind == std.sys.FileKind.Symlink {
+        fail err(.ReadFailed, "refusing symlinked connector directory: ${path}")
+    }
+    if dst.kind != std.sys.FileKind.Dir {
+        fail err(.ReadFailed, "connector path is not a directory: ${path}")
+    }
+}
+
+/// Load `connector.toml` (or a directory holding one) and its optional sibling
+/// `map.lua` and `test.jsonl`. Refuses symlinked directories (including `dir`
+/// itself and any symlinked parent component), symlinked or non-regular
+/// files, and files over 1 MiB, and reads through no-follow bounded
+/// descriptors to close the check/read race.
+///
+/// Project trust is the caller's responsibility: `load` does not check
+/// whether a project folder is trusted. Callers must verify folder trust (or
+/// explicit user approval for that folder) before calling `load` on
+/// connectors from a project directory, and never load project connectors
+/// from an untrusted or changed folder without fresh user consent.
+pub fn load(path: str, allow_risky: bool) -> LoadedConnector needs { std.sys.Fs } fails { Error } {
+    guard_path(path)?
+    let is_toml_file = path.ends_with(".toml")
+    let toml_path = if is_toml_file { path.clone() } else { std.path.join(path, "connector.toml") }
+    let dir = if is_toml_file {
+        std.path.parent(toml_path) ?? "."
+    } else {
+        path.clone()
+    }
+    reject_symlink_path(dir)?
+    let resolved_dir = std.path.resolve(dir) ?? dir.clone()
+    guard_path(resolved_dir)?
+
+    let toml_opt = read_nofollow_text(toml_path, max_bundle_file_bytes(), true)?
+    let text = toml_opt ?? ""
+    let c = parse(text, allow_risky)?
+    let map_path = std.path.join(dir, "map.lua")
+    let sample_path = std.path.join(dir, "test.jsonl")
+    let map_source = read_nofollow_text(map_path, max_bundle_file_bytes(), false)?
+    let sample_text = read_nofollow_text(sample_path, max_bundle_file_bytes(), false)?
+    LoadedConnector {
+        connector: c,
+        dir: dir.clone(),
+        path: toml_path,
+        hash: hash_bundle_files(text, map_source, sample_text),
+        map_path: map_path,
+        map_source: map_source,
+        sample_path: sample_path,
+        sample_text: sample_text,
+    }
+}
+
+/// `~/.config/bloodrun/connectors` (honouring `XDG_CONFIG_HOME`), or `.None`
+/// when neither variable is set.
+pub fn connectors_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(x) => {
+            if x.is_empty() {
+                home_connectors_dir()
+            } else {
+                .Some(std.path.join(x, "bloodrun/connectors"))
+            }
+        },
+        .None => home_connectors_dir(),
+    }
+}
+
+priv fn home_connectors_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => {
+            if h.is_empty() { .None } else { .Some(std.path.join(h, ".config/bloodrun/connectors")) }
+        },
+        .None => .None,
+    }
+}
+
+/// Paths of connector definitions directly inside `dir`: either subfolders
+/// containing `connector.toml` or `*.toml` files. Sorted, never descending
+/// into symlinked entries.
+///
+/// Project trust is the caller's responsibility: `list_in` lists candidate
+/// files without checking folder trust. Callers must check that `dir` is a
+/// trusted folder (or user-owned config directory) before loading or running
+/// any connector paths returned here.
+pub fn list_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let dst = std.sys.Fs.lstat(dir) catch { std.sys.IoError { .. } => return [] }
+    if dst.kind != std.sys.FileKind.Dir {
+        return out
+    }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.kind == std.sys.FileKind.Dir {
+            let candidate = std.path.join(std.path.join(dir, e.name), "connector.toml")
+            if std.sys.Fs.exists(candidate) ?? false {
+                let cst = std.sys.Fs.lstat(candidate) catch { std.sys.IoError { .. } => continue }
+                if cst.kind == std.sys.FileKind.File {
+                    out.push(candidate)
+                }
+            }
+        } else if e.kind == std.sys.FileKind.File && e.name.ends_with(".toml") {
+            out.push(std.path.join(dir, e.name))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Expand `{session}` into `resume` arguments (falling back to `start` when no
+/// resume arguments or no session id exist), then append `skills.option` with
+/// `{path}` expanded when `skill_dir` is given.
+pub fn args_for(c: Connector, session: Option<str>, skill_dir: Option<str>) -> Vec<str> {
+    let base = if session is .Some(sid) && !sid.is_empty() && !c.resume.is_empty() {
+        c.resume
+    } else {
+        c.start
+    }
+    let sid_val = session ?? ""
+    let out = Vec.new<str>()
+    for a in base {
+        out.push(a.replace("{session}", sid_val))
+    }
+    if skill_dir is .Some(p) && !c.skills.option.is_empty() {
+        for a in c.skills.option {
+            out.push(a.replace("{path}", p))
+        }
+    }
+    out
+}

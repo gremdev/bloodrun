@@ -1,0 +1,312 @@
+namespace agents
+
+/// Per-call choices for `connector_test`. `live` defaults to false: callers
+/// pass `live: true` only after telling the user the live run may spend a few
+/// tokens. `hello_line` / `hello_expect` let callers run a prompt check in a
+/// driver's framing; without them protocol-specific prompt/approval steps are
+/// reported in `Report.skipped` for the drivers (T41+) to run.
+pub struct TestOptions {
+    pub live: bool = false
+    pub allow_risky: bool = false
+    pub timeout_ms: u64 = 8_000
+    pub cwd: str = ""
+    pub account_dir: Option<str> = .None
+    pub skill_dir: Option<str> = .None
+    pub extra_env: Vec<(str, str)> = []
+    pub hello_line: str = ""
+    pub hello_expect: str = ""
+    pub session_id: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Check {
+    pub name: str
+    pub ok: bool
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub id: str
+    pub speaks: str
+    pub level: u8
+    pub hash: str
+    pub live_run: bool
+    pub ok: bool
+    pub checks: Vec<Check>
+    pub skipped: Vec<str>
+}
+
+/// Short text summary for terminals and models.
+pub fn Report.summary(r: Report) -> str {
+    let out = "connector ${r.id} (${r.speaks}, level ${r.level}) hash ${r.hash}\n"
+    for c in r.checks {
+        if c.ok {
+            out.push("PASS ")
+        } else {
+            out.push("FAIL ")
+        }
+        out.push(c.name)
+        out.push(": ")
+        out.push(c.detail)
+        out.push("\n")
+    }
+    for s in r.skipped {
+        out.push("SKIP ")
+        out.push(s)
+        out.push("\n")
+    }
+    out.push(if r.ok { "result: ok\n" } else { "result: failed\n" })
+    out
+}
+
+fn check_ok(name: str, ok: bool, detail: str) -> Check {
+    Check { name: name.clone(), ok: ok, detail: detail.clone() }
+}
+
+priv fn json_valid_complete(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let r: Result<(), std.json.Bad> = try {
+        cur.skip_value()?
+        ()
+    }
+    r.is_ok() && cur.at_end()
+}
+
+priv fn json_has_id(line: str, want: u64) -> bool {
+    let bytes = std.bytes.of_str(line)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let idc_r: Result<Option<std.json.Cursor>, std.json.Bad> = try cur.get_field("id")
+    match move idc_r {
+        .Ok(.Some(c)) => {
+            let n: Result<u64, std.json.Bad> = try c.as_u64()
+            match move n {
+                .Ok(v) => v == want,
+                .Err(_) => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Validate JSON Lines sample text: non-empty (ignoring blank lines) and every
+/// non-blank line a complete JSON value. Returns `(valid_lines, bad_lines)`.
+pub fn sample_counts(text: str) -> (u64, u64) {
+    let good: u64 = 0u64
+    let bad: u64 = 0u64
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        if json_valid_complete(t) {
+            good += 1u64
+        } else {
+            bad += 1u64
+        }
+    }
+    (good, bad)
+}
+
+fn samples_check(loaded: LoadedConnector, mut checks: Vec<Check>) {
+    let speaks = loaded.connector.speaks
+    if loaded.sample_text is .Some(text) {
+        let counts = sample_counts(text)
+        let good = counts.0
+        let bad = counts.1
+        let ok = bad == 0u64 && (good > 0u64 || speaks != .Jsonl)
+        checks.push(check_ok(
+            "samples",
+            ok,
+            "${good} valid JSONL sample lines, ${bad} malformed",
+        ))
+    } else if speaks == .Jsonl {
+        checks.push(check_ok("samples", false, "test.jsonl is required for a jsonl connector"))
+    } else {
+        checks.push(check_ok("samples", true, "no test.jsonl (optional for ${speaks.name()})"))
+    }
+    if speaks == .Jsonl {
+        let has_map = loaded.map_source is .Some(m) && !m.trim().is_empty()
+        checks.push(check_ok(
+            "map.lua",
+            has_map,
+            if has_map { "map.lua present (${loaded.map_path})" } else { "map.lua missing or empty" },
+        ))
+    }
+}
+
+priv fn acp_initialize_line() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientInfo\":{\"name\":\"bloodrun\",\"title\":\"Bloodrun\",\"version\":\"0.1.0\"},\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false}}}"
+}
+
+priv fn pump_until_match(mut m: Manager, key: str, needle: str, want_json_id: bool, timeout_ms: u64) -> (bool, u64) needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let lines_seen: u64 = 0u64
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            break
+        }
+        let remain_ms = (deadline - now) / 1_000_000u64
+        let slice_ms = if remain_ms > 200u64 { 200u64 } else { if remain_ms == 0u64 { 1u64 } else { remain_ms } }
+        let lr: Result<Vec<str>, Error> = try m.read_lines(key, slice_ms)
+        let lines = match move lr {
+            .Ok(ls) => ls,
+            .Err(_) => return (false, lines_seen),
+        }
+        for line in lines {
+            lines_seen += 1u64
+            if want_json_id && json_has_id(line, 1u64) {
+                return (true, lines_seen)
+            }
+            if !want_json_id && !needle.is_empty() && line.contains(needle) {
+                return (true, lines_seen)
+            }
+            if !want_json_id && needle.is_empty() {
+                return (true, lines_seen)
+            }
+        }
+        if !m.is_live(key) {
+            break
+        }
+    }
+    (false, lines_seen)
+}
+
+priv fn stderr_suffix(mut m: Manager, key: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let t = m.stderr_tail(key).trim()
+    if t.is_empty() {
+        ""
+    } else {
+        "; stderr: ${t}"
+    }
+}
+
+fn limits_check(c: Connector, allow_risky: bool) -> () needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    validate(c, allow_risky)?
+    check_program_risk(c.program, allow_risky)?
+}
+
+/// Run connector checks. Offline checks (limits, off switch, samples) always
+/// run. Live checks run only with `options.live == true` and always stop the
+/// child process group before returning.
+pub fn connector_test(loaded: LoadedConnector, options: TestOptions) -> Report needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let c = loaded.connector
+    let checks = Vec.new<Check>()
+    let skipped = Vec.new<str>()
+    
+    checks.push(check_ok(
+        "enabled",
+        c.enabled,
+        if c.enabled { "connector is enabled" } else { "connector is switched off (enabled = false)" },
+    ))
+
+    let lim_res: Result<(), Error> = try limits_check(c, options.allow_risky)
+    let limits_ok = lim_res.is_ok()
+    let limits_detail = match move lim_res {
+        .Ok(_) => "connector limits pass (named program, no shell, no login files or key/token vars)",
+        .Err(e) => e.detail,
+    }
+    checks.push(check_ok("limits", limits_ok, limits_detail))
+
+    if c.risky_args().len() > 0u64 {
+        let n = c.risky_args().len()
+        skipped.push("${n} approval-skipping option(s) present; shown in red and off unless enabled")
+    }
+
+    samples_check(loaded, mut checks)
+
+    if options.live {
+        let m = Manager.new(default_idle_ms(), 500u64)
+        let spec = ProcessSpec {
+            connector: c.clone(),
+            cwd: options.cwd.clone(),
+            account_dir: options.account_dir.clone(),
+            skill_dir: options.skill_dir.clone(),
+            extra_env: options.extra_env.clone(),
+            session_id: options.session_id.clone(),
+        }
+        let key = "__connector_test__"
+        let spawn_res: Result<u32, Error> = try m.start(key, spec, options.allow_risky)
+        match move spawn_res {
+            .Err(e) => {
+                checks.push(check_ok("spawn", false, e.detail))
+            },
+            .Ok(pid) => {
+                checks.push(check_ok("spawn", pid > 0u32, "started pid ${pid} with cleaned environment"))
+                if options.session_id is .Some(sid) {
+                    m.set_session_id(key, sid)
+                }
+
+                if c.speaks == .Acp {
+                    let sent = try {
+                        m.send(key, acp_initialize_line())?
+                        true
+                    } catch {
+                        Error { .. } => false,
+                    }
+                    if sent {
+                        let init_res = pump_until_match(mut m, key, "", true, options.timeout_ms)
+                        let extra = if init_res.0 { "" } else { stderr_suffix(mut m, key) }
+                        checks.push(check_ok("initialize", init_res.0, if init_res.0 { "ACP initialize reply received (${init_res.1} lines)" } else { "no ACP initialize reply within ${options.timeout_ms} ms (${init_res.1} lines)${extra}" }))
+                    } else {
+                        checks.push(check_ok("initialize", false, "could not write initialize to stdin"))
+                    }
+                }
+
+                if !options.hello_line.is_empty() {
+                    let sent_hello = try {
+                        m.send(key, options.hello_line)?
+                        true
+                    } catch {
+                        Error { .. } => false,
+                    }
+                    if sent_hello {
+                        let hello_res = pump_until_match(mut m, key, options.hello_expect, false, options.timeout_ms)
+                        let hextra = if hello_res.0 { "" } else { stderr_suffix(mut m, key) }
+                        checks.push(check_ok("hello", hello_res.0, if hello_res.0 { "prompt check matched (${hello_res.1} lines)" } else { "prompt check did not match within ${options.timeout_ms} ms${hextra}" }))
+                    } else {
+                        checks.push(check_ok("hello", false, "could not write prompt line to stdin"))
+                    }
+                }
+
+                m.stop(key, "connector_test stop")
+                let stopped_ok = !m.is_live(key) && m.is_parked(key)
+                checks.push(check_ok("stop", stopped_ok, "process stopped and session state parked"))
+
+                let resume_res: Result<ResumeResult, Error> = try m.resume(key, options.allow_risky)
+                match move resume_res {
+                    .Ok(rr) => {
+                        let _: Option<Vec<str>> = try m.read_lines(key, 100u64)
+                        checks.push(check_ok("resume", rr.pid > 0u32 && m.is_live(key), "resumed as pid ${rr.pid} (used session args: ${rr.resumed})"))
+                    },
+                    .Err(e) => {
+                        checks.push(check_ok("resume", false, e.detail))
+                    },
+                }
+            },
+        }
+        Manager.close(move m)
+        skipped.push("read-file and approval steps run by the agent driver once connected (T41/T42)")
+    } else {
+        skipped.push("live run skipped: pass TestOptions { live: true } after the user agrees it may spend a few tokens")
+    }
+
+    let all_ok = true
+    for chk in checks {
+        if !chk.ok {
+            all_ok = false
+        }
+    }
+    Report {
+        id: c.id.clone(),
+        speaks: c.speaks.name(),
+        level: c.speaks.level(),
+        hash: loaded.hash.clone(),
+        live_run: options.live,
+        ok: all_ok,
+        checks: checks,
+        skipped: skipped,
+    }
+}
