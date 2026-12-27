@@ -1,0 +1,438 @@
+namespace agents
+
+// Late reports, handovers, spending and time limits, and stops that survive a
+// crash.
+
+priv fn tl_ok(ok: bool, msg: str) fails { TaskFail } {
+    if !ok {
+        dbg(msg.clone())
+        fail TaskFail { reason: msg.clone() }
+    }
+}
+
+priv fn r2_user(cmd: GraphCmd, now_ms: u64) -> GraphRequest {
+    GraphRequest { cmd: cmd.clone(), now_ms: now_ms, actor: .User }
+}
+
+priv fn r2_lead(cmd: GraphCmd, now_ms: u64) -> GraphRequest {
+    GraphRequest { cmd: cmd.clone(), now_ms: now_ms, actor: .Lead }
+}
+
+priv fn r2_worker(cmd: GraphCmd, task_id: str, attempt: u64, now_ms: u64) -> GraphRequest {
+    GraphRequest { cmd: cmd.clone(), now_ms: now_ms, actor: .Worker { task_id: task_id.clone(), attempt: attempt } }
+}
+
+priv fn r2_two_run() -> TaskGraph fails { TaskFail } {
+    let specs: Vec<TaskSpec> = [
+        TaskSpec { id: "t0", brief: "a", agent: "opencode" },
+        TaskSpec { id: "t1", brief: "b", agent: "codex" },
+    ]
+    let g0 = new_graph(GraphInit { tasks: specs, limits: GraphLimits {}, step_approval: .Run })?
+    return graph_apply(g0, treq(.Tick, 0))?.graph
+}
+
+priv fn r2_stop_effects(effects: Vec<TaskEffect>) -> Vec<TaskEffect> {
+    let out: Vec<TaskEffect> = []
+    for e in effects {
+        match e {
+            TaskEffect.StopWorker { .. } => out.push(e.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+test "stale or future worker cannot Spend and stop a task" {
+    let g = r2_two_run()?
+    // Stale attempt 1 after attempt moved on is hard to set up directly; use
+    // fabricated future attempt 999 with matching actor.
+    let fut = graph_apply(g, r2_worker(.Spend { task_id: "t0", attempt: 999, amount_micros: 500 }, "t0", 999, 10))?
+    tl_ok(!fut.accepted && fut.effects.is_empty(), "future Spend must produce no effects, got accepted=${fut.accepted}")?
+    tl_ok(fut.graph.tasks[0].state == .Working && fut.graph.tasks[0].spend_micros == 0, "future Spend must not charge or stop")?
+    // Stale: finish attempt 1, start attempt 2 via exit, then old Spend.
+    let g2 = graph_apply(g, r2_worker(.Exited { task_id: "t0", attempt: 1, reason: "crash" }, "t0", 1, 20))?.graph
+    tl_ok(g2.tasks[0].active_attempt == 2, "attempt 2 running")?
+    let stale = graph_apply(g2, r2_worker(.Spend { task_id: "t0", attempt: 1, amount_micros: 500 }, "t0", 1, 30))?
+    tl_ok(!stale.accepted && stale.graph.tasks[0].spend_micros == 0 && stale.graph.tasks[0].state == .Working, "stale Spend ignored")?
+    // System on behalf of a stale attempt is also ignored (one live check).
+    let sys_stale = graph_apply(g2, GraphRequest { cmd: .Spend { task_id: "t0", attempt: 1, amount_micros: 500 }, now_ms: 40, actor: .System })?
+    tl_ok(!sys_stale.accepted && sys_stale.graph.tasks[0].spend_micros == 0, "system stale Spend ignored")?
+}
+
+test "lead retry or reassign cannot bypass user handover approval" {
+    let specs: Vec<TaskSpec> = [
+        TaskSpec { id: "t0", brief: "a", agent: "agent-a" },
+        TaskSpec { id: "t1", brief: "b", agent: "agent-b", needs: ["t0"] },
+    ]
+    let g0 = new_graph(GraphInit { tasks: specs, limits: GraphLimits {}, step_approval: .Ask })?
+    let g1 = graph_apply(g0, treq(.Tick, 0))?.graph
+    let g2 = graph_apply(g1, r2_worker(.Done { task_id: "t0", attempt: 1, ok: true, report: "ok", changed: [] }, "t0", 1, 10))?.graph
+    tl_ok(g2.tasks[1].state == .NeedsYou && g2.tasks[1].wait == .Handover, "t1 waits for user handover")?
+    // Lead reassign to same agent must not open the gate.
+    let re: Result<GraphChange, TaskFail> = try graph_apply(g2, r2_lead(.Reassign { task_id: "t1", agent: "agent-b" }, 20))
+    match re {
+        .Ok(c) => {
+            tl_ok(c.graph.tasks[1].state != .Working, "lead reassign must not start t1 in ask mode")?
+            tl_ok(!(c.graph.tasks[1].handover_ok && c.graph.tasks[1].handover_agent == "agent-b"), "gate stays closed for lead reassign")?
+        }
+        .Err(e) => tl_ok(e.reason.contains("handover") || e.reason.contains("approval") || e.reason.contains("stop"), "refusal is clear: ${e.reason}")?,
+    }
+    // Lead stop+retry must not open the gate either.
+    let gs = graph_apply(g2, r2_lead(.Stop { task_id: "t1", reason: "stop" }, 30))?.graph
+    let rt: Result<GraphChange, TaskFail> = try graph_apply(gs, r2_lead(.Retry { task_id: "t1" }, 31))
+    match rt {
+        .Ok(c) => tl_ok(c.graph.tasks[1].state != .Working, "lead retry must not start t1 in ask mode")?,
+        .Err(e) => tl_ok(!e.reason.is_empty(), "retry refusal clear")?,
+    }
+    // User approval opens it.
+    let g3 = graph_apply(g2, r2_user(.ApproveStep { task_id: "t1" }, 40))?.graph
+    tl_ok(g3.tasks[1].state == .Working, "user approval starts t1")?
+    // A user-approved retry (same agent/model) does not ask again.
+    let g4 = graph_apply(g3, r2_worker(.Exited { task_id: "t1", attempt: 1, reason: "x" }, "t1", 1, 50))?.graph
+    tl_ok(g4.tasks[1].state == .Working, "retry of approved step restarts without re-asking")?
+    // But a different agent does ask again.
+    let specs2: Vec<TaskSpec> = [
+        TaskSpec { id: "t0", brief: "a", agent: "agent-a" },
+        TaskSpec { id: "t1", brief: "b", agent: "agent-b", needs: ["t0"] },
+    ]
+    let h0 = new_graph(GraphInit { tasks: specs2, limits: GraphLimits {}, step_approval: .Ask })?
+    let h1 = graph_apply(h0, treq(.Tick, 0))?.graph
+    let h2 = graph_apply(h1, r2_worker(.Done { task_id: "t0", attempt: 1, ok: true, report: "ok", changed: [] }, "t0", 1, 10))?.graph
+    let h3 = graph_apply(h2, r2_user(.ApproveStep { task_id: "t1" }, 20))?.graph
+    let h3s = graph_apply(h3, r2_lead(.Stop { task_id: "t1", reason: "pause" }, 25))?.graph
+    let h4 = graph_apply(h3s, r2_lead(.Reassign { task_id: "t1", agent: "other-agent" }, 30))?.graph
+    tl_ok(h4.tasks[1].state == .NeedsYou && h4.tasks[1].wait == .Handover, "different agent asks again in ask mode, got ${h4.tasks[1].state}/${h4.tasks[1].wait}")?
+}
+
+test "lowering lead permission stops running workers above it" {
+    let specs: Vec<TaskSpec> = [TaskSpec { id: "t0", brief: "a", agent: "opencode" }]
+    let g0 = new_graph(GraphInit { tasks: specs, limits: GraphLimits {}, step_approval: .Run, lead_permission: .AutoEdit })?
+    let g1 = graph_apply(g0, treq(.Tick, 0))?.graph
+    tl_ok(g1.tasks[0].state == .Working && g1.tasks[0].granted_perm == .AutoEdit, "running at AutoEdit")?
+    let g2 = graph_apply(g1, r2_user(.SetLeadPermission { level: .ReadOnly }, 10))?
+    tl_ok(g2.graph.tasks[0].state == .Stopped, "task above lowered lead level stopped, got ${g2.graph.tasks[0].state}")?
+    tl_ok(!r2_stop_effects(g2.effects).is_empty(), "StopWorker emitted on lowering")?
+    tl_ok(g2.graph.tasks[0].detail.contains("permission"), "reason names permission lowering")?
+    tl_ok(graph_invariants(g2.graph).is_empty(), "invariants hold: ${graph_invariants(g2.graph)}")?
+}
+
+test "retry after spending-limit stop is refused until user tops up" {
+    let lim = GraphLimits { task_spend_limit_micros: 100 }
+    let specs: Vec<TaskSpec> = [
+        TaskSpec { id: "t0", brief: "a", agent: "opencode" },
+        TaskSpec { id: "t1", brief: "b", agent: "codex", needs: ["t0"] },
+    ]
+    let g0 = new_graph(GraphInit { tasks: specs, limits: lim, step_approval: .Run })?
+    let g1 = graph_apply(g0, treq(.Tick, 0))?.graph
+    let g2 = graph_apply(g1, r2_worker(.Spend { task_id: "t0", attempt: 1, amount_micros: 200 }, "t0", 1, 10))?
+    tl_ok(g2.graph.tasks[0].state == .Stopped, "over-limit task stopped")?
+    // Retry (> limit) refused with reason, nothing queued.
+    let rt: Result<GraphChange, TaskFail> = try graph_apply(g2.graph, r2_user(.Retry { task_id: "t0" }, 20))
+    match rt {
+        .Err(e) => tl_ok(e.reason.contains("spend") || e.reason.contains("TopUpSpend"), "clear spend refusal: ${e.reason}")?,
+        .Ok(c) => fail TaskFail { reason: "retry over spend limit accepted, state=${c.graph.tasks[0].state}" },
+    }
+    tl_ok(g2.graph.tasks[0].state == .Stopped, "still stopped (nothing queued)")?
+    // Only user may top up; lead refused.
+    let bad_top: Result<GraphChange, TaskFail> = try graph_apply(g2.graph, r2_lead(.TopUpSpend { task_id: "t0", amount_micros: 500 }, 25))
+    tl_ok(bad_top.is_err(), "lead may not top up spend")?
+    let g3 = graph_apply(g2.graph, r2_user(.TopUpSpend { task_id: "t0", amount_micros: 500 }, 30))?.graph
+    let g4 = graph_apply(g3, r2_user(.Retry { task_id: "t0" }, 40))?
+    tl_ok(g4.graph.tasks[0].state == .Working, "after user top-up, retry starts")?
+}
+
+test "crash loses no stop; pending effects handed out stops first" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2stop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let init = GraphInit { tasks: [TaskSpec { id: "t0", brief: "a", agent: "opencode" }], limits: GraphLimits {}, step_approval: .Run }
+        let r = GraphRunner.open(tmp.path(), init)?
+        let _ = r.tick(0)?
+        // Stop the task; do NOT execute/confirm the StopWorker effect, then
+        // simulate a crash by reopening from disk.
+        let stop_fx = r.apply(GraphRequest { cmd: .Stop { task_id: "t0", reason: "user stop" }, now_ms: 10, actor: .Lead })?
+        tl_ok(!r2_stop_effects(stop_fx).is_empty(), "StopWorker returned")?
+        let r2 = GraphRunner.open(tmp.path(), init)?
+        let pend = r2.pending_effects()
+        tl_ok(!pend.is_empty(), "unconfirmed effects survive reopen")?
+        let first_is_stop = match pend[0].effect { TaskEffect.StopWorker { .. } => true, _ => false }
+        tl_ok(first_is_stop, "stops handed out before starts on open")?
+        // Confirming each pending effect drains the journal.
+        for pe in pend.clone() {
+            let _ = r2.confirm_effect(pe.effect_id)?
+        }
+        tl_ok(r2.pending_effects().is_empty(), "journal drained after confirms")?
+        tl_ok(r2.graph.tasks[0].state == .Stopped, "task stopped")?
+        // Failed Done: stop of attempt 1 must be in the journal before attempt 2 starts.
+        let init2 = GraphInit { tasks: [TaskSpec { id: "t0", brief: "a", agent: "opencode" }], limits: GraphLimits {}, step_approval: .Run }
+        let dir2 = std.path.join(tmp.path(), "b")
+        let s1 = GraphRunner.open(dir2, init2)?
+        let _ = s1.tick(0)?
+        let fail_fx = s1.apply(r2_worker(.Done { task_id: "t0", attempt: 1, ok: false, report: "bad", changed: [] }, "t0", 1, 10))?
+        tl_ok(!r2_stop_effects(fail_fx).is_empty(), "failed Done returns StopWorker")?
+        let s2 = GraphRunner.open(dir2, init2)?
+        let pend2 = s2.pending_effects()
+        let has_stop1 = false
+        for pe in pend2 {
+            match pe.effect {
+                TaskEffect.StopWorker { attempt, .. } => { if attempt == 1 { has_stop1 = true } }
+                _ => {}
+            }
+        }
+        tl_ok(has_stop1, "unconfirmed stop of attempt 1 still journaled after crash")?
+    }
+}
+
+test "log/snapshot mismatch is an error, never a fresh start; schema required" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2log")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let init = GraphInit { tasks: [TaskSpec { id: "t0", brief: "a", agent: "opencode" }], limits: GraphLimits {}, step_approval: .Run }
+        let r = GraphRunner.open(tmp.path(), init)?
+        let _ = r.tick(0)?
+        let _ = r.apply(GraphRequest { cmd: .Send { task_id: "t0", text: "hi" }, now_ms: 1, actor: .Lead, id: "crash-req" })?
+        // Delete the snapshot: log without snapshot must refuse, not fresh-start.
+        std.sys.Fs.remove(std.path.join(tmp.path(), "task-graph.json"))?
+        let reopen: Result<GraphRunner, TaskFail> = try GraphRunner.open(tmp.path(), init)
+        match reopen {
+            .Err(e) => tl_ok(e.reason.contains("requests.log") || e.reason.contains("snapshot"), "clear error: ${e.reason}")?,
+            .Ok(_) => fail TaskFail { reason: "log without snapshot silently fresh-started" },
+        }
+    }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2log2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let init = GraphInit { tasks: [TaskSpec { id: "t0", brief: "a", agent: "opencode" }], limits: GraphLimits {}, step_approval: .Run }
+        let r = GraphRunner.open(tmp.path(), init)?
+        let _ = r.tick(0)?
+        let _ = r.apply(GraphRequest { cmd: .Send { task_id: "t0", text: "hi" }, now_ms: 1, actor: .Lead, id: "keep-1" })?
+        // Remove the log: snapshot says it must exist.
+        std.sys.Fs.remove(std.path.join(tmp.path(), "requests.log"))?
+        let reopen: Result<GraphRunner, TaskFail> = try GraphRunner.open(tmp.path(), init)
+        match reopen {
+            .Err(e) => tl_ok(e.reason.contains("requests.log"), "clear missing-log error: ${e.reason}")?,
+            .Ok(_) => fail TaskFail { reason: "missing log silently accepted" },
+        }
+    }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2schema")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let init = GraphInit { tasks: [TaskSpec { id: "t0", brief: "a", agent: "opencode" }], limits: GraphLimits {}, step_approval: .Run }
+        let r = GraphRunner.open(tmp.path(), init)?
+        let text = std.sys.Fs.read(r.snapshot_path())?.view_of().to_vec().to_str()?
+        let noschema = text.replace("\"schema\":1", "")
+        tl_ok(!noschema.contains("\"schema\""), "stripped schema for probe")?
+        std.sys.Fs.write(r.snapshot_path(), std.bytes.of_str(noschema))?
+        let loaded: Result<Option<TaskGraph>, TaskFail> = try load_saved_graph(tmp.path())
+        match loaded {
+            .Err(e) => tl_ok(e.reason.contains("schema"), "schema error clear: ${e.reason}")?,
+            .Ok(_) => fail TaskFail { reason: "missing schema accepted" },
+        }
+    }
+}
+
+test "half-written log tail cut only when snapshot holds the id" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2half")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let init = GraphInit { tasks: [TaskSpec { id: "t0", brief: "a", agent: "opencode" }], limits: GraphLimits {}, step_approval: .Run }
+        let r = GraphRunner.open(tmp.path(), init)?
+        let _ = r.tick(0)?
+        let _ = r.apply(GraphRequest { cmd: .Send { task_id: "t0", text: "hi" }, now_ms: 1, actor: .Lead, id: "held-id" })?
+        // Append a half-written tail whose id IS in the snapshot window.
+        let lp = std.path.join(tmp.path(), "requests.log")
+        let fd = std.sys.Fs.open(lp, std.sys.OpenHow.Append)?
+        let w1: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str("held-id").view_of())
+        std.sys.Fs.close_quiet(move fd)
+        match w1 {
+            .Ok(_) => {}
+            .Err(_) => fail TaskFail { reason: "append held-id failed" },
+        }
+        let r2 = GraphRunner.open(tmp.path(), init)?
+        // Fresh id still applies afterwards (tail did not corrupt the log).
+        let fx = r2.apply(GraphRequest { cmd: .Send { task_id: "t0", text: "next" }, now_ms: 2, actor: .Lead, id: "next-id" })?
+        tl_ok(!fx.is_empty(), "fresh request applies after cut tail")?
+        // Now a half-written tail NOT in the snapshot must refuse.
+        let fd2 = std.sys.Fs.open(lp, std.sys.OpenHow.Append)?
+        let w2: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd2, std.bytes.of_str("unknown-tail").view_of())
+        std.sys.Fs.close_quiet(move fd2)
+        match w2 {
+            .Ok(_) => {}
+            .Err(_) => fail TaskFail { reason: "append unknown-tail failed" },
+        }
+        let reopen: Result<GraphRunner, TaskFail> = try GraphRunner.open(tmp.path(), init)
+        match reopen {
+            .Err(e) => tl_ok(e.reason.contains("half-written"), "clear half-line error: ${e.reason}")?,
+            .Ok(_) => fail TaskFail { reason: "unknown half-written tail silently accepted" },
+        }
+    }
+}
+
+test "permission ids are graph-minted and unique per task and attempt" {
+    let g = r2_two_run()?
+    let g1 = graph_apply(g, r2_worker(.PermAsk { id: "same-id", task_id: "t0", attempt: 1, subject: "a", why: "w" }, "t0", 1, 1))?.graph
+    let g2 = graph_apply(g1, r2_worker(.PermAsk { id: "same-id", task_id: "t1", attempt: 1, subject: "b", why: "w" }, "t1", 1, 2))?.graph
+    let pend_t1 = false
+    for p in g2.perms {
+        if p.task_id == "t1" && p.status == .Pending { pend_t1 = true }
+    }
+    tl_ok(pend_t1, "second task's permission with same worker id is recorded (minted ids differ)")?
+    tl_ok(g2.perms[0].id != g2.perms[1].id, "minted ids differ")?
+    tl_ok(g2.perms[0].worker_id == "same-id" && g2.perms[1].worker_id == "same-id", "worker ids stored beside minted ids")?
+    // ABA: a stale answer naming the old minted id cannot answer the new one.
+    let old_minted = g2.perms[0].id.clone()
+    let g3 = graph_apply(g2, r2_user(.PermAnswer { id: old_minted.clone(), allow: true, why: "ok" }, 3))?.graph
+    let g4 = graph_apply(g3, r2_worker(.Done { task_id: "t0", attempt: 1, ok: true, report: "done", changed: [] }, "t0", 1, 4))?.graph
+    let g5 = graph_apply(g4, r2_worker(.PermAsk { id: "same-id", task_id: "t1", attempt: 1, subject: "c", why: "w" }, "t1", 1, 5))?.graph
+    let late = graph_apply(g5, r2_user(.PermAnswer { id: old_minted.clone(), allow: true, why: "late" }, 6))?
+    tl_ok(late.effects.is_empty(), "stale minted-id answer reaches nobody")?
+}
+
+test "late answer for an old question cannot wake a new question" {
+    let specs: Vec<TaskSpec> = [TaskSpec { id: "t0", brief: "a", agent: "opencode" }]
+    let g0 = new_graph(GraphInit { tasks: specs, limits: GraphLimits {}, step_approval: .Run })?
+    let g1 = graph_apply(g0, treq(.Tick, 0))?.graph
+    let g2 = graph_apply(g1, r2_worker(.Ask { task_id: "t0", attempt: 1, question: "q1?" }, "t0", 1, 10))?.graph
+    let q1 = g2.tasks[0].question_id.clone()
+    tl_ok(!q1.is_empty(), "graph minted a question id")?
+    let g3 = graph_apply(g2, r2_lead(.Answer { task_id: "t0", question_id: q1.clone(), text: "a1" }, 20))?.graph
+    tl_ok(g3.tasks[0].state == .Working, "answered question wakes worker")?
+    let g4 = graph_apply(g3, r2_worker(.Exited { task_id: "t0", attempt: 1, reason: "x" }, "t0", 1, 30))?.graph
+    let g5 = graph_apply(g4, r2_worker(.Ask { task_id: "t0", attempt: 2, question: "q2?" }, "t0", 2, 40))?.graph
+    tl_ok(g5.tasks[0].question_id != q1, "new question has a new id")?
+    let late = graph_apply(g5, r2_lead(.Answer { task_id: "t0", question_id: q1.clone(), text: "late" }, 50))?
+    tl_ok(!late.accepted && late.effects.is_empty(), "late answer for old question ignored")?
+    tl_ok(late.graph.tasks[0].state == .NeedsYou, "new question still waiting")?
+    // The right id still works.
+    let ok_ans = graph_apply(g5, r2_lead(.Answer { task_id: "t0", question_id: g5.tasks[0].question_id.clone(), text: "a2" }, 60))?
+    tl_ok(ok_ans.accepted && ok_ans.graph.tasks[0].state == .Working, "answer with current id works")?
+}
+
+test "per-task time accumulates over all attempts" {
+    let lim = GraphLimits { task_time_limit_ms: 10000 }
+    let specs: Vec<TaskSpec> = [TaskSpec { id: "t0", brief: "a", agent: "opencode" }]
+    let g0 = new_graph(GraphInit { tasks: specs, limits: lim, step_approval: .Run })?
+    let g1 = graph_apply(g0, treq(.Tick, 0))?.graph
+    let g2 = graph_apply(g1, treq(.Tick, 5000))?.graph
+    tl_ok(g2.tasks[0].used_ms == 5000, "used 5000 on attempt 1 (${g2.tasks[0].used_ms})")?
+    let g3 = graph_apply(g2, r2_worker(.Exited { task_id: "t0", attempt: 1, reason: "x" }, "t0", 1, 5000))?.graph
+    // Automatic retry starts attempt 2; used_ms must carry over, not reset.
+    tl_ok(g3.tasks[0].active_attempt == 2 && g3.tasks[0].used_ms == 5000, "attempt 2 carries used_ms over (${g3.tasks[0].used_ms})")?
+    let g4 = graph_apply(g3, treq(.Tick, 10000))?.graph
+    tl_ok(g4.tasks[0].used_ms == 10000, "11s total would exceed; exactly at limit now")?
+    let g5 = graph_apply(g4, treq(.Tick, 10001))?
+    tl_ok(g5.graph.tasks[0].state == .Stopped && g5.graph.tasks[0].detail.contains("working-time limit"), "stopped when accumulated time reaches limit")?
+}
+
+test "lasting refusals cascade and refuse instead of queueing forever" {
+    // 10: permission-refused task's dependents stop too.
+    let specs: Vec<TaskSpec> = [
+        TaskSpec { id: "t0", brief: "a", agent: "opencode" },
+        TaskSpec { id: "t1", brief: "b", agent: "codex", perm_level: .Some(.AutoEdit), needs: ["t0"] },
+        TaskSpec { id: "t2", brief: "c", agent: "codex", needs: ["t1"] },
+    ]
+    let g0 = new_graph(GraphInit { tasks: specs, limits: GraphLimits { max_workers: 1 }, step_approval: .Run, lead_permission: .AutoEdit })?
+    let g1 = graph_apply(g0, treq(.Tick, 0))?.graph
+    let g2 = graph_apply(g1, r2_user(.SetLeadPermission { level: .ReadOnly }, 10))?.graph
+    // t0 was running at AutoEdit (inherited) -> stopped by lowering above.
+    let g3 = graph_apply(g2, treq(.Tick, 20))?.graph
+    tl_ok(g3.tasks[1].state == .Stopped && g3.tasks[1].detail.contains("permission"), "t1 refused with permission reason")?
+    tl_ok(g3.tasks[2].state == .Stopped, "dependent t2 stopped too, not queued forever (${g3.tasks[2].state})")?
+    // 11: retry of a dependent whose parent is Stopped is refused.
+    let specs2: Vec<TaskSpec> = [
+        TaskSpec { id: "p0", brief: "a", agent: "opencode" },
+        TaskSpec { id: "c0", brief: "b", agent: "codex", needs: ["p0"] },
+    ]
+    let h0 = new_graph(GraphInit { tasks: specs2, limits: GraphLimits {}, step_approval: .Run })?
+    let h1 = graph_apply(h0, treq(.Tick, 0))?.graph
+    let h2 = graph_apply(h1, r2_lead(.Stop { task_id: "p0", reason: "stop parent" }, 10))?.graph
+    tl_ok(h2.tasks[1].state == .Stopped, "child stopped with parent")?
+    let rt: Result<GraphChange, TaskFail> = try graph_apply(h2, r2_user(.Retry { task_id: "c0" }, 20))
+    match rt {
+        .Err(e) => tl_ok(e.reason.contains("p0") || e.reason.contains("needs"), "clear stopped-parent refusal: ${e.reason}")?,
+        .Ok(c) => fail TaskFail { reason: "retry with stopped parent accepted, state=${c.graph.tasks[0].state}" },
+    }
+    // 12: retry after whole-run time limit is refused until user tops up run time.
+    let lim = GraphLimits { total_time_limit_ms: 10 }
+    let specs3: Vec<TaskSpec> = [TaskSpec { id: "t0", brief: "a", agent: "opencode" }]
+    let k0 = new_graph(GraphInit { tasks: specs3, limits: lim, step_approval: .Run })?
+    let k1 = graph_apply(k0, treq(.Tick, 0))?.graph
+    let k2 = graph_apply(k1, treq(.Tick, 10))?.graph
+    tl_ok(k2.run_stopped, "run stopped by total limit")?
+    let rt2: Result<GraphChange, TaskFail> = try graph_apply(k2, r2_user(.Retry { task_id: "t0" }, 20))
+    match rt2 {
+        .Err(e) => tl_ok(e.reason.contains("run") || e.reason.contains("TopUpRunTime"), "clear run-limit refusal: ${e.reason}")?,
+        .Ok(c) => fail TaskFail { reason: "retry in stopped run accepted, state=${c.graph.tasks[0].state}" },
+    }
+    let k3 = graph_apply(k2, r2_user(.TopUpRunTime { amount_ms: 100000 }, 30))?.graph
+    let k4 = graph_apply(k3, r2_user(.Retry { task_id: "t0" }, 40))?
+    tl_ok(k4.graph.tasks[0].state == .Working, "after user run top-up, retry works")?
+}
+
+test "recipe unclosed or mismatched quotes and empty agent list are errors" {
+    let unclosed: Result<Recipe, TaskFail> = try parse_recipe("---\nname: badq\nroles:\n  r1: { agent: \"opencode }\n---\nBody\n")
+    match unclosed {
+        .Err(e) => tl_ok(e.reason.contains("quote"), "clear quote error: ${e.reason}")?,
+        .Ok(r) => fail TaskFail { reason: "unclosed quote accepted as agent '${r.roles[0].agent}'" },
+    }
+    let mismatch: Result<Recipe, TaskFail> = try parse_recipe("---\nname: badq\nroles:\n  r1: { agent: 'opencode\" }\n---\nBody\n")
+    tl_ok(mismatch.is_err(), "mismatched quote refused")?
+    let r = parse_recipe(default_recipe_markdown())?
+    let empty_known: Result<(), TaskFail> = try validate_recipe_agents(r, [])
+    match empty_known {
+        .Err(e) => tl_ok(e.reason.contains("empty"), "empty known-agents error clear: ${e.reason}")?,
+        .Ok(_) => fail TaskFail { reason: "empty known_agents passed validation" },
+    }
+    let unknown: Result<(), TaskFail> = try validate_recipe_agents(r, ["nope"])
+    tl_ok(unknown.is_err(), "unknown agent refused with real list")?
+    let known: Result<(), TaskFail> = try validate_recipe_agents(r, ["claude", "opencode", "codex"])
+    tl_ok(known.is_ok(), "known agents pass")?
+}
+
+test "kill after a save replays pending stop and starts nothing twice" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("r2kill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let specs: Vec<TaskSpec> = [
+            TaskSpec { id: "t0", brief: "a", agent: "opencode" },
+            TaskSpec { id: "t1", brief: "b", agent: "codex" },
+        ]
+        let init = GraphInit { tasks: specs, limits: GraphLimits {}, step_approval: .Run }
+        let r = GraphRunner.open(tmp.path(), init)?
+        let _ = r.tick(0)?
+        // Confirm the starts, then stop t0 and "kill" before confirming the stop.
+        for pe in r.pending_effects().clone() {
+            let _ = r.confirm_effect(pe.effect_id)?
+        }
+        let _ = r.apply(GraphRequest { cmd: .Stop { task_id: "t0", reason: "stop" }, now_ms: 10, actor: .Lead })?
+        // Reopen (crash): pending must contain the stop, and no start of t0.
+        let r2 = GraphRunner.open(tmp.path(), init)?
+        let pend = r2.pending_effects()
+        let stops: u64 = 0
+        let starts_t0: u64 = 0
+        for pe in pend.clone() {
+            match pe.effect {
+                TaskEffect.StopWorker { task_id, .. } => { if task_id == "t0" { stops += 1 } }
+                TaskEffect.StartWorker { task_id, .. } => { if task_id == "t0" { starts_t0 += 1 } }
+                _ => {}
+            }
+        }
+        tl_ok(stops == 1, "exactly the lost stop is handed out again")?
+        tl_ok(starts_t0 == 0, "nothing starts twice for t0")?
+        for pe in pend.clone() {
+            let _ = r2.confirm_effect(pe.effect_id)?
+        }
+        tl_ok(r2.pending_effects().is_empty(), "journal drained")?
+        // Recover after confirming must not re-emit the stop as a new effect.
+        let rec = r2.recover(20)?
+        let rec_stops_t0: u64 = 0
+        for e in rec.clone() {
+            match e {
+                TaskEffect.StopWorker { task_id, .. } => { if task_id == "t0" { rec_stops_t0 += 1 } }
+                _ => {}
+            }
+        }
+        tl_ok(rec_stops_t0 == 0, "confirmed stop not re-emitted by recover")?
+    }
+}
+

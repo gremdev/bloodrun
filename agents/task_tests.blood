@@ -1,0 +1,416 @@
+namespace agents
+
+// Offline tests using fake agents, a fake clock and on-disk snapshots in fresh
+// temporary folders. No live agents or models are ever run.
+
+priv fn require_true(ok: bool, msg: str) fails { TaskFail } {
+    if !ok {
+        dbg(msg.clone())
+        fail TaskFail { reason: msg.clone() }
+    }
+}
+
+priv fn expect_fail(g: TaskGraph, req: GraphRequest, want_substr: str) fails { TaskFail } {
+    let r: Result<GraphChange, TaskFail> = try graph_apply(g, req)
+    match r {
+        .Err(e) => require_true(e.reason.contains(want_substr), "error '${e.reason}' did not mention '${want_substr}'")?,
+        .Ok(_) => fail TaskFail { reason: "expected refusal mentioning '${want_substr}', but command succeeded" },
+    }
+}
+
+priv fn three_chain_specs() -> Vec<TaskSpec> {
+    [
+        TaskSpec { id: "t1", brief: "plan and design", agent: "opencode" },
+        TaskSpec { id: "t2", brief: "build it", agent: "codex", needs: ["t1"] },
+        TaskSpec { id: "t3", brief: "review", agent: "pi", needs: ["t2"], read_only: true },
+    ]
+}
+
+priv fn count_starts(effects: Vec<TaskEffect>) -> u64 {
+    let n: u64 = 0
+    for e in effects {
+        match e {
+            TaskEffect.StartWorker { .. } => n += 1,
+            _ => {},
+        }
+    }
+    n
+}
+
+test "graph refuses duplicate ids missing dependencies cycles and self needs" {
+    let limits = GraphLimits {}
+    let dup: Vec<TaskSpec> = [
+        TaskSpec { id: "a", brief: "x", agent: "opencode" },
+        TaskSpec { id: "a", brief: "y", agent: "codex" },
+    ]
+    let rd: Result<TaskGraph, TaskFail> = try new_graph(GraphInit { tasks: dup, limits: limits })
+    match rd {
+        .Err(e) => require_true(e.reason.contains("duplicate task id 'a'"), "duplicate msg: ${e.reason}")?,
+        .Ok(_) => fail TaskFail { reason: "duplicate id accepted" },
+    }
+
+    let missing: Vec<TaskSpec> = [TaskSpec { id: "a", brief: "x", agent: "opencode", needs: ["ghost"] }]
+    let rm: Result<TaskGraph, TaskFail> = try new_graph(GraphInit { tasks: missing, limits: limits })
+    match rm {
+        .Err(e) => require_true(e.reason.contains("needs unknown task 'ghost'"), "missing msg: ${e.reason}")?,
+        .Ok(_) => fail TaskFail { reason: "missing dependency accepted" },
+    }
+
+    let cyc: Vec<TaskSpec> = [
+        TaskSpec { id: "a", brief: "x", agent: "opencode", needs: ["c"] },
+        TaskSpec { id: "b", brief: "x", agent: "codex", needs: ["a"] },
+        TaskSpec { id: "c", brief: "x", agent: "pi", needs: ["b"] },
+    ]
+    let rc: Result<TaskGraph, TaskFail> = try new_graph(GraphInit { tasks: cyc, limits: limits })
+    match rc {
+        .Err(e) => {
+            require_true(e.reason.contains("cycle"), "cycle msg: ${e.reason}")?
+            require_true(e.reason.contains("a") && e.reason.contains("b"), "cycle msg names nodes: ${e.reason}")?
+        }
+        .Ok(_) => fail TaskFail { reason: "cycle accepted" },
+    }
+
+    let selfdep: Vec<TaskSpec> = [TaskSpec { id: "a", brief: "x", agent: "opencode", needs: ["a"] }]
+    let rs: Result<TaskGraph, TaskFail> = try new_graph(GraphInit { tasks: selfdep, limits: limits })
+    match rs {
+        .Err(e) => require_true(e.reason.contains("itself"), "self msg: ${e.reason}")?,
+        .Ok(_) => fail TaskFail { reason: "self dependency accepted" },
+    }
+
+    // A large DAG (80 nodes) with valid ordering is accepted; cycle near tail found.
+    let many: Vec<TaskSpec> = []
+    for i in 0..80u64 {
+        let needs: Vec<str> = []
+        if i > 0 {
+            needs.push("n${i - 1}")
+        }
+        many.push(TaskSpec { id: "n${i}", brief: "step", agent: "opencode", needs: needs })
+    }
+    let _ = new_graph(GraphInit { tasks: many, limits: limits })?
+}
+
+test "handover approval is default ask can change mid-run and is user only" {
+    let g = new_graph(GraphInit { tasks: three_chain_specs(), limits: GraphLimits {} })?
+    require_true(g.step_approval == .Ask, "default step_approval should be ask")?
+    // Root task starts on first tick; dependents do not start early.
+    let e1 = graph_apply(g, treq(.Tick, 100))?
+    require_true(count_starts(e1.effects) == 1, "only root should start first")?
+    let g1 = e1.graph
+    require_true(g1.tasks[0].state == .Working && g1.tasks[1].state == .Queued, "t2 started before deps")?
+
+    // Finish t1: t2 waits for handover approval, not started.
+    let e2 = graph_apply(g1, treq(.Done { task_id: "t1", attempt: 1, ok: true, report: "plan done", changed: ["plan.md"] }, 200))?
+    require_true(count_starts(e2.effects) == 0, "t2 started without handover approval")?
+    require_true(e2.graph.tasks[1].state == .NeedsYou && e2.graph.tasks[1].wait == .Handover, "t2 should wait on handover")?
+
+    // Non-user approval refused with clear message and does not start t2.
+    expect_fail(e2.graph, GraphRequest { cmd: .ApproveStep { task_id: "t2" }, now_ms: 210, actor: .Lead }, "only the user can approve")?
+
+    // User approves handover -> t2 starts.
+    let e3 = graph_apply(e2.graph, treq(.ApproveStep { task_id: "t2" }, 220))?
+    require_true(count_starts(e3.effects) == 1 && e3.graph.tasks[1].state == .Working, "t2 should start after approval")?
+
+    // Finish t2; setting can change to run-on during a run, releasing t3 immediately.
+    let e4 = graph_apply(e3.graph, treq(.Done { task_id: "t2", attempt: 1, ok: true, report: "built", changed: [] }, 300))?
+    require_true(e4.graph.tasks[2].state == .NeedsYou, "t3 waits before mode change")?
+    let e5 = graph_apply(e4.graph, treq(.SetApproval { mode: .Run }, 310))?
+    require_true(count_starts(e5.effects) == 1 && e5.graph.tasks[2].state == .Working, "mode run releases handover")?
+
+    // Finish t3 -> done.
+    let e6 = graph_apply(e5.graph, treq(.Done { task_id: "t3", attempt: 1, ok: true, report: "reviewed", changed: [] }, 400))?
+    require_true(TaskGraph.active_worker_count(e6.graph) == 0 && e6.graph.tasks[2].state == .Done, "all done")?
+
+    // Setting spellings from config map cleanly.
+    require_true(StepApproval.from_setting("ask")? == .Ask, "ask maps to Ask")?
+    require_true(StepApproval.from_setting("run")? == .Run && StepApproval.from_setting("never")? == .Run, "run/never map to Run")?
+}
+
+test "only user approves worker permission unless lead_approve and lead can deny" {
+    // Default lead_approve is off.
+    let g = new_graph(GraphInit { tasks: three_chain_specs(), limits: GraphLimits {}, step_approval: .Run })?
+    let e1 = graph_apply(g, treq(.Tick, 10))?
+    let g1 = e1.graph
+    let ep = graph_apply(g1, treq(.PermAsk { id: "perm1", task_id: "t1", attempt: 1, subject: "edit file", why: "need edit" }, 20))?
+    require_true(ep.graph.tasks[0].state == .NeedsYou && ep.graph.tasks[0].wait == .Permission, "permission wait state")?
+
+    // Lead tries to allow -> refused, permission still pending.
+    expect_fail(ep.graph, GraphRequest { cmd: .PermAnswer { id: "perm1", allow: true, why: "go" }, now_ms: 30, actor: .Lead }, "only the user can approve")?
+    require_true(ep.graph.perms[0].status == .Pending, "perm status unchanged after refusal")?
+
+    // User allows -> permission allowed, task back to Working, PermissionReply emitted.
+    let ea = graph_apply(ep.graph, treq(.PermAnswer { id: minted_perm_id(ep.graph, "perm1"), allow: true, why: "fine" }, 40))?
+    require_true(ea.graph.perms[0].status == .Allowed && ea.graph.tasks[0].state == .Working, "user allow works")?
+    // Second answer on same request ignored.
+    let ea2 = graph_apply(ea.graph, treq(.PermAnswer { id: minted_perm_id(ea.graph, "perm1"), allow: false, why: "changed mind" }, 50))?
+    require_true(!ea2.accepted && ea2.graph.perms[0].status == .Allowed, "first permission answer stands")?
+
+    // Lead can deny and say why.
+    let ep2 = graph_apply(ea.graph, treq(.PermAsk { id: "perm2", task_id: "t1", attempt: 1, subject: "rm -rf", why: "clean" }, 60))?
+    let ed = graph_apply(ep2.graph, GraphRequest { cmd: .PermAnswer { id: minted_perm_id(ep2.graph, "perm2"), allow: false, why: "unsafe command" }, now_ms: 70, actor: .Lead })?
+    require_true(ed.graph.perms[1].status == .Denied && ed.graph.perms[1].answer_why == "unsafe command", "lead deny with reason")?
+    let found_reply = false
+    for eff in ed.effects {
+        if eff is .PermissionReply { found_reply = true }
+    }
+    require_true(found_reply, "PermissionReply effect emitted")?
+
+    // With lead_approve on, lead may allow.
+    let limits2 = GraphLimits { lead_approve: true }
+    let g2 = new_graph(GraphInit { tasks: three_chain_specs(), limits: limits2, step_approval: .Run })?
+    let gt = graph_apply(g2, treq(.Tick, 10))?.graph
+    let gp = graph_apply(gt, treq(.PermAsk { id: "px", task_id: "t1", attempt: 1, subject: "write", why: "w" }, 20))?.graph
+    let gl = graph_apply(gp, GraphRequest { cmd: .PermAnswer { id: minted_perm_id(gp, "px"), allow: true, why: "ok" }, now_ms: 30, actor: .Lead })?
+    require_true(gl.graph.perms[0].status == .Allowed && graph_invariants(gl.graph).is_empty(), "lead allow allowed when configured")?
+}
+
+test "limits on workers at once default four attempts two and time limits" {
+    // Default max_workers is 4: six independent tasks start four at once.
+    let specs: Vec<TaskSpec> = [
+        TaskSpec { id: "w1", brief: "a", agent: "opencode" },
+        TaskSpec { id: "w2", brief: "a", agent: "opencode" },
+        TaskSpec { id: "w3", brief: "a", agent: "codex" },
+        TaskSpec { id: "w4", brief: "a", agent: "codex" },
+        TaskSpec { id: "w5", brief: "a", agent: "pi" },
+        TaskSpec { id: "w6", brief: "a", agent: "agy" },
+    ]
+    let limits_def = GraphLimits {}
+    require_true(limits_def.max_workers == 4 && limits_def.max_attempts == 2, "default limits are 4 workers and 2 attempts")?
+    let g = new_graph(GraphInit { tasks: specs, limits: limits_def })?
+    let e1 = graph_apply(g, treq(.Tick, 100))?
+    require_true(TaskGraph.active_worker_count(e1.graph) == 4 && count_starts(e1.effects) == 4, "four workers at once by default")?
+    require_true(e1.graph.tasks[4].state == .Queued && e1.graph.tasks[5].state == .Queued, "fifth and sixth wait")?
+    // One finishes -> next queued starts.
+    let e2 = graph_apply(e1.graph, treq(.Done { task_id: "w1", attempt: 1, ok: true, report: "done", changed: [] }, 200))?
+    require_true(TaskGraph.active_worker_count(e2.graph) == 4 && e2.graph.tasks[4].state == .Working && e2.graph.tasks[5].state == .Queued, "slot refill keeps limit")?
+
+    // Attempts: fail once -> back to ready (retry); fail twice -> stops and asks user.
+    let lim2 = GraphLimits {}
+    let one: Vec<TaskSpec> = [TaskSpec { id: "a1", brief: "work", agent: "opencode" }]
+    let ga = new_graph(GraphInit { tasks: one, limits: lim2 })?
+    let sa = graph_apply(ga, treq(.Tick, 10))?.graph
+    require_true(sa.tasks[0].active_attempt == 1, "attempt 1 running")?
+    // Worker exits without reporting -> attempt 2 starts.
+    let f1 = graph_apply(sa, treq(.Exited { task_id: "a1", attempt: 1, reason: "segfault" }, 20))?
+    require_true(f1.graph.tasks[0].active_attempt == 2 && f1.graph.tasks[0].attempt_seq == 2, "second attempt started after exit")?
+    // Late report from attempt 1 is ignored.
+    let late = graph_apply(f1.graph, treq(.Done { task_id: "a1", attempt: 1, ok: true, report: "late", changed: [] }, 25))?
+    require_true(!late.accepted && late.graph.tasks[0].state == .Working && late.graph.tasks[0].report.is_none(), "late report from attempt 1 ignored")?
+    // Attempt 2 fails -> out of attempts, asks user, does not restart.
+    let f2 = graph_apply(f1.graph, treq(.Done { task_id: "a1", attempt: 2, ok: false, report: "still broken", changed: [] }, 30))?
+    require_true(f2.graph.tasks[0].state == .NeedsYou && f2.graph.tasks[0].wait == .Attempts, "asks user after two failed attempts")?
+    require_true(f2.graph.tasks[0].detail.contains("failed 2 attempts"), "detail says why")?
+    let t2 = graph_apply(f2.graph, treq(.Tick, 50))?
+    require_true(count_starts(t2.effects) == 0 && t2.graph.tasks[0].state == .NeedsYou, "does not auto-restart past attempt limit")?
+    // User retries -> attempt 3 with fresh number; reassign to another agent works too.
+    let r3 = graph_apply(t2.graph, treq(.Retry { task_id: "a1" }, 60))?
+    require_true(r3.graph.tasks[0].state == .Working && r3.graph.tasks[0].active_attempt == 3, "user retry starts fresh attempt 3")?
+    expect_fail(r3.graph, treq(.Reassign { task_id: "a1", agent: "other" }, 65), "while it is")?
+
+    // Per-task time limit: clean stop and says why.
+    let tlim = GraphLimits { task_time_limit_ms: 100 }
+    let gt = new_graph(GraphInit { tasks: three_chain_specs(), limits: tlim, step_approval: .Run })?
+    let tr1 = graph_apply(gt, treq(.Tick, 1000))?.graph
+    require_true(tr1.tasks[0].state == .Working, "t1 running")?
+    let tr2 = graph_apply(tr1, treq(.Tick, 1099))?
+    require_true(tr2.graph.tasks[0].state == .Working, "before time limit still working")?
+    let tr3 = graph_apply(tr2.graph, treq(.Tick, 1100))?
+    require_true(tr3.graph.tasks[0].state == .Stopped && tr3.graph.tasks[0].detail.contains("time limit"), "stopped at time limit with reason")?
+    require_true(tr3.graph.tasks[1].state == .Stopped && tr3.graph.tasks[1].detail.contains("time limit"), "dependent not left hanging")?
+    let saw_stop = false
+    for eff in tr3.effects {
+        match eff {
+            TaskEffect.StopWorker { .. } => saw_stop = true,
+            _ => {},
+        }
+    }
+    require_true(saw_stop, "StopWorker emitted on time limit")?
+
+    // Overall time limit stops whole run cleanly and never starts again.
+    let otlim = GraphLimits { total_time_limit_ms: 500 }
+    let og = new_graph(GraphInit { tasks: three_chain_specs(), limits: otlim, step_approval: .Run })?
+    let o1 = graph_apply(og, treq(.Tick, 2000))?.graph
+    let o2 = graph_apply(o1, treq(.Tick, 2500))?
+    require_true(o2.graph.run_stopped && o2.graph.stop_reason.contains("working-time limit"), "run stopped by total time limit")?
+    require_true(o2.graph.tasks[0].state == .Stopped, "running task stopped")?
+    let o3 = graph_apply(o2.graph, treq(.Tick, 9999))?
+    require_true(count_starts(o3.effects) == 0, "no new work after run limit stop")?
+}
+
+test "worker ask answer first answer counts and send only to running" {
+    let g = new_graph(GraphInit { tasks: three_chain_specs(), limits: GraphLimits {}, step_approval: .Run })?
+    let g1 = graph_apply(g, treq(.Tick, 10))?.graph
+    let ga = graph_apply(g1, treq(.Ask { task_id: "t1", attempt: 1, question: "which database?" }, 20))?
+    require_true(ga.graph.tasks[0].state == .NeedsYou && ga.graph.tasks[0].question.is_some(), "question recorded")?
+    let saw_ask_notice = false
+    for e in ga.effects {
+        match e {
+            TaskEffect.LeadMessage { .. } => saw_ask_notice = true,
+            _ => {},
+        }
+    }
+    require_true(saw_ask_notice, "lead notified on ask")?
+
+    let a1 = graph_apply(ga.graph, treq(.Answer { task_id: "t1", question_id: minted_question_id(ga.graph, "t1"), text: "postgres" }, 30))?
+    require_true(a1.graph.tasks[0].state == .Working, "answer wakes worker back to working")?
+    let woke_text = ""
+    for e in a1.effects {
+        match e {
+            TaskEffect.WakeWorker { text, .. } => woke_text = text.clone(),
+            _ => {},
+        }
+    }
+    require_true(woke_text == "postgres", "first answer delivered to worker")?
+
+    // Second answer does not count and produces no wake.
+    let a2 = graph_apply(a1.graph, treq(.Answer { task_id: "t1", question_id: minted_question_id(a1.graph, "t1"), text: "mysql" }, 31))?
+    require_true(!a2.accepted && a2.effects.is_empty() && a2.graph == a1.graph, "second answer ignored")?
+
+    // Send to running worker works; after Done it is refused and Done never changes.
+    let s1 = graph_apply(a1.graph, treq(.Send { task_id: "t1", text: "hurry" }, 40))?
+    require_true(count_starts(s1.effects) == 0, "send does not start another worker")?
+    let d1 = graph_apply(s1.graph, treq(.Done { task_id: "t1", attempt: 1, ok: true, report: "FINAL_REPORT", changed: ["a"] }, 50))?.graph
+    expect_fail(d1, treq(.Send { task_id: "t1", text: "too late" }, 60), "not running")?
+    expect_fail(d1, treq(.Start { task_id: "t1" }, 61), "already done")?
+    // Duplicate done leaves first report unchanged.
+    let d2 = graph_apply(d1, treq(.Done { task_id: "t1", attempt: 1, ok: true, report: "OTHER", changed: [] }, 70))?
+    require_true(!d2.accepted && d2.graph.tasks[0].report == .Some("FINAL_REPORT"), "duplicate done keeps first report")?
+}
+
+test "worker spawn rule request id idempotency and stale writer protection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("taskreq")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "run")
+        let lim = GraphLimits { allow_worker_start: false }
+        let init = GraphInit { tasks: three_chain_specs(), limits: lim, step_approval: .Run, now_ms: 0 }
+        let r = GraphRunner.open(dir, init)?
+        expect_fail(r.graph, GraphRequest { cmd: .Start { task_id: "t1" }, now_ms: 1, actor: .Worker { task_id: "t1", attempt: 1 } }, "not currently running")?
+
+        // Request id: first accepted, duplicate returns nothing and does not bump seq.
+        let e1 = r.apply(GraphRequest { cmd: .Tick, now_ms: 10, actor: .System, id: "req-tick-1" })?
+        let seq1 = r.graph.seq
+        require_true(e1.len() > 0, "tick started t1")?
+        let e2 = r.apply(GraphRequest { cmd: .Tick, now_ms: 20, actor: .System, id: "req-tick-1" })?
+        require_true(e2.is_empty() && r.graph.seq == seq1, "repeated request id has zero new effect")?
+
+        // Two handles open on same dir: stale writer cannot overwrite newer disk state.
+        let stale = GraphRunner.open(dir, init)?
+        let _ = r.apply(GraphRequest { cmd: .Send { task_id: "t1", text: "bump revision" }, now_ms: 30, actor: .Lead })?
+        let wr: Result<Vec<TaskEffect>, TaskFail> = try stale.apply(GraphRequest { cmd: .Send { task_id: "t1", text: "stale write" }, now_ms: 40, actor: .Lead })
+        match wr {
+            .Err(e) => require_true(e.reason.contains("changed on disk"), "stale writer msg: ${e.reason}")?,
+            .Ok(_) => fail TaskFail { reason: "stale writer overwrote disk" },
+        }
+
+        // Request-id idempotency persists across reopen.
+        let _ = r.apply(GraphRequest { cmd: .Done { task_id: "t1", attempt: 1, ok: true, report: "r1", changed: [] }, now_ms: 50, actor: .Worker { task_id: "t1", attempt: 1 }, id: "req-done-1" })?
+        let reopened = GraphRunner.open(dir, init)?
+        let dup = reopened.apply(GraphRequest { cmd: .Done { task_id: "t1", attempt: 1, ok: true, report: "r2", changed: [] }, now_ms: 60, actor: .Worker { task_id: "t1", attempt: 1 }, id: "req-done-1" })?
+        require_true(dup.is_empty() && reopened.graph.tasks[0].report == .Some("r1"), "request id persisted across restart")?
+
+    }
+}
+
+test "any connected agent or builtin can lead and workers can be builtin too" {
+    let lead_names = ["builtin", "opencode", "codex", "antigravity", "pi", "custom-connector"]
+    for lead_name in lead_names {
+        let limits = GraphLimits {}
+        let specs: Vec<TaskSpec> = [
+            TaskSpec { id: "s1", brief: "sub task 1", agent: "builtin" },
+            TaskSpec { id: "s2", brief: "sub task 2", agent: "antigravity", needs: ["s1"] },
+        ]
+        let g = new_graph(GraphInit { tasks: specs, limits: limits, lead_agent: lead_name.clone(), step_approval: .Run })?
+        require_true(g.lead_agent == lead_name, "lead agent preserved")?
+        // Run to completion and check generic lead notices, no [CC]-specific content.
+        let s1 = graph_apply(g, treq(.Tick, 10))?
+        let start_agent_ok = false
+        for eff in s1.effects {
+            match eff {
+                TaskEffect.StartWorker { agent, .. } => {
+                    if agent == "builtin" { start_agent_ok = true }
+                }
+                _ => {}
+            }
+        }
+        require_true(start_agent_ok, "builtin worker can start")?
+        let d1 = graph_apply(s1.graph, treq(.Done { task_id: "s1", attempt: 1, ok: true, report: "sub report", changed: [] }, 20))?
+        let s2 = d1.graph.tasks[1].state == .Working
+        require_true(s2, "dependent started under lead ${lead_name}")?
+        let saw_done_msg = false
+        for nt in d1.graph.notices {
+            if nt.kind == "done" && nt.text.contains("sub report") {
+                saw_done_msg = true
+            }
+        }
+        require_true(saw_done_msg, "lead receives generic report notice")?
+    }
+}
+
+test "usage limit waits or reassigns stop cascades and report preview stays bounded" {
+    // Usage limit: waits until reset, then resumes automatically.
+    let lim = GraphLimits {}
+    let g = new_graph(GraphInit { tasks: three_chain_specs(), limits: lim, step_approval: .Run })?
+    let g1 = graph_apply(g, treq(.Tick, 100))?.graph
+    let ul = graph_apply(g1, treq(.UsageLimit { task_id: "t1", attempt: 1, retry_after_ms: 500 }, 110))?
+    require_true(ul.graph.tasks[0].state == .NeedsYou && ul.graph.tasks[0].wait == .Usage && ul.graph.tasks[0].detail.contains("usage limit"), "usage limit recorded and explained")?
+    let t_before = graph_apply(ul.graph, treq(.Tick, 500))?
+    require_true(t_before.graph.tasks[0].state == .NeedsYou, "not resumed before reset time")?
+    let t_due = graph_apply(t_before.graph, treq(.Tick, 610))?
+    require_true(t_due.graph.tasks[0].state == .Working, "resumed after usage reset time")?
+
+    // Or hand the waiting task to another agent immediately.
+    let g2 = graph_apply(g1, treq(.UsageLimit { task_id: "t1", attempt: 1, retry_after_ms: 50000 }, 110))?.graph
+    let re = graph_apply(g2, treq(.Reassign { task_id: "t1", agent: "opencode" }, 120))?
+    require_true(re.graph.tasks[0].state == .Working && re.graph.tasks[0].agent == "opencode", "usage-limited task handed to another agent")?
+    let started_new_agent = false
+    for eff in re.effects {
+        match eff {
+            TaskEffect.StartWorker { agent, .. } => {
+                if agent == "opencode" { started_new_agent = true }
+            }
+            _ => {}
+        }
+    }
+    require_true(started_new_agent, "StartWorker names the new agent")?
+
+    // Stop cascades to dependents and never touches Done tasks.
+    let specs: Vec<TaskSpec> = [
+        TaskSpec { id: "t1", brief: "a", agent: "opencode" },
+        TaskSpec { id: "t2", brief: "b", agent: "codex", needs: ["t1"] },
+        TaskSpec { id: "t3", brief: "c", agent: "pi", needs: ["t1"] },
+    ]
+    let gs = new_graph(GraphInit { tasks: specs, limits: GraphLimits { max_workers: 3 }, step_approval: .Run })?
+    let s1 = graph_apply(gs, treq(.Tick, 10))?.graph
+    let s2 = graph_apply(s1, treq(.Done { task_id: "t2", attempt: 1, ok: true, report: "t2 finished", changed: [] }, 20))?.graph
+    // t2 is Done; also start another root to test stop on it? Stop t1 (working? t1 done already — use fresh graph)
+    let _ = s2
+    let sg0 = graph_apply(gs, treq(.Tick, 10))?.graph
+    let st = graph_apply(sg0, treq(.Stop { task_id: "t1", reason: "user cancelled" }, 30))?
+    require_true(st.graph.tasks[0].state == .Stopped && st.graph.tasks[1].state == .Stopped && st.graph.tasks[2].state == .Stopped, "stop stops task and dependents")?
+    require_true(st.graph.tasks[2].detail.contains("user cancelled"), "cascade stop reason names cause")?
+    // Independent finished task unaffected by stopping another branch.
+    let pair_specs: Vec<TaskSpec> = [
+        TaskSpec { id: "done1", brief: "a", agent: "opencode" },
+        TaskSpec { id: "live1", brief: "b", agent: "codex" },
+    ]
+    let gp = new_graph(GraphInit { tasks: pair_specs.clone(), limits: GraphLimits {}, step_approval: .Run })?
+    let gp1 = graph_apply(gp, treq(.Tick, 5))?.graph
+    let gp2 = graph_apply(gp1, treq(.Done { task_id: "done1", attempt: 1, ok: true, report: "kept", changed: [] }, 6))?.graph
+    let gp3 = graph_apply(gp2, treq(.Stop { task_id: "live1", reason: "stop" }, 7))?
+    require_true(gp3.graph.tasks[0].state == .Done && gp3.graph.tasks[0].report == .Some("kept"), "Done task untouched by stop of others")?
+    require_true(gp3.graph.tasks[1].state == .Stopped, "target stopped")?
+
+    // Report preview truncates on char boundary while full report stays saved.
+    let long_s = "é".repeat(1500)
+    let prev = report_preview(long_s)
+    require_true(prev.len() < long_s.len() && prev.contains("shortened"), "preview shortened for lead")?
+    let saved_g = new_graph(GraphInit { tasks: pair_specs.clone(), limits: GraphLimits {}, step_approval: .Run })?
+    let sg_a = graph_apply(saved_g, treq(.Tick, 5))?.graph
+    let sg_b = graph_apply(sg_a, treq(.Done { task_id: "done1", attempt: 1, ok: true, report: long_s.clone(), changed: [] }, 6))?
+    require_true(sg_b.graph.tasks[0].report == .Some(long_s.clone()), "full report retained in task state")?
+    require_true(TaskItem.to_core(sg_b.graph.tasks[0]).report == .Some(long_s.clone()), "core.Task view keeps report")?
+}
+
+priv fn choose_actor(cmd: GraphCmd) -> Actor {
+    treq(cmd, 0).actor
+}

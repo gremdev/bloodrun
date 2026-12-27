@@ -1,0 +1,132 @@
+namespace agents
+
+priv fn recipe_need_err(md: str, want: str) fails { TaskFail } {
+    let r: Result<Recipe, TaskFail> = try parse_recipe(md)
+    match r {
+        .Err(e) => {
+            if !e.reason.contains(want) {
+                fail TaskFail { reason: "expected recipe error containing '${want}', got '${e.reason}'" }
+            }
+        }
+        .Ok(_) => fail TaskFail { reason: "expected recipe parse to fail with '${want}', but it succeeded" },
+    }
+}
+
+test "default recipe parses roles order and read_only and runs with any lead" {
+    let r = default_recipe()?
+    assert r.name == "plan-build-review"
+    assert r.roles.len() == 3
+    assert r.roles[0].name == "plan" && r.roles[0].agent == "claude" && r.roles[0].model == .Some("opus")
+    assert r.roles[1].name == "build" && r.roles[1].agent == "opencode" && r.roles[1].needs == ["plan"]
+    assert r.roles[2].name == "review" && r.roles[2].agent == "codex" && r.roles[2].needs == ["build"] && r.roles[2].read_only
+    assert !r.instructions.is_empty()
+
+    // Recipe graph init: read-only reviewer does not want its own worktree.
+    let lim = GraphLimits { max_workers: 2 }
+    let init = recipe_graph_init(r, "improve cache", "builtin", lim, 100)
+    let r2 = new_graph(init)?
+    let t0 = graph_apply(r2, GraphRequest { cmd: .Tick, now_ms: 110, actor: .System })?
+    assert t0.graph.tasks[0].state == .Working
+    assert count_starts_recipe(t0.effects) == 1
+    r2 = t0.graph
+    // Complete plan -> build starts (run-on? default step_approval from init is Ask, so approve build).
+    r2 = graph_apply(r2, GraphRequest { cmd: .Done { task_id: "plan", attempt: 1, ok: true, report: "plan ok", changed: [] }, now_ms: 120, actor: .Worker { task_id: "plan", attempt: 1 } })?.graph
+    r2 = graph_apply(r2, GraphRequest { cmd: .ApproveStep { task_id: "build" }, now_ms: 121, actor: .User })?.graph
+    assert r2.tasks[1].state == .Working
+    let s2 = graph_apply(r2, GraphRequest { cmd: .Done { task_id: "build", attempt: 1, ok: true, report: "built ok", changed: ["src.blood"] }, now_ms: 130, actor: .Worker { task_id: "build", attempt: 1 } })?.graph
+    let appr = graph_apply(s2, GraphRequest { cmd: .ApproveStep { task_id: "review" }, now_ms: 131, actor: .User })?
+    assert appr.graph.tasks[2].state == .Working
+    assert appr.graph.tasks[2].read_only && !TaskItem.wants_worktree(appr.graph.tasks[2])
+}
+
+priv fn count_starts_recipe(effects: Vec<TaskEffect>) -> u64 {
+    let n: u64 = 0
+    for e in effects {
+        match e {
+            TaskEffect.StartWorker { .. } => n += 1,
+            _ => {},
+        }
+    }
+    n
+}
+
+test "custom recipe parses flow lists block roles quotes and parallel needs" {
+    let md = """
+---
+name: custom-fanout
+roles:
+  research:
+    agent: "agy"
+    model: "gemini-helium"
+  one: { agent: "pi", needs: research }
+  two: { agent: "opencode", needs: [research] }
+  join: { agent: "codex", needs: [one, two], account: work, read_only: false }
+---
+Compare and combine.
+"""
+    let r = parse_recipe(md)?
+    assert r.name == "custom-fanout" && r.roles.len() == 4
+    assert r.roles[0].agent == "agy" && r.roles[0].model == .Some("gemini-helium")
+    assert r.roles[1].needs == ["research"] && r.roles[2].needs == ["research"]
+    assert r.roles[3].needs == ["one", "two"] && r.roles[3].account == .Some("work")
+    assert r.instructions == "Compare and combine."
+    let specs = recipe_specs(r, "topic")
+    validate_task_specs(specs)?
+}
+
+test "recipe parser refuses malformed missing fields duplicates and cycles clearly" {
+    recipe_need_err("no front matter", "front-matter")?
+    recipe_need_err("---\nname: x\nroles:\n  a: { agent: pi }\n", "closing '---'")?
+    recipe_need_err("---\nroles:\n  a: { agent: pi }\n---\nbody", "name")?
+    recipe_need_err("---\nname: x\nroles: {}\n---\n", "roles")?
+    recipe_need_err("---\nname: x\nroles:\n  a: { model: m }\n---\n", "missing required field 'agent'")?
+    recipe_need_err("---\nname: x\nroles:\n  a: { agent: pi, bogus: 1 }\n---\n", "unknown field 'bogus'")?
+    recipe_need_err("---\nname: x\nroles:\n  a: { agent: pi, read_only: maybe }\n---\n", "read_only")?
+    recipe_need_err("---\nname: x\nroles:\n  a: { agent: pi }\n  a: { agent: codex }\n---\n", "duplicate role")?
+    recipe_need_err("---\nname: x\nroles:\n  a: { agent: pi, needs: z }\n---\n", "unknown role")?
+    recipe_need_err("---\nname: x\nroles:\n  a: { agent: pi, needs: b }\n  b: { agent: codex, needs: a }\n---\n", "cycle")?
+    recipe_need_err("---\nname: x\nroles:\n  a: { agent: pi, needs: [unclosed }\n---\n", "needs")?
+}
+
+test "recipe loading from disk by name refuses traversal and worktree seam works" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("trec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rdir = std.path.join(tmp.path(), "recipes")
+        std.sys.Fs.create_dir_mode(rdir, 0o700u32)?
+        let rpath = std.path.join(rdir, "my-flow.md")
+        std.sys.Fs.write(rpath, std.bytes.of_str(default_recipe_markdown()))?
+        let loaded = read_named_recipe("my-flow", [rdir.clone()])?
+        assert loaded.name == "plan-build-review"
+
+        let missing: Result<Recipe, TaskFail> = try read_named_recipe("does-not-exist", [rdir.clone()])
+        assert missing.is_err()
+        let traversal: Result<Recipe, TaskFail> = try read_named_recipe("../evil", [rdir.clone()])
+        assert traversal.is_err()
+
+        // Worktree seam: assigned before first attempt, refused once started.
+        let lim = GraphLimits {}
+        let init = GraphInit { tasks: recipe_specs(loaded, ""), limits: lim, lead_agent: "codex", step_approval: .Run, now_ms: 0 }
+        let run = GraphRunner.open(std.path.join(tmp.path(), "run"), init)?
+        run.set_worktree("plan", "/worktrees/plan-1", 1)?
+        run.set_worktree("build", "/worktrees/build-1", 1)?
+        let effs = run.tick(2)?
+        var_ok_worktree(effs)?
+        let badwt: Result<(), TaskFail> = try run.set_worktree("plan", "/other/path", 3)
+        assert badwt.is_err()
+        assert run.graph.tasks[0].worktree == .Some("/worktrees/plan-1")
+    }
+}
+
+priv fn var_ok_worktree(effects: Vec<TaskEffect>) fails { TaskFail } {
+    for e in effects {
+        match e {
+            TaskEffect.StartWorker { task_id, worktree, .. } => {
+                if task_id == "plan" && worktree != .Some("/worktrees/plan-1") {
+                    fail TaskFail { reason: "StartWorker did not carry assigned worktree" }
+                }
+            }
+            _ => {},
+        }
+    }
+}

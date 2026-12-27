@@ -1,0 +1,335 @@
+namespace agents
+
+// Exhaustive explicit-state model checking of the pure task graph rules WITH
+// actors in every generated action. Explores the full bounded reachable state
+// graph (natural termination; the walk asserts it never hits a size cap and
+// finishes with an empty queue frontier), checking state invariants and
+// transition safety properties on every explored concrete transition.
+
+priv fn app_bits(acc: u64, width: u64, value: u64) -> u64 {
+    let mask: u64 = (1u64 << width) - 1u64
+    return (acc << width) | (value & mask)
+}
+
+priv fn b_u(v: bool) -> u64 {
+    if v { 1u64 } else { 0u64 }
+}
+
+priv fn state_code(s: core.AgentState) -> u64 {
+    match s {
+        .Queued => 0
+        .Working => 1
+        .NeedsYou => 2
+        .Done => 3
+        .Failed => 4
+        .Stopped => 5
+    }
+}
+
+priv fn wait_code(w: TaskWait) -> u64 {
+    match w {
+        .None => 0
+        .Handover => 1
+        .Attempts => 2
+        .Question => 3
+        .Permission => 4
+        .Usage => 5
+    }
+}
+
+priv fn cap_u(n: u64, cap: u64) -> u64 {
+    if n > cap { cap } else { n }
+}
+
+// 52-bit injective key over the bounded finite model (no hashing, so distinct
+// bounded-model states never alias).
+priv fn model_key(g: TaskGraph) -> u64 {
+    let k0 = app_bits(0, 1, b_u(g.step_approval == .Ask))
+    let k1 = app_bits(k0, 1, b_u(g.run_stopped))
+    let k1b = app_bits(k1, 3, perm_level_rank(g.lead_permission))
+    let k2 = app_bits(k1b, 1, b_u(g.now_ms >= 10))
+    let ka = pack_task_bits(k2, g.tasks[0], g.now_ms)
+    let kb = pack_task_bits(ka, g.tasks[1], g.now_ms)
+    let kp1 = pack_perm_slot(kb, g, "p1")
+    return pack_perm_slot(kp1, g, "p2")
+}
+
+priv fn pack_task_bits(acc_in: u64, t: TaskItem, now_ms: u64) -> u64 {
+    let a = app_bits(acc_in, 3, state_code(t.state))
+    let a1 = app_bits(a, 3, wait_code(t.wait))
+    let a2 = app_bits(a1, 2, cap_u(t.failures, 2))
+    let a3 = app_bits(a2, 1, b_u(t.attempt_seq > 0))
+    let a4 = app_bits(a3, 1, b_u(t.handover_ok && t.handover_agent == t.agent && t.handover_model == t.model))
+    let a5 = app_bits(a4, 1, b_u(t.question.is_some()))
+    let a6 = app_bits(a5, 1, b_u(t.report.is_some()))
+    let a7 = app_bits(a6, 1, b_u(!t.stopping_attempts.is_empty()))
+    let due = t.wait == .Usage && (t.not_before_ms == 0 || now_ms >= t.not_before_ms)
+    let a8 = app_bits(a7, 1, b_u(due))
+    let a9 = app_bits(a8, 1, b_u(t.not_before_ms > 10))
+    let a10 = app_bits(a9, 2, cap_u(t.spend_micros / 50, 3))
+    let a11 = app_bits(a10, 2, perm_level_rank(t.granted_perm))
+    return app_bits(a11, 1, b_u(t.spend_allowance_micros > 0))
+}
+
+priv fn pack_perm_slot(acc: u64, g: TaskGraph, id: str) -> u64 {
+    let pc: u64 = 0
+    let pt: u64 = 0
+    for p in g.perms {
+        if p.worker_id == id {
+            pc = match p.status {
+                .Pending => 1
+                .Allowed => if p.answered_by == "user" { 2 } else { 3 }
+                .Denied => if p.answered_by == "user" { 4 } else { 5 }
+                .Closed => 6,
+            }
+            pt = if p.task_id == g.tasks[0].id { 1 } else { 2 }
+        }
+    }
+    let a = app_bits(acc, 3, pc)
+    return app_bits(a, 2, pt)
+}
+
+struct ModelStats {
+    states: u64
+    edges: u64
+    refusals: u64
+    saw_done: u64
+    saw_time_limit: u64
+    saw_spend_limit: u64
+    saw_attempts_limit: u64
+    saw_handover: u64
+    saw_multi_perm: u64
+    saw_actor_refusal: u64
+}
+
+priv struct MCOption {
+    cmd: GraphCmd
+    actor: Actor
+}
+
+priv fn model_actions(g: TaskGraph, with_spend: bool) -> Vec<MCOption> {
+    let out: Vec<MCOption> = []
+    for i in 0..g.tasks.len() {
+        let id = g.tasks[i].id.clone()
+        let att = g.tasks[i].active_attempt
+        let a = if att > 0 { att } else { 1u64 }
+        let wa: Actor = .Worker { task_id: id.clone(), attempt: a }
+        let stale_wa: Actor = .Worker { task_id: id.clone(), attempt: if a > 1 { a - 1 } else { 99 } }
+
+        out.push(MCOption { cmd: .Start { task_id: id.clone() }, actor: .User })
+        out.push(MCOption { cmd: .Start { task_id: id.clone() }, actor: .Worker { task_id: id.clone(), attempt: a } })
+        out.push(MCOption { cmd: .ApproveStep { task_id: id.clone() }, actor: .User })
+        out.push(MCOption { cmd: .ApproveStep { task_id: id.clone() }, actor: .Lead })
+        out.push(MCOption { cmd: .Answer { task_id: id.clone(), question_id: "", text: "answer" }, actor: .Lead })
+        out.push(MCOption { cmd: .Stop { task_id: id.clone(), reason: "stop" }, actor: .User })
+        if g.tasks[i].attempt_seq < 3 {
+            out.push(MCOption { cmd: .Retry { task_id: id.clone() }, actor: .User })
+            if i == 0 {
+                out.push(MCOption { cmd: .Retry { task_id: id.clone() }, actor: .Lead })
+            }
+        }
+        if i == 0 {
+            out.push(MCOption { cmd: .Reassign { task_id: id.clone(), agent: "agent-x" }, actor: .Lead })
+            if g.tasks[i].spend_allowance_micros == 0 {
+                out.push(MCOption { cmd: .TopUpSpend { task_id: id.clone(), amount_micros: 100 }, actor: .User })
+            }
+        }
+        out.push(MCOption { cmd: .Done { task_id: id.clone(), attempt: a, ok: true, report: "ok", changed: [] }, actor: wa.clone() })
+        out.push(MCOption { cmd: .Done { task_id: id.clone(), attempt: a, ok: false, report: "bad", changed: [] }, actor: wa.clone() })
+        out.push(MCOption { cmd: .Done { task_id: id.clone(), attempt: a, ok: true, report: "stale", changed: [] }, actor: stale_wa })
+        out.push(MCOption { cmd: .Exited { task_id: id.clone(), attempt: a, reason: "exit" }, actor: .System })
+        out.push(MCOption { cmd: .Ask { task_id: id.clone(), attempt: a, question: "why?" }, actor: wa.clone() })
+        out.push(MCOption { cmd: .UsageLimit { task_id: id.clone(), attempt: a, retry_after_ms: 0 }, actor: wa })
+        if with_spend {
+            out.push(MCOption { cmd: .Spend { task_id: id.clone(), attempt: a, amount_micros: 60 }, actor: .Worker { task_id: id.clone(), attempt: a } })
+        }
+        out.push(MCOption { cmd: .PermAsk { id: "p1", task_id: id.clone(), attempt: att, subject: "edit a", why: "w" }, actor: .Worker { task_id: id.clone(), attempt: a } })
+        if i == 0 {
+            out.push(MCOption { cmd: .PermAsk { id: "p2", task_id: id.clone(), attempt: att, subject: "edit b", why: "w" }, actor: .Worker { task_id: id.clone(), attempt: a } })
+        }
+    }
+    for allow in [true, false] {
+        out.push(MCOption { cmd: .PermAnswer { id: "p1", allow: allow, why: "r" }, actor: .User })
+        out.push(MCOption { cmd: .PermAnswer { id: "p1", allow: allow, why: "r" }, actor: .Lead })
+        out.push(MCOption { cmd: .PermAnswer { id: "p2", allow: allow, why: "r" }, actor: .User })
+    }
+    out.push(MCOption { cmd: .PermAnswer { id: "p1", allow: true, why: "w" }, actor: .Worker { task_id: g.tasks[0].id.clone(), attempt: model_active_attempt(g, g.tasks[0].id) } })
+    out.push(MCOption { cmd: .SetApproval { mode: .Ask }, actor: .User })
+    out.push(MCOption { cmd: .SetApproval { mode: .Run }, actor: .Lead })
+    out.push(MCOption { cmd: .Recover, actor: .System })
+    out.push(MCOption { cmd: .Recover, actor: .Lead })
+    out
+}
+
+priv fn model_active_attempt(g: TaskGraph, id: str) -> u64 {
+    match TaskGraph.index_of(g, id) {
+        .Some(i) => g.tasks[i].active_attempt,
+        .None => 0,
+    }
+}
+
+priv fn ensure_m(ok: bool, msg: str) fails { TaskFail } {
+    if !ok {
+            dbg(msg.clone())
+            fail TaskFail { reason: msg.clone() }
+    }
+}
+
+fn graph_model_check(init: TaskGraph, ticks: Vec<u64>, label: str, with_spend: bool) -> ModelStats fails { TaskFail } {
+    let queue: Vec<TaskGraph> = []
+    let seen: Set<u64> = Set.new()
+    queue.push(init.clone())
+    let _ = seen.insert(model_key(init))
+    let max_states: u64 = 200000
+    let total_edges: u64 = 0
+    let refusals: u64 = 0
+    let s_done: u64 = 0
+    let s_time: u64 = 0
+    let s_spend: u64 = 0
+    let s_att: u64 = 0
+    let s_hand: u64 = 0
+    let s_multi: u64 = 0
+    let s_actor_ref: u64 = 0
+
+    loop (cursor: u64 = 0) {
+        if cursor >= queue.len() {
+            break ModelStats {
+                states: queue.len(),
+                edges: total_edges,
+                refusals: refusals,
+                saw_done: s_done,
+                saw_time_limit: s_time,
+                saw_spend_limit: s_spend,
+                saw_attempts_limit: s_att,
+                saw_handover: s_hand,
+                saw_multi_perm: s_multi,
+                saw_actor_refusal: s_actor_ref,
+            }
+        }
+        let cur = queue[cursor].clone()
+        let inv = graph_invariants(cur)
+        ensure_m(inv.is_empty(), "${label}: state invariant broken at state ${cursor}: ${inv}")?
+        for t in cur.tasks {
+            if t.state == .Done { s_done += 1 }
+            if t.state == .Stopped && t.detail.contains("working-time limit") { s_time += 1 }
+            if t.state == .Stopped && t.detail.contains("spending limit") { s_spend += 1 }
+            if t.state == .NeedsYou && t.wait == .Attempts { s_att += 1 }
+            if t.state == .NeedsYou && t.wait == .Handover { s_hand += 1 }
+        }
+        let pcount: u64 = 0
+        for p in cur.perms {
+            if p.status == .Pending { pcount += 1 }
+        }
+        if pcount >= 2 { s_multi += 1 }
+
+        let opts = model_actions(cur, with_spend)
+        let reqs: Vec<GraphRequest> = []
+        for op in opts {
+            let cmd2: GraphCmd = match op.cmd.clone() {
+                GraphCmd.PermAnswer { id, allow, why } => .PermAnswer { id: minted_perm_id(cur, id.clone()), allow: allow, why: why.clone() },
+                GraphCmd.Answer { task_id, text, .. } => .Answer { task_id: task_id.clone(), question_id: minted_question_id(cur, task_id.clone()), text: text.clone() },
+                other => other,
+            }
+            reqs.push(GraphRequest { cmd: cmd2, now_ms: cur.now_ms, actor: op.actor.clone() })
+        }
+        for now in ticks {
+            if now >= cur.now_ms {
+                reqs.push(GraphRequest { cmd: .Tick, now_ms: now, actor: .System })
+            }
+        }
+        for req in reqs {
+            total_edges += 1
+            let r: Result<GraphChange, TaskFail> = try graph_apply(cur, req)
+            match r {
+                .Err(e) => {
+                    refusals += 1
+                    if e.reason.contains("actor") || e.reason.contains("worker") {
+                        s_actor_ref += 1
+                    }
+                    ensure_m(!e.reason.is_empty(), "${label}: refusal without a clear message")?
+                }
+                .Ok(change) => {
+                    if !change.accepted {
+                        ensure_m(!change.persist, "${label}: non-accepted change asked to persist")?
+                    }
+                    let inv2 = graph_invariants(change.graph)
+                    ensure_m(inv2.is_empty(), "${label}: post-state invariant broken: ${inv2}")?
+                    let tv = transition_violations(cur, change.graph, change.effects)
+                    ensure_m(tv.is_empty(), "${label}: transition violation: ${tv}")?
+                    if seen.insert(model_key(change.graph)) {
+                        ensure_m(queue.len() < max_states, "${label}: exceeded max_states cap (${max_states})")?
+                        queue.push(change.graph)
+                    }
+                }
+            }
+        }
+        continue(cursor + 1)
+    }
+}
+
+priv fn mc_specs() -> Vec<TaskSpec> {
+    [
+        TaskSpec { id: "t0", brief: "first", agent: "agent-a" },
+        TaskSpec { id: "t1", brief: "second", agent: "agent-b", needs: ["t0"] },
+    ]
+}
+
+@timeout(ms: 90000)
+test "model check chain with actors exhaustive transitions default limits" {
+    let g = new_graph(GraphInit { tasks: mc_specs(), limits: GraphLimits {}, lead_permission: .ReadOnly })?
+    let st = graph_model_check(g, [0u64, 10u64], "chain-actor-ask", false)?
+    ensure_m(st.states > 100, "model check visited too few states (${st.states})")?
+    ensure_m(st.edges > 2000, "model check visited too few transitions (${st.edges})")?
+    ensure_m(st.saw_done > 0 && st.saw_attempts_limit > 0 && st.saw_handover > 0, "chain-actor-ask missed key coverage")?
+}
+
+@timeout(ms: 90000)
+test "model check run-on mode with working time and spending limits" {
+    let limits = GraphLimits { max_workers: 1, max_attempts: 2, task_time_limit_ms: 15, task_spend_limit_micros: 50 }
+    let g = new_graph(GraphInit { tasks: mc_specs(), limits: limits, step_approval: .Run })?
+    let st = graph_model_check(g, [0u64, 5u64, 12u64, 20u64], "chain-run-time-spend", true)?
+    ensure_m(st.states > 100, "too few states (${st.states})")?
+    ensure_m(st.saw_done > 0 && st.saw_time_limit > 0, "expected Done and working-time-limit states")?
+    ensure_m(st.saw_spend_limit > 0, "expected spending-limit stops")?
+}
+
+@timeout(ms: 90000)
+test "model check multiple permissions and lead approve on" {
+    let limits = GraphLimits { max_workers: 2, max_attempts: 2, lead_approve: true, task_spend_limit_micros: 500 }
+    let specs: Vec<TaskSpec> = [
+        TaskSpec { id: "t0", brief: "a", agent: "agent-a" },
+        TaskSpec { id: "t1", brief: "b", agent: "agent-b" },
+    ]
+    let g = new_graph(GraphInit { tasks: specs, limits: limits, lead_agent: "opencode", lead_permission: .AutoEdit })?
+    let st = graph_model_check(g, [0u64, 10u64], "parallel-actor", false)?
+    ensure_m(st.states > 100 && st.edges > 2000, "parallel walk too small")?
+    ensure_m(st.saw_multi_perm > 0, "expected states with 2 pending permission requests")?
+}
+
+test "model oracle catches deliberate actor and state mutants" {
+    let base = new_graph(GraphInit { tasks: mc_specs(), limits: GraphLimits {} })?
+    // Mutant 1: dependent starts while dep not Done.
+    let m1 = base.clone()
+    m1.tasks[1].state = .Working
+    m1.tasks[1].attempt_seq = 1
+    m1.tasks[1].active_attempt = 1
+    let e1: Vec<TaskEffect> = [TaskEffect.StartWorker { task_id: "t1", attempt: 1, agent: "agent-b", model: .None, account: .None, brief: "", worktree: .None, read_only: false, perm_level: .Ask, paths: [] }]
+    assert !graph_invariants(m1).is_empty()
+    assert !transition_violations(base, m1, e1).is_empty()
+
+    // Mutant 2: StartWorker grants permission level above lead's ReadOnly level.
+    let low_lead = new_graph(GraphInit { tasks: mc_specs(), limits: GraphLimits {}, lead_permission: .ReadOnly })?
+    let m2 = low_lead.clone()
+    m2.tasks[0].state = .Working
+    m2.tasks[0].attempt_seq = 1
+    m2.tasks[0].active_attempt = 1
+    m2.tasks[0].granted_perm = .AutoEdit
+    let e2: Vec<TaskEffect> = [TaskEffect.StartWorker { task_id: "t0", attempt: 1, agent: "agent-a", model: .None, account: .None, brief: "", worktree: .None, read_only: false, perm_level: .AutoEdit, paths: [] }]
+    assert !transition_violations(low_lead, m2, e2).is_empty()
+
+    // Mutant 3: pending permission exists while task is Working (untracked pending request).
+    let m3 = base.clone()
+    m3.perms.push(PermRequest { id: "p9", task_id: "t0", attempt: 1, subject: "x", why: "y" })
+    m3.tasks[0].active_attempt = 1
+    assert graph_invariants(m3).len() > 0
+}

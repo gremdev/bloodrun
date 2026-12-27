@@ -1,0 +1,429 @@
+namespace agents
+
+// Crash/kill recovery tests against real files on disk.
+//
+// The external world (which attempts were ever spawned, which workers are
+// still running as external processes, and which tasks have finished) lives
+// outside the simulated Bloodrun process and survives simulated kills. On
+// every `StartWorker` effect the fake spawner opens `task-graph.json` from
+// disk and verifies the task's state and attempt were persisted BEFORE the
+// effect is acted on.
+
+struct FakeWorld {
+    spawned: Vec<str>
+    live: Vec<str>
+    finished: Vec<str>
+    wakes: Vec<str>
+    starts_total: u64
+    disk_checks: u64
+}
+
+priv fn new_world() -> FakeWorld {
+    FakeWorld { spawned: [], live: [], finished: [], wakes: [], starts_total: 0, disk_checks: 0 }
+}
+
+priv fn fake_fails(reason: str) -> TaskFail {
+    dbg(reason.clone())
+    TaskFail { reason: reason.clone() }
+}
+
+priv fn world_exec(mut w: FakeWorld, dir: str, e: TaskEffect) -> () needs { std.sys.Fs } fails { TaskFail, std.sys.IoError, std.Malformed, std.json.Bad } {
+    match e {
+        TaskEffect.StartWorker { task_id, attempt, .. } => {
+            let key = "${task_id}#${attempt}"
+            if w.spawned.contains(key) {
+                fail fake_fails("attempt was spawned twice: ${key}")
+            }
+            if w.finished.contains(task_id) {
+                fail fake_fails("task ${task_id} ran again after it finished")
+            }
+            let prefix = "${task_id}#"
+            for live_key in w.live {
+                if live_key.starts_with(prefix) {
+                    fail fake_fails("task ${task_id} has a second live worker while ${live_key} still runs")
+                }
+            }
+            // Verify the durable file on disk already reflects this exact state.
+            let spath = std.path.join(dir, "task-graph.json")
+            let raw = std.sys.Fs.read_regular_bounded_nofollow(spath, 16 * 1024 * 1024)?
+            let text = raw.to_str()?
+            let disk: TaskGraph = std.json.decode<TaskGraph>(text)?
+            match TaskGraph.get(disk, task_id) {
+                .None => fail fake_fails("task ${task_id} missing from on-disk snapshot"),
+                .Some(t) => {
+                    if t.state != .Working || t.active_attempt != attempt {
+                        fail fake_fails("on-disk snapshot before spawn lacks ${key} working (has state ${t.state} attempt ${t.active_attempt})")
+                    }
+                    if !TaskGraph.deps_done(disk, task_id) {
+                        fail fake_fails("task ${task_id} spawned before its dependencies were Done on disk")
+                    }
+                }
+            }
+            w.spawned.push(key.clone())
+            w.live.push(key)
+            w.starts_total += 1
+            w.disk_checks += 1
+        }
+        TaskEffect.StopWorker { task_id, attempt, .. } => {
+            let target = "${task_id}#${attempt}"
+            let kept: Vec<str> = []
+            for k in w.live {
+                if k != target {
+                    kept.push(k.clone())
+                }
+            }
+            w.live = kept
+        }
+        TaskEffect.LeadMessage { notice } => {
+            if w.wakes.len() < 500 {
+                w.wakes.push(notice.text.clone())
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn record_finished(mut w: FakeWorld, init_tasks: Vec<TaskSpec>, g: TaskGraph) {
+    // `init_tasks` is in topological order for our test graphs.
+    for spec in init_tasks {
+        if w.finished.contains(spec.id) {
+            continue
+        }
+        match TaskGraph.get(g, spec.id) {
+            .Some(t) => {
+                if t.state == .Done {
+                    w.finished.push(t.id.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn all_done(g: TaskGraph) -> bool {
+    if g.tasks.is_empty() {
+        return false
+    }
+    for t in g.tasks {
+        if t.state != .Done {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pop_effect(mut xs: Vec<TaskEffect>) -> TaskEffect fails { TaskFail } {
+    if xs.is_empty() {
+        fail fake_fails("internal empty effect queue")
+    }
+    xs.remove(0) catch {
+        NotFound { .. } => fail fake_fails("effect queue remove failed"),
+    }
+}
+
+priv fn choose_progress_cmd(g: TaskGraph) -> GraphCmd {
+    if g.notices.len() >= 2 {
+        let last = g.notices[g.notices.len() - 1].seq
+        return GraphCmd.AckNotices { through: last }
+    }
+    for t in g.tasks {
+        if t.state == .Working && t.active_attempt != 0 {
+            return GraphCmd.Done { task_id: t.id.clone(), attempt: t.active_attempt, ok: true, report: "report from fake worker", changed: ["out.blood"] }
+        }
+    }
+    for t in g.tasks {
+        if t.state == .NeedsYou {
+            match t.wait {
+                .Handover => return GraphCmd.ApproveStep { task_id: t.id.clone() },
+                .Question => return GraphCmd.Answer { task_id: t.id.clone(), question_id: t.question_id.clone(), text: "proceed" },
+                .Attempts => return GraphCmd.Retry { task_id: t.id.clone() },
+                .Permission => {
+                    for p in g.perms {
+                        if p.task_id == t.id && p.status == .Pending {
+                            return GraphCmd.PermAnswer { id: p.id.clone(), allow: true, why: "user ok" }
+                        }
+                    }
+                    return GraphCmd.Tick
+                }
+                .Usage => return GraphCmd.Tick,
+                .None => return GraphCmd.Tick,
+            }
+        }
+    }
+    GraphCmd.Tick
+}
+
+/// Runs one scenario with simulated kills at absolute micro-step indices in
+/// `kills` (ascending). Returns the final on-disk graph.
+struct RunOutcome {
+    graph: TaskGraph
+    steps: u64
+    restarts: u64
+}
+
+priv fn run_with_kills(dir: str, init: GraphInit, kills: Vec<u64>, orphans_survive: bool, mut world: FakeWorld) -> RunOutcome needs { std.sys.Fs } fails { TaskFail, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let clock: u64 = init.now_ms
+    let global_step: u64 = 0
+    let kill_cursor: u64 = 0
+    loop (restart: u64 = 0) {
+        let r = GraphRunner.open(dir, init)?
+        let pending: Vec<TaskEffect> = []
+        if restart > 0 {
+            // Crash recovery: reconciles orphaned attempts, persisted before effects returned.
+            let rec = r.recover(clock)?
+            global_step += 1
+            for e in move rec {
+                pending.push(e)
+            }
+        }
+        let did_crash = false
+        loop (inner: u64 = 0) {
+            if all_done(r.graph) {
+                record_finished(mut world, init.tasks, r.graph)
+                return RunOutcome { graph: r.graph, steps: global_step, restarts: kill_cursor }
+            }
+            if inner >= 800 {
+                fail fake_fails("run failed to converge within step budget (stuck task graph)")
+            }
+            if kill_cursor < kills.len() && global_step >= kills[kill_cursor] {
+                // Simulated SIGKILL: in-memory `pending` effects that had already
+                // been committed to disk are lost and will never be executed by
+                // this process; on restart `recover` reconciles from disk.
+                pending.clear()
+                if !orphans_survive {
+                    world.live.clear()
+                }
+                kill_cursor += 1
+                clock += 7
+                did_crash = true
+                break
+            }
+            if !pending.is_empty() {
+                let eff = pop_effect(mut pending)?
+                world_exec(mut world, dir, eff)?
+            } else {
+                let cmd = choose_progress_cmd(r.graph)
+                let effs = r.apply(GraphRequest { cmd: cmd, now_ms: clock, actor: choose_actor_crash(cmd) })?
+                record_finished(mut world, init.tasks, r.graph)
+                for e in move effs {
+                    pending.push(e)
+                }
+                clock += 3
+            }
+            global_step += 1
+            continue(inner + 1)
+        }
+        if !did_crash {
+            return RunOutcome { graph: r.graph, steps: global_step, restarts: kill_cursor }
+        }
+        continue(restart + 1)
+    }
+}
+
+priv fn verify_finished_cleanly(g: TaskGraph, world: FakeWorld, label: str) fails { TaskFail } {
+    for id in ["t1", "t2", "t3"] {
+        match TaskGraph.get(g, id) {
+            .None => fail fake_fails("${label}: task ${id} lost"),
+            .Some(t) => {
+                if t.state != .Done || t.report.is_none() {
+                    fail fake_fails("${label}: task ${id} not done after resume (${t.state}, detail=${t.detail})")
+                }
+            }
+        }
+    }
+    if world.finished.len() != 3 || world.finished[0] != "t1" || world.finished[1] != "t2" || world.finished[2] != "t3" {
+        fail fake_fails("${label}: completion order wrong: ${std.json.encode(world.finished)}")
+    }
+    if !graph_invariants(g).is_empty() {
+        fail fake_fails("${label}: final graph invariants broken")
+    }
+    // Every attempted worker spawn was preceded by durable on-disk state.
+    if world.disk_checks != world.starts_total || world.starts_total < 3 {
+        fail fake_fails("${label}: disk checks mismatch (${world.disk_checks} vs ${world.starts_total})")
+    }
+}
+
+priv fn chain_init(approval: StepApproval, now_ms: u64) -> GraphInit {
+    GraphInit {
+        tasks: three_chain_specs_crash(),
+        limits: GraphLimits {},
+        step_approval: approval,
+        lead_agent: "builtin",
+        now_ms: now_ms,
+    }
+}
+
+priv fn three_chain_specs_crash() -> Vec<TaskSpec> {
+    [
+        TaskSpec { id: "t1", brief: "first", agent: "opencode" },
+        TaskSpec { id: "t2", brief: "second", agent: "codex", needs: ["t1"] },
+        TaskSpec { id: "t3", brief: "third", agent: "pi", needs: ["t2"] },
+    ]
+}
+
+@timeout(ms: 120000)
+test "kill at every point of 3-task run resumes with no task lost and none run twice" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tkillall")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        for mode_idx in 0..4u64 {
+            // modes: 0 = run-on, workers die with parent; 1 = run-on, orphans survive;
+            // 2 = ask handover, orphans survive; 3 = ask handover, workers die with parent.
+            let approval = if mode_idx < 2 { StepApproval.Run } else { StepApproval.Ask }
+            let orphans = mode_idx == 1 || mode_idx == 2
+            let ref_dir = std.path.join(tmp.path(), "ref-${mode_idx}")
+            let ref_world = new_world()
+            let ref_run = run_with_kills(ref_dir, chain_init(approval, 0), [], orphans, mut ref_world)?
+            verify_finished_cleanly(ref_run.graph, ref_world, "reference")?
+            let total_steps = ref_run.steps
+            require_true(total_steps >= 10, "reference run too short to be a meaningful kill test (${total_steps})")?
+
+            for k in 0..=(total_steps + 1) {
+                let kdir = std.path.join(tmp.path(), "m${mode_idx}-k${k}")
+                let world = new_world()
+                let out = run_with_kills(kdir, chain_init(approval, 0), [k], orphans, mut world)?
+                verify_finished_cleanly(out.graph, world, "mode-${mode_idx}-kill-${k}")?
+                if k < total_steps {
+                    require_true(out.restarts >= 1, "kill at ${k} of ${total_steps} did not interrupt the run")?
+                }
+                // A late report from an interrupted old attempt is ignored after resume.
+                for t in out.graph.tasks {
+                    if t.attempt_seq > 1 {
+                        let late = graph_apply(out.graph, GraphRequest { cmd: .Done { task_id: t.id.clone(), attempt: 1, ok: true, report: "STALE_LATE_REPORT", changed: [] }, now_ms: out.graph.now_ms + 100, actor: .Worker { task_id: t.id.clone(), attempt: 1 } })?
+                        if late.accepted {
+                            fail TaskFail { reason: "stale report from attempt 1 accepted after attempt advanced" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 120000)
+test "double kill during recovery and normal steps still completes without losing tasks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tkill2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let pair_count: u64 = 0
+        // Kill immediately during recovery steps (k1, k1+1) for every k1 in 0..40.
+        for k1 in 0..40u64 {
+            for orphans in [false, true] {
+                let d = std.path.join(tmp.path(), "adj-${k1}-${orphans}")
+                let w = new_world()
+                let out = run_with_kills(d, chain_init(StepApproval.Run, 0), [k1, k1 + 1], orphans, mut w)?
+                verify_finished_cleanly(out.graph, w, "adj-double-${k1}")?
+                pair_count += 1
+            }
+        }
+        // Plus wider spread pairs across the run.
+        for k1 in 0..32u64 {
+            let d = std.path.join(tmp.path(), "spread-${k1}")
+            let w = new_world()
+            let out = run_with_kills(d, chain_init(StepApproval.Run, 0), [k1, k1 + 17], true, mut w)?
+            verify_finished_cleanly(out.graph, w, "spread-double-${k1}")?
+            pair_count += 1
+        }
+        require_true(pair_count == 112, "expected 112 double-kill scenarios, ran ${pair_count}")?
+    }
+}
+
+test "kill right after a task finishes never re-runs it and lead notice survives" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tkilldone")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "run")
+        let init = chain_init(StepApproval.Run, 0)
+        let r = GraphRunner.open(dir, init)?
+        let clock: u64 = 0
+        let world = new_world()
+        let pending: Vec<TaskEffect> = []
+        let ids = ["t1", "t2", "t3"]
+        for done_id in ids {
+            // Advance until `done_id` is committed Done on disk.
+            loop {
+                if r.graph.get(done_id) is .Some(t) {
+                    if t.state == .Done {
+                        break
+                    }
+                }
+                if pending.is_empty() {
+                    let cmd = choose_progress_cmd(r.graph)
+                    let effs = r.apply(GraphRequest { cmd: cmd, now_ms: clock, actor: choose_actor_crash(cmd) })?
+                    record_finished(mut world, init.tasks, r.graph)
+                    for e in move effs {
+                        pending.push(e)
+                    }
+                } else {
+                    let e = pop_effect(mut pending)?
+                    world_exec(mut world, dir, e)?
+                }
+                clock += 2
+            }
+            // Kill immediately after the snapshot marking `done_id` Done was persisted:
+            // discard all not-yet-executed effects in memory, clear live workers, restart.
+            pending.clear()
+            world.live.clear()
+            let r2 = GraphRunner.open(dir, init)?
+            match r2.graph.get(done_id) {
+                .None => fail TaskFail { reason: "lost finished task" },
+                .Some(t) => require_true(t.state == .Done, "finished task must load as Done after kill")?,
+            }
+            // Recovery must never emit StartWorker for the finished task.
+            let rec = r2.recover(clock)?
+            for e in move rec {
+                match e {
+                    TaskEffect.StartWorker { task_id, .. } => {
+                        require_true(task_id != done_id, "finished task was started again by recover")?
+                    }
+                    _ => {}
+                }
+                pending.push(e)
+            }
+            // Its done notice is still pending on disk for the lead to wake on.
+            let has_notice = false
+            for n in r2.graph.notices {
+                if n.task_id == done_id && n.kind == "done" {
+                    has_notice = true
+                }
+            }
+            require_true(has_notice, "done notice preserved on disk until lead acks it")?
+            r = r2
+        }
+        // Drive remaining effects and tasks to completion via helper loop from this state.
+        let final_g = finish_from_current(dir, init, r, pending, mut world, clock)?
+        verify_finished_cleanly(final_g, world, "post-done-kills")?
+    }
+}
+
+priv fn finish_from_current(dir: str, init: GraphInit, move r: GraphRunner, move pending_in: Vec<TaskEffect>, mut world: FakeWorld, start_clock: u64) -> TaskGraph needs { std.sys.Fs } fails { TaskFail, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let r_cur = r
+    let clock = start_clock
+    let pending: Vec<TaskEffect> = []
+    loop (i: u64 = 0) {
+        if all_done(r_cur.graph) {
+            return r_cur.graph
+        }
+        if i >= 200 {
+            fail fake_fails("finish_from_current did not converge")
+        }
+        if pending.is_empty() {
+            let cmd = choose_progress_cmd(r_cur.graph)
+            let effs = r_cur.apply(GraphRequest { cmd: cmd, now_ms: clock, actor: choose_actor_crash(cmd) })?
+            record_finished(mut world, init.tasks, r_cur.graph)
+            for e in move effs {
+                pending.push(e)
+            }
+        } else {
+            let e = pop_effect(mut pending)?
+            world_exec(mut world, dir, e)?
+        }
+        clock += 2
+        continue(i + 1)
+    }
+}
+
+priv fn choose_actor_crash(cmd: GraphCmd) -> Actor {
+    treq(cmd, 0).actor
+}

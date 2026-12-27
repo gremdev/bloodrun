@@ -1,0 +1,2048 @@
+namespace agents
+
+// Pure task graph and orchestration state machine.
+//
+// `graph_apply` is deterministic and performs no file, process or clock I/O.
+// It returns the next state and the effects a caller may carry out afterwards.
+// Callers must durably save the state (when `GraphChange.persist` is true)
+// BEFORE acting on returned effects. Worktree paths arrive via `SetWorktree`
+// (or `TaskSpec`), and command/socket layers drive this machine through
+// `GraphRequest { cmd, now_ms, actor, id }` where `actor` is always required.
+
+/// Failure raised by a refused orchestration rule or invalid graph.
+@derive(Eq, Show)
+pub struct TaskFail {
+    pub reason: str
+}
+
+priv fn bad(reason: str) -> TaskFail {
+    TaskFail { reason: reason.clone() }
+}
+
+priv fn tm_lower(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c >= 65 && c <= 90 {
+            out.push(std.text.from_scalar(c + 32))
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+/// Whether a task can move on without a person between steps.
+/// Whether a task can move on without a person between steps.
+@derive(Copy, Eq, Show, std.Json)
+pub enum StepApproval {
+    Ask
+    Run
+}
+
+/// Parses a step approval setting. Only known words (after trimming, in any
+/// letter case) turn asking off; unknown or empty values raise `TaskFail`
+/// naming the allowed words. Never fails open to running without asking.
+pub fn StepApproval.from_setting(value: str) -> StepApproval fails { TaskFail } {
+    let t = tm_lower(value.trim())
+    match t {
+        "ask" => .Ask,
+        "run" | "run_on" | "never" => .Run,
+        _ => fail bad("unknown step_approval '${value}': allowed words are 'ask', 'run' (or 'never', 'run_on'); asking stays on"),
+    }
+}
+
+/// Same as `StepApproval.from_setting`, falling back to `.Ask` on an invalid
+/// value so a caller without error handling also keeps asking.
+pub fn StepApproval.from_setting_safe(value: str) -> StepApproval {
+    StepApproval.from_setting(value) catch {
+        TaskFail { .. } => .Ask,
+    }
+}
+
+/// Ordered worker permission levels. A worker's granted level is always at or
+/// below `TaskGraph.lead_permission`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PermLevel {
+    ReadOnly
+    Ask
+    AutoEdit
+}
+
+pub fn perm_level_rank(l: PermLevel) -> u64 {
+    match l {
+        .ReadOnly => 0
+        .Ask => 1
+        .AutoEdit => 2
+    }
+}
+
+pub fn perm_level_name(l: PermLevel) -> str {
+    match l {
+        .ReadOnly => "read-only"
+        .Ask => "ask"
+        .AutoEdit => "auto-edit"
+    }
+}
+
+/// Who is making a request. Required on every `GraphRequest` (no default).
+@derive(Eq, Show)
+pub enum Actor {
+    User
+    Lead
+    Worker { task_id: str, attempt: u64 }
+    System
+}
+
+pub fn actor_label(a: Actor) -> str {
+    match a {
+        .User => "user",
+        .Lead => "lead",
+        .Worker { task_id, attempt } => "worker(${task_id}#${attempt})",
+        .System => "system",
+    }
+}
+
+/// Why a task is waiting for a person or a later moment (`core.AgentState.NeedsYou`).
+@derive(Copy, Eq, Show, std.Json)
+pub enum TaskWait {
+    None
+    Handover
+    Attempts
+    Question
+    Permission
+    Usage
+}
+
+/// Limits enforced by the scheduler. `max_workers` defaults to 4 and
+/// `max_attempts` to 2. Time limits of 0 and spending limits of 0 are disabled.
+/// Spending limits are in micro-USD (1,000,000 micro-USD = 1 USD).
+@derive(Copy, Eq, Show, std.Json)
+pub struct GraphLimits {
+    pub max_workers: u64 = 4
+    pub max_attempts: u64 = 2
+    pub task_time_limit_ms: u64 = 0
+    pub total_time_limit_ms: u64 = 0
+    pub task_spend_limit_micros: u64 = 0
+    pub lead_approve: bool = false
+    pub allow_worker_start: bool = false
+}
+
+/// Maximum wall-clock step counted as working time between two updates. Long
+/// gaps (laptop sleep, process closed) add at most this much counted time.
+pub fn max_tick_step_ms() -> u64 {
+    5000
+}
+
+/// Interval of counted active time after which accumulated working time is
+/// flushed to disk (so time used survives a restart without fsync on every tick).
+pub fn time_persist_interval_ms() -> u64 {
+    15000
+}
+
+/// Maximum number of answered/closed permission requests kept in the snapshot.
+/// Pending requests are NEVER dropped.
+pub fn max_answered_perms() -> u64 {
+    256
+}
+
+/// Cap of recent request ids kept in the JSON snapshot (`GraphRunner` also keeps
+/// an exact durable append-only dedup ledger in `requests.log`).
+pub fn max_tracked_requests() -> u64 {
+    256
+}
+
+pub fn max_notices() -> u64 {
+    1024
+}
+
+/// Input for one task in a run.
+@derive(Eq, Show, std.Json)
+pub struct TaskSpec {
+    pub id: str
+    pub title: str = ""
+    pub brief: str
+    pub agent: str
+    pub model: Option<str> = .None
+    pub account: Option<str> = .None
+    pub needs: Vec<str> = []
+    pub paths: Vec<str> = []
+    pub read_only: bool = false
+    /// Requested permission level. `.None` inherits the lead's level.
+    pub perm_level: Option<PermLevel> = .None
+}
+
+/// One tracked task and its orchestration bookkeeping.
+@derive(Eq, Show, std.Json)
+pub struct TaskItem {
+    pub id: str
+    pub title: str
+    pub brief: str
+    pub paths: Vec<str>
+    pub agent: str
+    pub model: Option<str> = .None
+    pub account: Option<str> = .None
+    pub needs: Vec<str> = []
+    pub read_only: bool = false
+    pub perm_level: Option<PermLevel> = .None
+    pub granted_perm: PermLevel = .Ask
+    pub state: core.AgentState = .Queued
+    pub worktree: Option<str> = .None
+    pub report: Option<str> = .None
+    pub changed_files: Vec<str> = []
+    pub attempt_seq: u64 = 0
+    pub active_attempt: u64 = 0
+    pub failures: u64 = 0
+    pub attempt_started_ms: u64 = 0
+    pub used_ms: u64 = 0
+    pub spend_micros: u64 = 0
+    pub done_ms: u64 = 0
+    pub handover_ok: bool = false
+    pub wait: TaskWait = .None
+    pub question: Option<str> = .None
+    pub not_before_ms: u64 = 0
+    pub stopping_attempts: Vec<u64> = []
+    pub detail: str = ""
+    pub question_id: str = ""
+    pub question_worker_id: str = ""
+    pub handover_agent: str = ""
+    pub handover_model: Option<str> = .None
+    pub spend_allowance_micros: u64 = 0
+    pub time_allowance_ms: u64 = 0
+}
+
+pub fn TaskItem.from_spec(s: TaskSpec) -> TaskItem {
+    TaskItem {
+        id: s.id.clone(),
+        title: short_text(if s.title.is_empty() { s.id } else { s.title }, 200),
+        brief: short_text(s.brief, 65536),
+        paths: cap_string_vec(s.paths, 512),
+        agent: s.agent.clone(),
+        model: s.model.clone(),
+        account: s.account.clone(),
+        needs: cap_string_vec(s.needs, 512),
+        read_only: s.read_only,
+        perm_level: s.perm_level,
+        granted_perm: .Ask,
+    }
+}
+
+pub fn TaskItem.to_core(t: TaskItem) -> core.Task {
+    core.Task {
+        id: t.id.clone(),
+        title: t.title.clone(),
+        brief: t.brief.clone(),
+        paths: t.paths.clone(),
+        agent: t.agent.clone(),
+        account: t.account.clone(),
+        needs: t.needs.clone(),
+        state: t.state,
+        worktree: t.worktree.clone(),
+        report: t.report.clone(),
+    }
+}
+
+/// True when the task needs its own worktree (editing workers only).
+pub fn TaskItem.wants_worktree(t: TaskItem) -> bool {
+    !t.read_only
+}
+
+priv fn cap_string_vec(items: Vec<str>, max_items: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = if items.len() < max_items { items.len() } else { max_items }
+    for i in 0..n {
+        out.push(short_text(items[i], 2048))
+    }
+    out
+}
+
+/// Status of a worker permission request. `Closed` means the attempt ended,
+/// stopped or was replaced while the request was still pending, so a late
+/// answer is ignored and never sent to any worker.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PermStatus {
+    Pending
+    Allowed
+    Denied
+    Closed
+}
+
+/// One permission request raised by a worker.
+@derive(Eq, Show, std.Json)
+pub struct PermRequest {
+    pub id: str
+    pub worker_id: str = ""
+    pub task_id: str
+    pub attempt: u64
+    pub subject: str
+    pub why: str
+    pub status: PermStatus = .Pending
+    pub answered_by: str = ""
+    pub answer_why: str = ""
+}
+
+/// A message Bloodrun should deliver to the lead (waking it if it sleeps).
+@derive(Eq, Show, std.Json)
+pub struct LeadNotice {
+    pub seq: u64
+    pub kind: str
+    pub task_id: str
+    pub text: str
+}
+
+/// Side effects produced by `graph_apply`, in execution order.
+@derive(Eq, Show, std.Json)
+pub enum TaskEffect {
+    StartWorker {
+        task_id: str
+        attempt: u64
+        agent: str
+        model: Option<str>
+        account: Option<str>
+        brief: str
+        worktree: Option<str>
+        read_only: bool
+        perm_level: PermLevel
+        paths: Vec<str>
+    }
+    StopWorker { task_id: str, attempt: u64, reason: str }
+    SendToWorker { task_id: str, attempt: u64, text: str }
+    WakeWorker { task_id: str, attempt: u64, text: str }
+    PermissionReply { task_id: str, attempt: u64, request_id: str, allow: bool, why: str }
+    LeadMessage { notice: LeadNotice }
+}
+
+/// One side effect that must still be carried out (or confirmed done) after
+/// the snapshot that produced it was saved. Effects are idempotent: a caller
+/// may have to carry out the same effect twice after a crash, and must be
+/// able to do so without harm (starting an already-running attempt or
+/// stopping an already-stopped attempt is a no-op for the caller).
+@derive(Eq, Show, std.Json)
+pub struct PendingEffect {
+    pub effect_id: u64
+    pub effect: TaskEffect
+}
+
+@derive(Eq, Show)
+pub enum GraphCmd {
+    Start { task_id: str }
+    Tick
+    Done { task_id: str, attempt: u64, ok: bool, report: str, changed: Vec<str> }
+    Exited { task_id: str, attempt: u64, reason: str }
+    Ask { task_id: str, attempt: u64, question: str }
+    Answer { task_id: str, question_id: str, text: str }
+    Send { task_id: str, text: str }
+    Stop { task_id: str, reason: str }
+    ApproveStep { task_id: str }
+    SetApproval { mode: StepApproval }
+    SetLeadPermission { level: PermLevel }
+    Retry { task_id: str }
+    Reassign { task_id: str, agent: str }
+    UsageLimit { task_id: str, attempt: u64, retry_after_ms: u64 }
+    Spend { task_id: str, attempt: u64, amount_micros: u64 }
+    TopUpSpend { task_id: str, amount_micros: u64 }
+    TopUpTime { task_id: str, amount_ms: u64 }
+    TopUpRunTime { amount_ms: u64 }
+    PermAsk { id: str, task_id: str, attempt: u64, subject: str, why: str }
+    PermAnswer { id: str, allow: bool, why: str }
+    Recover
+    AckNotices { through: u64 }
+    SetWorktree { task_id: str, path: str }
+}
+
+/// One command submission. `actor` is required (never defaulted). A non-empty
+/// `id` (1-128 chars of letters, digits, '-', '_', '.') is the request id used
+/// so a retry never applies twice; `now_ms` comes from the caller's clock.
+@derive(Eq, Show)
+pub struct GraphRequest {
+    pub cmd: GraphCmd
+    pub now_ms: u64
+    pub actor: Actor
+    pub id: str = ""
+}
+
+/// The result of applying one command to a task graph.
+/// `persist` tells `GraphRunner` to flush the new state to disk before acting
+/// on `effects`. It is `false` for pure no-ops and for ticks that only accrue
+/// sub-interval timer time.
+pub struct GraphChange {
+    pub graph: TaskGraph
+    pub effects: Vec<TaskEffect>
+    pub accepted: bool
+    pub persist: bool
+}
+
+/// Initial parameters for a run. `lead_agent` is `"builtin"` (Bloodrun's own
+/// loop) or any connected agent id; nothing assumes a particular lead program.
+@derive(Eq, Show)
+pub struct GraphInit {
+    pub tasks: Vec<TaskSpec>
+    pub limits: GraphLimits
+    pub now_ms: u64 = 0
+    pub step_approval: StepApproval = .Ask
+    pub lead_agent: str = "builtin"
+    pub lead_model: Option<str> = .None
+    pub lead_account: Option<str> = .None
+    pub lead_permission: PermLevel = .Ask
+}
+
+/// Full persisted state of one orchestrated run.
+@derive(Eq, Show, std.Json)
+pub struct TaskGraph {
+    pub schema: u64 = 1
+    pub seq: u64 = 0
+    pub notice_seq: u64 = 0
+    pub now_ms: u64 = 0
+    pub created_ms: u64 = 0
+    pub active_ms: u64 = 0
+    pub last_saved_active_ms: u64 = 0
+    pub run_stopped: bool = false
+    pub stop_reason: str = ""
+    pub step_approval: StepApproval = .Ask
+    pub lead_permission: PermLevel = .Ask
+    pub limits: GraphLimits
+    pub lead_agent: str = "builtin"
+    pub lead_model: Option<str> = .None
+    pub lead_account: Option<str> = .None
+    pub tasks: Vec<TaskItem>
+    pub perms: Vec<PermRequest> = []
+    pub notices: Vec<LeadNotice> = []
+    pub requests: Vec<str> = []
+    pub pending_effects: Vec<PendingEffect> = []
+    pub effect_seq: u64 = 0
+    pub request_seq: u64 = 0
+    pub log_started: bool = false
+    pub total_time_allowance_ms: u64 = 0
+}
+
+/// Report preview budget delivered to a lead (roughly 500 tokens at 4 bytes
+/// per token). The full report remains available in the saved task.
+pub fn report_preview_limit() -> u64 {
+    2000
+}
+
+priv fn short_text(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    if max_bytes < 16 {
+        let cut_small: u64 = text.floor_char_boundary(max_bytes)
+        let s: view str = text[0..cut_small]
+        return s.to_owned()
+    }
+    let cut: u64 = text.floor_char_boundary(max_bytes - 3)
+    let head: view str = text[0..cut]
+    "${head}..."
+}
+
+pub fn report_preview(report: str) -> str {
+    let cap: u64 = report_preview_limit()
+    if report.len() <= cap {
+        return report.clone()
+    }
+    let suffix: str = "... [preview shortened; full report saved]"
+    let budget: u64 = cap - suffix.len()
+    let cut: u64 = report.floor_char_boundary(budget)
+    let head: view str = report[0..cut]
+    "${head}${suffix}"
+}
+
+/// Index of a task by id, if present.
+pub fn TaskGraph.index_of(g: TaskGraph, id: str) -> Option<u64> {
+    for i in 0..g.tasks.len() {
+        if g.tasks[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn TaskGraph.get(g: TaskGraph, id: str) -> Option<TaskItem> {
+    match TaskGraph.index_of(g, id) {
+        .Some(i) => .Some(g.tasks[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn TaskGraph.core_tasks(g: TaskGraph) -> Vec<core.Task> {
+    let out: Vec<core.Task> = []
+    for t in g.tasks {
+        out.push(TaskItem.to_core(t))
+    }
+    out
+}
+
+/// Number of workers attached to a live attempt (running, asking a question or
+/// waiting on a permission prompt). Paused workers still hold their slot.
+pub fn TaskGraph.active_worker_count(g: TaskGraph) -> u64 {
+    let n: u64 = 0
+    for t in g.tasks {
+        if t.active_attempt != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Returns true when every task's dependencies are all currently `Done`.
+pub fn TaskGraph.deps_done(g: TaskGraph, id: str) -> bool {
+    let .Some(idx) = TaskGraph.index_of(g, id) else { return false }
+    deps_done_at(g, idx)
+}
+
+priv fn deps_done_at(g: TaskGraph, idx: u64) -> bool {
+    for need in g.tasks[idx].needs {
+        match TaskGraph.index_of(g, need) {
+            .Some(j) => {
+                if g.tasks[j].state != .Done {
+                    return false
+                }
+            }
+            .None => return false,
+        }
+    }
+    true
+}
+
+/// ASCII letters, digits, '-' or '_' (1 to 128 bytes).
+pub fn valid_task_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_request_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates ids, dependencies and acyclicity of a task list, returning a
+/// clear message for duplicates, unknown dependencies or cycles.
+pub fn validate_task_specs(specs: Vec<TaskSpec>) -> () fails { TaskFail } {
+    let items: Vec<TaskItem> = []
+    for s in specs {
+        items.push(TaskItem.from_spec(s))
+    }
+    validate_task_items(items)?
+}
+
+pub fn validate_task_items(items: Vec<TaskItem>) -> () fails { TaskFail } {
+    for t in items {
+        if !valid_task_id(t.id) {
+            fail bad("invalid task id '${t.id}': use 1-128 letters, digits, '-' or '_'")
+        }
+        if t.agent.is_empty() {
+            fail bad("task '${t.id}' has no agent")
+        }
+        let dups: u64 = 0
+        for other in items {
+            if other.id == t.id {
+                dups += 1
+            }
+        }
+        if dups > 1 {
+            fail bad("duplicate task id '${t.id}'")
+        }
+        for need in t.needs {
+            if need == t.id {
+                fail bad("task '${t.id}' cannot depend on itself")
+            }
+            let found = false
+            for other in items {
+                if other.id == need {
+                    found = true
+                }
+            }
+            if !found {
+                fail bad("task '${t.id}' needs unknown task '${need}'")
+            }
+        }
+    }
+    let n: u64 = items.len()
+    let removed: Vec<bool> = Vec.filled(n, false)
+    loop (done_count: u64 = 0) {
+        let progressed = false
+        for i in 0..n {
+            if removed[i] {
+                continue
+            }
+            let ready = true
+            for need in items[i].needs {
+                let need_removed = false
+                for j in 0..n {
+                    if items[j].id == need && removed[j] {
+                        need_removed = true
+                    }
+                }
+                if !need_removed {
+                    ready = false
+                }
+            }
+            if ready {
+                removed[i] = true
+                progressed = true
+            }
+        }
+        if !progressed {
+            break done_count
+        }
+        continue(done_count + 1)
+    }
+    let first_left: u64 = n
+    for i in 0..n {
+        if !removed[i] && first_left == n {
+            first_left = i
+        }
+    }
+    if first_left < n {
+        let walk: Vec<u64> = []
+        let cur: u64 = first_left
+        let repeat_at: u64 = 0
+        let found_repeat = false
+        loop {
+            walk.push(cur)
+            let next_cur: u64 = n
+            for need in items[cur].needs {
+                for j in 0..n {
+                    if items[j].id == need && !removed[j] && next_cur == n {
+                        next_cur = j
+                    }
+                }
+            }
+            if next_cur == n {
+                break
+            }
+            cur = next_cur
+            for pos in 0..walk.len() {
+                if walk[pos] == cur {
+                    repeat_at = pos
+                    found_repeat = true
+                }
+            }
+            if found_repeat {
+                break
+            }
+        }
+        if found_repeat {
+            let names: Vec<str> = []
+            for k in repeat_at..walk.len() {
+                names.push(items[walk[k]].id.clone())
+            }
+            let cycle_text = std.text.join(names, " -> ")
+            fail bad("task graph has a cycle: ${cycle_text} -> ${items[walk[repeat_at]].id}")
+        }
+        fail bad("task graph has a dependency cycle")
+    }
+}
+
+pub fn new_graph(init: GraphInit) -> TaskGraph fails { TaskFail } {
+    if init.limits.max_workers == 0 {
+        fail bad("max_workers limit must be at least 1")
+    }
+    if init.limits.max_attempts == 0 {
+        fail bad("max_attempts limit must be at least 1")
+    }
+    if init.lead_agent.is_empty() {
+        fail bad("lead agent must not be empty ('builtin' or a connector id)")
+    }
+    let items: Vec<TaskItem> = []
+    for s in init.tasks {
+        let item = TaskItem.from_spec(s)
+        check_requested_perm(item, init.lead_permission)?
+        items.push(item)
+    }
+    validate_task_items(items)?
+    return TaskGraph {
+        now_ms: init.now_ms,
+        created_ms: init.now_ms,
+        step_approval: init.step_approval,
+        lead_permission: init.lead_permission,
+        limits: init.limits,
+        lead_agent: init.lead_agent.clone(),
+        lead_model: init.lead_model.clone(),
+        lead_account: init.lead_account.clone(),
+        tasks: items,
+    }
+}
+
+priv fn check_requested_perm(item: TaskItem, lead_perm: PermLevel) -> () fails { TaskFail } {
+    match item.perm_level {
+        .Some(want) => {
+            if perm_level_rank(want) > perm_level_rank(lead_perm) {
+                fail bad("task '${item.id}' asks for permission level '${perm_level_name(want)}' above lead's permission level '${perm_level_name(lead_perm)}': workers never have more permission than the lead")
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn effective_perm(item: TaskItem, lead_perm: PermLevel) -> PermLevel {
+    match item.perm_level {
+        .Some(w) => w,
+        .None => lead_perm,
+    }
+}
+
+priv fn eff_spend_limit(g: TaskGraph, t: TaskItem) -> u64 {
+    if g.limits.task_spend_limit_micros == 0 {
+        return 0
+    }
+    saturating_add(g.limits.task_spend_limit_micros, t.spend_allowance_micros)
+}
+
+priv fn eff_task_time_limit(g: TaskGraph, t: TaskItem) -> u64 {
+    if g.limits.task_time_limit_ms == 0 {
+        return 0
+    }
+    saturating_add(g.limits.task_time_limit_ms, t.time_allowance_ms)
+}
+
+priv fn eff_total_time_limit(g: TaskGraph) -> u64 {
+    if g.limits.total_time_limit_ms == 0 {
+        return 0
+    }
+    saturating_add(g.limits.total_time_limit_ms, g.total_time_allowance_ms)
+}
+
+priv fn handover_satisfied(g: TaskGraph, idx: u64) -> bool {
+    let t = g.tasks[idx]
+    if g.step_approval == .Run || t.needs.is_empty() {
+        return true
+    }
+    t.handover_ok && t.handover_agent == t.agent && t.handover_model == t.model
+}
+
+priv fn mint_request_id(mut g: TaskGraph, kind: str, task_id: str, attempt: u64) -> str {
+    g.request_seq = saturating_add(g.request_seq, 1)
+    "${task_id}#${attempt}#${kind}#${g.request_seq}"
+}
+
+/// The one "may this task start" decision shared by pump, Retry, Reassign and
+/// Start. Returns "" when the task may start, otherwise a lasting reason
+/// (whole-run limit, stopped dependency, permission above the lead, or the
+/// task's own accumulated money/time over its limit). Waiting for a
+/// dependency that is still running, a free worker slot, or the user's
+/// handover approval is NOT a lasting reason and returns "".
+priv fn lasting_start_block(g: TaskGraph, idx: u64) -> str {
+    let t = g.tasks[idx]
+    if g.run_stopped {
+        return "the whole run was stopped (${g.stop_reason}); only the user can restart it with TopUpRunTime"
+    }
+    let tot = eff_total_time_limit(g)
+    if tot > 0 && g.active_ms >= tot {
+        return "the whole run working-time limit of ${tot} ms is exhausted; only the user may add more with TopUpRunTime"
+    }
+    for need in t.needs {
+        if TaskGraph.index_of(g, need) is .Some(j) {
+            let ns = g.tasks[j].state
+            if ns == .Stopped || ns == .Failed {
+                return "task '${t.id}' needs '${need}', which is ${ns} and will never finish; retry or reassign '${need}' first (or stop '${t.id}')"
+            }
+        }
+    }
+    let wanted = effective_perm(t, g.lead_permission)
+    if perm_level_rank(wanted) > perm_level_rank(g.lead_permission) {
+        return "task '${t.id}' asks for permission level '${perm_level_name(wanted)}' above lead's permission level '${perm_level_name(g.lead_permission)}': workers never have more permission than the lead"
+    }
+    let slim = eff_spend_limit(g, t)
+    if slim > 0 && t.spend_micros > slim {
+        return "task '${t.id}' has spent ${t.spend_micros} micro-USD over its spending limit of ${slim} micro-USD (accumulated over all attempts); only the user may add more with TopUpSpend"
+    }
+    let tlim = eff_task_time_limit(g, t)
+    if tlim > 0 && t.used_ms >= tlim {
+        return "task '${t.id}' has used ${t.used_ms} ms of working time, reaching its limit of ${tlim} ms (accumulated over all attempts); only the user may add more with TopUpTime"
+    }
+    ""
+}
+
+priv fn is_live_attempt(g: TaskGraph, idx: u64, attempt: u64) -> bool {
+    attempt != 0 && g.tasks[idx].active_attempt == attempt
+}
+
+priv fn has_live_state(g: TaskGraph, idx: u64) -> bool {
+    let t = g.tasks[idx]
+    t.state == .Working || (t.state == .NeedsYou && (t.wait == .Question || t.wait == .Permission))
+}
+
+priv fn pending_has_stop(g: TaskGraph, task_id: str, attempt: u64) -> bool {
+    for pe in g.pending_effects {
+        match pe.effect {
+            TaskEffect.StopWorker { task_id: tid, attempt: att, .. } => {
+                if tid == task_id && att == attempt {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn unchanged(g: TaskGraph) -> GraphChange {
+    GraphChange { graph: g.clone(), effects: [], accepted: false, persist: false }
+}
+
+priv fn add_notice(mut g: TaskGraph, mut effects: Vec<TaskEffect>, kind: str, task_id: str, text: str) {
+    g.notice_seq += 1
+    let note = LeadNotice { seq: g.notice_seq, kind: kind.clone(), task_id: task_id.clone(), text: short_text(text, 1000) }
+    g.notices.push(note.clone())
+    if g.notices.len() > max_notices() {
+        let keep: Vec<LeadNotice> = []
+        let from = g.notices.len() - max_notices()
+        for i in from..g.notices.len() {
+            keep.push(g.notices[i].clone())
+        }
+        g.notices = keep
+    }
+    effects.push(TaskEffect.LeadMessage { notice: note })
+}
+
+priv fn find_perm(g: TaskGraph, id: str) -> Option<u64> {
+    for i in 0..g.perms.len() {
+        if g.perms[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn prune_perms(mut g: TaskGraph) {
+    let answered: u64 = 0
+    for p in g.perms {
+        if p.status != .Pending {
+            answered += 1
+        }
+    }
+    let cap = max_answered_perms()
+    if answered <= cap {
+        return
+    }
+    let drop_count = answered - cap
+    let out: Vec<PermRequest> = []
+    let dropped: u64 = 0
+    for p in g.perms {
+        if p.status != .Pending && dropped < drop_count {
+            dropped += 1
+            continue
+        }
+        out.push(p.clone())
+    }
+    g.perms = out
+}
+
+priv fn close_attempt_perms(mut g: TaskGraph, task_id: str, attempt: u64, reason: str) {
+    if attempt == 0 {
+        return
+    }
+    let short_r = short_text(reason, 300)
+    for p in mut g.perms {
+        if p.status == .Pending && p.task_id == task_id && p.attempt == attempt {
+            p.status = .Closed
+            p.answered_by = "system"
+            p.answer_why = short_r.clone()
+        }
+    }
+    prune_perms(mut g)
+}
+
+priv fn close_all_pending_perms(mut g: TaskGraph, reason: str) {
+    let short_r = short_text(reason, 300)
+    for p in mut g.perms {
+        if p.status == .Pending {
+            p.status = .Closed
+            p.answered_by = "system"
+            p.answer_why = short_r.clone()
+        }
+    }
+    prune_perms(mut g)
+}
+
+priv fn has_pending_perms_for(g: TaskGraph, task_id: str, attempt: u64) -> bool {
+    for p in g.perms {
+        if p.status == .Pending && p.task_id == task_id && p.attempt == attempt {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stop_single(mut g: TaskGraph, idx: u64, detail: str, mut effects: Vec<TaskEffect>) {
+    if g.tasks[idx].state == .Done || g.tasks[idx].state == .Stopped {
+        return
+    }
+    if g.tasks[idx].active_attempt != 0 {
+        let cur_att = g.tasks[idx].active_attempt
+        close_attempt_perms(mut g, g.tasks[idx].id.clone(), cur_att, detail)
+        if !g.tasks[idx].stopping_attempts.contains(cur_att) {
+            g.tasks[idx].stopping_attempts.push(cur_att)
+        }
+        effects.push(TaskEffect.StopWorker {
+            task_id: g.tasks[idx].id.clone(),
+            attempt: cur_att,
+            reason: short_text(detail, 300),
+        })
+    }
+    g.tasks[idx].state = .Stopped
+    g.tasks[idx].active_attempt = 0
+    g.tasks[idx].wait = .None
+    g.tasks[idx].question = .None
+    g.tasks[idx].question_id = ""
+    g.tasks[idx].detail = short_text(detail, 500)
+}
+
+priv fn stop_dependents(mut g: TaskGraph, root_idx: u64, reason: str, mut effects: Vec<TaskEffect>) {
+    let n = g.tasks.len()
+    let mark: Vec<bool> = Vec.filled(n, false)
+    mark[root_idx] = true
+    loop {
+        let changed = false
+        for i in 0..n {
+            if mark[i] {
+                continue
+            }
+            for need in g.tasks[i].needs {
+                if TaskGraph.index_of(g, need) is .Some(j) {
+                    if mark[j] {
+                        mark[i] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    let dep_msg: str = "dependency stopped: ${reason}"
+    for i in 0..n {
+        if mark[i] {
+            if i == root_idx {
+                stop_single(mut g, i, reason, mut effects)
+            } else {
+                stop_single(mut g, i, dep_msg, mut effects)
+            }
+        }
+    }
+}
+
+priv fn record_failure(mut g: TaskGraph, idx: u64, attempt: u64, why: str, mut effects: Vec<TaskEffect>) {
+    let short = short_text(why, 300)
+    close_attempt_perms(mut g, g.tasks[idx].id.clone(), attempt, "attempt ended: ${short}")
+    if attempt != 0 {
+        if !g.tasks[idx].stopping_attempts.contains(attempt) {
+            g.tasks[idx].stopping_attempts.push(attempt)
+        }
+        effects.push(TaskEffect.StopWorker { task_id: g.tasks[idx].id.clone(), attempt: attempt, reason: short.clone() })
+    }
+    let fails: u64 = g.tasks[idx].failures + 1
+    g.tasks[idx].failures = fails
+    g.tasks[idx].active_attempt = 0
+    g.tasks[idx].question = .None
+    g.tasks[idx].question_id = ""
+    if fails >= g.limits.max_attempts {
+        g.tasks[idx].state = .NeedsYou
+        g.tasks[idx].wait = .Attempts
+        g.tasks[idx].detail = short_text("failed ${fails} attempts (limit ${g.limits.max_attempts}); last attempt ${attempt}: ${short}", 500)
+        add_notice(mut g, mut effects, "attempts", g.tasks[idx].id.clone(), "task ${g.tasks[idx].id} stopped after ${fails} failed attempts: ${short}; needs your decision (retry, reassign or stop)")
+    } else {
+        g.tasks[idx].state = .Queued
+        g.tasks[idx].wait = .None
+        g.tasks[idx].detail = short_text("attempt ${attempt} failed: ${short}; retrying (time and spending already used still count)", 500)
+    }
+}
+
+priv fn stop_task_dependents_too(mut g: TaskGraph, idx: u64, why: str, mut effects: Vec<TaskEffect>) {
+    let tid = g.tasks[idx].id.clone()
+    stop_single(mut g, idx, why, mut effects)
+    let n = g.tasks.len()
+    let dep_mark: Vec<bool> = Vec.filled(n, false)
+    dep_mark[idx] = true
+    loop {
+        let more = false
+        for j in 0..n {
+            if dep_mark[j] || g.tasks[j].state == .Done || g.tasks[j].state == .Working || g.tasks[j].state == .Stopped {
+                continue
+            }
+            for need in g.tasks[j].needs {
+                if TaskGraph.index_of(g, need) is .Some(k) {
+                    if dep_mark[k] {
+                        dep_mark[j] = true
+                        more = true
+                    }
+                }
+            }
+        }
+        if !more { break }
+    }
+    for j in 0..n {
+        if dep_mark[j] && j != idx {
+            let att = g.tasks[j].active_attempt
+            if att != 0 {
+                close_attempt_perms(mut g, g.tasks[j].id.clone(), att, why)
+                if !g.tasks[j].stopping_attempts.contains(att) {
+                    g.tasks[j].stopping_attempts.push(att)
+                }
+                effects.push(TaskEffect.StopWorker { task_id: g.tasks[j].id.clone(), attempt: att, reason: short_text(why, 300) })
+            }
+            g.tasks[j].state = .Stopped
+            g.tasks[j].active_attempt = 0
+            g.tasks[j].wait = .None
+            g.tasks[j].question = .None
+            g.tasks[j].question_id = ""
+            g.tasks[j].detail = short_text("stopped because dependency ${tid} stopped: ${why}", 500)
+        }
+    }
+}
+
+priv fn apply_time_rules(mut g: TaskGraph, mut effects: Vec<TaskEffect>) {
+    let tot_lim = eff_total_time_limit(g)
+    if !g.run_stopped && tot_lim > 0 && g.active_ms >= tot_lim {
+        let why = "run working-time limit of ${tot_lim} ms exceeded"
+        for i in 0..g.tasks.len() {
+            stop_single(mut g, i, why, mut effects)
+        }
+        g.run_stopped = true
+        g.stop_reason = why.clone()
+        add_notice(mut g, mut effects, "limit", "", "orchestration stopped cleanly: ${why}")
+        return
+    }
+    if g.limits.task_time_limit_ms == 0 {
+        return
+    }
+    let n = g.tasks.len()
+    let to_stop: Vec<u64> = []
+    for i in 0..n {
+        let klim = eff_task_time_limit(g, g.tasks[i])
+        if klim > 0 && g.tasks[i].state == .Working && g.tasks[i].active_attempt != 0 && g.tasks[i].used_ms >= klim {
+            to_stop.push(i)
+        }
+    }
+    for i in to_stop {
+        let klim2 = eff_task_time_limit(g, g.tasks[i])
+        let why = "task ${g.tasks[i].id} working-time limit of ${klim2} ms exceeded"
+        let tid_copy = g.tasks[i].id.clone()
+        stop_task_dependents_too(mut g, i, why, mut effects)
+        add_notice(mut g, mut effects, "limit", tid_copy, "${why}; stopped cleanly")
+    }
+}
+
+priv fn pump(mut g: TaskGraph, now: u64, mut effects: Vec<TaskEffect>) {
+    if g.run_stopped {
+        return
+    }
+    for i in 0..g.tasks.len() {
+        if g.tasks[i].state != .Queued {
+            continue
+        }
+        let blocked = lasting_start_block(g, i)
+        if !blocked.is_empty() {
+            // Lasting refusal: stop the task with the reason and cascade to
+            // dependents so nothing is left queued forever without a way forward.
+            let why = short_text(blocked, 500)
+            let tid = g.tasks[i].id.clone()
+            stop_task_dependents_too(mut g, i, why, mut effects)
+            add_notice(mut g, mut effects, "start-refused", tid, "task ${tid} not started: ${g.tasks[i].detail}")
+            continue
+        }
+        if !deps_done_at(g, i) {
+            continue
+        }
+        if !handover_satisfied(g, i) {
+            g.tasks[i].state = .NeedsYou
+            g.tasks[i].wait = .Handover
+            g.tasks[i].detail = "waiting for approval before starting next step"
+            add_notice(mut g, mut effects, "handover", g.tasks[i].id.clone(), "step ready to start: ${g.tasks[i].id} (waiting for step approval)")
+            continue
+        }
+        if TaskGraph.active_worker_count(g) >= g.limits.max_workers {
+            continue
+        }
+        let wanted_perm = effective_perm(g.tasks[i], g.lead_permission)
+        let old_att = g.tasks[i].active_attempt
+        if old_att != 0 {
+            close_attempt_perms(mut g, g.tasks[i].id.clone(), old_att, "replaced by new attempt")
+        }
+        g.tasks[i].stopping_attempts.clear()
+        let attempt: u64 = g.tasks[i].attempt_seq + 1
+        g.tasks[i].state = .Working
+        g.tasks[i].attempt_seq = attempt
+        g.tasks[i].active_attempt = attempt
+        g.tasks[i].attempt_started_ms = now
+        g.tasks[i].granted_perm = wanted_perm
+        g.tasks[i].not_before_ms = 0
+        g.tasks[i].wait = .None
+        g.tasks[i].question = .None
+        g.tasks[i].question_id = ""
+        g.tasks[i].detail = ""
+        effects.push(TaskEffect.StartWorker {
+            task_id: g.tasks[i].id.clone(),
+            attempt: attempt,
+            agent: g.tasks[i].agent.clone(),
+            model: g.tasks[i].model.clone(),
+            account: g.tasks[i].account.clone(),
+            brief: g.tasks[i].brief.clone(),
+            worktree: g.tasks[i].worktree.clone(),
+            read_only: g.tasks[i].read_only,
+            perm_level: wanted_perm,
+            paths: g.tasks[i].paths.clone(),
+        })
+    }
+}
+
+priv fn finish(move g: TaskGraph, prev: TaskGraph, move effects: Vec<TaskEffect>, now: u64, req_id: str, do_pump: bool) -> GraphChange {
+    if do_pump {
+        pump(mut g, now, mut effects)
+    }
+    g.now_ms = now
+    prune_perms(mut g)
+    // Journal every effect beside the change that produced it, so a crash
+    // before the caller runs an effect does not lose it: on open the
+    // unconfirmed effects are handed out again (stops before starts).
+    for e in effects.clone() {
+        g.effect_seq = saturating_add(g.effect_seq, 1)
+        let eid = g.effect_seq
+        g.pending_effects.push(PendingEffect { effect_id: eid, effect: e.clone() })
+    }
+    let structural = graph_structural_change(prev, g)
+    if !req_id.is_empty() && !g.requests.contains(req_id) {
+        g.requests.push(req_id.clone())
+        if g.requests.len() > max_tracked_requests() {
+            let keep: Vec<str> = []
+            let from = g.requests.len() - max_tracked_requests()
+            for i in from..g.requests.len() {
+                keep.push(g.requests[i].clone())
+            }
+            g.requests = keep
+        }
+    }
+    let unsaved_time: u64 = if g.active_ms >= g.last_saved_active_ms { g.active_ms - g.last_saved_active_ms } else { g.active_ms }
+    let persist = structural || !effects.is_empty() || unsaved_time >= time_persist_interval_ms() || !req_id.is_empty()
+    if !persist {
+        return GraphChange { graph: g, effects: effects, accepted: false, persist: false }
+    }
+    g.seq = prev.seq + 1
+    GraphChange { graph: g, effects: effects, accepted: true, persist: true }
+}
+
+priv fn strip_clocks(g: TaskGraph) -> TaskGraph {
+    let c = g.clone()
+    c.seq = 0
+    c.now_ms = 0
+    c.active_ms = 0
+    c.last_saved_active_ms = 0
+    c.requests = []
+    for t in mut c.tasks {
+        t.used_ms = 0
+    }
+    return c
+}
+
+priv fn graph_structural_change(prev: TaskGraph, next: TaskGraph) -> bool {
+    let a = strip_clocks(prev)
+    let b = strip_clocks(next)
+    return a != b
+}
+
+fn saturating_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        return std.u64.MAX
+    }
+    a + b
+}
+
+priv fn accrue_working_time(mut g: TaskGraph, now: u64) -> u64 {
+    if now <= g.now_ms {
+        return g.now_ms
+    }
+    let raw = now - g.now_ms
+    let cap = max_tick_step_ms()
+    let step: u64 = if raw < cap { raw } else { cap }
+    let any_working = false
+    for t in mut g.tasks {
+        if t.state == .Working {
+            t.used_ms = saturating_add(t.used_ms, step)
+            any_working = true
+        }
+    }
+    if !g.run_stopped && any_working {
+        g.active_ms = saturating_add(g.active_ms, step)
+    }
+    return now
+}
+
+priv fn require_own_worker(a: Actor, task_id: str, attempt: u64, what: str) -> () fails { TaskFail } {
+    match a {
+        .Worker { task_id: wt, attempt: wa } => {
+            if wt != task_id || wa != attempt || attempt == 0 {
+                fail bad("a worker may only ${what} for its own current attempt (actor is ${wt}#${wa}, request is ${task_id}#${attempt})")
+            }
+        }
+        .System => {}
+        _ => fail bad("actor '${actor_label(a)}' may not ${what}; only the worker itself (or system on its behalf) may"),
+    }
+}
+
+/// The one live-attempt check: refuses stale and future worker reports.
+/// Returns true only when `attempt` is the task's currently running attempt.
+priv fn live_attempt_report_ok(g: TaskGraph, idx: u64, attempt: u64) -> bool {
+    attempt != 0 && g.tasks[idx].active_attempt == attempt && has_live_state(g, idx)
+}
+
+/// Pure deterministic transition with a required `Actor`. Refusals raise
+/// `TaskFail` before anything changes; ignored duplicate/stale reports return
+/// `accepted = false` with no effects. `GraphChange.persist` is false when only
+/// small amounts of timer time accrued and nothing durable must be written yet.
+/// Every effect returned here is also journaled into the saved snapshot's
+/// `pending_effects` (with its own effect id): the caller must confirm each
+/// effect when done (see `GraphRunner.confirm_effect`), and an effect may
+/// have to be carried out twice after a crash, so carrying it out must be
+/// harmless the second time.
+pub fn graph_apply(g: TaskGraph, req: GraphRequest) -> GraphChange fails { TaskFail } {
+    if !req.id.is_empty() && !valid_request_id(req.id) {
+        fail bad("invalid request id '${req.id}': use 1-128 ASCII letters, digits, '-', '_' or '.'")
+    }
+    if !req.id.is_empty() && g.requests.contains(req.id) {
+        return unchanged(g)
+    }
+    let n = g.clone()
+    let now: u64 = accrue_working_time(mut n, req.now_ms)
+    return dispatch_cmd(move n, g, req, now)?
+}
+
+priv fn dispatch_cmd(move n: TaskGraph, g: TaskGraph, req: GraphRequest, now: u64) -> GraphChange fails { TaskFail } {
+    let actor = req.actor
+    let req_id = req.id
+    let effects: Vec<TaskEffect> = []
+    match req.cmd {
+        GraphCmd.Start { task_id } => {
+            match actor {
+                .User | .Lead | .System => {},
+                .Worker { task_id: wt, attempt: wa } => {
+                    let ok_actor = false
+                    if TaskGraph.index_of(g, wt) is .Some(wi) {
+                        if g.tasks[wi].active_attempt == wa && wa != 0 && g.tasks[wi].state == .Working {
+                            ok_actor = true
+                        }
+                    }
+                    if !ok_actor {
+                        fail bad("worker actor (task ${wt}, attempt ${wa}) is not currently running and cannot start tasks")
+                    }
+                    if !n.limits.allow_worker_start {
+                        fail bad("workers may not start other workers unless the user allows it")
+                    }
+                }
+            }
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            let st = n.tasks[idx].state
+            if st == .Done {
+                fail bad("task '${task_id}' is already done and cannot be started again")
+            }
+            if st == .Stopped || st == .Failed {
+                fail bad("task '${task_id}' is ${st}; use retry to run it again")
+            }
+            check_requested_perm(n.tasks[idx], n.lead_permission)?
+            let start_block = lasting_start_block(n, idx)
+            if !start_block.is_empty() {
+                fail bad(start_block)
+            }
+            if st == .NeedsYou {
+                if n.tasks[idx].wait == .Handover {
+                    return unchanged(g)
+                }
+                fail bad("task '${task_id}' is waiting (${n.tasks[idx].detail}); it cannot start yet")
+            }
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.Tick => {
+            match actor {
+                .System | .User => {},
+                _ => fail bad("only the system or user may advance scheduler time with Tick (actor was ${actor_label(actor)})"),
+            }
+            apply_time_rules(mut n, mut effects)
+            for i in 0..n.tasks.len() {
+                if n.tasks[i].wait == .Usage && n.tasks[i].not_before_ms >= 1 && now >= n.tasks[i].not_before_ms {
+                    n.tasks[i].state = .Queued
+                    n.tasks[i].wait = .None
+                    n.tasks[i].question = .None
+                    n.tasks[i].question_id = ""
+                    n.tasks[i].not_before_ms = 0
+                    n.tasks[i].detail = "usage limit reset; resuming"
+                }
+            }
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.Done { task_id, attempt, ok, report, changed } => {
+            require_own_worker(actor, task_id, attempt, "report completion")?
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            let active = n.tasks[idx].active_attempt
+            let st = n.tasks[idx].state
+            if !live_attempt_report_ok(n, idx, attempt) {
+                return unchanged(g)
+            }
+            let _ = st
+            let _ = active
+            close_attempt_perms(mut n, task_id, attempt, "attempt reported done")
+            if !ok {
+                record_failure(mut n, idx, attempt, "worker reported failure: ${report}", mut effects)
+            } else {
+                let full = short_text(report, 65536)
+                n.tasks[idx].state = .Done
+                n.tasks[idx].report = .Some(full)
+                n.tasks[idx].changed_files = cap_string_vec(changed, 512)
+                n.tasks[idx].done_ms = now
+                if !n.tasks[idx].stopping_attempts.is_empty() {
+                    n.tasks[idx].stopping_attempts.clear()
+                }
+                n.tasks[idx].active_attempt = 0
+                n.tasks[idx].wait = .None
+                n.tasks[idx].question = .None
+                n.tasks[idx].question_id = ""
+                n.tasks[idx].question_worker_id = ""
+                n.tasks[idx].failures = 0
+                n.tasks[idx].detail = ""
+                add_notice(mut n, mut effects, "done", task_id.clone(), "${task_id} done: ${report_preview(report)}")
+            }
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.Exited { task_id, attempt, reason } => {
+            require_own_worker(actor, task_id, attempt, "report worker exit")?
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            let st = n.tasks[idx].state
+            if !live_attempt_report_ok(n, idx, attempt) {
+                return unchanged(g)
+            }
+            let _ = st
+            record_failure(mut n, idx, attempt, "worker exited without reporting: ${reason}", mut effects)
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.Ask { task_id, attempt, question } => {
+            require_own_worker(actor, task_id, attempt, "ask a question")?
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            if !live_attempt_report_ok(n, idx, attempt) || n.tasks[idx].state != .Working {
+                return unchanged(g)
+            }
+            let qid = mint_request_id(mut n, "question", task_id.clone(), attempt)
+            n.tasks[idx].question_worker_id = ""
+            n.tasks[idx].state = .NeedsYou
+            n.tasks[idx].wait = .Question
+            n.tasks[idx].question_id = qid.clone()
+            n.tasks[idx].question = .Some(short_text(question, 8192))
+            n.tasks[idx].detail = "worker asked the lead a question"
+            add_notice(mut n, mut effects, "ask", task_id.clone(), "${task_id} asks [${qid}]: ${question}")
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.Answer { task_id, question_id, text } => {
+            match actor {
+                .Lead | .User => {},
+                _ => fail bad("actor '${actor_label(actor)}' may not answer a worker's question; only the lead or user may"),
+            }
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            if n.tasks[idx].state != .NeedsYou || n.tasks[idx].wait != .Question || n.tasks[idx].question.is_none() || n.tasks[idx].question_id != question_id {
+                return unchanged(g)
+            }
+            n.tasks[idx].question = .None
+            n.tasks[idx].question_id = ""
+            n.tasks[idx].question_worker_id = ""
+            n.tasks[idx].wait = .None
+            n.tasks[idx].state = .Working
+            n.tasks[idx].detail = ""
+            effects.push(TaskEffect.WakeWorker { task_id: task_id.clone(), attempt: n.tasks[idx].active_attempt, text: short_text(text, 8192) })
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.Send { task_id, text } => {
+            match actor {
+                .Lead | .User => {},
+                _ => fail bad("actor '${actor_label(actor)}' may not send messages to a task; only the lead or user may"),
+            }
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            if n.tasks[idx].state != .Working || n.tasks[idx].active_attempt == 0 {
+                fail bad("task '${task_id}' is not running; message not delivered")
+            }
+            effects.push(TaskEffect.SendToWorker { task_id: task_id.clone(), attempt: n.tasks[idx].active_attempt, text: short_text(text, 8192) })
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.Stop { task_id, reason } => {
+            match actor {
+                .User | .Lead | .System => {},
+                _ => fail bad("a worker may not stop tasks"),
+            }
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            if n.tasks[idx].state == .Done || n.tasks[idx].state == .Stopped {
+                return unchanged(g)
+            }
+            stop_dependents(mut n, idx, reason, mut effects)
+            add_notice(mut n, mut effects, "stopped", task_id.clone(), "${task_id} stopped: ${reason}")
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.ApproveStep { task_id } => {
+            if !(actor == .User) {
+                fail bad("only the user can approve a step handover (actor was ${actor_label(actor)})")
+            }
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            if n.tasks[idx].handover_ok {
+                return unchanged(g)
+            }
+            n.tasks[idx].handover_ok = true
+            n.tasks[idx].handover_agent = n.tasks[idx].agent.clone()
+            n.tasks[idx].handover_model = n.tasks[idx].model.clone()
+            if n.tasks[idx].state == .NeedsYou && n.tasks[idx].wait == .Handover {
+                n.tasks[idx].state = .Queued
+                n.tasks[idx].wait = .None
+                n.tasks[idx].detail = ""
+            }
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.SetApproval { mode } => {
+            if !(actor == .User) {
+                fail bad("only the user can change the step approval setting (actor was ${actor_label(actor)})")
+            }
+            n.step_approval = mode
+            if mode == .Run {
+                for i in 0..n.tasks.len() {
+                    if n.tasks[i].state == .NeedsYou && n.tasks[i].wait == .Handover {
+                        n.tasks[i].handover_ok = true
+                        n.tasks[i].handover_agent = n.tasks[i].agent.clone()
+                        n.tasks[i].handover_model = n.tasks[i].model.clone()
+                        n.tasks[i].state = .Queued
+                        n.tasks[i].wait = .None
+                        n.tasks[i].detail = ""
+                    }
+                }
+            }
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.SetLeadPermission { level } => {
+            if !(actor == .User) {
+                fail bad("only the user can change the lead permission level (actor was ${actor_label(actor)})")
+            }
+            n.lead_permission = level
+            let above: Vec<u64> = []
+            for i in 0..n.tasks.len() {
+                if n.tasks[i].active_attempt != 0 && perm_level_rank(n.tasks[i].granted_perm) > perm_level_rank(level) {
+                    above.push(i)
+                }
+            }
+            for i in above {
+                let tid2 = n.tasks[i].id.clone()
+                let why2 = "lead permission level lowered to '${perm_level_name(level)}'; worker was running at '${perm_level_name(n.tasks[i].granted_perm)}' above the lead's level"
+                stop_task_dependents_too(mut n, i, why2.clone(), mut effects)
+                add_notice(mut n, mut effects, "permission-lowered", tid2.clone(), "task ${tid2} stopped: ${why2}")
+            }
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.Retry { task_id } => {
+            match actor {
+                .User | .Lead => {},
+                _ => fail bad("actor '${actor_label(actor)}' may not retry a task; only the user or lead may"),
+            }
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            let ok_state = n.tasks[idx].state == .Stopped || n.tasks[idx].state == .Failed || (n.tasks[idx].state == .NeedsYou && n.tasks[idx].wait == .Attempts) || (n.tasks[idx].state == .NeedsYou && n.tasks[idx].wait == .Handover)
+            if !ok_state {
+                fail bad("task '${task_id}' is not stopped or out of attempts; cannot retry it now")
+            }
+            // One start check shared with pump/Start/Reassign: a lasting no
+            // refuses the command and leaves nothing queued without a way forward.
+            let block = lasting_start_block(n, idx)
+            if !block.is_empty() {
+                fail bad(block)
+            }
+            close_attempt_perms(mut n, task_id, n.tasks[idx].active_attempt, "task retried")
+            n.tasks[idx].failures = 0
+            n.tasks[idx].active_attempt = 0
+            n.tasks[idx].state = .Queued
+            n.tasks[idx].wait = .None
+            n.tasks[idx].question = .None
+            n.tasks[idx].question_id = ""
+            n.tasks[idx].not_before_ms = 0
+            n.tasks[idx].detail = ""
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.Reassign { task_id, agent } => {
+            match actor {
+                .User | .Lead => {},
+                _ => fail bad("actor '${actor_label(actor)}' may not reassign a task; only the user or lead may"),
+            }
+            if agent.is_empty() {
+                fail bad("reassign needs a non-empty agent id")
+            }
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            if n.tasks[idx].state == .Done || n.tasks[idx].state == .Working {
+                fail bad("cannot reassign task '${task_id}' while it is ${n.tasks[idx].state}")
+            }
+            // Check the lasting start rules against the NEW agent/model: the
+            // handover approval the user gave was for a specific agent (and
+            // model), so a different agent must ask again in ask mode. Money,
+            // time, permission and whole-run limits are checked here too and
+            // refuse the command instead of queueing forever.
+            let old_agent = n.tasks[idx].agent.clone()
+            let old_model = n.tasks[idx].model.clone()
+            let was_handover_ok = handover_satisfied(n, idx)
+            n.tasks[idx].agent = short_text(agent, 128)
+            n.tasks[idx].model = .None
+            let block = lasting_start_block(n, idx)
+            if !block.is_empty() {
+                fail bad(block)
+            }
+            let same_agent_model = old_agent == n.tasks[idx].agent && old_model == n.tasks[idx].model
+            if !was_handover_ok || !same_agent_model {
+                if !(n.step_approval == .Run || n.tasks[idx].needs.is_empty()) {
+                    n.tasks[idx].handover_ok = false
+                    n.tasks[idx].handover_agent = ""
+                    n.tasks[idx].handover_model = .None
+                }
+            }
+            if n.tasks[idx].active_attempt != 0 {
+                let att = n.tasks[idx].active_attempt
+                close_attempt_perms(mut n, task_id, att, "reassigned to another agent")
+                if !n.tasks[idx].stopping_attempts.contains(att) {
+                    n.tasks[idx].stopping_attempts.push(att)
+                }
+                effects.push(TaskEffect.StopWorker { task_id: task_id.clone(), attempt: att, reason: "reassigned to another agent" })
+            }
+            n.tasks[idx].state = .Queued
+            n.tasks[idx].wait = .None
+            n.tasks[idx].failures = 0
+            n.tasks[idx].active_attempt = 0
+            n.tasks[idx].question = .None
+            n.tasks[idx].question_id = ""
+            n.tasks[idx].not_before_ms = 0
+            n.tasks[idx].detail = ""
+            add_notice(mut n, mut effects, "reassigned", task_id.clone(), "${task_id} handed to ${agent}")
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.UsageLimit { task_id, attempt, retry_after_ms } => {
+            require_own_worker(actor, task_id, attempt, "report a usage limit")?
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            if !live_attempt_report_ok(n, idx, attempt) {
+                return unchanged(g)
+            }
+            close_attempt_perms(mut n, task_id, attempt, "worker paused on usage limit")
+            if !n.tasks[idx].stopping_attempts.contains(attempt) {
+                n.tasks[idx].stopping_attempts.push(attempt)
+            }
+            effects.push(TaskEffect.StopWorker { task_id: task_id.clone(), attempt: attempt, reason: "usage limit reached" })
+            n.tasks[idx].state = .NeedsYou
+            n.tasks[idx].wait = .Usage
+            n.tasks[idx].question = .None
+            n.tasks[idx].question_id = ""
+            n.tasks[idx].active_attempt = 0
+            let nb = saturating_add(now, retry_after_ms)
+            n.tasks[idx].not_before_ms = if nb == 0 { 1u64 } else { nb }
+            n.tasks[idx].detail = "agent usage limit reached; task waits for reset (or user can reassign to another agent)"
+            add_notice(mut n, mut effects, "usage", task_id.clone(), "task ${task_id} hit an agent usage limit and is waiting; you can wait for the reset or hand it to another agent")
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.Spend { task_id, attempt, amount_micros } => {
+            require_own_worker(actor, task_id, attempt, "report spending")?
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            if !live_attempt_report_ok(n, idx, attempt) {
+                return unchanged(g)
+            }
+            n.tasks[idx].spend_micros = saturating_add(n.tasks[idx].spend_micros, amount_micros)
+            let lim = eff_spend_limit(n, n.tasks[idx])
+            if lim > 0 && n.tasks[idx].spend_micros > lim {
+                let why = "task spending limit of ${lim} micro-USD exceeded (spent ${n.tasks[idx].spend_micros} micro-USD)"
+                stop_task_dependents_too(mut n, idx, why, mut effects)
+                add_notice(mut n, mut effects, "limit", task_id.clone(), "${why}; task stopped cleanly")
+            }
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.TopUpSpend { task_id, amount_micros } => {
+            if !(actor == .User) {
+                fail bad("only the user may add more spending allowance (actor was ${actor_label(actor)})")
+            }
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            n.tasks[idx].spend_allowance_micros = saturating_add(n.tasks[idx].spend_allowance_micros, amount_micros)
+            n.tasks[idx].detail = ""
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.TopUpTime { task_id, amount_ms } => {
+            if !(actor == .User) {
+                fail bad("only the user may add more working-time allowance (actor was ${actor_label(actor)})")
+            }
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            n.tasks[idx].time_allowance_ms = saturating_add(n.tasks[idx].time_allowance_ms, amount_ms)
+            let _ = idx
+            n.tasks[idx].detail = ""
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.TopUpRunTime { amount_ms } => {
+            if !(actor == .User) {
+                fail bad("only the user may add more whole-run working-time allowance (actor was ${actor_label(actor)})")
+            }
+            n.total_time_allowance_ms = saturating_add(n.total_time_allowance_ms, amount_ms)
+            if n.run_stopped && eff_total_time_limit(n) > n.active_ms {
+                n.run_stopped = false
+                n.stop_reason = ""
+            }
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.PermAsk { id, task_id, attempt, subject, why } => {
+            require_own_worker(actor, task_id, attempt, "request a permission")?
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            if !live_attempt_report_ok(n, idx, attempt) {
+                return unchanged(g)
+            }
+            let st = n.tasks[idx].state
+            let can_wait = st == .Working || (st == .NeedsYou && n.tasks[idx].wait == .Permission)
+            if !can_wait {
+                return unchanged(g)
+            }
+            let mint = mint_request_id(mut n, "permission", task_id.clone(), attempt)
+            n.perms.push(PermRequest {
+                id: mint.clone(),
+                worker_id: id.clone(),
+                task_id: task_id.clone(),
+                attempt: attempt,
+                subject: short_text(subject, 1000),
+                why: short_text(why, 1000),
+            })
+            n.tasks[idx].state = .NeedsYou
+            n.tasks[idx].wait = .Permission
+            n.tasks[idx].detail = "waiting for permission decision"
+            add_notice(mut n, mut effects, "permission", task_id.clone(), "${task_id} asks permission [${mint}] for: ${subject}")
+            prune_perms(mut n)
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.PermAnswer { id, allow, why } => {
+            match actor {
+                .User => {},
+                .Lead => {
+                    if allow && !n.limits.lead_approve {
+                        fail bad("only the user can approve a worker's permission request (lead_approve is off)")
+                    }
+                }
+                _ => fail bad("actor '${actor_label(actor)}' may not answer permission requests; only the user (or lead within lead_approve) may"),
+            }
+            let .Some(pidx) = find_perm(n, id) else {
+                fail bad("unknown permission request '${id}'")
+            }
+            if n.perms[pidx].status != .Pending {
+                return unchanged(g)
+            }
+            let by = if actor == .User { "user" } else { "lead" }
+            let reply_why = if why.is_empty() && !allow { "denied" } else { short_text(why, 500) }
+            n.perms[pidx].status = if allow { .Allowed } else { .Denied }
+            n.perms[pidx].answered_by = by.clone()
+            n.perms[pidx].answer_why = reply_why.clone()
+            let tid = n.perms[pidx].task_id.clone()
+            let t_attempt = n.perms[pidx].attempt
+            effects.push(TaskEffect.PermissionReply {
+                task_id: tid.clone(),
+                attempt: t_attempt,
+                request_id: id.clone(),
+                allow: allow,
+                why: reply_why,
+            })
+            if TaskGraph.index_of(n, tid) is .Some(tidx) {
+                if n.tasks[tidx].state == .NeedsYou && n.tasks[tidx].wait == .Permission && n.tasks[tidx].active_attempt == t_attempt {
+                    if has_pending_perms_for(n, tid, t_attempt) {
+                        n.tasks[tidx].detail = "still waiting for other permission decision(s)"
+                    } else {
+                        n.tasks[tidx].state = .Working
+                        n.tasks[tidx].wait = .None
+                        n.tasks[tidx].detail = ""
+                    }
+                }
+            }
+            prune_perms(mut n)
+            return finish(move n, g, move effects, now, req_id, true)
+        }
+        GraphCmd.Recover => {
+            match actor {
+                .System | .User => {},
+                _ => fail bad("only the system or user may run recovery after a restart (actor was ${actor_label(actor)})"),
+            }
+            close_all_pending_perms(mut n, "interrupted by restart")
+            for i in 0..n.tasks.len() {
+                let st = n.tasks[i].state
+                let live = st == .Working || (st == .NeedsYou && (n.tasks[i].wait == .Permission || n.tasks[i].wait == .Question))
+                if live {
+                    let cur = n.tasks[i].active_attempt
+                    if cur != 0 && !n.tasks[i].stopping_attempts.contains(cur) {
+                        n.tasks[i].stopping_attempts.push(cur)
+                    }
+                    n.tasks[i].state = .Queued
+                    n.tasks[i].wait = .None
+                    n.tasks[i].active_attempt = 0
+                    n.tasks[i].question = .None
+                    n.tasks[i].question_id = ""
+                    n.tasks[i].detail = "interrupted by restart; resuming"
+                }
+                for stop_att in n.tasks[i].stopping_attempts.clone() {
+                    effects.push(TaskEffect.StopWorker {
+                        task_id: n.tasks[i].id.clone(),
+                        attempt: stop_att,
+                        reason: "interrupted by restart",
+                    })
+                }
+            }
+            // Do NOT pump in Recover: pending stops stay in the snapshot until
+            // confirmed, so a repeated crash during recovery never overlaps workers.
+            return finish(move n, g, move effects, now, req_id, false)
+        }
+        GraphCmd.AckNotices { through } => {
+            match actor {
+                .Lead | .System => {},
+                _ => fail bad("actor '${actor_label(actor)}' may not acknowledge lead notices; only the lead or system bridge may")
+            }
+            let kept: Vec<LeadNotice> = []
+            for nt in n.notices {
+                if nt.seq > through {
+                    kept.push(nt.clone())
+                }
+            }
+            n.notices = kept
+            return finish(move n, g, move effects, now, req_id, false)
+        }
+        GraphCmd.SetWorktree { task_id, path } => {
+            match actor {
+                .System | .User => {},
+                _ => fail bad("only the system or user may assign a task worktree path (actor was ${actor_label(actor)})")
+            }
+            if path.is_empty() || path.len() > 4096 {
+                fail bad("worktree path must be non-empty and at most 4096 bytes")
+            }
+            let .Some(idx) = TaskGraph.index_of(n, task_id) else {
+                fail bad("unknown task '${task_id}'")
+            }
+            if n.tasks[idx].attempt_seq != 0 {
+                fail bad("worktree for task '${task_id}' must be assigned before its first attempt")
+            }
+            n.tasks[idx].worktree = .Some(path.clone())
+            return finish(move n, g, move effects, now, req_id, false)
+        }
+    }
+}
+
+/// Pure confirmation of one journaled effect (the model-side half of
+/// `GraphRunner.confirm_effect`). Removing a pending StopWorker also clears
+/// that attempt from the task's `stopping_attempts`.
+pub fn graph_confirm_effect(g: TaskGraph, effect_id: u64) -> GraphChange {
+    let n = g.clone()
+    let before_len = n.pending_effects.len()
+    let kept: Vec<PendingEffect> = []
+    let removed: Option<TaskEffect> = .None
+    for pe in n.pending_effects.clone() {
+        if pe.effect_id == effect_id && removed.is_none() {
+            removed = .Some(pe.effect.clone())
+        } else {
+            kept.push(pe.clone())
+        }
+    }
+    if removed.is_none() || kept.len() == before_len {
+        return GraphChange { graph: g.clone(), effects: [], accepted: false, persist: false }
+    }
+    n.pending_effects = kept
+    if removed is .Some(TaskEffect.StopWorker { task_id, attempt, .. }) {
+        if TaskGraph.index_of(n, task_id) is .Some(ti) {
+            let kept_att: Vec<u64> = []
+            for a in n.tasks[ti].stopping_attempts {
+                if a != attempt {
+                    kept_att.push(a)
+                }
+            }
+            n.tasks[ti].stopping_attempts = kept_att
+        }
+    }
+    n.seq = g.seq + 1
+    GraphChange { graph: n, effects: [], accepted: true, persist: true }
+}
+
+/// Effects still to be done, stops before starts (`StopWorker` first, in
+/// journal order within each kind). On open these are handed out again
+/// before anything new starts; carrying one out twice must be harmless.
+pub fn pending_effects_in_order(g: TaskGraph) -> Vec<PendingEffect> {
+    let stops: Vec<PendingEffect> = []
+    let rest: Vec<PendingEffect> = []
+    let others: Vec<PendingEffect> = []
+    for pe in g.pending_effects {
+        match pe.effect {
+            TaskEffect.StopWorker { .. } => stops.push(pe.clone()),
+            TaskEffect.SendToWorker { .. } | TaskEffect.WakeWorker { .. } | TaskEffect.PermissionReply { .. } => rest.push(pe.clone()),
+            _ => others.push(pe.clone()),
+        }
+    }
+    let out: Vec<PendingEffect> = []
+    for x in stops { out.push(x.clone()) }
+    for x in rest { out.push(x.clone()) }
+    for x in others { out.push(x.clone()) }
+    out
+}
+
+/// State invariants that must hold in every persisted `TaskGraph`.
+pub fn graph_invariants(g: TaskGraph) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.limits.max_workers == 0 {
+        out.push("max_workers is zero")
+    }
+    if g.limits.max_attempts == 0 {
+        out.push("max_attempts is zero")
+    }
+    if TaskGraph.active_worker_count(g) > g.limits.max_workers {
+        out.push("more workers running than max_workers")
+    }
+    for i in 0..g.tasks.len() {
+        let t = g.tasks[i]
+        for j in 0..g.tasks.len() {
+            if i != j && g.tasks[i].id == g.tasks[j].id {
+                out.push("duplicate task id ${t.id}")
+            }
+        }
+        for need in t.needs {
+            if TaskGraph.index_of(g, need).is_none() {
+                out.push("task ${t.id} has missing dependency ${need}")
+            }
+        }
+        if (t.state == .NeedsYou) != (t.wait != .None) {
+            out.push("task ${t.id} state and wait disagree")
+        }
+        if (t.wait == .Question) != t.question.is_some() {
+            out.push("task ${t.id} question and wait disagree")
+        }
+        let has_attempt = t.state == .Working || t.wait == .Question || t.wait == .Permission
+        if t.active_attempt != 0 && t.stopping_attempts.contains(t.active_attempt) {
+            out.push("task ${t.id} active attempt is also marked stopping")
+        }
+        if (t.active_attempt != 0) != has_attempt {
+            out.push("task ${t.id} active_attempt mismatch (${t.active_attempt}, ${t.state})")
+        }
+        if t.state == .Working {
+            if t.active_attempt != t.attempt_seq || t.attempt_seq == 0 {
+                out.push("working task ${t.id} does not have latest attempt active")
+            }
+            if !TaskGraph.deps_done(g, t.id) {
+                out.push("working task ${t.id} started before dependencies done")
+            }
+        }
+        if t.state == .Done {
+            if t.report.is_none() || t.active_attempt != 0 {
+                out.push("done task ${t.id} lacks report or has active attempt")
+            }
+            if !TaskGraph.deps_done(g, t.id) {
+                out.push("done task ${t.id} has unfinished dependency")
+            }
+        }
+        if t.stopping_attempts.len() > 1 {
+            out.push("task ${t.id} has more than one stopping_attempts entry")
+        }
+        if t.wait == .Usage && t.not_before_ms == 0 {
+            out.push("usage-waiting task ${t.id} has not_before_ms == 0")
+        }
+        if t.failures >= g.limits.max_attempts && t.state == .Working {
+            out.push("task ${t.id} working despite exhausted attempts")
+        }
+        if t.active_attempt != 0 && perm_level_rank(t.granted_perm) > perm_level_rank(g.lead_permission) {
+            out.push("task ${t.id} running at permission above lead's level")
+        }
+        if has_live_state(g, i) && perm_level_rank(t.granted_perm) > perm_level_rank(g.lead_permission) {
+            out.push("live task ${t.id} permission above lead's level")
+        }
+        let slim = eff_spend_limit(g, t)
+        if t.state == .Working && slim > 0 && t.spend_micros > slim {
+            out.push("task ${t.id} working over spending limit")
+        }
+        let tlim = eff_task_time_limit(g, t)
+        if t.state == .Working && tlim > 0 && t.used_ms >= tlim {
+            out.push("task ${t.id} working over time limit")
+        }
+        if g.run_stopped && t.active_attempt != 0 {
+            out.push("task ${t.id} still live in a run stopped by its limit")
+        }
+        if t.active_attempt != 0 && t.stopping_attempts.contains(t.active_attempt) {
+            out.push("task ${t.id} active attempt is also marked stopping")
+        }
+    }
+    let answered_count: u64 = 0
+    for p in g.perms {
+        if p.status != .Pending {
+            answered_count += 1
+        }
+        if TaskGraph.index_of(g, p.task_id).is_none() {
+            out.push("permission ${p.id} references unknown task ${p.task_id}")
+        }
+        if p.status == .Pending {
+            if TaskGraph.index_of(g, p.task_id) is .Some(ti) {
+                let t = g.tasks[ti]
+                if !(t.state == .NeedsYou && t.wait == .Permission && t.active_attempt == p.attempt) {
+                    out.push("pending permission ${p.id} belongs to task ${p.task_id} that is not waiting on permission for that attempt")
+                }
+            }
+            for q in g.perms {
+                if q.id == p.id && q.status != .Pending {
+                    out.push("permission id ${p.id} exists both pending and answered")
+                }
+            }
+        }
+        if p.status == .Allowed && p.answered_by == "lead" && !g.limits.lead_approve {
+            out.push("lead approved permission ${p.id} while lead_approve is off")
+        }
+    }
+    if answered_count > max_answered_perms() {
+        out.push("too many answered permissions retained (${answered_count} > ${max_answered_perms()})")
+    }
+    out
+}
+
+/// Safety properties relating a state before a step to the effects and state
+/// after it. Used by model-checking tests to prove no task starts early, no
+/// task runs twice at once or after finishing, and limits hold on every step.
+pub fn transition_violations(before: TaskGraph, after: TaskGraph, effects: Vec<TaskEffect>) -> Vec<str> {
+    let out: Vec<str> = []
+    let live: Vec<u64> = []
+    for t in before.tasks {
+        live.push(t.active_attempt)
+    }
+    for e in effects {
+        match e {
+            TaskEffect.StartWorker { task_id, attempt, perm_level, .. } => {
+                match TaskGraph.index_of(after, task_id) {
+                    .None => out.push("StartWorker for unknown task ${task_id}"),
+                    .Some(ti) => {
+                        if before.tasks[ti].state == .Done {
+                            out.push("task ${task_id} started after it finished")
+                        }
+                        if attempt == 0 {
+                            out.push("StartWorker with attempt 0 for ${task_id}")
+                        }
+                        if live[ti] != 0 {
+                            out.push("task ${task_id} started a second attempt while attempt ${live[ti]} was still live")
+                        }
+                        for need in after.tasks[ti].needs {
+                            if TaskGraph.index_of(after, need) is .Some(ni) {
+                                if after.tasks[ni].state != .Done {
+                                    out.push("task ${task_id} started before ${need} was done")
+                                }
+                            } else {
+                                out.push("task ${task_id} started with missing dep ${need}")
+                            }
+                        }
+                        if after.tasks[ti].state != .Working || after.tasks[ti].active_attempt != attempt || after.tasks[ti].attempt_seq != attempt {
+                            out.push("StartWorker attempt ${attempt} for ${task_id} not recorded as active in persisted state")
+                        }
+                        if attempt <= before.tasks[ti].attempt_seq {
+                            out.push("task ${task_id} reused attempt number ${attempt}")
+                        }
+                        if perm_level_rank(perm_level) > perm_level_rank(after.lead_permission) {
+                            out.push("StartWorker for ${task_id} granted permission above lead's level")
+                        }
+                        if after.step_approval == .Ask && !after.tasks[ti].needs.is_empty() {
+                            if !(after.tasks[ti].handover_ok && after.tasks[ti].handover_agent == after.tasks[ti].agent && after.tasks[ti].handover_model == after.tasks[ti].model) {
+                                out.push("task ${task_id} started in ask mode without the user's handover approval for its agent/model")
+                            }
+                        }
+                        live[ti] = attempt
+                    }
+                }
+            }
+            TaskEffect.StopWorker { task_id, attempt, .. } => {
+                if TaskGraph.index_of(before, task_id) is .Some(ti) {
+                    if live[ti] == attempt {
+                        live[ti] = 0
+                    }
+                }
+            }
+            TaskEffect.SendToWorker { task_id, .. } | TaskEffect.WakeWorker { task_id, .. } => {
+                if TaskGraph.index_of(before, task_id) is .Some(ti) {
+                    if before.tasks[ti].state == .Done {
+                        out.push("worker message sent to already-done task ${task_id}")
+                    }
+                }
+            }
+            TaskEffect.PermissionReply { task_id, request_id, .. } => {
+                let still_pending = false
+                if TaskGraph.index_of(after, task_id) is .Some(_) {
+                    for p in after.perms {
+                        if p.id == request_id && p.status == .Pending {
+                            still_pending = true
+                        }
+                    }
+                }
+                if still_pending {
+                    out.push("PermissionReply emitted for permission ${request_id} that is still Pending after step")
+                }
+            }
+            TaskEffect.LeadMessage { .. } => {}
+        }
+    }
+    for i in 0..before.tasks.len() {
+        if before.tasks[i].state == .Done {
+            if after.tasks[i].state != .Done {
+                out.push("done task ${before.tasks[i].id} left done state")
+            }
+            if after.tasks[i].report != before.tasks[i].report {
+                out.push("done task ${before.tasks[i].id} changed its report")
+            }
+        }
+        if after.tasks[i].spend_micros < before.tasks[i].spend_micros {
+            out.push("task ${before.tasks[i].id} spending counter decreased")
+        }
+    }
+    if TaskGraph.active_worker_count(after) > after.limits.max_workers {
+        out.push("more workers running than max_workers after step")
+    }
+    for i in 0..after.tasks.len() {
+        let t2 = after.tasks[i]
+        if t2.active_attempt != 0 && perm_level_rank(t2.granted_perm) > perm_level_rank(after.lead_permission) {
+            out.push("task ${t2.id} live above lead permission after step")
+        }
+        let s2lim = eff_spend_limit(after, t2)
+        if t2.state == .Working && s2lim > 0 && t2.spend_micros > s2lim {
+            out.push("task ${t2.id} started/working over spending limit")
+        }
+        let t2lim = eff_task_time_limit(after, t2)
+        if t2.state == .Working && t2lim > 0 && t2.used_ms >= t2lim {
+            out.push("task ${t2.id} started/working over time limit")
+        }
+        if t2.state == .Working && after.run_stopped {
+            out.push("task ${t2.id} working in a stopped run")
+        }
+    }
+    out
+}

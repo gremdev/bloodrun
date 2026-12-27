@@ -1,0 +1,441 @@
+namespace agents
+
+// Durable storage for the task graph.
+//
+// One save, one truth: every accepted command writes ONE snapshot that
+// contains the state change, its request id (in the recent window) and the
+// list of effects still to be carried out (`pending_effects`, each with its
+// own effect id). The caller confirms each effect when done
+// (`GraphRunner.confirm_effect`), and that confirmation is saved too. On
+// open, unconfirmed effects are handed out again (`pending_effects`) before
+// anything new starts, stops before starts; carrying an effect out twice
+// must be harmless for the caller.
+//
+// `requests.log` only extends the memory of old request ids: it is written
+// FROM the snapshot, before an id leaves the recent window, so a crash
+// cannot lose one. On open a half-written last line is cut only if the
+// snapshot still holds that id; otherwise open refuses with a clear error.
+// A log without a snapshot, or a snapshot saying a log must exist when it
+// does not, is an error, never a fresh start. A missing `schema` is an error.
+//
+// Locking: `open` acquires the exclusive lock before looking for the file,
+// and every write re-checks `seq` under the exclusive lock (CAS).
+
+priv const GRAPH_FILE_NAME: str = "task-graph.json"
+priv const GRAPH_LOCK_NAME: str = "task-graph.lock"
+priv const GRAPH_REQ_LOG: str = "requests.log"
+priv const MAX_GRAPH_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_REQ_LOG_BYTES: u64 = 64 * 1024 * 1024
+
+priv fn graph_file_path(dir: str) -> str {
+    std.path.join(dir, GRAPH_FILE_NAME)
+}
+
+priv fn graph_log_path(dir: str) -> str {
+    std.path.join(dir, GRAPH_REQ_LOG)
+}
+
+priv fn fs_io_error(e: std.sys.IoError) -> TaskFail {
+    TaskFail { reason: "task graph file error at ${e.path}: ${std.sys.IoKind.message(e.kind)}" }
+}
+
+priv fn make_private_dirs(path: str) -> () needs { std.sys.Fs } fails { TaskFail } {
+    if path.is_empty() || path == "/" || path == "." {
+        return
+    }
+    let exists = std.sys.Fs.exists(path) catch { e => fail fs_io_error(e) }
+    if exists {
+        let st = std.sys.Fs.lstat(path) catch { e => fail fs_io_error(e) }
+        if st.kind != std.sys.FileKind.Dir {
+            fail TaskFail { reason: "task graph path is not a directory: ${path}" }
+        }
+        return
+    }
+    if parent_dir_opt(path) is .Some(parent) {
+        make_private_dirs(parent)?
+    }
+    std.sys.Fs.create_dir_mode(path, 0o700u32) catch {
+        e => {
+            if e.kind == std.sys.IoKind.Exists {
+                return
+            }
+            fail fs_io_error(e)
+        }
+    }
+}
+
+priv fn parent_dir_opt(path: str) -> Option<str> {
+    match try std.path.parent(path) {
+        .Ok(p) => {
+            if p == path {
+                .None
+            } else {
+                .Some(p)
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn json_has_schema(text: str) -> bool {
+    let v: std.json.Value = std.json.decode(text) catch {
+        std.json.Bad { .. } => return false,
+    }
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let _ = values
+            for i in 0..keys.len() {
+                if keys[i] == "schema" {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn read_graph_file(path: str) -> TaskGraph needs { std.sys.Fs } fails { TaskFail } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_GRAPH_BYTES) catch { e => fail fs_io_error(e) }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => fail TaskFail { reason: "saved task graph ${path} is not valid UTF-8" },
+    }
+    if !json_has_schema(text) {
+        fail TaskFail { reason: "saved task graph ${path} is missing the 'schema' field; refusing to guess its version" }
+    }
+    let g = std.json.decode<TaskGraph>(text) catch {
+        std.json.Bad { .. } => fail TaskFail { reason: "saved task graph ${path} contains invalid JSON" },
+    }
+    if g.schema != 1 {
+        fail TaskFail { reason: "unsupported task graph schema ${g.schema}" }
+    }
+    validate_task_items(g.tasks)?
+    let broken = graph_invariants(g)
+    if !broken.is_empty() {
+        fail TaskFail { reason: "saved task graph violates invariants: ${broken[0]}" }
+    }
+    return g
+}
+
+/// Reads and validates the saved snapshot at `dir`, or `.None` when none exists.
+pub fn load_saved_graph(dir: str) -> Option<TaskGraph> needs { std.sys.Fs } fails { TaskFail } {
+    let path = graph_file_path(dir)
+    let exists = std.sys.Fs.exists(path) catch { e => fail fs_io_error(e) }
+    if !exists {
+        return .None
+    }
+    return .Some(read_graph_file(path)?)
+}
+
+priv fn read_dedup_log_raw(dir: str) -> (Vec<str>, bool, str) needs { std.sys.Fs } fails { TaskFail } {
+    // Returns (complete ids, had half-written tail, tail text).
+    let p = graph_log_path(dir)
+    let exists = std.sys.Fs.exists(p) catch { e => fail fs_io_error(e) }
+    if !exists {
+        return ([], false, "")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(p, MAX_REQ_LOG_BYTES) catch { e => fail fs_io_error(e) }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => fail TaskFail { reason: "requests.log is not valid UTF-8" },
+    }
+    let ids: Vec<str> = []
+    let tail = ""
+    if text.is_empty() {
+        return (ids, false, "")
+    }
+    let ends_nl = text.ends_with("\n")
+    for line in text.lines() {
+        let id = line.trim()
+        if !id.is_empty() {
+            ids.push(id.clone())
+        }
+    }
+    if !ends_nl {
+        // Last line is the half-written tail.
+        if !ids.is_empty() {
+            tail = ids[ids.len() - 1].clone()
+            let kept: Vec<str> = []
+            for i in 0..ids.len() - 1 {
+                kept.push(ids[i].clone())
+            }
+            return (kept, true, tail)
+        }
+        return (ids, true, "")
+    }
+    return (ids, false, "")
+}
+
+priv fn write_dedup_log(dir: str, ids: Vec<str>) -> () needs { std.sys.Fs } fails { TaskFail } {
+    // Rewrites the whole log durably (atomic replace) from the given ids.
+    let p = graph_log_path(dir)
+    let text = ""
+    for id in ids {
+        text.push(id)
+        text.push("\n")
+    }
+    std.sys.Fs.write_durable(p, std.bytes.of_str(text).view_of(), std.os.SyncMode.Ordered) catch {
+        e => fail fs_io_error(e),
+    }
+}
+
+priv fn append_req_id(dir: str, req_id: str) -> () needs { std.sys.Fs } fails { TaskFail } {
+    if req_id.is_empty() {
+        return
+    }
+    let p = graph_log_path(dir)
+    let fd = std.sys.Fs.open(p, std.sys.OpenHow.Append) catch { e => fail fs_io_error(e) }
+    let line_bytes = std.bytes.of_str("${req_id}\n")
+    let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, line_bytes.view_of())
+    let sres: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)
+    std.sys.Fs.close_quiet(move fd)
+    match move wres {
+        .Ok(_) => {}
+        .Err(e) => fail fs_io_error(e),
+    }
+    match move sres {
+        .Ok(_) => {}
+        .Err(e) => fail fs_io_error(e),
+    }
+}
+
+/// Caller must already hold the exclusive lock file `task-graph.lock`.
+/// Writes the snapshot first (change + request id + pending effects in one
+/// save), then extends `requests.log` from the snapshot window BEFORE any id
+/// can leave that window: every id in the snapshot window that is not yet in
+/// `seen` is appended to the log under the same lock acquisition.
+priv fn persist_locked(dir: str, prev_seq: u64, creating: bool, move next: TaskGraph, req_id: str, move seen: Set<str>) -> (TaskGraph, Set<str>) needs { std.sys.Fs } fails { TaskFail } {
+    make_private_dirs(dir)?
+    let disk_path = graph_file_path(dir)
+    let exists = std.sys.Fs.exists(disk_path) catch { e => fail fs_io_error(e) }
+    if creating {
+        if exists {
+            fail TaskFail { reason: "task graph file already exists during create; refusing to overwrite" }
+        }
+    } else {
+        if !exists {
+            fail TaskFail { reason: "saved task graph is missing but expected revision ${prev_seq}" }
+        }
+        let on_disk = read_graph_file(disk_path)?
+        if on_disk.seq != prev_seq {
+            fail TaskFail { reason: "task graph changed on disk (revision ${on_disk.seq}, expected ${prev_seq}); reload before applying" }
+        }
+    }
+    let out_g = next
+    out_g.last_saved_active_ms = out_g.active_ms
+    if !req_id.is_empty() {
+        out_g.log_started = true
+    }
+    let bytes = std.bytes.of_str(std.json.encode(out_g.clone()))
+    std.sys.Fs.write_durable(disk_path, bytes.view_of(), std.os.SyncMode.Ordered) catch {
+        e => fail fs_io_error(e),
+    }
+    // Extend the log from the snapshot right after the snapshot is durable,
+    // while still holding the lock and before returning any effect: an id
+    // can only leave the recent window in a LATER snapshot, by which time
+    // this log append has already happened.
+    let to_log: Vec<str> = []
+    for id in out_g.requests.clone() {
+        if !seen.contains(id.clone()) {
+            to_log.push(id.clone())
+        }
+    }
+    if !req_id.is_empty() && !seen.contains(req_id.clone()) && !to_log.contains(req_id.clone()) {
+        to_log.push(req_id.clone())
+    }
+    for id in to_log.clone() {
+        append_req_id(dir, id)?
+        let _ = seen.insert(id.clone())
+    }
+    return (out_g, seen)
+}
+
+/// A run's durable task graph handle. `graph` reflects the latest state applied
+/// through this handle (written to disk before effects are returned whenever
+/// `persist` is true). Not thread-safe; callers serialize access.
+pub struct GraphRunner {
+    pub graph: TaskGraph
+    priv dir: str
+    priv seen_requests: Set<str>
+}
+
+pub fn GraphRunner.dir_path(r: GraphRunner) -> str {
+    r.dir.clone()
+}
+
+pub fn GraphRunner.snapshot_path(r: GraphRunner) -> str {
+    graph_file_path(r.dir)
+}
+
+/// Effects still to be carried out (unconfirmed), stops before starts.
+pub fn GraphRunner.pending_effects(r: GraphRunner) -> Vec<PendingEffect> {
+    pending_effects_in_order(r.graph)
+}
+
+/// Confirms one journaled effect as carried out and saves that confirmation.
+/// Callers must confirm each effect after carrying it out; on open,
+/// unconfirmed effects are handed out again, so carrying an effect out twice
+/// must be harmless.
+pub fn GraphRunner.confirm_effect(mut r: GraphRunner, effect_id: u64) -> bool needs { std.sys.Fs } fails { TaskFail } {
+    let change = graph_confirm_effect(r.graph, effect_id)
+    if !change.persist {
+        return false
+    }
+    let lock_path = std.path.join(r.dir, GRAPH_LOCK_NAME)
+    let lock = std.sys.Fs.lock_path(lock_path, .Exclusive) catch { e => fail fs_io_error(e) }
+    defer std.sys.Fs.Lock.release(move lock)
+    let seen = r.seen_requests.clone()
+    let res = persist_locked(r.dir, r.graph.seq, false, move change.graph, "", seen)?
+    r.graph = res.0
+    r.seen_requests = res.1
+    return true
+}
+
+/// Opens an existing run from `<dir>/task-graph.json`, or creates and durably
+/// saves a new one from `init` when none exists. Takes the exclusive lock
+/// BEFORE reading so simultaneous openers cannot overwrite each other.
+/// A `requests.log` without a snapshot, or a snapshot whose `log_started`
+/// is set but whose log is missing, is an error. A half-written last log
+/// line is cut only when the snapshot still holds that id in its window.
+pub fn GraphRunner.open(dir: str, init: GraphInit) -> GraphRunner needs { std.sys.Fs } fails { TaskFail } {
+    make_private_dirs(dir)?
+    let lock_path = std.path.join(dir, GRAPH_LOCK_NAME)
+    let lock = std.sys.Fs.lock_path(lock_path, .Exclusive) catch { e => fail fs_io_error(e) }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let log_path = graph_log_path(dir)
+    let log_exists = std.sys.Fs.exists(log_path) catch { e => fail fs_io_error(e) }
+    match load_saved_graph(dir)? {
+        .Some(saved) => {
+            let raw = read_dedup_log_raw(dir)?
+            let ids = raw.0
+            let half = raw.1
+            let tail = raw.2
+            if saved.log_started && !log_exists {
+                fail TaskFail { reason: "saved task graph says a requests.log must exist but it is missing from ${dir}; refusing to start fresh and risk replaying old requests" }
+            }
+            if half {
+                if saved.requests.contains(tail) {
+                    // Cut the half-written tail durably: rewrite from complete ids.
+                    write_dedup_log(dir, ids)?
+                } else {
+                    fail TaskFail { reason: "requests.log has a half-written last line '${tail}' and the snapshot does not hold that id; refusing to guess -- restore requests.log or the snapshot" }
+                }
+            }
+            let seen: Set<str> = Set.new()
+            for id in ids.clone() {
+                let _ = seen.insert(id.clone())
+            }
+            // Re-append any window ids missing from the log (crash between
+            // snapshot and log append): the snapshot is the truth.
+            let missing: Vec<str> = []
+            for id in saved.requests.clone() {
+                if !seen.contains(id.clone()) {
+                    missing.push(id.clone())
+                }
+            }
+            for id in missing.clone() {
+                append_req_id(dir, id)?
+                let _ = seen.insert(id.clone())
+            }
+            return GraphRunner { graph: saved, dir: dir.clone(), seen_requests: seen }
+        }
+        .None => {
+            if log_exists {
+                let raw2 = read_dedup_log_raw(dir)?
+                if !raw2.0.is_empty() || raw2.1 {
+                    fail TaskFail { reason: "requests.log exists in ${dir} but there is no saved task graph snapshot; refusing to start fresh and risk replaying old requests -- restore the snapshot or remove the directory deliberately" }
+                }
+            }
+            let g = new_graph(init)?
+            let written = persist_locked(dir, 0, true, move g, "", Set.new())?
+            return GraphRunner { graph: written.0, dir: dir.clone(), seen_requests: written.1 }
+        }
+    }
+}
+
+/// Applies one command. Refusals raise before touching disk. A repeated
+/// non-empty request id is dropped before applying anything (checked against
+/// both the durable `seen_requests` set and the snapshot's recent window). When
+/// `GraphChange.persist` is true the new state (change + request id + pending
+/// effects) is flushed and atomically renamed on disk before `graph` is
+/// updated and effects returned.
+pub fn GraphRunner.apply(mut r: GraphRunner, req: GraphRequest) -> Vec<TaskEffect> needs { std.sys.Fs } fails { TaskFail } {
+    if !req.id.is_empty() && (r.seen_requests.contains(req.id) || r.graph.requests.contains(req.id)) {
+        return Vec.new()
+    }
+    let change = graph_apply(r.graph, req)?
+    if !change.persist {
+        r.graph = change.graph
+        return change.effects
+    }
+    let lock_path = std.path.join(r.dir, GRAPH_LOCK_NAME)
+    let lock = std.sys.Fs.lock_path(lock_path, .Exclusive) catch { e => fail fs_io_error(e) }
+    defer std.sys.Fs.Lock.release(move lock)
+    let req_id_to_log: str = if change.accepted { req.id.clone() } else { "" }
+    let seen = r.seen_requests.clone()
+    let written = persist_locked(r.dir, r.graph.seq, false, move change.graph, req_id_to_log, seen)?
+    r.seen_requests = written.1
+    r.graph = written.0
+    return change.effects
+}
+
+/// Reconciles a run after a restart (killed process or crash). Persists a
+/// `stopping_attempts` list and returns `StopWorker` effects for every
+/// interrupted attempt, plus any still-unconfirmed journaled effects (stops
+/// first). Execute those effects (confirming each with `confirm_effect`)
+/// BEFORE issuing any further command, so new attempts only start after old
+/// orphan workers have been stopped. Survives repeated crashes.
+pub fn GraphRunner.recover(mut r: GraphRunner, now_ms: u64) -> Vec<TaskEffect> needs { std.sys.Fs } fails { TaskFail } {
+    return r.apply(GraphRequest { cmd: .Recover, now_ms: now_ms, actor: .System })?
+}
+
+/// Clock tick for working-time limits, usage-limit resets and queue scheduling.
+pub fn GraphRunner.tick(mut r: GraphRunner, now_ms: u64) -> Vec<TaskEffect> needs { std.sys.Fs } fails { TaskFail } {
+    return r.apply(GraphRequest { cmd: .Tick, now_ms: now_ms, actor: .System })?
+}
+
+/// Assigns a worktree path to a task before its first attempt starts. The
+/// worktree layer calls this after creating the worktree so `StartWorker.worktree`
+/// carries the path.
+pub fn GraphRunner.set_worktree(mut r: GraphRunner, task_id: str, path: str, now_ms: u64) -> () needs { std.sys.Fs } fails { TaskFail } {
+    let _ = r.apply(GraphRequest { cmd: .SetWorktree { task_id: task_id.clone(), path: path.clone() }, now_ms: now_ms, actor: .System })?
+}
+
+pub fn GraphRunner.pending_notices(r: GraphRunner) -> Vec<LeadNotice> {
+    r.graph.notices.clone()
+}
+
+pub fn GraphRunner.ack_notices(mut r: GraphRunner, through: u64, now_ms: u64) -> () needs { std.sys.Fs } fails { TaskFail } {
+    let _ = r.apply(GraphRequest { cmd: .AckNotices { through: through }, now_ms: now_ms, actor: .Lead })?
+}
+
+/// Compact status view for `task list` / `task wait` callers.
+@derive(Copy, Eq, Show)
+pub struct TaskStatus {
+    pub state: core.AgentState
+    pub attempt: u64
+    pub done: bool
+}
+
+pub fn TaskGraph.status_of(g: TaskGraph, task_id: str) -> Option<TaskStatus> {
+    match TaskGraph.index_of(g, task_id) {
+        .Some(i) => {
+            let s = g.tasks[i].state
+            .Some(TaskStatus {
+                state: s,
+                attempt: g.tasks[i].attempt_seq,
+                done: s == .Done || s == .Stopped || s == .Failed,
+            })
+        }
+        .None => .None,
+    }
+}
+
+pub fn TaskGraph.list_lines(g: TaskGraph) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in g.tasks {
+        let extra = if t.detail.is_empty() { "" } else { " (${t.detail})" }
+        out.push("${t.id} ${t.state} agent=${t.agent}${extra}")
+    }
+    out
+}
