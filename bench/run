@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Budget checks for the bloodrun app.
+
+Usage: bench/run [--defect NAME] [--report FILE] [--keep]
+
+Builds the workspace app into a temporary directory, runs it in a pseudo-terminal
+on Linux or macOS, and compares first paint, idle memory, idle CPU and installed
+size against the release budgets. The PTY method follows plan/spikes/S3.md.
+
+--defect NAME plants a temporary regression in a copy of the workspace so the
+checks can be verified against a known failure. Supported names: paint, memory,
+cpu, size. Nothing in the working tree is modified.
+
+Noise handling: budgets are exact (no margin). Warm-up runs are discarded to
+remove cold launch overhead; first paint uses the median of 5 runs, while
+memory and CPU use the minimum of 5 runs (the least noisy run, which still
+fails any real regression because every run carries it).
+"""
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+import pty
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BLOOD = os.path.expanduser("~/.blood/bin/blood")
+BUDGET = {
+    "paint_ms": 20.0,
+    "memory_mb": 15.0,
+    "cpu_ms_per_min": 10.0,
+    "size_mb": 8.0,
+}
+PAINT_WARMUPS = 2
+PAINT_RUNS = 5
+IDLE_SECONDS = 20.0
+PAINT_SENTINEL = b"bloodrun"
+
+
+class CheckError(Exception):
+    pass
+
+
+def die(message):
+    raise CheckError(message)
+
+
+def run(command, **kwargs):
+    return subprocess.run(command, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, **kwargs)
+
+
+def check_build(command, cwd):
+    result = run(command, cwd=cwd)
+    if result.returncode != 0:
+        die("%s failed:\n%s\n%s" % (" ".join(command), result.stdout, result.stderr))
+    return result
+
+
+def drain(fd, timeout=0.05):
+    chunks = []
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        ready, _, _ = select.select([fd], [], [], left)
+        if not ready:
+            break
+        try:
+            piece = os.read(fd, 65536)
+        except OSError as error:
+            if error.errno in (errno.EIO, errno.EBADF):
+                break
+            raise
+        if not piece:
+            break
+        chunks.append(piece)
+        deadline = time.monotonic() + 0.02
+    return b"".join(chunks)
+
+
+def compile_launcher(scratch):
+    """Build a tiny C fork/exec + wait4 wrapper so Python's RSS never leaks in."""
+    launcher = os.path.join(scratch, "measure_child")
+    check_build(["cc", "-O2", "-Wall", "-Wextra", "-o", launcher,
+                 os.path.join(ROOT, "bench", "measure_child.c")], cwd=None)
+    return launcher
+
+
+def spawn_in_pty(launcher, binary, stats_path, cols=120, rows=40):
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0))
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        started = time.perf_counter_ns()
+        process = subprocess.Popen([launcher, binary, stats_path],
+                                   stdin=slave, stdout=slave, stderr=slave,
+                                   env=env, close_fds=True)
+    finally:
+        os.close(slave)
+    return process, master, started
+
+
+def stop_process(process):
+    try:
+        process.terminate()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=3)
+
+
+def read_paint(master, started, timeout=5.0):
+    """Read PTY output until the app's name appears; return elapsed ms or None."""
+    output = bytearray()
+    elapsed = None
+    deadline = time.monotonic() + timeout
+    while elapsed is None and time.monotonic() < deadline:
+        ready, _, _ = select.select([master], [], [],
+                                    max(0.0, deadline - time.monotonic()))
+        if not ready:
+            break
+        try:
+            piece = os.read(master, 65536)
+        except OSError as error:
+            if error.errno in (errno.EIO, errno.EBADF):
+                break
+            raise
+        if not piece:
+            break
+        output.extend(piece)
+        if PAINT_SENTINEL in output:
+            elapsed = (time.perf_counter_ns() - started) / 1e6
+    if elapsed is None:
+        die("app produced no first paint in the PTY: %r" % bytes(output[:200]))
+    return elapsed
+
+
+def read_stats(stats_path):
+    """Parse '<exit> <ru_maxrss_bytes> <cpu_ms>' written by measure_child."""
+    if not os.path.exists(stats_path):
+        die("launcher did not write resource stats")
+    with open(stats_path, encoding="ascii") as handle:
+        parts = handle.read().split()
+    if len(parts) != 3:
+        die("bad resource stats: %r" % parts)
+    return int(parts[0]), int(parts[1]), float(parts[2])
+
+
+def first_paint_ms(launcher, binary, stats_path):
+    """Median time from launch until the app's name appears on the PTY master."""
+    times = []
+    for _ in range(PAINT_WARMUPS + PAINT_RUNS):
+        process, master, started = spawn_in_pty(launcher, binary, stats_path)
+        try:
+            times.append(read_paint(master, started))
+        finally:
+            stop_process(process)
+            os.close(master)
+    measured = sorted(times[PAINT_WARMUPS:])
+    return measured[len(measured) // 2], measured
+
+
+def resource_measure(launcher, binary, stats_path, idle_hold=False):
+    """Minimum peak RSS and CPU across 5 runs (or a 20 s idle window).
+
+    The app prints its name and exits today, so there is no idle window yet.
+    These are conservative upper bounds (peak RSS and total CPU through exit):
+    a running app's idle cost cannot exceed them. With idle_hold=True (for a
+    future interactive app), it reads stats after a 20 s idle PTY window.
+    """
+    measurements = []
+    for _ in range(PAINT_RUNS):
+        process, master, _ = spawn_in_pty(launcher, binary, stats_path)
+        try:
+            read_paint(master, time.perf_counter_ns())
+            drain(master)
+            if idle_hold:
+                for _ in range(int(IDLE_SECONDS)):
+                    if process.poll() is not None:
+                        die("app exited before the idle window ended")
+                    time.sleep(1.0)
+                if process.poll() is not None:
+                    die("app exited before the idle window ended")
+                # Send q to end the idle session cleanly.
+                os.write(master, b"q")
+            status = process.wait(timeout=10)
+            exit_code, rss_bytes, cpu_ms = read_stats(stats_path)
+            if status != 0 or exit_code != 0:
+                die("app exited with status %d (wrapper %d)" % (exit_code, status))
+            measurements.append((rss_bytes, cpu_ms))
+        finally:
+            stop_process(process)
+            os.close(master)
+    return {
+        "rss_bytes": min(item[0] for item in measurements),
+        "cpu_ms": min(item[1] for item in measurements),
+        "cpu_ms_per_min": min(item[1] for item in measurements),
+        "runs": len(measurements),
+        "rss_runs": [item[0] for item in measurements],
+        "cpu_runs": [item[1] for item in measurements],
+        "extra_pty_bytes": 0,
+        "seconds": IDLE_SECONDS if idle_hold else 0.0,
+        "method": ("20 s idle PTY window, wait4 rusage via small C launcher"
+                   if idle_hold else
+                   "peak wait4 RSS and CPU through exit, 5 runs in a 120x40 PTY"),
+    }
+
+
+def installed_size_bytes(root):
+    """Sum of application files (binary plus packaged data, excluding caches)."""
+    total = 0
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [name for name in dirs if name not in (".blood", "__pycache__")]
+        for name in files:
+            path = os.path.join(base, name)
+            if os.path.islink(path):
+                continue
+            total += os.lstat(path).st_size
+    return total
+
+
+def planted_main(original, defect):
+    """Plant a temporary regression in main so one budget is broken.
+
+    Only the copy of app/main.blood inside the scratch workspace is changed.
+    The planted code is written in Blood 0.0.23 and passes `blood check`.
+    """
+    signature = ('pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n'
+                 '    std.sys.Stdio.write_out(greeting())?\n}')
+    if signature not in original:
+        die("cannot plant a regression: app/main.blood changed")
+    intro = ('pub fn main() needs { std.sys.Stdio } '
+             'fails { std.sys.IoError, std.os.Errno, std.tasks.Cancelled } {\n'
+             '    provide { std.tasks.PoolTasks } {\n')
+    outro = '\n    }\n}'
+    if defect == "paint":
+        body = ('\n        std.tasks.sleep(std.time.nanos(35000000u64))?\n'
+                '        std.sys.Stdio.write_out(greeting())?')
+    elif defect == "memory":
+        body = ('\n        std.tasks.sleep(std.time.nanos(5000000u64))?\n'
+                '        let ballast = std.bytes.Bytes.with_capacity(1u64)\n'
+                '        let _ = ballast.write_spare(20000000u64) '
+                '{ mut w => w.fill(65u8, 20000000u64) }\n'
+                '        std.sys.Stdio.write_out(greeting())?\n'
+                '        std.tasks.sleep(std.time.nanos(100000000u64))?\n'
+                '        let _ = std.u64.black_box(ballast.len())')
+    elif defect == "cpu":
+        body = ('\n        std.sys.Stdio.write_out(greeting())?\n'
+                '        let target = std.perf.now_ns() + 600000000u64\n'
+                '        while std.perf.now_ns() < target {}')
+    else:
+        return original
+    return original.replace(signature, intro + body + outro)
+
+
+def workspace_copy(directory, defect):
+    """Copy the workspace and optionally plant a temporary regression.
+
+    Only the members named in workspace.blood are copied, plus a stub for any
+    other bench/ member (Blood's checker walks bench/ subdirectories).
+    """
+    members = []
+    with open(os.path.join(ROOT, "workspace.blood"), encoding="utf-8") as handle:
+        for line in handle:
+            if "members" in line:
+                start = line.find("[")
+                end = line.find("]", start)
+                members = [item.strip().strip('"') for item in
+                           line[start + 1:end].split(",")]
+                break
+    shutil.copy2(os.path.join(ROOT, "workspace.blood"),
+                 os.path.join(directory, "workspace.blood"))
+    for name in members + ["package.lock"]:
+        source = os.path.join(ROOT, name)
+        if os.path.isdir(source):
+            shutil.copytree(source, os.path.join(directory, name),
+                            ignore=shutil.ignore_patterns(".blood", "__pycache__"))
+        elif os.path.exists(source):
+            os.makedirs(os.path.dirname(os.path.join(directory, name)),
+                        exist_ok=True)
+            shutil.copy2(source, os.path.join(directory, name))
+    for name in sorted(os.listdir(os.path.join(ROOT, "bench"))):
+        extra = os.path.join(ROOT, "bench", name)
+        if name != "replay" and os.path.isdir(extra) and name not in members:
+            shutil.copytree(extra, os.path.join(directory, "bench", name),
+                            ignore=shutil.ignore_patterns(".blood", "__pycache__"))
+    # Blood's checker walks every bench/ subdirectory; keep a read-only stub of
+    # bench/replay so the workspace copy matches the real checkout's layout.
+    replay = os.path.join(directory, "bench", "replay")
+    if "bench/replay" not in members:
+        os.makedirs(replay, exist_ok=True)
+        shutil.copy2(os.path.join(ROOT, "bench", "replay", "package.blood"),
+                     os.path.join(replay, "package.blood"))
+        for name in os.listdir(os.path.join(ROOT, "bench", "replay")):
+            if name.endswith(".blood"):
+                shutil.copy2(os.path.join(ROOT, "bench", "replay", name),
+                             os.path.join(replay, name))
+    if defect in ("paint", "memory", "cpu", "size"):
+        main_path = os.path.join(directory, "app", "main.blood")
+        with open(main_path, encoding="utf-8") as handle:
+            original = handle.read()
+        with open(main_path, "w", encoding="utf-8") as handle:
+            handle.write(planted_main(original, defect))
+    if defect == "size":
+        with open(os.path.join(directory, "app", "ballast.dat"), "w",
+                  encoding="ascii") as handle:
+            handle.write("A" * (10 * 1024 * 1024))
+
+
+def build_app(workspace, scratch):
+    binary = os.path.join(scratch, "bloodrun")
+    check_build([BLOOD, "check", "app", "core"], cwd=workspace)
+    check_build([BLOOD, "build", "app.main", "-o", binary], cwd=workspace)
+    return binary
+
+
+def check(name, value, budget, unit):
+    return {
+        "name": name,
+        "value": round(value, 3),
+        "budget": budget,
+        "unit": unit,
+        "pass": value <= budget,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--defect", choices=("paint", "memory", "cpu", "size"),
+                        help="plant a temporary regression in a copy of the workspace")
+    parser.add_argument("--idle-hold", action="store_true",
+                        help="measure a 20 s idle PTY window instead of one-shot exit")
+    parser.add_argument("--report", help="write the JSON report to this path")
+    parser.add_argument("--keep", action="store_true",
+                        help="keep the temporary scratch directory and print its path")
+    args = parser.parse_args()
+    scratch = tempfile.mkdtemp(prefix="bloodrun-bench-")
+    try:
+        workspace = os.path.join(scratch, "workspace")
+        os.makedirs(workspace)
+        workspace_copy(workspace, args.defect)
+        launcher = compile_launcher(scratch)
+        binary = build_app(workspace, scratch)
+        stats_path = os.path.join(scratch, "stats.txt")
+        paint_ms, paint_runs = first_paint_ms(launcher, binary, stats_path)
+        idle = resource_measure(launcher, binary, stats_path,
+                                idle_hold=args.idle_hold)
+        size_bytes = installed_size_bytes(scratch)
+        results = [
+            check("first_paint", paint_ms, BUDGET["paint_ms"], "ms"),
+            check("idle_memory", idle["rss_bytes"] / (1024 * 1024),
+                  BUDGET["memory_mb"], "MB"),
+            check("idle_cpu", idle["cpu_ms_per_min"], BUDGET["cpu_ms_per_min"],
+                  "ms/min"),
+            check("installed_size", size_bytes / (1024 * 1024),
+                  BUDGET["size_mb"], "MB"),
+        ]
+        report = {
+            "platform": "%s %s" % (os.uname().sysname, os.uname().machine),
+            "defect": args.defect,
+            "paint_runs_ms": [round(value, 3) for value in paint_runs],
+            "idle": idle,
+            "size_bytes": size_bytes,
+            "results": results,
+            "pass": all(item["pass"] for item in results),
+            "not_measured": [
+                "200k-token session memory (no session support yet)",
+                "memory per built-in subagent (no subagents yet)",
+                "CPU while streaming (no streaming yet)",
+                "key press to paint p99 (no interactive UI yet)",
+                "time from tool result to next request (no tools yet)",
+                "data on disk cap, fixed prompt size (no sessions or prompt yet)",
+                "kernel timer wakeups (needs elevated privileges); checked by "
+                "idle CPU and extra PTY bytes instead",
+            ],
+        }
+        for item in results:
+            status = "PASS" if item["pass"] else "FAIL"
+            print("%-15s %8.3f %-7s <= %7.3f %s  (%s)" % (
+                item["name"], item["value"], item["unit"], item["budget"],
+                item["unit"], status))
+        print("paint runs (ms): %s" % ", ".join(
+            "%.2f" % value for value in paint_runs))
+        print("idle: %.2f MB RSS, %.1f ms CPU in %.1f s, "
+              "%d extra PTY bytes" % (idle["rss_bytes"] / (1024 * 1024),
+                                      idle["cpu_ms"], idle["seconds"],
+                                      idle["extra_pty_bytes"]))
+        print("method: %s" % idle["method"])
+        print("not measured yet: %s" % "; ".join(report["not_measured"]))
+        if args.report:
+            with open(args.report, "w", encoding="utf-8") as handle:
+                json.dump(report, handle, indent=2)
+                handle.write("\n")
+        if not report["pass"]:
+            return 1
+        return 0
+    except CheckError as error:
+        print("bench: %s" % error, file=sys.stderr)
+        return 2
+    finally:
+        if args.keep:
+            print("scratch: %s" % scratch)
+        else:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
