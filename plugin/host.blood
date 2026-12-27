@@ -1,0 +1,241 @@
+namespace plugin
+
+/// Steps used to measure how fast this machine executes a Lua loop. The probe
+/// includes VM setup and compilation, so the estimated step rate is slightly
+/// conservative and the call limit lands under the wall-clock ceiling.
+priv const PROBE_STEPS: u64 = 50_000
+
+priv const PROBE_SOURCE: str = "local n = 0; while true do n = n + 1 end"
+
+/// Soft wall-clock budget for a call. The public ceiling is 50 ms; staying
+/// below it leaves room for compilation, conversion and GC between phases.
+priv const SOFT_CALL_NS: u64 = 20_000_000
+
+/// Compilation gets at most this much of a call's budget.
+priv const COMPILE_NS: u64 = 10_000_000
+
+/// Largest Lua source file loaded from disk.
+priv const MAX_SCRIPT_BYTES: u64 = 1024 * 1024
+
+priv const MIN_STEPS: u64 = 1_000
+priv const MAX_STEPS: u64 = 50_000_000
+
+/// A compiled Lua chunk, reusable across calls on the same or another `Host`.
+pub struct Script {
+    priv chunk: lua.Chunk
+}
+
+/// A persistent sandboxed Lua VM with per-call time and memory limits and no
+/// host functions: Lua scripts get the standard library (`base`, `table`,
+/// `string`, `math`, `bit`) and nothing for files, network or processes.
+pub struct Host {
+    priv vm: lua.Vm
+    priv steps_per_ms: u64
+    priv output: Vec<str>
+}
+
+priv fn limits_for(steps: u64) -> lua.Limits {
+    lua.Limits { max_steps: steps, max_mem_bytes: MEMORY_LIMIT_BYTES }
+}
+
+priv fn steps_for_ns(rate: u64, ns: u64) -> u64 {
+    let raw = std.u64.saturating_mul(rate, ns) / 1_000_000
+    if raw < MIN_STEPS {
+        MIN_STEPS
+    } else if raw > MAX_STEPS {
+        MAX_STEPS
+    } else {
+        raw
+    }
+}
+
+priv fn calibrate() -> u64 {
+    // Warm up the loop and limit path before timing the probe.
+    let _warm = try lua.eval(PROBE_SOURCE, limits_for(10_000))
+    let lim = limits_for(PROBE_STEPS)
+    let t0 = std.perf.now_ns()
+    let _ignored = try lua.eval(PROBE_SOURCE, lim)
+    let elapsed = std.perf.now_ns() - t0
+    let ns = if elapsed == 0 { 1 } else { elapsed }
+    let rate = std.u64.saturating_mul(PROBE_STEPS, 1_000_000) / ns
+    if rate == 0 { 1 } else { rate }
+}
+
+priv fn classify_limit(message: str) -> Error {
+    if message.contains("execution steps") {
+        Error.Timeout { message: message.clone() }
+    } else if message.contains("memory") {
+        Error.Memory { message: message.clone() }
+    } else if message.contains("stack overflow") || message.contains("nesting depth") {
+        Error.Depth { message: message.clone() }
+    } else {
+        Error.Limit { message: message.clone() }
+    }
+}
+
+priv fn from_lua_error(e: lua.Error) -> Error {
+    match e.kind {
+        .Syntax => Error.Syntax { message: e.message.clone() },
+        .Runtime => Error.Runtime { message: e.message.clone() },
+        .Host => Error.Runtime { message: e.message.clone() },
+        .Limit => classify_limit(e.message),
+    }
+}
+
+priv fn new_vm(lim: lua.Limits) -> lua.Vm fails { Error } {
+    match try lua.Vm.with_limits(lim) {
+        .Ok(vm) => vm,
+        .Err(e) => fail from_lua_error(e),
+    }
+}
+
+/// Create a host with the measured step rate and the 16 MB memory ceiling.
+pub fn Host.new() -> Host fails { Error } {
+    let rate = calibrate()
+    let vm = new_vm(limits_for(MIN_STEPS))?
+    Host { vm: move vm, steps_per_ms: rate, output: [] }
+}
+
+/// Compile Lua source into a reusable chunk. Compilation is bounded by the
+/// same per-call limits.
+pub fn Host.compile(host: Host, src: str) -> Script fails { Error } {
+    compile_with_rate(host.steps_per_ms, std.bytes.of_str(src))?
+}
+
+/// Compile and run source in the host, returning the first result.
+pub fn Host.eval(mut host: Host, src: str) -> Value fails { Error } {
+    let values = host.eval_all(src)?
+    first_value(move values)
+}
+
+/// Compile and run source in the host, returning every result.
+pub fn Host.eval_all(mut host: Host, src: str) -> Vec<Value> fails { Error } {
+    host.output = []
+    let t0 = std.perf.now_ns()
+    let compile_steps = steps_for_ns(host.steps_per_ms, COMPILE_NS)
+    let chunk = match try lua.compile(src, limits_for(compile_steps)) {
+        .Ok(c) => c,
+        .Err(e) => fail from_lua_error(e),
+    }
+    let elapsed = std.perf.now_ns() - t0
+    if elapsed >= SOFT_CALL_NS {
+        fail Error.Timeout { message: "compilation used the whole time budget" }
+    }
+    let run_steps = steps_for_ns(host.steps_per_ms, SOFT_CALL_NS - elapsed)
+    host.execute(chunk, run_steps)?
+}
+
+/// Read and compile a Lua file. Files larger than 1 MiB are refused.
+pub fn Host.load_file(host: Host, path: str) -> Script needs { std.sys.Fs } fails { Error } {
+    let st = match try std.sys.Fs.stat(path) {
+        .Ok(s) => s,
+        .Err(_) => fail Error.Io { path: path.clone(), message: "could not read file metadata" },
+    }
+    if st.len > MAX_SCRIPT_BYTES {
+        fail Error.Limit { message: "Lua source file is larger than ${MAX_SCRIPT_BYTES} bytes" }
+    }
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => fail Error.Io { path: path.clone(), message: "could not read file" },
+    }
+    if bytes.len() > MAX_SCRIPT_BYTES {
+        fail Error.Limit { message: "Lua source file is larger than ${MAX_SCRIPT_BYTES} bytes" }
+    }
+    compile_with_rate(host.steps_per_ms, bytes)?
+}
+
+/// Run a compiled chunk, returning the first result.
+pub fn Host.run(mut host: Host, script: Script) -> Value fails { Error } {
+    let values = host.run_all(script)?
+    first_value(move values)
+}
+
+/// Run a compiled chunk, returning every result.
+pub fn Host.run_all(mut host: Host, script: Script) -> Vec<Value> fails { Error } {
+    let steps = steps_for_ns(host.steps_per_ms, SOFT_CALL_NS)
+    host.execute(script.chunk, steps)?
+}
+
+/// Bind a global value in Lua.
+pub fn Host.set_global(mut host: Host, name: str, value: Value) fails { Error } {
+    let lua_value = to_lua(value, 0)?
+    host.vm.set_limits(limits_for(steps_for_ns(host.steps_per_ms, SOFT_CALL_NS)))
+    let res = try host.vm.set_global(name, lua_value)
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail from_lua_error(e),
+    }
+}
+
+/// Read a global value from Lua.
+pub fn Host.get_global(mut host: Host, name: str) -> Value fails { Error } {
+    host.vm.set_limits(limits_for(steps_for_ns(host.steps_per_ms, SOFT_CALL_NS)))
+    let res = try host.vm.get_global(name)
+    match res {
+        .Ok(v) => from_lua(move v, 0)?,
+        .Err(e) => fail from_lua_error(e),
+    }
+}
+
+/// Call a global Lua function with arguments and return its first result.
+pub fn Host.call(mut host: Host, name: str, args: [Value]) -> Value fails { Error } {
+    host.output = []
+    let lua_args: Vec<lua.Value> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        lua_args.push(to_lua(args[i], 0)?)
+    }
+    let steps = steps_for_ns(host.steps_per_ms, SOFT_CALL_NS)
+    host.vm.set_limits(limits_for(steps))
+    let res = try host.vm.call(name, lua_args)
+    host.output = host.vm.take_output()
+    host.vm.collect()
+    let raw = match res {
+        .Ok(v) => v,
+        .Err(e) => fail from_lua_error(e),
+    }
+    from_lua(move raw, 0)?
+}
+
+/// Take the `print` output lines captured since the previous call.
+pub fn Host.take_output(mut host: Host) -> Vec<str> {
+    std.mem.take(mut host.output)
+}
+
+/// Run a Lua snippet in a fresh sandboxed host.
+pub fn eval(src: str) -> Value fails { Error } {
+    let host = Host.new()?
+    host.eval(src)?
+}
+
+priv fn compile_with_rate(rate: u64, src: Vec<u8>) -> Script fails { Error } {
+    let steps = steps_for_ns(rate, COMPILE_NS)
+    let chunk = match try lua.compile(src, limits_for(steps)) {
+        .Ok(c) => c,
+        .Err(e) => fail from_lua_error(e),
+    }
+    Script { chunk: move chunk }
+}
+
+priv fn first_value(move values: Vec<Value>) -> Value {
+    for value in move values {
+        return value
+    }
+    .Nil
+}
+
+priv fn Host.execute(mut host: Host, chunk: lua.Chunk, steps: u64) -> Vec<Value> fails { Error } {
+    host.output = []
+    host.vm.set_limits(limits_for(steps))
+    let res = try host.vm.run_all(chunk)
+    host.output = host.vm.take_output()
+    host.vm.collect()
+    let raw = match res {
+        .Ok(values) => values,
+        .Err(e) => fail from_lua_error(e),
+    }
+    let out: Vec<Value> = Vec.with_capacity(raw.len())
+    for value in move raw {
+        out.push(from_lua(move value, 0)?)
+    }
+    out
+}
