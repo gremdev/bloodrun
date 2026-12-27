@@ -1,0 +1,782 @@
+namespace bloodrun_tui
+
+/// Default scrollback line limit for a terminal pane.
+pub const PANE_DEFAULT_SCROLLBACK_LINES: u64 = 1000u64
+
+/// Hard upper bound for pane scrollback lines so hostile output cannot exhaust RAM.
+pub const PANE_MAX_SCROLLBACK_LINES: u64 = 5000u64
+
+/// Hard upper bound for pane scrollback bytes (~4 MiB per pane).
+pub const PANE_MAX_SCROLLBACK_BYTES: u64 = 4194304u64
+
+/// Documented key that always returns focus from the terminal pane back to Bloodrun.
+/// `Ctrl+]` (ASCII 0x1D) avoids colliding with `Ctrl+C`, `Escape`, `Tab`, `SIGQUIT`,
+/// readline, vim, and connected agents' own shortcuts.
+pub const PANE_ESCAPE_KEY_LABEL: str = "Ctrl+]"
+
+/// Documented key in the demo that opens the fake sign-in terminal pane.
+pub const PANE_DEMO_OPEN_KEY_LABEL: str = "^p sign-in"
+
+/// Return true when a key event is the pane escape key (`Ctrl+]`).
+pub fn is_pane_escape_key(code: u32, mods: u8) -> bool {
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    if has_ctrl && (code == 93u32 || code == 125u32) {
+        return true
+    }
+    if mods == 0u8 && code == 29u32 {
+        return true
+    }
+    false
+}
+
+/// Convert `KEY=VALUE` environment strings into `(key, value)` pairs for `pty.EnvPolicy.Clear`.
+fn split_env_pairs(entries: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for item in entries {
+        let eq = item.find("=") ?? item.len()
+        if eq > 0u64 && eq < item.len() {
+            let k = item[0u64..eq].clone()
+            let v = item[(eq + 1u64)..item.len()].clone()
+            out.push((k, v))
+        }
+    }
+    out
+}
+
+/// Check if `pairs` already contains a key matching `want` (case-sensitive ASCII).
+fn has_env_pair(pairs: Vec<(str, str)>, want: str) -> bool {
+    for kv in pairs {
+        if kv.0 == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Build the cleaned child environment for a terminal pane using `agents.build_env`.
+/// - Strips Bloodrun variables, planted API keys, tokens, and loader/exec variables.
+/// - Applies the connector's account folder (`folder`, `home`, `file_token`).
+/// - Always passes `allow_secret_extra = false` so `extra` can never inject keys or tokens.
+/// - Ensures `TERM` is set to `"xterm-256color"` if absent.
+pub fn build_pane_env(
+    connector: agents.Connector,
+    base: Vec<(str, str)>,
+    account_dir: Option<str>,
+    extra: Vec<(str, str)>,
+) -> Vec<(str, str)> {
+    let cleaned = agents.build_env(connector, base, account_dir, extra, false)
+    let pairs = split_env_pairs(cleaned)
+    if !has_env_pair(pairs, "TERM") {
+        pairs.push(("TERM", "xterm-256color"))
+    }
+    pairs
+}
+
+/// Build the cleaned child environment from the current process environment.
+pub fn build_pane_env_from_process(
+    connector: agents.Connector,
+    account_dir: Option<str>,
+    extra: Vec<(str, str)>,
+) -> Vec<(str, str)> needs { std.sys.Env } {
+    build_pane_env(connector, std.sys.Env.vars(), account_dir, extra)
+}
+
+/// Clamp requested scrollback lines into `[0, PANE_MAX_SCROLLBACK_LINES]` and compute
+/// a bounded `vt.Scrollback` byte cap.
+pub fn clamped_scrollback(rows: u64, cols: u64, lines: u64) -> vt.Scrollback {
+    if lines == 0u64 {
+        return vt.Scrollback.Disabled
+    }
+    let capped_lines = if lines > PANE_MAX_SCROLLBACK_LINES { PANE_MAX_SCROLLBACK_LINES } else { lines }
+    let bytes = vt.default_scrollback_bytes(rows, cols, capped_lines)
+    let capped_bytes = if bytes > PANE_MAX_SCROLLBACK_BYTES { PANE_MAX_SCROLLBACK_BYTES } else { bytes }
+    vt.Scrollback.Bytes(capped_bytes)
+}
+
+/// Counters of hostile/outbound VT events that were intercepted and discarded so
+/// untrusted pane output can never alter the host terminal's title, clipboard,
+/// colors, mouse mode, or inject query replies. No payload text is retained.
+@derive(Copy, std.Eq, std.Show)
+pub struct DroppedVtEvents {
+    pub title: u64 = 0u64
+    pub icon_title: u64 = 0u64
+    pub palette: u64 = 0u64
+    pub osc_ext: u64 = 0u64
+    pub reply: u64 = 0u64
+    pub bell: u64 = 0u64
+    pub cwd: u64 = 0u64
+    pub other: u64 = 0u64
+}
+
+/// Embedded terminal pane backed by Blood's `pty` and `vt` packages.
+///
+/// Security invariants:
+/// - The child process receives `pty.EnvPolicy.Clear(...)` built by `agents.build_env`.
+/// - All outbound VT events (OSC title, OSC 52 clipboard/extensions, palette changes,
+///   query replies, bell, cwd) are drained and discarded on every feed.
+/// - Child output is never written raw to the host terminal; only parsed `vt.Terminal`
+///   cells inside the pane rectangle are drawn.
+/// - Typed input (which may be a password) is written directly to the PTY and cleared
+///   immediately; it is never logged or stored on `TermPane`.
+/// - Scrollback is bounded by `PANE_MAX_SCROLLBACK_LINES` and `PANE_MAX_SCROLLBACK_BYTES`.
+pub struct TermPane {
+    pub term: vt.Terminal
+    priv child: Option<pty.Pty>
+    pub title: str
+    pub focused: bool
+    pub rows: u16
+    pub cols: u16
+    pub scrollback_lines: u64
+    pub exited: bool
+    pub exit_status: Option<pty.ExitStatus>
+    pub dropped: DroppedVtEvents
+    priv read_buf: std.bytes.Bytes
+}
+
+fn clamp_pane_dim(v: u16) -> u16 {
+    if v < 1u16 { 1u16 } else { v }
+}
+
+/// Create an offline terminal pane (no child process) for testing untrusted output,
+/// scrollback bounds, and layout rendering.
+fn TermPane.new_offline(title: str, rows: u16, cols: u16, scrollback_lines: u64 = PANE_DEFAULT_SCROLLBACK_LINES) -> TermPane {
+    let r = clamp_pane_dim(rows)
+    let c = clamp_pane_dim(cols)
+    let sb = clamped_scrollback(r.to_u64(), c.to_u64(), scrollback_lines)
+    let cfg = vt.Config {
+        size: vt.GridSize { rows: r.to_u64(), cols: c.to_u64() },
+        scrollback: sb,
+        color_scheme: .Dark,
+    }
+    TermPane {
+        term: vt.Terminal.with_config(cfg),
+        child: .None,
+        title: clean_text(title),
+        focused: false,
+        rows: r,
+        cols: c,
+        scrollback_lines,
+        exited: false,
+        exit_status: .None,
+        dropped: DroppedVtEvents {},
+        read_buf: std.bytes.Bytes.with_capacity(8192u64),
+    }
+}
+
+/// Spawn a program inside the terminal pane using an explicit `base_env`.
+/// Builds the child environment through `agents.build_env` with `allow_secret_extra = false`
+/// and passes `pty.EnvPolicy.Clear(...)` so nothing from our environment leaks.
+pub fn TermPane.spawn_with_base_env(
+    title: str,
+    program: str,
+    args: [str],
+    cwd: str,
+    connector: agents.Connector,
+    account_dir: Option<str>,
+    extra_env: Vec<(str, str)>,
+    base_env: Vec<(str, str)>,
+    rows: u16,
+    cols: u16,
+    scrollback_lines: u64 = PANE_DEFAULT_SCROLLBACK_LINES,
+) -> TermPane needs { pty.PtySys } fails { std.sys.IoError } {
+    let r = clamp_pane_dim(rows)
+    let c = clamp_pane_dim(cols)
+    let env_pairs = build_pane_env(connector, base_env, account_dir, extra_env)
+    let opts = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        env: pty.EnvPolicy.Clear(env_pairs),
+        size: pty.WinSize.new(r, c),
+    }
+    let spawned = pty.Pty.spawn(program, args, opts)?
+    let sb = clamped_scrollback(r.to_u64(), c.to_u64(), scrollback_lines)
+    let cfg = vt.Config {
+        size: vt.GridSize { rows: r.to_u64(), cols: c.to_u64() },
+        scrollback: sb,
+        color_scheme: .Dark,
+    }
+    TermPane {
+        term: vt.Terminal.with_config(cfg),
+        child: .Some(spawned),
+        title: clean_text(title),
+        focused: true,
+        rows: r,
+        cols: c,
+        scrollback_lines,
+        exited: false,
+        exit_status: .None,
+        dropped: DroppedVtEvents {},
+        read_buf: std.bytes.Bytes.with_capacity(8192u64),
+    }
+}
+
+/// Spawn a program inside the terminal pane using the cleaned current process environment.
+pub fn TermPane.spawn(
+    title: str,
+    program: str,
+    args: [str],
+    cwd: str,
+    connector: agents.Connector,
+    account_dir: Option<str>,
+    extra_env: Vec<(str, str)>,
+    rows: u16,
+    cols: u16,
+    scrollback_lines: u64 = PANE_DEFAULT_SCROLLBACK_LINES,
+) -> TermPane needs { pty.PtySys, std.sys.Env } fails { std.sys.IoError } {
+    TermPane.spawn_with_base_env(
+        title,
+        program,
+        args,
+        cwd,
+        connector,
+        account_dir,
+        extra_env,
+        std.sys.Env.vars(),
+        rows,
+        cols,
+        scrollback_lines,
+    )?
+}
+
+/// Drain and discard all outbound VT events so untrusted output cannot modify
+/// the host terminal title, icon title, palette, clipboard, cwd, or inject replies.
+pub fn TermPane.discard_vt_events(mut p: TermPane) {
+    let evs: Vec<vt.Event> = []
+    p.term.drain_events(mut evs)
+    for ev in move evs {
+        match ev {
+            vt.Event.Title(_) => p.dropped.title += 1u64,
+            vt.Event.IconTitle(_) => p.dropped.icon_title += 1u64,
+            vt.Event.PaletteChanged { .. } => p.dropped.palette += 1u64,
+            vt.Event.OscExt(_) => p.dropped.osc_ext += 1u64,
+            vt.Event.Reply(_) => p.dropped.reply += 1u64,
+            vt.Event.Bell => p.dropped.bell += 1u64,
+            vt.Event.Cwd(_) => p.dropped.cwd += 1u64,
+            _ => p.dropped.other += 1u64,
+        }
+    }
+}
+
+/// Feed untrusted bytes into the pane's virtual terminal and immediately discard
+/// all outbound control events.
+pub fn TermPane.feed_untrusted(mut p: TermPane, bytes: [u8]) {
+    p.term.feed(bytes)
+    p.discard_vt_events()
+}
+
+/// Return the pollable POSIX PTY master descriptor for `WakeChannel.wait_host`,
+/// or `-1` when offline or closed.
+pub fn TermPane.wait_fd(p: TermPane) -> i32 {
+    match p.child {
+        .Some(c) => {
+            match c.wait_handle() {
+                pty.WaitHandle.PosixFd(fd) => fd,
+                _ => -1i32,
+            }
+        },
+        .None => -1i32,
+    }
+}
+
+/// Return true if the pane has an attached child that has not yet exited.
+pub fn TermPane.is_alive(mut p: TermPane) -> bool needs { pty.PtySys, std.os.Libc } {
+    if p.exited {
+        return false
+    }
+    let taken = std.mem.replace(mut p.child, .None)
+    match move taken {
+        .Some(c) => {
+            let res = c.try_wait()
+            let alive = match res {
+                .Some(st) => {
+                    p.exited = true
+                    p.exit_status = .Some(st)
+                    false
+                },
+                .None => true,
+            }
+            let _old = std.mem.replace(mut p.child, .Some(c))
+            match move _old {
+                .Some(prev) => { let _ = pty.Pty.kill_and_close(move prev) },
+                .None => (),
+            }
+            alive
+        },
+        .None => false,
+    }
+}
+
+/// Non-blockingly read any pending bytes from the child PTY into the virtual terminal,
+/// draining and discarding all hostile VT events. Returns `true` if new output was
+/// ingested or the child exited.
+pub fn TermPane.poll_output(mut p: TermPane) -> bool needs { pty.PtySys, std.os.Libc } {
+    let taken = std.mem.replace(mut p.child, .None)
+    let changed = false
+    let budget: u64 = 16u64 // bound reads per tick so hostile floods cannot freeze UI
+    match move taken {
+        .Some(c) => {
+            for _ in 0u64..budget {
+                p.read_buf.clear()
+                let got: u64 = try {
+                    c.read_within(mut p.read_buf, std.time.nanos(0u64))?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        match kind {
+                            std.sys.IoKind.TimedOut => break,
+                            _ => {
+                                p.exited = true
+                                changed = true
+                                break
+                            },
+                        }
+                    },
+                }
+                if got == 0u64 {
+                    p.exited = true
+                    changed = true
+                    break
+                }
+                p.feed_untrusted(p.read_buf.view_of())
+                changed = true
+            }
+            if !p.exited {
+                match c.try_wait() {
+                    .Some(st) => {
+                        p.exited = true
+                        p.exit_status = .Some(st)
+                        changed = true
+                    },
+                    .None => (),
+                }
+            }
+            let _old = std.mem.replace(mut p.child, .Some(c))
+            match move _old {
+                .Some(prev) => { let _ = pty.Pty.kill_and_close(move prev) },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    changed
+}
+
+/// Resize both the virtual terminal grid and the underlying PTY window.
+pub fn TermPane.resize(mut p: TermPane, rows: u16, cols: u16) needs { pty.PtySys, std.os.Libc } {
+    let r = clamp_pane_dim(rows)
+    let c = clamp_pane_dim(cols)
+    if r == p.rows && c == p.cols {
+        return
+    }
+    p.rows = r
+    p.cols = c
+    p.term.resize(r.to_u64(), c.to_u64())
+    let taken = std.mem.replace(mut p.child, .None)
+    match move taken {
+        .Some(child) => {
+            try {
+                child.resize(pty.WinSize.new(r, c))?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == std.sys.IoKind.BrokenPipe {
+                        p.exited = true
+                    }
+                },
+            }
+            let _old = std.mem.replace(mut p.child, .Some(child))
+            match move _old {
+                .Some(prev) => { let _ = pty.Pty.kill_and_close(move prev) },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Scroll the pane's primary viewport within its bounded scrollback.
+pub fn TermPane.scroll_view(mut p: TermPane, delta: i64) {
+    p.term.scroll(vt.ScrollTarget.Delta(delta))
+}
+
+/// Snap the pane's viewport back to the live bottom output.
+pub fn TermPane.scroll_to_bottom(mut p: TermPane) {
+    p.term.scroll(vt.ScrollTarget.Bottom)
+}
+
+/// Write raw input bytes to the child PTY and immediately wipe the caller's slice copy.
+/// Never logs or stores input.
+pub fn TermPane.write_input_bytes(mut p: TermPane, bytes: [u8]) needs { pty.PtySys, std.os.Libc } {
+    if p.exited || bytes.len() == 0u64 {
+        return
+    }
+    let taken = std.mem.replace(mut p.child, .None)
+    match move taken {
+        .Some(c) => {
+            c.write_all(bytes) catch {
+                std.sys.IoError { .. } => {
+                    p.exited = true
+                },
+            }
+            let _old = std.mem.replace(mut p.child, .Some(c))
+            match move _old {
+                .Some(prev) => { let _ = pty.Pty.kill_and_close(move prev) },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Map a `terminal.Event.Key` code/mods/kind into a `vt.KeyEvent`.
+pub fn terminal_key_to_vt(code: u32, mods: u8, kind: u8) -> Option<vt.KeyEvent> {
+    if kind == terminal.KEY_RELEASE {
+        return .None
+    }
+    let km = vt.KeyMods {
+        shift: (mods & terminal.MOD_SHIFT) != 0u8,
+        alt: (mods & terminal.MOD_ALT) != 0u8,
+        ctrl: (mods & terminal.MOD_CTRL) != 0u8,
+        super_key: (mods & terminal.MOD_SUPER) != 0u8,
+    }
+    let key: vt.Key = if code == terminal.KEY_ENTER {
+        .Enter
+    } else if code == terminal.KEY_TAB {
+        .Tab
+    } else if code == terminal.KEY_BACKSPACE {
+        .Backspace
+    } else if code == terminal.KEY_ESCAPE {
+        .Escape
+    } else if code == terminal.KEY_INSERT {
+        .Insert
+    } else if code == terminal.KEY_DELETE {
+        .Delete
+    } else if code == terminal.KEY_LEFT {
+        .Left
+    } else if code == terminal.KEY_RIGHT {
+        .Right
+    } else if code == terminal.KEY_UP {
+        .Up
+    } else if code == terminal.KEY_DOWN {
+        .Down
+    } else if code == terminal.KEY_HOME {
+        .Home
+    } else if code == terminal.KEY_END {
+        .End
+    } else if code == terminal.KEY_PAGE_UP {
+        .PageUp
+    } else if code == terminal.KEY_PAGE_DOWN {
+        .PageDown
+    } else if code >= 1u32 && code <= 0x10FFFFu32 {
+        .Char(code)
+    } else {
+        return .None
+    }
+    .Some(vt.KeyEvent {
+        key,
+        mods: km,
+        action: if kind == terminal.KEY_REPEAT { .Repeat } else { .Press },
+    })
+}
+
+/// Encode and send a key press to the child PTY without storing or logging it.
+/// Returns `true` if `Ctrl+]` was pressed (focus returned to Bloodrun).
+pub fn TermPane.handle_key(mut p: TermPane, code: u32, mods: u8, kind: u8) -> bool needs { pty.PtySys, std.os.Libc } {
+    if kind == terminal.KEY_RELEASE {
+        return false
+    }
+    if is_pane_escape_key(code, mods) {
+        p.focused = false
+        return true
+    }
+    match terminal_key_to_vt(code, mods, kind) {
+        .Some(kev) => {
+            let encoded = p.term.encode_key(kev, vt.OptionAsAlt.None)
+            p.write_input_bytes(encoded.view_of())
+            // Wipe encoded keystroke buffer (may contain password characters).
+            let n = encoded.len()
+            if n > 0u64 {
+                let s = encoded.slice_mut(0u64, n)
+                for i in 0u64..n {
+                    s[i] = 0u8
+                }
+            }
+            encoded.clear()
+            false
+        },
+        .None => false,
+    }
+}
+
+/// Forward a mouse event inside the pane to the child PTY when the child requested
+/// mouse tracking; otherwise handle wheel scrolling inside bounded scrollback.
+pub fn TermPane.handle_mouse(mut p: TermPane, kind: u8, rel_col: u64, rel_row: u64, mods: u8) -> bool needs { pty.PtySys, std.os.Libc } {
+    let tracking = p.term.modes().mouse_tracking
+    if tracking == vt.MouseTracking.None {
+        if kind == terminal.MOUSE_SCROLL_UP {
+            p.scroll_view(3i64)
+            return true
+        }
+        if kind == terminal.MOUSE_SCROLL_DOWN {
+            p.scroll_view(-3i64)
+            return true
+        }
+        return false
+    }
+    let btn: vt.MouseButton = if kind == terminal.MOUSE_SCROLL_UP {
+        .WheelUp
+    } else if kind == terminal.MOUSE_SCROLL_DOWN {
+        .WheelDown
+    } else if kind == terminal.MOUSE_PRESS || kind == terminal.MOUSE_RELEASE {
+        .Left
+    } else if kind == terminal.MOUSE_DRAG {
+        .Left
+    } else {
+        return false
+    }
+    let act: vt.MouseAction = if kind == terminal.MOUSE_RELEASE {
+        .Release
+    } else if kind == terminal.MOUSE_DRAG {
+        .Move
+    } else {
+        .Press
+    }
+    let ev = vt.MouseEvent {
+        button: btn,
+        action: act,
+        mods: vt.KeyMods {
+            shift: (mods & terminal.MOD_SHIFT) != 0u8,
+            alt: (mods & terminal.MOD_ALT) != 0u8,
+            ctrl: (mods & terminal.MOD_CTRL) != 0u8,
+            super_key: (mods & terminal.MOD_SUPER) != 0u8,
+        },
+        col: rel_col,
+        row: rel_row,
+    }
+    let encoded = p.term.encode_mouse(ev)
+    p.write_input_bytes(encoded.view_of())
+    encoded.clear()
+    true
+}
+
+/// Force-terminate the child process (and its session group) and release the PTY.
+/// Consumes `p` so Blood's linear checker guarantees no child process can leak.
+pub fn TermPane.close(move p: TermPane) needs { pty.PtySys, std.os.Libc } {
+    let TermPane { child, .. } = move p
+    match move child {
+        .Some(c) => {
+            let _ = pty.Pty.kill_and_close(move c)
+        },
+        .None => (),
+    }
+}
+
+/// Consume an optional `TermPane`, closing any attached child process.
+pub fn close_opt_pane(move op: Option<TermPane>) needs { pty.PtySys, std.os.Libc } {
+    match move op {
+        .Some(p) => TermPane.close(move p),
+        .None => (),
+    }
+}
+
+/// Convert a `vt.Color` to a `tui.Color`, respecting plain/monochrome mode.
+fn vt_color_to_tui(c: vt.Color, is_plain: bool, fallback: tui.Color) -> tui.Color {
+    if is_plain {
+        return fallback
+    }
+    match c {
+        vt.Color.Default => fallback,
+        vt.Color.Indexed(idx) => tui.Color.ansi(idx),
+        vt.Color.Rgb { r, g, b } => tui.Color.rgb(r, g, b),
+    }
+}
+
+/// Build a safe `tui.Style` from a `vt.Style` cell.
+fn vt_style_to_tui(st: vt.Style, pal: Palette) -> tui.Style {
+    let fg = vt_color_to_tui(st.fg(), pal.is_plain, pal.text)
+    let bg = vt_color_to_tui(st.bg(), pal.is_plain, pal.bg)
+    let bold = st.has_attr(vt.ATTR_BOLD)
+    let dim = st.has_attr(vt.ATTR_DIM)
+    let italic = st.has_attr(vt.ATTR_ITALIC)
+    let reverse = st.has_attr(vt.ATTR_REVERSE)
+    let strike = st.has_attr(vt.ATTR_STRIKE)
+    let underline = st.underline() != vt.Underline.None
+    tui.Style {
+        foreground: fg,
+        background: bg,
+        bold,
+        dim,
+        italic,
+        underline,
+        reverse,
+        strike,
+    }
+}
+
+/// Render the pane strictly inside its bordered box. No raw child bytes ever leave
+/// the pane: each row is emitted cell-by-cell from `vt.Terminal` through `tui.View.span`
+/// with control characters stripped defensively.
+pub fn draw_term_pane(p: TermPane, pal: Palette, approval_waiting: bool, mut v: tui.View<UiMsg>) {
+    let border_col = if approval_waiting { pal.warn } else { pal.accent }
+    let hint_text = "^] back to session"
+    let status_text = if p.exited {
+        match p.exit_status {
+            .Some(vt_st) => {
+                match vt_st {
+                    pty.ExitStatus.Exited(code) => "exited ($code)",
+                    pty.ExitStatus.Signaled(sig) => "stopped (signal $sig)",
+                    pty.ExitStatus.Unknown => "exited",
+                }
+            },
+            .None => "exited",
+        }
+    } else {
+        ""
+    }
+
+    v.col_keyed("term-pane", tui.Box {
+        width: .Fill,
+        height: .Fill,
+        border: .Single,
+        border_color: border_col,
+        background: pal.bg,
+    }) { mut v =>
+        // Header bar (1 row)
+        v.row(tui.Box {
+            width: .Fill,
+            height: .Fixed { cells: 1u16 },
+            background: pal.surface,
+            padding: tui.Insets.xy(1u8, 0u8),
+            gap: 1u8,
+        }) { mut v =>
+            v.text_untrusted(clean_text(p.title), tui.TextOptions { foreground: pal.text_bright, bold: true })
+            v.text("·", tui.TextOptions { foreground: pal.text_dim })
+            v.text(hint_text, tui.TextOptions { foreground: pal.accent })
+            if approval_waiting {
+                v.text("·", tui.TextOptions { foreground: pal.text_dim })
+                v.text("approval waiting", tui.TextOptions { foreground: pal.warn, bold: true })
+            }
+            if !status_text.is_empty() {
+                v.text("·", tui.TextOptions { foreground: pal.text_dim })
+                v.text(status_text, tui.TextOptions { foreground: pal.text_muted })
+            }
+            let sb_off = p.term.viewport_offset()
+            if sb_off > 0u64 {
+                v.text("· +${sb_off}", tui.TextOptions { foreground: pal.info })
+            }
+            v.spacer(.Fill, .Fixed { cells: 1u16 })
+            v.button("pane-close", "close", UiMsg.ClosePane, tui.ButtonOptions {
+                foreground: pal.text_muted,
+                background: pal.surface,
+                padding: tui.Insets.xy(1u8, 0u8),
+            })
+        }
+
+        // Grid rows clipped strictly to p.rows x p.cols
+        let r_max = p.rows.to_u64()
+        let c_max = p.cols.to_u64()
+        let cursor = p.term.cursor()
+        let show_cursor = p.focused && cursor.visible && p.term.viewport_offset() == 0u64
+
+        for r in 0u64..r_max {
+            let line_buf = std.bytes.Bytes.with_capacity(c_max)
+            v.rich(tui.TextOptions {
+                width: .Fill,
+                height: .Fixed { cells: 1u16 },
+                foreground: pal.text,
+                background: pal.bg,
+            }) { mut v =>
+                let has_run = false
+                let run_style = tui.Style {}
+                line_buf.clear()
+
+                for c in 0u64..c_max {
+                    let cell = p.term.cell(r, c)
+                    if cell.width() == vt.CellWidth.WideTail {
+                        continue
+                    }
+                    let vt_st = p.term.style_at(r, c)
+                    let st = vt_style_to_tui(vt_st, pal)
+                    if show_cursor && r == cursor.row && c == cursor.col {
+                        st.reverse = !st.reverse
+                    }
+                    let ch = match cell.content() {
+                        vt.CellContent.Empty => " ",
+                        vt.CellContent.Scalar(cp) => {
+                            if cp < 32u32 || cp == 127u32 || (cp >= 0x80u32 && cp <= 0x9Fu32) {
+                                " "
+                            } else {
+                                let tmp = std.bytes.Bytes.new()
+                                push_utf8_scalar(mut tmp, cp)
+                                tmp.to_str() ?? " "
+                            }
+                        },
+                        vt.CellContent.Grapheme(_) => {
+                            let g = clean_text(p.term.grapheme_at(r, c))
+                            if g.is_empty() { " " } else { g }
+                        },
+                        _ => " ",
+                    }
+                    if has_run && st.foreground == run_style.foreground && st.background == run_style.background &&
+                       st.bold == run_style.bold && st.dim == run_style.dim && st.italic == run_style.italic &&
+                       st.underline == run_style.underline && st.reverse == run_style.reverse && st.strike == run_style.strike {
+                        line_buf.push_str(ch)
+                    } else {
+                        if has_run && line_buf.len() > 0u64 {
+                            let seg = line_buf.to_str() ?? ""
+                            v.span(seg, run_style)
+                            line_buf.clear()
+                        }
+                        run_style = st
+                        has_run = true
+                        line_buf.push_str(ch)
+                    }
+                }
+                if has_run && line_buf.len() > 0u64 {
+                    let seg = line_buf.to_str() ?? ""
+                    v.span(seg, run_style)
+                }
+            }
+        }
+    }
+}
+
+/// Encode a Unicode scalar value as UTF-8 bytes into `out`.
+fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte(0x20u8)
+    }
+}
+
+/// Compute the inner PTY grid dimensions for a pane shown inside a `cols x rows` host frame
+/// (header 1 + status bar 1 + pane border 2 + pane header 1 = 5 vertical rows;
+/// pane border 2 horizontal columns).
+pub fn pane_inner_size(host_cols: u16, host_rows: u16) -> (u16, u16) {
+    let r = if host_rows > 5u16 { host_rows - 5u16 } else { 1u16 }
+    let c = if host_cols > 2u16 { host_cols - 2u16 } else { 1u16 }
+    (r, c)
+}
+
+/// Draw the session chrome (header + status bar) wrapping an active terminal pane.
+/// Keeps Bloodrun's own header and status bar outside the pane so hostile pane output
+/// is visibly and structurally confined inside the pane rectangle.
+pub fn draw_session_with_pane(s: SessionState, pane: TermPane, mut v: tui.View<UiMsg>) {
+    let pal = s.palette
+    let compact = is_compact(s)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: pal.bg }) { mut v =>
+        draw_header(s, compact, mut v)
+        draw_term_pane(pane, pal, s.pending_approval.is_some(), mut v)
+        draw_status_bar(s, compact, mut v)
+    }
+}

@@ -198,6 +198,36 @@ fn demo_stream_producer(
     let _ = waker.wake()
 }
 
+fn demo_signin_connector() -> agents.Connector {
+    agents.Connector {
+        id: "demo-signin",
+        program: "/bin/sh",
+        speaks: .Screen,
+        start: [],
+        account: agents.Account { folder: "DEMO_ACCOUNT_DIR" },
+    }
+}
+
+fn spawn_demo_signin_pane(host_cols: u16, host_rows: u16) -> Option<TermPane> needs { pty.PtySys, std.sys.Env } {
+    let (pr, pc) = pane_inner_size(host_cols, host_rows)
+    let script = "printf '=== Fake Sign-In (demo only) ===\\n'; printf 'Account folder: %s\\n\\n' \"$$DEMO_ACCOUNT_DIR\"; printf 'User: '; read -r u; stty -echo 2>/dev/null; printf 'Password (hidden): '; read -r _; stty echo 2>/dev/null; printf '\\n\\nSigned in as %s (demo only; nothing stored or logged).\\n' \"$$u\"; printf 'Press Enter to close or Ctrl+] to return focus.\\n'; read -r _"
+    let p = TermPane.spawn(
+        "demo sign-in",
+        "/bin/sh",
+        ["-c", script],
+        "",
+        demo_signin_connector(),
+        .Some("/tmp/bloodrun-demo-account"),
+        [],
+        pr,
+        pc,
+        PANE_DEFAULT_SCROLLBACK_LINES,
+    ) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(p)
+}
+
 fn run_demo() -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
@@ -205,6 +235,7 @@ fn run_demo() -> u8 needs {
     terminal.HostSys,
     terminal.TermWakeCtlSys,
     terminal.TermWakeSys,
+    pty.PtySys,
     std.os.Libc,
     std.os.ExitCleanup,
 } {
@@ -251,6 +282,8 @@ fn run_demo() -> u8 needs {
     let scratch: [u8; 4096] = [0; 4096]
     let events = Vec.with_capacity<terminal.Event>(64u64)
     let exit_code = 0u8
+    let pane: Option<TermPane> = .None
+    let pane_seen_exit = false
 
     scope {
         let producer = fork {
@@ -282,7 +315,21 @@ fn run_demo() -> u8 needs {
             if do_key_paint || do_stream_paint {
                 let vr = state.vlist.visible_range(state.viewport_h.to_i64(), OVERSCAN_ROWS)
                 load_visible_rows_inline(mut state, vr)
-                let _ = rt.render(now) { mut v => draw_session(state, vr, mut v) }
+                if state.pane_visible {
+                    let taken_r = std.mem.replace(mut pane, .None)
+                    match move taken_r {
+                        .Some(p) => {
+                            let _ = rt.render(now) { mut v => draw_session_with_pane(state, p, mut v) }
+                            close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                        },
+                        .None => {
+                            set_pane_visible(mut state, false, now)
+                            let _ = rt.render(now) { mut v => draw_session(state, vr, mut v) }
+                        },
+                    }
+                } else {
+                    let _ = rt.render(now) { mut v => draw_session(state, vr, mut v) }
+                }
                 if !rt.flush(mut h) {
                     exit_code = 1u8
                     break
@@ -290,18 +337,69 @@ fn run_demo() -> u8 needs {
                 record_paint(mut state, std.perf.now_ns(), do_key_paint, do_stream_paint)
             }
 
+            let extra_fd: i32 = -1i32
+            let taken_fd = std.mem.replace(mut pane, .None)
+            match move taken_fd {
+                .Some(p) => {
+                    extra_fd = p.wait_fd()
+                    close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                },
+                .None => (),
+            }
             let wait_ns = compute_wait_ns(state.stream_dirty, std.perf.now_ns(), state.next_stream_paint_ns)
-            let ready = wch.wait_host(mut h, -1, wait_ns)
+            let ready = wch.wait_host(mut h, extra_fd, wait_ns)
             if ready == -std.os.EINTR { continue }
             if ready < 0i32 {
                 exit_code = 1u8
                 break
+            }
+            let pane_changed = false
+            if (ready & terminal.WAIT_EXTRA) != 0i32 {
+                let taken = std.mem.replace(mut pane, .None)
+                match move taken {
+                    .Some(p) => {
+                        if p.poll_output() {
+                            if state.pane_visible {
+                                pane_changed = true
+                                if p.exited {
+                                    pane_seen_exit = true
+                                }
+                                close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                            } else if p.exited {
+                                if pane_seen_exit {
+                                    TermPane.close(move p)
+                                    set_pane_badge(mut state, "")
+                                    pane_changed = true
+                                } else {
+                                    set_pane_badge(mut state, "sign-in done · ^p")
+                                    pane_changed = true
+                                    close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                                }
+                            } else {
+                                close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                            }
+                        } else {
+                            close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                        }
+                    },
+                    .None => (),
+                }
             }
             if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0i32 {
                 let nws = h.size()
                 if nws.ws_col > 0u16 && nws.ws_row > 0u16 {
                     rt.resize(nws.ws_col, nws.ws_row)
                     resize_session(mut state, nws.ws_col, nws.ws_row)
+                    let taken = std.mem.replace(mut pane, .None)
+                    match move taken {
+                        .Some(p) => {
+                            let (pr, pc) = pane_inner_size(nws.ws_col, nws.ws_row)
+                            p.resize(pr, pc)
+                            pane_changed = true
+                            close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                        },
+                        .None => (),
+                    }
                 }
             }
             if (ready & terminal.WAIT_INPUT) != 0i32 {
@@ -318,6 +416,92 @@ fn run_demo() -> u8 needs {
                     rt.step_host_bytes(scratch[0u64..got.to_u64()], is_rep, ev_t0, mut events)
                     let changed = false
                     for ev in events {
+                        if state.pane_visible {
+                            match ev {
+                                terminal.Event.Key { code, mods, kind, .. } => {
+                                    let taken = std.mem.replace(mut pane, .None)
+                                    match move taken {
+                                        .Some(p) => {
+                                            let leave = p.handle_key(code, mods, kind)
+                                            if leave {
+                                                set_pane_visible(mut state, false, ev_t0)
+                                                if p.exited && pane_seen_exit {
+                                                    TermPane.close(move p)
+                                                    set_pane_badge(mut state, "")
+                                                    pane_seen_exit = false
+                                                } else if p.exited {
+                                                    set_pane_badge(mut state, "sign-in done · ^p")
+                                                    close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                                                } else {
+                                                    set_pane_badge(mut state, "sign-in running · ^p")
+                                                    close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                                                }
+                                            } else {
+                                                close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                                            }
+                                            changed = true
+                                        },
+                                        .None => {
+                                            set_pane_visible(mut state, false, ev_t0)
+                                            changed = true
+                                        },
+                                    }
+                                    continue
+                                },
+                                terminal.Event.Mouse { kind, col, row, mods, .. } => {
+                                    if kind == terminal.MOUSE_PRESS {
+                                        match rt.route_event(ev) {
+                                            .Some(msg_ix) => {
+                                                match rt.msg_at(msg_ix) {
+                                                    .Some(UiMsg.ClosePane) => {
+                                                        let taken = std.mem.replace(mut pane, .None)
+                                                        match move taken {
+                                                            .Some(p) => TermPane.close(move p),
+                                                            .None => (),
+                                                        }
+                                                        set_pane_visible(mut state, false, ev_t0)
+                                                        set_pane_badge(mut state, "")
+                                                        pane_seen_exit = false
+                                                        changed = true
+                                                        continue
+                                                    },
+                                                    _ => (),
+                                                }
+                                            },
+                                            .None => (),
+                                        }
+                                    }
+                                    let rel_row: u64 = if row >= 3u32 { (row - 3u32).to_u64() } else { 0u64 }
+                                    let rel_col: u64 = if col >= 1u32 { (col - 1u32).to_u64() } else { 0u64 }
+                                    let taken = std.mem.replace(mut pane, .None)
+                                    match move taken {
+                                        .Some(p) => {
+                                            if p.handle_mouse(kind, rel_col, rel_row, mods) {
+                                                changed = true
+                                            }
+                                            close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                                        },
+                                        .None => (),
+                                    }
+                                    continue
+                                },
+                                terminal.Event.Resize { cols, rows, .. } => {
+                                    resize_session(mut state, cols.to_u16(), rows.to_u16())
+                                    let taken = std.mem.replace(mut pane, .None)
+                                    match move taken {
+                                        .Some(p) => {
+                                            let (pr, pc) = pane_inner_size(cols.to_u16(), rows.to_u16())
+                                            p.resize(pr, pc)
+                                            close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                                        },
+                                        .None => (),
+                                    }
+                                    changed = true
+                                    continue
+                                },
+                                _ => continue,
+                            }
+                        }
                         match ev {
                             terminal.Event.Mouse { kind, col, row, .. } => {
                                 if state.config.mouse && kind == terminal.MOUSE_PRESS {
@@ -346,10 +530,71 @@ fn run_demo() -> u8 needs {
                             },
                         }
                     }
-                    if changed {
+                    // Handle pane open/close actions emitted by state.
+                    let acts = drain_actions(mut state)
+                    for a in acts {
+                        match a {
+                            .OpenSignInPane => {
+                                if pane.is_none() {
+                                    let spawned = spawn_demo_signin_pane(state.cols, state.rows)
+                                    if spawned.is_some() {
+                                        close_opt_pane(std.mem.replace(mut pane, move spawned))
+                                        set_pane_visible(mut state, true, ev_t0)
+                                        set_pane_badge(mut state, "")
+                                        pane_seen_exit = false
+                                    } else {
+                                        close_opt_pane(move spawned)
+                                    }
+                                    changed = true
+                                } else {
+                                    let taken = std.mem.replace(mut pane, .None)
+                                    match move taken {
+                                        .Some(p) => {
+                                            p.focused = true
+                                            if p.exited {
+                                                pane_seen_exit = true
+                                            }
+                                            set_pane_visible(mut state, true, ev_t0)
+                                            set_pane_badge(mut state, "")
+                                            changed = true
+                                            close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                            },
+                            .ClosePane => {
+                                let taken = std.mem.replace(mut pane, .None)
+                                match move taken {
+                                    .Some(p) => TermPane.close(move p),
+                                    .None => (),
+                                }
+                                set_pane_visible(mut state, false, ev_t0)
+                                set_pane_badge(mut state, "")
+                                pane_seen_exit = false
+                                changed = true
+                            },
+                            _ => (),
+                        }
+                    }
+                    if changed || pane_changed {
                         let vr = state.vlist.visible_range(state.viewport_h.to_i64(), OVERSCAN_ROWS)
                         load_visible_rows_inline(mut state, vr)
-                        let _ = rt.render(ev_t0) { mut v => draw_session(state, vr, mut v) }
+                        if state.pane_visible {
+                            let taken_ev = std.mem.replace(mut pane, .None)
+                            match move taken_ev {
+                                .Some(p) => {
+                                    let _ = rt.render(ev_t0) { mut v => draw_session_with_pane(state, p, mut v) }
+                                    close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                                },
+                                .None => {
+                                    set_pane_visible(mut state, false, ev_t0)
+                                    let _ = rt.render(ev_t0) { mut v => draw_session(state, vr, mut v) }
+                                },
+                            }
+                        } else {
+                            let _ = rt.render(ev_t0) { mut v => draw_session(state, vr, mut v) }
+                        }
                         if !rt.flush(mut h) {
                             exit_code = 1u8
                             break
@@ -357,12 +602,37 @@ fn run_demo() -> u8 needs {
                         record_paint(mut state, std.perf.now_ns(), true, false)
                     }
                 }
+            } else if pane_changed {
+                let pnow = std.perf.now_ns()
+                let vr = state.vlist.visible_range(state.viewport_h.to_i64(), OVERSCAN_ROWS)
+                load_visible_rows_inline(mut state, vr)
+                if state.pane_visible {
+                    let taken_pn = std.mem.replace(mut pane, .None)
+                    match move taken_pn {
+                        .Some(p) => {
+                            let _ = rt.render(pnow) { mut v => draw_session_with_pane(state, p, mut v) }
+                            close_opt_pane(std.mem.replace(mut pane, .Some(p)))
+                        },
+                        .None => {
+                            set_pane_visible(mut state, false, pnow)
+                            let _ = rt.render(pnow) { mut v => draw_session(state, vr, mut v) }
+                        },
+                    }
+                } else {
+                    let _ = rt.render(pnow) { mut v => draw_session(state, vr, mut v) }
+                }
+                if !rt.flush(mut h) {
+                    exit_code = 1u8
+                    break
+                }
+                record_paint(mut state, std.perf.now_ns(), true, false)
             }
         }
 
         std.tasks.Task.cancel(move producer)
     }
 
+    close_opt_pane(move pane)
     std.sync.Sink.release(move sink)
     std.sync.Channel.release(move ch)
     let _ = terminal.Host.close(move h)
@@ -370,7 +640,7 @@ fn run_demo() -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup } {
         run_demo()
     }
 }

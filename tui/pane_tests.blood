@@ -1,0 +1,426 @@
+namespace bloodrun_tui
+
+fn wait_for_pane_text(mut p: TermPane, needle: str, max_iters: u64 = 1000u64) -> bool needs { pty.PtySys, std.os.Libc, std.tasks.Tasks } {
+    for _ in 0u64..max_iters {
+        let _ = p.poll_output()
+        let txt = p.term.format_plain(200u64)
+        if txt.contains(needle) {
+            return true
+        }
+        try { std.tasks.sleep(std.time.nanos(10000000u64))? } catch {
+            std.tasks.Cancelled { .. } => return false,
+        }
+    }
+    false
+}
+
+test "pane environment uses agents cleaner and blocks planted keys and bloodrun vars" {
+    let conn = agents.Connector {
+        id: "test-agent",
+        program: "/usr/bin/env",
+        speaks: .Screen,
+        start: [],
+        account: agents.Account { folder: "TEST_ACCT_DIR" },
+    }
+    let base: Vec<(str, str)> = [
+        ("USER", "alice"),
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/tmp/fakehome"),
+        ("ANTHROPIC_API_KEY", "sk-FAKE-DO-NOT-LEAK"),
+        ("OPENAI_API_KEY", "sk-FAKE-OPENAI"),
+        ("CUSTOM_AUTH_TOKEN", "tok-FAKE"),
+        ("BLOODRUN_SESSION_TOKEN", "br-secret-123"),
+        ("BLOODRUN_SOCKET", "/tmp/bloodrun.sock"),
+        ("LD_PRELOAD", "/tmp/evil.so"),
+        ("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib"),
+        ("CLAUDE_CONFIG_DIR", "/tmp/wrong-dir"),
+    ]
+    let extra: Vec<(str, str)> = [
+        ("INJECTED_API_KEY", "sk-NOPE"),
+        ("SAFE_VAR", "ok"),
+    ]
+    let env_pairs = build_pane_env(conn, base, .Some("/tmp/acct-work"), extra)
+
+    // Allowed and required variables survive.
+    assert(has_env_pair(env_pairs, "USER"))
+    assert(has_env_pair(env_pairs, "PATH"))
+    assert(has_env_pair(env_pairs, "HOME"))
+    assert(has_env_pair(env_pairs, "TERM"))
+    assert(has_env_pair(env_pairs, "TEST_ACCT_DIR"))
+    assert(has_env_pair(env_pairs, "SAFE_VAR"))
+
+    // Planted secrets, Bloodrun vars, loader vars, and extra secret attempts are stripped.
+    assert(!has_env_pair(env_pairs, "ANTHROPIC_API_KEY"))
+    assert(!has_env_pair(env_pairs, "OPENAI_API_KEY"))
+    assert(!has_env_pair(env_pairs, "CUSTOM_AUTH_TOKEN"))
+    assert(!has_env_pair(env_pairs, "BLOODRUN_SESSION_TOKEN"))
+    assert(!has_env_pair(env_pairs, "BLOODRUN_SOCKET"))
+    assert(!has_env_pair(env_pairs, "LD_PRELOAD"))
+    assert(!has_env_pair(env_pairs, "DYLD_INSERT_LIBRARIES"))
+    assert(!has_env_pair(env_pairs, "CLAUDE_CONFIG_DIR"))
+    assert(!has_env_pair(env_pairs, "INJECTED_API_KEY"))
+
+    // Spawn real /usr/bin/env in the pane and confirm nothing leaked across exec.
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let p = TermPane.spawn_with_base_env(
+            "env-check",
+            "/usr/bin/env",
+            [],
+            "",
+            conn,
+            .Some("/tmp/acct-work"),
+            extra,
+            base,
+            24u16,
+            100u16,
+        )?
+        let got = wait_for_pane_text(mut p, "TEST_ACCT_DIR=/tmp/acct-work", 200u64)
+        assert(got)
+        let screen = p.term.format_plain(200u64)
+        assert(screen.contains("USER=alice"))
+        assert(screen.contains("TERM=xterm-256color"))
+        assert(screen.contains("SAFE_VAR=ok"))
+        assert(!screen.contains("sk-FAKE-DO-NOT-LEAK"))
+        assert(!screen.contains("ANTHROPIC_API_KEY"))
+        assert(!screen.contains("OPENAI_API_KEY"))
+        assert(!screen.contains("CUSTOM_AUTH_TOKEN"))
+        assert(!screen.contains("BLOODRUN_SESSION_TOKEN"))
+        assert(!screen.contains("BLOODRUN_SOCKET"))
+        assert(!screen.contains("LD_PRELOAD"))
+        assert(!screen.contains("DYLD_INSERT_LIBRARIES"))
+        assert(!screen.contains("INJECTED_API_KEY"))
+        TermPane.close(move p)
+    }
+}
+
+test "open file descriptors in parent do not leak into pane child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bloodrun-pane-fd-")?
+        defer {
+            std.r#test.TempDir.close(move dir) catch {
+                std.sys.IoError { .. } => assert(false),
+            }
+        }
+        let secret_path = std.path.join(dir.path(), "secret.txt")
+        let fd = std.sys.Fs.open(secret_path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let marker = "LEAK_MARKER_7890"
+        let _ = std.sys.Fs.write_at(fd, 0u64, std.bytes.of_str(marker).view_of())?
+        let raw_fd = fd.borrow().raw_fd()
+
+        let conn = agents.Connector {
+            id: "fd-test",
+            program: "/bin/sh",
+            speaks: .Screen,
+            start: [],
+        }
+        let cmd = "if [ -e /dev/fd/${raw_fd} ]; then echo FD_OPEN; cat /dev/fd/${raw_fd} 2>/dev/null || true; else echo FD_CLOSED; fi; echo FD_CHECK_DONE"
+        let base: Vec<(str, str)> = [("USER", "tester"), ("PATH", "/usr/bin:/bin"), ("HOME", dir.path())]
+        let p = TermPane.spawn_with_base_env(
+            "fd-check",
+            "/bin/sh",
+            ["-c", cmd],
+            "",
+            conn,
+            .None,
+            [],
+            base,
+            12u16,
+            80u16,
+        )?
+        let ok = wait_for_pane_text(mut p, "FD_CHECK_DONE", 200u64)
+        assert(ok)
+        let screen = p.term.format_plain(100u64)
+        assert(!screen.contains(marker))
+        assert(screen.contains("FD_CLOSED") || !screen.contains(marker))
+        TermPane.close(move p)
+    }
+}
+
+test "hostile vt output is trapped inside the pane and cannot touch host chrome" {
+    let s = build_demo_state(100u16, 26u16, SessionConfig {}, 1000000000u64)
+    let (pr, pc) = pane_inner_size(100u16, 26u16)
+    let p = TermPane.new_offline("hostile", pr, pc)
+
+    // Attempt OSC 0 title, OSC 1 icon title, OSC 52 clipboard write, OSC 11/4 palette,
+    // DA1/DSR queries, BEL, mouse tracking, alt screen, and cursor jumps outside bounds.
+    let hostile = "\u{001b}]0;EVIL_TITLE\u{0007}\u{001b}]1;EVIL_ICON\u{0007}\u{001b}]52;c;ZXZpbA==\u{0007}\u{001b}]11;#ff00ff\u{0007}\u{001b}]4;1;rgb:ff/00/00\u{0007}\u{001b}[c\u{001b}[6n\u{0007}\u{001b}[?1000h\u{001b}[?1006h\u{001b}[?1049h\u{001b}[999;999H\u{001b}[1;1HINSIDE_ONLY"
+    p.feed_untrusted(std.bytes.of_str(hostile).view_of())
+
+    // Outbound events must have been intercepted and dropped.
+    assert(p.dropped.title >= 1u64)
+    assert(p.dropped.icon_title >= 1u64)
+    assert(p.dropped.osc_ext >= 1u64)
+    assert(p.dropped.palette >= 1u64)
+    assert(p.dropped.reply >= 1u64)
+    assert(p.dropped.bell >= 1u64)
+
+    // Render inside the host session chrome and check isolation.
+    let app = tui.TestApp.new<UiMsg>(100u16, 26u16)
+    let _ = app.draw() { mut v => draw_session_with_pane(s, p, mut v) }
+
+    // Host header (row 0) and status bar (row 25) remain intact.
+    let header = app.row(0u64)
+    let status = app.row(25u64)
+    assert(header.contains("bloodrun"))
+    assert(header.contains("fix flaky login test"))
+    assert(!header.contains("EVIL_TITLE"))
+    assert(!header.contains("INSIDE_ONLY"))
+    assert(status.contains("ask first"))
+    assert(status.contains("^k commands"))
+    assert(!status.contains("EVIL_TITLE"))
+    assert(!status.contains("INSIDE_ONLY"))
+
+    // Rendered text must contain the visible pane text and zero hostile payloads or escapes.
+    let full = app.text()
+    assert(full.contains("INSIDE_ONLY"))
+    assert(!full.contains("EVIL_TITLE"))
+    assert(!full.contains("EVIL_ICON"))
+    assert(!full.contains("ZXZpbA"))
+    assert(!contains_control_seq(header))
+    assert(!contains_control_seq(status))
+    provide { pty.PtySys, std.os.Libc } {
+        TermPane.close(move p)
+    }
+}
+
+test "escape key returns focus while all other keys go to child" {
+    provide { pty.PtySys, std.os.Libc } {
+        let p = TermPane.new_offline("keys", 12u16, 40u16)
+        p.focused = true
+
+        // Ctrl+] returns true and unfocuses the pane.
+        assert(is_pane_escape_key(93u32, terminal.MOD_CTRL))
+        assert(is_pane_escape_key(29u32, 0u8))
+        assert(!is_pane_escape_key(99u32, terminal.MOD_CTRL)) // Ctrl+C goes to child
+        assert(!is_pane_escape_key(terminal.KEY_ESCAPE, 0u8)) // Esc goes to child
+        assert(!is_pane_escape_key(terminal.KEY_TAB, 0u8))    // Tab goes to child
+
+        // Ctrl+C does NOT release focus.
+        assert(!p.handle_key(99u32, terminal.MOD_CTRL, terminal.KEY_PRESS))
+        assert(p.focused)
+
+        // Ctrl+] releases focus.
+        assert(p.handle_key(93u32, terminal.MOD_CTRL, terminal.KEY_PRESS))
+        assert(!p.focused)
+        TermPane.close(move p)
+    }
+}
+
+test "scrollback is bounded and resize updates pane dimensions" {
+    provide { pty.PtySys, std.os.Libc } {
+        // Huge requested scrollback is clamped to PANE_MAX_SCROLLBACK_BYTES.
+        match clamped_scrollback(40u64, 120u64, 999999999u64) {
+            vt.Scrollback.Bytes(b) => assert(b <= PANE_MAX_SCROLLBACK_BYTES),
+            _ => assert(false),
+        }
+
+        // Disabled scrollback retains zero history rows.
+        let p0 = TermPane.new_offline("sb0", 5u16, 40u16, 0u64)
+        for i in 0u64..50u64 {
+            let line = "drop-line-${i}\r\n"
+            p0.feed_untrusted(std.bytes.of_str(line).view_of())
+        }
+        assert(p0.term.scrollback_len() == 0u64)
+        TermPane.close(move p0)
+
+        // Small bounded scrollback evicts old lines once the page byte budget fills.
+        let p = TermPane.new_offline("sb", 5u16, 40u16, 10u64)
+        for i in 0u64..6000u64 {
+            let line = "scroll-line-${i}\r\n"
+            p.feed_untrusted(std.bytes.of_str(line).view_of())
+        }
+        assert(p.term.scrollback_len() < 5990u64)
+        let top = p.term.format_plain(200u64)
+        assert(top.contains("scroll-line-5999"))
+
+        // Resize updates pane and virtual terminal grid.
+        p.resize(18u16, 72u16)
+        assert(p.rows == 18u16 && p.cols == 72u16)
+        assert(p.term.rows() == 18u64 && p.term.cols() == 72u64)
+
+        // Idle wait has zero timer wakeups (-1).
+        assert(compute_wait_ns(false, 1000u64, 5000u64) == -1i64)
+        TermPane.close(move p)
+    }
+}
+
+test "closing pane terminates its child process and leaves nothing running" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let conn = agents.Connector {
+            id: "kill-test",
+            program: "/bin/sh",
+            speaks: .Screen,
+            start: [],
+        }
+        let base: Vec<(str, str)> = [("USER", "tester"), ("PATH", "/usr/bin:/bin"), ("HOME", "/tmp")]
+        let p = TermPane.spawn_with_base_env(
+            "kill-check",
+            "/bin/sh",
+            ["-c", "echo PID=$$$$; exec sleep 30"],
+            "",
+            conn,
+            .None,
+            [],
+            base,
+            10u16,
+            40u16,
+        )?
+        let got = wait_for_pane_text(mut p, "PID=", 200u64)
+        assert(got)
+        let screen = p.term.format_plain(20u64)
+        let pid_str = ""
+        for line in screen.lines() {
+            if line.contains("PID=") {
+                let idx = line.find("PID=") ?? 0u64
+                let tail = line[(idx + 4u64)..line.len()].trim()
+                let sp = tail.find(" ") ?? tail.len()
+                pid_str = tail[0u64..sp].clone()
+                break
+            }
+        }
+        assert(!pid_str.is_empty())
+        TermPane.close(move p)
+
+        // Verify the OS process no longer exists.
+        let check_cmd = std.sys.command("/bin/sh")
+        check_cmd.args.push("-c")
+        check_cmd.args.push("kill -0 ${pid_str} 2>/dev/null && echo ALIVE || echo GONE")
+        let check = std.sys.Process.run(check_cmd)?
+        assert(check.stdout.contains("GONE"))
+    }
+}
+
+test "fake sign-in works in pane and hidden password is not echoed or stored" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let conn = agents.Connector {
+            id: "signin-test",
+            program: "/bin/sh",
+            speaks: .Screen,
+            start: [],
+            account: agents.Account { folder: "DEMO_ACCOUNT_DIR" },
+        }
+        let base: Vec<(str, str)> = [("USER", "tester"), ("PATH", "/usr/bin:/bin"), ("HOME", "/tmp")]
+        let script = "printf 'USER_PROMPT: '; read -r u; stty -echo 2>/dev/null; printf 'PW_PROMPT: '; read -r _; stty echo 2>/dev/null; printf '\\nSIGNED_IN:%s\\n' \"$$u\""
+        let p = TermPane.spawn_with_base_env(
+            "signin",
+            "/bin/sh",
+            ["-c", script],
+            "",
+            conn,
+            .Some("/tmp/fake-acct"),
+            [],
+            base,
+            12u16,
+            60u16,
+        )?
+        assert(wait_for_pane_text(mut p, "USER_PROMPT:", 1000u64))
+        p.write_input_bytes(std.bytes.of_str("alice\n").view_of())
+        assert(wait_for_pane_text(mut p, "PW_PROMPT:", 1000u64))
+        let fake_pw = "FAKE_HIDDEN_PASS_9911"
+        p.write_input_bytes(std.bytes.of_str("${fake_pw}\n").view_of())
+        assert(wait_for_pane_text(mut p, "SIGNED_IN:alice", 1000u64))
+        let screen = p.term.format_plain(50u64)
+        assert(!screen.contains(fake_pw))
+        TermPane.close(move p)
+    }
+}
+
+fn check_pane_hides_and_guards_approval(cols: u16, rows: u16) needs { pty.PtySys, std.os.Libc } {
+    let t0 = 1000000000u64
+    let t_later = t0 + APPROVAL_GUARD_NS + 500000000u64
+    let s = build_demo_state(cols, rows, SessionConfig {}, t0)
+    let (pr, pc) = pane_inner_size(cols, rows)
+    let p = TermPane.new_offline("demo sign-in", pr, pc)
+    p.focused = true
+
+    // Show pane covering session.
+    set_pane_visible(mut s, true, t0)
+    assert(s.pane_visible)
+    assert(s.pending_approval.is_some())
+
+    // Title bar says "^] back to session", "approval waiting", and has "close".
+    let app = tui.TestApp.new<UiMsg>(cols, rows)
+    let _ = app.draw() { mut v => draw_session_with_pane(s, p, mut v) }
+    let title_row = app.row(2u64)
+    assert(title_row.contains("^] back to session"))
+    assert(title_row.contains("approval waiting"))
+    assert(title_row.contains("close"))
+
+    // While pane is showing, keys y/a/n/Enter and typed text NEVER reach hidden approval or composer.
+    let _ = handle_key_event(mut s, 121u32, 0u8, terminal.KEY_PRESS, t_later) // y
+    let _ = handle_key_event(mut s, 97u32, 0u8, terminal.KEY_PRESS, t_later)  // a
+    let _ = handle_key_event(mut s, 110u32, 0u8, terminal.KEY_PRESS, t_later) // n
+    let _ = handle_key_event(mut s, terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS, t_later)
+    let _ = handle_key_event(mut s, 104u32, 0u8, terminal.KEY_PRESS, t_later) // h
+    let _ = handle_key_event(mut s, 105u32, 0u8, terminal.KEY_PRESS, t_later) // i
+    assert(s.pending_approval.is_some())
+    assert(s.answered_approval.is_none())
+    assert(s.input.is_empty())
+    assert(!approval_keys_ready(s, t_later))
+    assert(!answer_approval(mut s, .AllowOnce))
+
+    // While pane is showing, clicks NEVER reach hidden approval buttons or mode toggle.
+    assert(!handle_msg(mut s, .ApproveAllow, t_later))
+    assert(!handle_msg(mut s, .ApproveAlways, t_later))
+    assert(!handle_msg(mut s, .ApproveDeny, t_later))
+    assert(!handle_msg(mut s, .CycleMode, t_later))
+    assert(s.pending_approval.is_some())
+    assert(s.mode == .AskFirst)
+    // Click inside pane body must not trigger any hidden session control.
+    let _ = app.click(4u16, 10u16)
+    assert(s.pending_approval.is_some())
+    assert(s.mode == .AskFirst)
+
+    // Ctrl+] leaves pane, hides it, returns to session, and resets approval guard clock.
+    let t_leave = t_later + 100000000u64
+    assert(p.handle_key(93u32, terminal.MOD_CTRL, terminal.KEY_PRESS))
+    set_pane_visible(mut s, false, t_leave)
+    set_pane_badge(mut s, "sign-in running · ^p")
+    assert(!s.pane_visible)
+    assert(!p.focused)
+
+    // Session is now visible again with the status-line item for the hidden running pane.
+    let vr = s.vlist.visible_range(s.viewport_h.to_i64(), OVERSCAN_ROWS)
+    load_visible_rows_inline(mut s, vr)
+    let _ = app.draw() { mut v => draw_session(s, vr, mut v) }
+    let status_row = app.row((rows - 1u16).to_u64())
+    assert(status_row.contains("sign-in running · ^p"))
+
+    // Guard runs from t_leave: immediate y/a/n right after leaving must NOT approve or deny!
+    assert(!approval_keys_ready(s, t_leave + 50000000u64))
+    let _ = handle_key_event(mut s, 121u32, 0u8, terminal.KEY_PRESS, t_leave + 50000000u64)
+    assert(s.pending_approval.is_some())
+    assert(s.answered_approval.is_none())
+    s.input = ""
+
+    // Once guard passes with empty composer, visible approval can be answered.
+    let t_after_guard = t_leave + APPROVAL_GUARD_NS + 1000u64
+    assert(approval_keys_ready(s, t_after_guard))
+    assert(handle_key_event(mut s, 121u32, 0u8, terminal.KEY_PRESS, t_after_guard))
+    assert(s.pending_approval.is_none())
+    assert(s.answered_approval.is_some())
+
+    // Clicking the status-line badge emits OpenSignInPane; clearing it removes it.
+    let _ = drain_actions(mut s)
+    assert(handle_msg(mut s, .OpenSignInPane, t_after_guard))
+    let acts = drain_actions(mut s)
+    assert(acts.len() == 1u64 && acts[0] == UiAction.OpenSignInPane)
+    set_pane_badge(mut s, "")
+    let _ = app.draw() { mut v => draw_session(s, vr, mut v) }
+    assert(!app.row((rows - 1u16).to_u64()).contains("sign-in running"))
+
+    TermPane.close(move p)
+}
+
+test "pane hides on Ctrl+], blocks hidden keys/clicks, and shows waiting approval at 127x30" {
+    provide { pty.PtySys, std.os.Libc } {
+        check_pane_hides_and_guards_approval(127u16, 30u16)
+    }
+}
+
+test "pane hides on Ctrl+], blocks hidden keys/clicks, and shows waiting approval at 80x24" {
+    provide { pty.PtySys, std.os.Libc } {
+        check_pane_hides_and_guards_approval(80u16, 24u16)
+    }
+}
