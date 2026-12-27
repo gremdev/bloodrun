@@ -1,0 +1,620 @@
+namespace bloodrun_tui
+
+/// Maximum undo snapshots retained by the message box editor.
+pub const COMPOSER_MAX_UNDO: u64 = 100u64
+
+/// Snapshot of composer text, cursor, and selection for Ctrl+Z undo.
+@derive(std.Eq, std.Show)
+pub struct ComposerSnapshot {
+    pub text: str
+    pub cursor: u64
+    pub sel_anchor: Option<u64>
+}
+
+/// One visual wrapped line produced by `composer_layout`.
+@derive(Copy, std.Eq, std.Show)
+pub struct WrappedComposerLine {
+    pub byte_start: u64
+    pub byte_end: u64
+    pub display_cols: u64
+}
+
+/// Rich multi-line text editor state for the message box.
+/// Keeps grapheme-safe cursor and selection, undo history, scroll offset,
+/// goal column for vertical moves, and Escape-prefix state for Mac `ESC b`/`ESC f`.
+pub struct ComposerState {
+    pub text: str
+    pub cursor: u64
+    pub sel_anchor: Option<u64>
+    pub scroll_y: u32
+    pub goal_col: Option<u64>
+    pub dragging: bool
+    pub undo_stack: Vec<ComposerSnapshot>
+    pub pending_esc_meta: bool
+    pub last_width: u16
+    pub last_visible_rows: u16
+}
+
+pub fn ComposerState.new() -> ComposerState {
+    ComposerState {
+        text: "",
+        cursor: 0u64,
+        sel_anchor: .None,
+        scroll_y: 0u32,
+        goal_col: .None,
+        dragging: false,
+        undo_stack: [],
+        pending_esc_meta: false,
+        last_width: 80u16,
+        last_visible_rows: 1u16,
+    }
+}
+
+/// Keep `s.composer` aligned if external code assigned `s.input` directly.
+pub fn sync_composer_from_input(mut s: SessionState) {
+    if s.composer.text != s.input {
+        s.composer.text = s.input.clone()
+        s.composer.cursor = s.composer.text.len()
+        s.composer.sel_anchor = .None
+        s.composer.goal_col = .None
+        s.composer.scroll_y = 0u32
+    }
+}
+
+/// Mirror `s.composer.text` back to `s.input` so existing callers see the live text.
+pub fn sync_input_from_composer(mut s: SessionState) {
+    if s.input != s.composer.text {
+        s.input = s.composer.text.clone()
+    }
+}
+
+/// Clear composer text, selection, scroll, and goal column (does not wipe undo unless requested).
+pub fn composer_clear(mut c: ComposerState) {
+    c.text = ""
+    c.cursor = 0u64
+    c.sel_anchor = .None
+    c.scroll_y = 0u32
+    c.goal_col = .None
+    c.dragging = false
+    c.pending_esc_meta = false
+}
+
+/// Return active selection range `(start, end)` when non-empty.
+pub fn composer_selection(c: ComposerState) -> Option<(u64, u64)> {
+    match c.sel_anchor {
+        .Some(a) => {
+            if a == c.cursor {
+                .None
+            } else if a < c.cursor {
+                .Some((a, c.cursor))
+            } else {
+                .Some((c.cursor, a))
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Record current state on the bounded undo stack before a mutating edit.
+pub fn composer_push_undo(mut c: ComposerState) {
+    if c.undo_stack.len() >= COMPOSER_MAX_UNDO {
+        let kept: Vec<ComposerSnapshot> = []
+        for i in 1u64..c.undo_stack.len() {
+            kept.push(c.undo_stack[i].clone())
+        }
+        c.undo_stack = kept
+    }
+    c.undo_stack.push(ComposerSnapshot {
+        text: c.text.clone(),
+        cursor: c.cursor,
+        sel_anchor: c.sel_anchor,
+    })
+}
+
+/// Restore the most recent undo snapshot. Returns `true` if an undo occurred.
+pub fn composer_undo(mut c: ComposerState) -> bool {
+    let n = c.undo_stack.len()
+    if n == 0u64 {
+        return false
+    }
+    let snap = c.undo_stack[n - 1u64].clone()
+    let kept: Vec<ComposerSnapshot> = []
+    for i in 0u64..(n - 1u64) {
+        kept.push(c.undo_stack[i].clone())
+    }
+    c.undo_stack = kept
+    c.text = snap.text
+    c.cursor = if snap.cursor <= c.text.len() { snap.cursor } else { c.text.len() }
+    c.sel_anchor = snap.sel_anchor
+    c.goal_col = .None
+    true
+}
+
+/// True if scalar `cp` is a combining mark, variation selector, or emoji skin-tone modifier.
+fn is_cluster_extender(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32) ||
+    (cp >= 0x1AB0u32 && cp <= 0x1AFFu32) ||
+    (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) ||
+    (cp >= 0x20D0u32 && cp <= 0x20FFu32) ||
+    (cp >= 0xFE20u32 && cp <= 0xFE2Fu32) ||
+    (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) ||
+    (cp >= 0xE0100u32 && cp <= 0xE01EFu32) ||
+    (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32)
+}
+
+fn is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32
+}
+
+fn is_zwj(cp: u32) -> bool {
+    cp == 0x200Du32
+}
+
+/// Step forward by one grapheme cluster (keeps combining accents, ZWJ emoji,
+/// skin-tone modifiers, variation selectors, and regional-indicator flag pairs intact).
+pub fn next_grapheme(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if at >= n {
+        return n
+    }
+    let d0 = std.text.decode_char(text, at)
+    let step0 = if d0.len > 0u64 { d0.len } else { 1u64 }
+    let pos = if at + step0 <= n { at + step0 } else { n }
+    if d0.c == 13u32 && pos < n && text.byte(pos) == 10u8 {
+        return pos + 1u64
+    }
+    if d0.c == 10u32 {
+        return pos
+    }
+    // Pair two consecutive regional indicators (e.g. flag emoji).
+    if is_regional_indicator(d0.c) && pos < n {
+        let d1 = std.text.decode_char(text, pos)
+        if is_regional_indicator(d1.c) && d1.len > 0u64 {
+            pos = if pos + d1.len <= n { pos + d1.len } else { n }
+        }
+    }
+    while pos < n {
+        let d = std.text.decode_char(text, pos)
+        let dlen = if d.len > 0u64 { d.len } else { 1u64 }
+        if is_cluster_extender(d.c) {
+            pos = if pos + dlen <= n { pos + dlen } else { n }
+            continue
+        }
+        if is_zwj(d.c) {
+            pos = if pos + dlen <= n { pos + dlen } else { n }
+            if pos < n {
+                let j = std.text.decode_char(text, pos)
+                let jlen = if j.len > 0u64 { j.len } else { 1u64 }
+                pos = if pos + jlen <= n { pos + jlen } else { n }
+                continue
+            }
+            break
+        }
+        break
+    }
+    pos
+}
+
+/// Step backward by one grapheme cluster, matching `next_grapheme` boundaries.
+pub fn prev_grapheme(text: str, at: u64) -> u64 {
+    if at == 0u64 {
+        return 0u64
+    }
+    let target = if at <= text.len() { at } else { text.len() }
+    // Scan from the start of the current logical line so ZWJ / combining sequences stay aligned.
+    let line_start = 0u64
+    let scan = 0u64
+    while scan < target {
+        let b = text.byte(scan)
+        if b == 10u8 {
+            line_start = scan + 1u64
+        }
+        scan += 1u64
+    }
+    if line_start == target {
+        return target - 1u64
+    }
+    let cur = line_start
+    let prev = line_start
+    while cur < target {
+        let nxt = next_grapheme(text, cur)
+        if nxt <= cur {
+            break
+        }
+        prev = cur
+        if nxt >= target {
+            break
+        }
+        cur = nxt
+    }
+    prev
+}
+
+fn is_word_scalar(cp: u32) -> bool {
+    (cp >= 48u32 && cp <= 57u32) ||  // 0-9
+    (cp >= 65u32 && cp <= 90u32) ||  // A-Z
+    (cp >= 97u32 && cp <= 122u32) || // a-z
+    cp == 95u32 ||                   // _
+    cp >= 128u32
+}
+
+/// Move left by one word (skip non-word chars, then word chars).
+pub fn prev_word(text: str, at: u64) -> u64 {
+    let pos = at
+    while pos > 0u64 {
+        let p = prev_grapheme(text, pos)
+        let d = std.text.decode_char(text, p)
+        if is_word_scalar(d.c) {
+            break
+        }
+        pos = p
+    }
+    while pos > 0u64 {
+        let p = prev_grapheme(text, pos)
+        let d = std.text.decode_char(text, p)
+        if !is_word_scalar(d.c) {
+            break
+        }
+        pos = p
+    }
+    pos
+}
+
+/// Move right by one word (skip non-word chars, then word chars).
+pub fn next_word(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let pos = at
+    while pos < n {
+        let d = std.text.decode_char(text, pos)
+        if is_word_scalar(d.c) {
+            break
+        }
+        pos = next_grapheme(text, pos)
+    }
+    while pos < n {
+        let d = std.text.decode_char(text, pos)
+        if !is_word_scalar(d.c) {
+            break
+        }
+        pos = next_grapheme(text, pos)
+    }
+    pos
+}
+
+/// Compute cell width of `text[from..to]` under `WidthMethod.Unicode`.
+pub fn text_cols(text: str, from: u64, to: u64) -> u64 {
+    if to <= from || from >= text.len() {
+        return 0u64
+    }
+    let end = if to <= text.len() { to } else { text.len() }
+    ui.tokens.str_width_range_with(text, from, end, ui.tokens.WidthMethod.Unicode, 2u64)
+}
+
+/// Wrap `text` into visual lines using `ui.tokens.next_wrapped_line`.
+/// Always returns at least one line. Trailing `\n` produces an empty final line.
+pub fn composer_layout(text: str, max_cols: u64) -> Vec<WrappedComposerLine> {
+    let cols = if max_cols < 1u64 { 1u64 } else { max_cols }
+    let out: Vec<WrappedComposerLine> = []
+    let n = text.len()
+    if n == 0u64 {
+        out.push(WrappedComposerLine { byte_start: 0u64, byte_end: 0u64, display_cols: 0u64 })
+        return out
+    }
+    let pos = 0u64
+    while pos < n {
+        let tl = ui.tokens.next_wrapped_line(text, cols, mut pos)
+        let dcols = text_cols(text, tl.start, tl.end)
+        out.push(WrappedComposerLine {
+            byte_start: tl.start,
+            byte_end: tl.end,
+            display_cols: dcols,
+        })
+        if pos <= tl.start {
+            pos = next_grapheme(text, tl.start)
+        }
+    }
+    // If text ends with '\n', add a blank visual line where the cursor sits.
+    if text.byte(n - 1u64) == 10u8 {
+        out.push(WrappedComposerLine { byte_start: n, byte_end: n, display_cols: 0u64 })
+    }
+    if out.is_empty() {
+        out.push(WrappedComposerLine { byte_start: 0u64, byte_end: 0u64, display_cols: 0u64 })
+    }
+    out
+}
+
+/// Map a byte offset `cursor` to `(visual_row, visual_col)`.
+pub fn composer_cursor_visual(text: str, cursor: u64, lines: Vec<WrappedComposerLine>) -> (u64, u64) {
+    let n_lines = lines.len()
+    if n_lines == 0u64 {
+        return (0u64, 0u64)
+    }
+    let c = if cursor <= text.len() { cursor } else { text.len() }
+    for i in 0u64..n_lines {
+        let ln = lines[i]
+        let is_last = i + 1u64 == n_lines
+        if c < ln.byte_end || is_last {
+            let clamped = if c < ln.byte_start { ln.byte_start } else if c > ln.byte_end { ln.byte_end } else { c }
+            return (i, text_cols(text, ln.byte_start, clamped))
+        }
+        // If cursor is exactly at the break between two soft-wrapped lines (no '\n' between them),
+        // prefer the start of the next line so the cursor sits before the next character to type.
+        if c == ln.byte_end && !is_last {
+            let nxt = lines[i + 1u64]
+            if nxt.byte_start == ln.byte_end {
+                return (i + 1u64, 0u64)
+            }
+            return (i, ln.display_cols)
+        }
+    }
+    let last = lines[n_lines - 1u64]
+    (n_lines - 1u64, last.display_cols)
+}
+
+/// Map a visual `(row, col)` back to the closest grapheme-aligned byte offset.
+pub fn composer_offset_from_visual(text: str, lines: Vec<WrappedComposerLine>, want_row: u64, want_col: u64) -> u64 {
+    let n_lines = lines.len()
+    if n_lines == 0u64 {
+        return 0u64
+    }
+    let r = if want_row < n_lines { want_row } else { n_lines - 1u64 }
+    let ln = lines[r]
+    let pos = ln.byte_start
+    let col = 0u64
+    while pos < ln.byte_end {
+        let nxt = next_grapheme(text, pos)
+        if nxt <= pos || nxt > ln.byte_end {
+            break
+        }
+        let w = ui.tokens.cluster_width_with(text, pos, nxt, ui.tokens.WidthMethod.Unicode)
+        if col + w > want_col {
+            // Snap to whichever boundary is closer to want_col.
+            if want_col > col && (want_col - col) >= (col + w - want_col) {
+                return nxt
+            }
+            return pos
+        }
+        col += w
+        pos = nxt
+    }
+    ln.byte_end
+}
+
+/// Maximum number of visible text rows in the composer box (~1/3 of screen height),
+/// capped so the transcript always keeps a usable height even at 80x24.
+pub fn composer_max_visible_rows(host_rows: u16, has_approval: bool, attachment_count: u64) -> u16 {
+    let third = if host_rows >= 9u16 { host_rows / 3u16 } else { 2u16 }
+    // header(1) + composer borders(2) + status(1) = 4
+    let fixed: u16 = 4u16 + (if has_approval { 5u16 } else { 0u16 }) + (if attachment_count > 0u64 { 1u16 } else { 0u16 })
+    let min_transcript: u16 = if has_approval && host_rows <= 24u16 { 4u16 } else { 6u16 }
+    let avail = if host_rows > fixed + min_transcript {
+        host_rows - fixed - min_transcript
+    } else {
+        1u16
+    }
+    let cap = if third < avail { third } else { avail }
+    if cap < 1u16 { 1u16 } else { cap }
+}
+
+/// Usable text width inside the composer border and `> ` prompt.
+pub fn composer_text_width(s: SessionState) -> u16 {
+    let w = if show_side_panel(s) {
+        let sub = s.panel_width + 1u16
+        if s.cols > sub { s.cols - sub } else { 1u16 }
+    } else {
+        s.cols
+    }
+    // border(2) + padding(2) + "> "(2) = 6
+    if w > 6u16 { w - 6u16 } else { 1u16 }
+}
+
+/// Number of visual text rows currently displayed by the composer box.
+pub fn composer_visible_rows(s: SessionState) -> u16 {
+    let tw = composer_text_width(s).to_u64()
+    let lines = composer_layout(s.composer.text, tw)
+    let max_r = composer_max_visible_rows(s.rows, s.pending_approval.is_some(), s.attachments.len())
+    let need = lines.len().to_u16()
+    if need < 1u16 {
+        1u16
+    } else if need > max_r {
+        max_r
+    } else {
+        need
+    }
+}
+
+/// Keep `c.scroll_y` positioned so the cursor row stays visible inside `visible_rows`.
+pub fn composer_sync_scroll(mut c: ComposerState, max_cols: u64, visible_rows: u64) {
+    let lines = composer_layout(c.text, max_cols)
+    let (crow, _ccol) = composer_cursor_visual(c.text, c.cursor, lines)
+    let vh = if visible_rows < 1u64 { 1u64 } else { visible_rows }
+    let sy = c.scroll_y.to_u64()
+    if crow < sy {
+        sy = crow
+    } else if crow >= sy + vh {
+        sy = crow - vh + 1u64
+    }
+    let max_sy = if lines.len() > vh { lines.len() - vh } else { 0u64 }
+    if sy > max_sy {
+        sy = max_sy
+    }
+    c.scroll_y = sy.to_u32()
+    c.last_width = max_cols.to_u16()
+    c.last_visible_rows = vh.to_u16()
+}
+
+/// Replace byte range `[start..end]` with `replacement` and place cursor at end of inserted text.
+fn composer_splice(mut c: ComposerState, start: u64, end: u64, replacement: str) {
+    let n = c.text.len()
+    let s0 = if start <= n { start } else { n }
+    let e0 = if end <= n { end } else { n }
+    let s1 = if s0 <= e0 { s0 } else { e0 }
+    let e1 = if s0 <= e0 { e0 } else { s0 }
+    let out = std.bytes.Bytes.with_capacity(s1 + replacement.len() + (n - e1))
+    if s1 > 0u64 {
+        out.push_str(c.text[0u64..s1])
+    }
+    if !replacement.is_empty() {
+        out.push_str(replacement)
+    }
+    if e1 < n {
+        out.push_str(c.text[e1..n])
+    }
+    c.text = out.to_str() catch { std.Malformed { .. } => c.text.clone() }
+    c.cursor = s1 + replacement.len()
+    c.sel_anchor = .None
+    c.goal_col = .None
+}
+
+/// Insert text at cursor (replacing active selection) as one undoable edit.
+pub fn composer_insert(mut c: ComposerState, raw: str) {
+    composer_push_undo(mut c)
+    match composer_selection(c) {
+        .Some((s, e)) => composer_splice(mut c, s, e, raw),
+        .None => composer_splice(mut c, c.cursor, c.cursor, raw),
+    }
+}
+
+/// Sanitize pasted text (preserve `\n`, convert `\r\n`/`\r` to `\n`, strip control seqs)
+/// and insert at cursor as a single undoable edit. Never triggers send or shortcuts.
+pub fn composer_paste(mut c: ComposerState, raw: str) {
+    let normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let cleaned = clean_multiline(normalized)
+    if cleaned.is_empty() && composer_selection(c).is_none() {
+        return
+    }
+    composer_insert(mut c, cleaned)
+}
+
+/// Delete selection if active, otherwise delete `[from..to]`.
+fn composer_delete_or_sel(mut c: ComposerState, from: u64, to: u64) -> bool {
+    match composer_selection(c) {
+        .Some((s, e)) => {
+            composer_push_undo(mut c)
+            composer_splice(mut c, s, e, "")
+            true
+        },
+        .None => {
+            if from >= to {
+                return false
+            }
+            composer_push_undo(mut c)
+            composer_splice(mut c, from, to, "")
+            true
+        },
+    }
+}
+
+/// Move cursor to `next_pos`, extending selection when `extend` is true.
+fn composer_move_to(mut c: ComposerState, next_pos: u64, extend: bool) {
+    let n = c.text.len()
+    let clamped = if next_pos <= n { next_pos } else { n }
+    if extend {
+        if c.sel_anchor.is_none() {
+            c.sel_anchor = .Some(c.cursor)
+        }
+        c.cursor = clamped
+        if c.sel_anchor == .Some(c.cursor) {
+            c.sel_anchor = .None
+        }
+    } else {
+        c.sel_anchor = .None
+        c.cursor = clamped
+    }
+}
+
+/// Build the visual wrapped display string and map byte selection `[sel_a..sel_b]` into it.
+pub fn build_composer_display(
+    text: str,
+    lines: Vec<WrappedComposerLine>,
+    sel: Option<(u64, u64)>,
+) -> (str, Option<(u32, u32)>) {
+    let out = std.bytes.Bytes.with_capacity(text.len() + lines.len())
+    let mapped_sel_start: Option<u64> = .None
+    let mapped_sel_end: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        if i > 0u64 {
+            out.push_byte(10u8)
+        }
+        let ln = lines[i]
+        let out_off = out.len()
+        if ln.byte_end > ln.byte_start {
+            out.push_str(text[ln.byte_start..ln.byte_end])
+        }
+        if sel is .Some((sa, sb)) {
+            let lo = if sa > ln.byte_start { sa } else { ln.byte_start }
+            let hi = if sb < ln.byte_end { sb } else { ln.byte_end }
+            if hi > lo {
+                let d_lo = out_off + (lo - ln.byte_start)
+                let d_hi = out_off + (hi - ln.byte_start)
+                if mapped_sel_start.is_none() {
+                    mapped_sel_start = .Some(d_lo)
+                }
+                mapped_sel_end = .Some(d_hi)
+            }
+        }
+    }
+    let display = out.to_str() catch { std.Malformed { .. } => text.clone() }
+    let span: Option<(u32, u32)> = match (mapped_sel_start, mapped_sel_end) {
+        (.Some(a), .Some(b)) if b > a => .Some((a.to_u32(), (b - a).to_u32())),
+        _ => .None,
+    }
+    (display, span)
+}
+
+/// Click or drag inside the composer area at visual `(rel_row, rel_col)`.
+pub fn composer_mouse_at(mut s: SessionState, rel_row: u64, rel_col: u64, is_drag: bool) {
+    sync_composer_from_input(mut s)
+    let tw = composer_text_width(s).to_u64()
+    let lines = composer_layout(s.composer.text, tw)
+    let abs_row = s.composer.scroll_y.to_u64() + rel_row
+    let off = composer_offset_from_visual(s.composer.text, lines, abs_row, rel_col)
+    s.composer.goal_col = .None
+    if is_drag {
+        if s.composer.sel_anchor.is_none() {
+            s.composer.sel_anchor = .Some(s.composer.cursor)
+        }
+        s.composer.cursor = off
+    } else {
+        s.composer.cursor = off
+        s.composer.sel_anchor = .Some(off)
+        s.composer.dragging = true
+    }
+    composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+    s.input_dirty = true
+}
+
+/// Compute the composer text viewport rectangle `(x0, y0, width, rows)` on screen.
+pub fn composer_screen_rect(s: SessionState) -> (u16, u16, u16, u16) {
+    let vis_rows = composer_visible_rows(s)
+    let tw = composer_text_width(s)
+    // Screen rows: status bar = rows - 1, composer bottom border = rows - 2,
+    // last text row = rows - 3, first text row = rows - 2 - vis_rows.
+    let y0 = if s.rows > 2u16 + vis_rows { s.rows - 2u16 - vis_rows } else { 0u16 }
+    // Left edge: border(1) + pad(1) + "> "(2) = 4.
+    (4u16, y0, tw, vis_rows)
+}
+
+/// Extract UTF-8 text for a `terminal.Event.Paste { span }` from `rt.rx`.
+pub fn paste_text_from_runtime(rt: tui.Runtime<UiMsg>, span: std.bytes.Span) -> str {
+    let raw = rt.rx.view_of()
+    let s = span.off.to_u64()
+    let e = s + span.len.to_u64()
+    if s >= raw.len() || e > raw.len() || e <= s {
+        return ""
+    }
+    std.text.from_utf8_lossy(raw[s..e])
+}
+
+/// Focus the `"composer"` input box in `rt` so `tui.engine.paint_input` draws the
+/// hardware cursor at the exact `(cursor_col, cursor_row)` cell.
+/// Returns `true` if focus changed.
+pub fn focus_composer_in_runtime(mut rt: tui.Runtime<UiMsg>) -> bool {
+    let n = rt.view.decl.kind.len()
+    for i in 0u64..n {
+        if rt.view.decl.kind[i] is .Input {
+            return rt.focus.set(rt.view.decl, rt.view.decl.id[i])
+        }
+    }
+    false
+}

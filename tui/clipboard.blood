@@ -1,0 +1,467 @@
+namespace bloodrun_tui
+
+/// Maximum payload size accepted by user-initiated copy (1 MiB).
+pub const CLIP_MAX_BYTES: u64 = 1048576u64
+
+/// Duration that "Copied" / failure status stays visible in the status line (2 seconds).
+pub const COPY_STATUS_NS: u64 = 2000000000u64
+
+/// Multi-click window for double-click word and triple-click line selection (400 ms).
+pub const MULTI_CLICK_NS: u64 = 400000000u64
+
+/// Content-anchored position inside the virtualized transcript.
+@derive(Copy, std.Eq, std.Show)
+pub struct TextPos {
+    pub row: u64
+    pub byte: u64
+}
+
+/// Content-anchored selection range inside the transcript.
+@derive(Copy, std.Eq, std.Show)
+pub struct ChatSelection {
+    pub anchor: TextPos
+    pub focus: TextPos
+}
+
+/// Result of attempting a user-initiated clipboard copy.
+@derive(std.Eq, std.Show)
+pub struct ClipResult {
+    pub ok: bool
+    pub osc52: str
+    pub status: str
+}
+
+/// Return ordered `(start, end)` bounds for a `ChatSelection`.
+pub fn chat_sel_bounds(sel: ChatSelection) -> (TextPos, TextPos) {
+    if sel.anchor.row < sel.focus.row {
+        (sel.anchor, sel.focus)
+    } else if sel.anchor.row > sel.focus.row {
+        (sel.focus, sel.anchor)
+    } else if sel.anchor.byte <= sel.focus.byte {
+        (sel.anchor, sel.focus)
+    } else {
+        (sel.focus, sel.anchor)
+    }
+}
+
+/// Sanitize text before placing it on the clipboard: keep real newlines,
+/// normalize `\r\n`/`\r` to `\n`, and strip all terminal control sequences.
+pub fn sanitize_for_copy(raw: str) -> str {
+    let norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+    clean_multiline(norm)
+}
+
+/// Encode OSC 52 sequence using Blood's `terminal.clip_seq_for` when within size limit.
+pub fn osc52_for_copy(text: str) -> str {
+    if text.is_empty() || text.len() > CLIP_MAX_BYTES {
+        return ""
+    }
+    terminal.clip_seq_for(text, terminal.Mux.None)
+}
+
+/// Evaluate clipboard copy outcome without claiming "Copied" when both transports fail.
+pub fn finish_copy_result(raw: str, osc52_ok: bool, system_ok: bool) -> ClipResult {
+    let clean = sanitize_for_copy(raw)
+    if clean.is_empty() {
+        return ClipResult { ok: false, osc52: "", status: "" }
+    }
+    if clean.len() > CLIP_MAX_BYTES {
+        return ClipResult { ok: false, osc52: "", status: "Copy too large" }
+    }
+    let seq = if osc52_ok { osc52_for_copy(clean) } else { "" }
+    if (osc52_ok && !seq.is_empty()) || system_ok {
+        ClipResult { ok: true, osc52: seq, status: "Copied" }
+    } else {
+        ClipResult { ok: false, osc52: "", status: "Copy failed" }
+    }
+}
+
+/// Copy `text` via `/usr/bin/pbcopy` on macOS (full path, stdin pipe, no shell, no argv, short timeout).
+/// Returns `false` on non-macOS, size overflow, spawn failure, or non-zero exit.
+pub fn copy_via_pbcopy(text: str) -> bool needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) {
+        return false
+    }
+    if text.is_empty() || text.len() > CLIP_MAX_BYTES {
+        return false
+    }
+    let cmd = std.sys.command("/usr/bin/pbcopy")
+    cmd.timeout_ns = 1000000000u64
+    let io_opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, io_opts)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let ok = try {
+        child.write_all(std.bytes.of_str(text).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let exit_ok = try {
+        let out = std.sys.IoChild.close(move child)?
+        match out.status {
+            std.sys.Exit.Code(code) => code == 0u8,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok && exit_ok
+}
+
+/// Drain any queued user-initiated copy payload from `SessionState`.
+pub fn drain_pending_copy(mut s: SessionState) -> Option<str> {
+    let out = s.pending_copy.clone()
+    s.pending_copy = .None
+    out
+}
+
+/// Record copy status text in the status line for `COPY_STATUS_NS` (2 s).
+pub fn set_copy_status(mut s: SessionState, status: str, now_ns: u64) {
+    s.copy_status = clean_text(status)
+    s.copy_status_until_ns = if s.copy_status.is_empty() { 0u64 } else { now_ns + COPY_STATUS_NS }
+    s.input_dirty = true
+}
+
+/// Clear expired copy status message. Returns `true` if status changed.
+pub fn expire_copy_status(mut s: SessionState, now_ns: u64) -> bool {
+    if s.copy_status_until_ns > 0u64 && now_ns >= s.copy_status_until_ns {
+        s.copy_status = ""
+        s.copy_status_until_ns = 0u64
+        s.input_dirty = true
+        return true
+    }
+    false
+}
+
+/// Format a tool block's header text as shown on screen, without the disclosure arrow.
+pub fn tool_header_text(t: ToolBlock) -> str {
+    let out = t.verb.clone()
+    if !t.target.is_empty() {
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push(t.target)
+    }
+    if t.is_diff {
+        out.push("  +${t.add_count} -${t.del_count}")
+    } else if !t.summary.is_empty() {
+        out.push("  ${t.summary}")
+    }
+    out
+}
+
+/// Format a tool block's visible text (header plus detail lines when expanded).
+pub fn tool_block_copy_text(t: ToolBlock, show_details: bool) -> str {
+    let out = tool_header_text(t)
+    if show_details && t.open {
+        for l in t.lines {
+            out.push("\n")
+            out.push(l.text)
+        }
+    }
+    out
+}
+
+/// Look up the logical (unwrapped, unguttered) text for transcript row `row_i`.
+/// Returns `.Some(text)` when available in memory or `.None` when on-disk and not visible.
+pub fn try_transcript_row_text(s: SessionState, row_i: u64) -> Option<str> {
+    if row_i >= s.index.len() {
+        return .Some("")
+    }
+    let m = s.index[row_i]
+    if m.kind == KIND_TOOL_HEAD && m.tool_ix.to_u64() < s.tools.len() {
+        return .Some(tool_block_copy_text(s.tools[m.tool_ix.to_u64()], !is_compact(s)))
+    }
+    if !m.on_disk && m.offset < s.inline_rows.len() {
+        return .Some(s.inline_rows[m.offset].text.clone())
+    }
+    if row_i >= s.visible_start {
+        let rel = row_i - s.visible_start
+        if rel < s.visible_texts.len() {
+            return .Some(s.visible_texts[rel].clone())
+        }
+    }
+    .None
+}
+
+/// Look up the logical text for transcript row `row_i` (empty string if unavailable).
+pub fn transcript_row_text(s: SessionState, row_i: u64) -> str {
+    try_transcript_row_text(s, row_i) ?? ""
+}
+
+/// Extract selected text from memory (or return `.Err("Copy failed")` if any disk row is missing
+/// or UTF-8 decoding fails). Collapses consecutive empty rows to at most one blank line.
+pub fn try_chat_selection_text(s: SessionState) -> Result<str, str> {
+    let .Some(sel) = s.chat_sel else {
+        return .Ok("")
+    }
+    let (a, b) = chat_sel_bounds(sel)
+    if s.index.is_empty() || a.row >= s.index.len() {
+        return .Ok("")
+    }
+    let last_r = if b.row < s.index.len() { b.row } else { s.index.len() - 1u64 }
+    let out = std.bytes.Bytes.new()
+    let prev_blank = false
+    for r in a.row..=last_r {
+        let .Some(line) = try_transcript_row_text(s, r) else {
+            return .Err("Copy failed")
+        }
+        let n = line.len()
+        let lo = if r == a.row { if a.byte <= n { a.byte } else { n } } else { 0u64 }
+        let hi = if r == b.row { if b.byte <= n { b.byte } else { n } } else { n }
+        let c_lo = line.floor_char_boundary(lo)
+        let c_hi = line.floor_char_boundary(hi)
+        let piece = if c_hi > c_lo { line[c_lo..c_hi].clone() } else { "" }
+        let is_blank = piece.is_empty()
+        if is_blank && prev_blank {
+            continue
+        }
+        if r > a.row {
+            out.push_byte(10u8)
+        }
+        if !is_blank {
+            out.push_str(piece)
+        }
+        prev_blank = is_blank
+        if out.len() > CLIP_MAX_BYTES {
+            return .Err("Copy too large")
+        }
+    }
+    let raw = out.to_str() catch { std.Malformed { .. } => return .Err("Copy failed") }
+    .Ok(sanitize_for_copy(raw))
+}
+
+/// Extract selected text from the transcript without wrap breaks, gutters, or padding.
+pub fn chat_selection_text(s: SessionState) -> str {
+    match try_chat_selection_text(s) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+}
+
+/// Extract selected text including non-visible on-disk rows loaded from `fd`, within `CLIP_MAX_BYTES`.
+pub fn chat_selection_text_from_fd(fd: std.os.Fd, s: SessionState) -> Result<str, str> needs { std.sys.Fs } {
+    let .Some(sel) = s.chat_sel else {
+        return .Ok("")
+    }
+    let (a, b) = chat_sel_bounds(sel)
+    if s.index.is_empty() || a.row >= s.index.len() {
+        return .Ok("")
+    }
+    let last_r = if b.row < s.index.len() { b.row } else { s.index.len() - 1u64 }
+    let out = std.bytes.Bytes.new()
+    let prev_blank = false
+    let row_buf = std.bytes.Bytes.with_capacity(4096u64)
+    for r in a.row..=last_r {
+        let m = s.index[r]
+        let line: str = if m.on_disk {
+            let need = m.len.to_u64()
+            if out.len() + need > CLIP_MAX_BYTES {
+                return .Err("Copy too large")
+            }
+            row_buf.clear()
+            let got: u64 = 0u64
+            while got < need {
+                let nread = std.sys.Fs.read_at(fd, m.offset + got, need - got, mut row_buf) catch {
+                    std.sys.IoError { .. } => return .Err("Copy failed"),
+                }
+                if nread == 0u64 {
+                    return .Err("Copy failed")
+                }
+                got += nread
+            }
+            row_buf.to_str() catch { std.Malformed { .. } => return .Err("Copy failed") }
+        } else {
+            let .Some(t) = try_transcript_row_text(s, r) else {
+                return .Err("Copy failed")
+            }
+            t
+        }
+        let n = line.len()
+        let lo = if r == a.row { if a.byte <= n { a.byte } else { n } } else { 0u64 }
+        let hi = if r == b.row { if b.byte <= n { b.byte } else { n } } else { n }
+        let c_lo = line.floor_char_boundary(lo)
+        let c_hi = line.floor_char_boundary(hi)
+        let piece = if c_hi > c_lo { line[c_lo..c_hi].clone() } else { "" }
+        let is_blank = piece.is_empty()
+        if is_blank && prev_blank {
+            continue
+        }
+        if r > a.row {
+            out.push_byte(10u8)
+        }
+        if !is_blank {
+            out.push_str(piece)
+        }
+        prev_blank = is_blank
+        if out.len() > CLIP_MAX_BYTES {
+            return .Err("Copy too large")
+        }
+    }
+    let raw = out.to_str() catch { std.Malformed { .. } => return .Err("Copy failed") }
+    .Ok(sanitize_for_copy(raw))
+}
+
+/// Return selected byte range `(lo, hi)` within logical row `row_i`, if any.
+pub fn chat_row_sel_range(s: SessionState, row_i: u64, line_len: u64) -> Option<(u64, u64)> {
+    let .Some(sel) = s.chat_sel else {
+        return .None
+    }
+    let (a, b) = chat_sel_bounds(sel)
+    if row_i < a.row || row_i > b.row {
+        return .None
+    }
+    let lo = if row_i == a.row { if a.byte <= line_len { a.byte } else { line_len } } else { 0u64 }
+    let hi = if row_i == b.row { if b.byte <= line_len { b.byte } else { line_len } } else { line_len }
+    if hi > lo {
+        .Some((lo, hi))
+    } else {
+        .None
+    }
+}
+
+/// Queue selected text (from chat or composer) for clipboard copy and clear the selection.
+/// If any selected disk row is missing or fails validation, shows "Copy failed" and copies nothing.
+/// Returns `true` if a copy attempt was handled.
+pub fn queue_copy_active_selection(mut s: SessionState, clear_chat: bool, clear_comp: bool) -> bool {
+    if s.chat_sel is .Some(_) {
+        let res = try_chat_selection_text(s)
+        if clear_chat {
+            s.chat_sel = .None
+            s.chat_dragging = false
+            s.chat_press_pos = .None
+        }
+        match res {
+            .Ok(txt) => {
+                if !txt.is_empty() {
+                    s.pending_copy = .Some(txt)
+                    s.input_dirty = true
+                    return true
+                }
+            },
+            .Err(msg) => {
+                s.pending_copy = .None
+                s.copy_status = msg
+                s.input_dirty = true
+                return true
+            },
+        }
+    }
+    if composer_selection(s.composer) is .Some((sa, sb)) {
+        let c_lo = s.composer.text.floor_char_boundary(sa)
+        let c_hi = s.composer.text.floor_char_boundary(sb)
+        let raw = if c_hi > c_lo { s.composer.text[c_lo..c_hi].clone() } else { "" }
+        let clean = sanitize_for_copy(raw)
+        if clear_comp {
+            s.composer.sel_anchor = .None
+        }
+        if !clean.is_empty() {
+            s.pending_copy = .Some(clean)
+            s.input_dirty = true
+            return true
+        }
+    }
+    false
+}
+
+/// Compute `(row_i, byte_off)` inside the visible transcript for screen `(col, row)`.
+/// Returns `.None` when outside the transcript viewport (e.g. header, sidebar, approval, composer, status bar).
+pub fn transcript_pos_at_screen(s: SessionState, col: u16, row: u16) -> Option<TextPos> {
+    let top_y: u16 = 1u16
+    let bot_y: u16 = top_y + s.viewport_h
+    if row < top_y || row >= bot_y {
+        return .None
+    }
+    // Never include sidebar or its border!
+    if show_side_panel(s) {
+        let edge = panel_edge_col(s)
+        if col >= edge {
+            return .None
+        }
+    }
+    // Left padding is 1 cell inside transcript scroll.
+    let rel_col: u64 = if col > 1u16 { (col - 1u16).to_u64() } else { 0u64 }
+    let vis_y: u64 = (row - top_y).to_u64()
+    let acc: u64 = 0u64
+    let n_vis = s.visible_texts.len()
+    for idx in 0u64..n_vis {
+        let row_i = s.visible_start + idx
+        if row_i >= s.index.len() {
+            break
+        }
+        let line = s.visible_texts[idx]
+        let meta = s.index[row_i]
+        let h = row_wrapped_height(s, row_i, line).to_u64()
+        let rh = if h < 1u64 { 1u64 } else { h }
+        if vis_y < acc + rh {
+            let sub_y = vis_y - acc
+            if meta.kind == KIND_USER {
+                // scroll_pad(1) + row_pad(1) + ">"(1) + gap(1) = 4
+                let adj_col: u64 = if col > 4u16 { (col - 4u16).to_u64() } else { 0u64 }
+                let lines = composer_layout(line, user_text_width(s).to_u64())
+                let off = composer_offset_from_visual(line, lines, sub_y, adj_col)
+                return .Some(TextPos { row: row_i, byte: off })
+            }
+            if meta.kind == KIND_DIFF_ADD || meta.kind == KIND_DIFF_DEL {
+                // scroll_pad(1) + row_pad(1) = 2
+                let adj_col: u64 = if col > 2u16 { (col - 2u16).to_u64() } else { 0u64 }
+                let lines = composer_layout(line, transcript_text_width(s).to_u64())
+                let off = composer_offset_from_visual(line, lines, sub_y, adj_col)
+                return .Some(TextPos { row: row_i, byte: off })
+            }
+            if meta.kind == KIND_TOOL_HEAD && meta.tool_ix.to_u64() < s.tools.len() {
+                let t = s.tools[meta.tool_ix.to_u64()]
+                if sub_y == 0u64 {
+                    // scroll_pad(1) + row_pad(1) + "▸"(1) + gap(1) = 4
+                    let adj_col: u64 = if col > 4u16 { (col - 4u16).to_u64() } else { 0u64 }
+                    let hdr = tool_header_text(t)
+                    let off = if adj_col <= hdr.len() { hdr.floor_char_boundary(adj_col) } else { hdr.len() }
+                    return .Some(TextPos { row: row_i, byte: off })
+                }
+                let full = tool_block_copy_text(t, !is_compact(s))
+                return .Some(TextPos { row: row_i, byte: full.len() })
+            }
+            let lines = composer_layout(line, transcript_text_width(s).to_u64())
+            let off = composer_offset_from_visual(line, lines, sub_y, rel_col)
+            return .Some(TextPos { row: row_i, byte: off })
+        }
+        acc += rh
+    }
+    if n_vis > 0u64 {
+        let last_r = s.visible_start + n_vis - 1u64
+        if last_r < s.index.len() {
+            let line = s.visible_texts[n_vis - 1u64]
+            return .Some(TextPos { row: last_r, byte: line.len() })
+        }
+    }
+    .None
+}
+
+/// Select the word around `pos` in transcript row `pos.row`.
+pub fn select_chat_word(s: SessionState, pos: TextPos) -> ChatSelection {
+    let line = transcript_row_text(s, pos.row)
+    let lo = prev_word(line, if pos.byte < line.len() { next_grapheme(line, pos.byte) } else { pos.byte })
+    let hi = next_word(line, lo)
+    ChatSelection {
+        anchor: TextPos { row: pos.row, byte: lo },
+        focus: TextPos { row: pos.row, byte: hi },
+    }
+}
+
+/// Select the entire logical line `pos.row` in the transcript.
+pub fn select_chat_line(s: SessionState, pos: TextPos) -> ChatSelection {
+    let line = transcript_row_text(s, pos.row)
+    ChatSelection {
+        anchor: TextPos { row: pos.row, byte: 0u64 },
+        focus: TextPos { row: pos.row, byte: line.len() },
+    }
+}

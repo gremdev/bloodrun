@@ -12,6 +12,65 @@ pub fn compute_wait_ns(stream_dirty: bool, now_ns: u64, next_stream_paint_ns: u6
     (next_stream_paint_ns - now_ns).to_i64()
 }
 
+/// Compute wait timeout (ns) including an active Ctrl+C confirmation deadline so the
+/// quit hint disappears automatically after 2 seconds with no input.
+pub fn compute_wait_ns_with_quit(stream_dirty: bool, quit_armed_at_ns: u64, now_ns: u64, next_stream_paint_ns: u64) -> i64 {
+    let base = compute_wait_ns(stream_dirty, now_ns, next_stream_paint_ns)
+    if quit_armed_at_ns == 0u64 {
+        return base
+    }
+    let deadline = quit_armed_at_ns + QUIT_CONFIRM_NS
+    let qwait: i64 = if now_ns >= deadline { 0i64 } else { (deadline - now_ns).to_i64() }
+    if base < 0i64 || qwait < base { qwait } else { base }
+}
+
+/// Compute wait timeout (ns) including an active Ctrl+C confirmation deadline and any
+/// pending decoder ambiguity deadline (e.g. a lone Escape in a non-Kitty terminal).
+pub fn compute_wait_ns_full(
+    stream_dirty: bool,
+    quit_armed_at_ns: u64,
+    input_deadline_ns: u64,
+    now_ns: u64,
+    next_stream_paint_ns: u64,
+) -> i64 {
+    let base = compute_wait_ns_with_quit(stream_dirty, quit_armed_at_ns, now_ns, next_stream_paint_ns)
+    if input_deadline_ns == 0u64 {
+        return base
+    }
+    let dwait: i64 = if now_ns >= input_deadline_ns { 0i64 } else { (input_deadline_ns - now_ns).to_i64() }
+    if base < 0i64 || dwait < base { dwait } else { base }
+}
+
+/// True when the input decoder has a pending deadline that has elapsed at `now_ns`.
+pub fn input_deadline_expired(input_deadline_ns: u64, now_ns: u64) -> bool {
+    input_deadline_ns > 0u64 && now_ns >= input_deadline_ns
+}
+
+/// True when the two-press Ctrl+C quit confirmation is currently armed at `now_ns`.
+pub fn quit_hint_active(s: SessionState, now_ns: u64) -> bool {
+    s.quit_armed_at_ns > 0u64 && now_ns >= s.quit_armed_at_ns && now_ns - s.quit_armed_at_ns < QUIT_CONFIRM_NS
+}
+
+/// Disarm quit confirmation if active. Returns `true` if state changed.
+pub fn disarm_quit(mut s: SessionState) -> bool {
+    if s.quit_armed_at_ns > 0u64 {
+        s.quit_armed_at_ns = 0u64
+        s.input_dirty = true
+        return true
+    }
+    false
+}
+
+/// Expire the Ctrl+C quit hint if its 2-second window has elapsed.
+pub fn expire_quit_hint(mut s: SessionState, now_ns: u64) -> bool {
+    if s.quit_armed_at_ns > 0u64 && (now_ns < s.quit_armed_at_ns || now_ns - s.quit_armed_at_ns >= QUIT_CONFIRM_NS) {
+        s.quit_armed_at_ns = 0u64
+        s.input_dirty = true
+        return true
+    }
+    false
+}
+
 /// Whether a stream-triggered paint is allowed at `now_ns` under the 60 Hz cap.
 pub fn should_stream_paint(stream_dirty: bool, paints: u64, now_ns: u64, next_stream_paint_ns: u64) -> bool {
     stream_dirty && (paints == 0u64 || now_ns >= next_stream_paint_ns)
@@ -45,7 +104,9 @@ pub fn refresh_viewport_h(mut s: SessionState) {
         .Some(req) => wrapped_height(req.command, approval_cmd_width(s).to_u64()).to_u16(),
         .None => 1u16,
     }
-    s.viewport_h = compute_viewport_h(s.rows, s.pending_approval.is_some(), s.attachments.len(), cmd_rows)
+    sync_composer_from_input(mut s)
+    let comp_rows = composer_visible_rows(s)
+    s.viewport_h = compute_viewport_h(s.rows, s.pending_approval.is_some(), s.attachments.len(), cmd_rows, comp_rows)
 }
 
 /// Recompute wrapped heights in `VList` for all inline rows and tool blocks.
@@ -596,9 +657,13 @@ pub fn set_panel_width(mut s: SessionState, next_w: u16) {
 pub fn set_pane_visible(mut s: SessionState, visible: bool, now_ns: u64) {
     let was_visible = s.pane_visible
     s.pane_visible = visible
+    s.quit_armed_at_ns = 0u64
+    if visible {
+        clear_approval_selection(mut s)
+    }
     if was_visible && !visible {
         if s.pending_approval is .Some(req) {
-            s.pending_approval = .Some(ApprovalRequest { shown_at_ns: now_ns, ..req })
+            s.pending_approval = .Some(ApprovalRequest { shown_at_ns: now_ns, selected_key: "", ..req })
         }
     }
     s.input_dirty = true
@@ -627,6 +692,8 @@ pub fn handle_msg(mut s: SessionState, msg: UiMsg, now_ns: u64) -> bool {
             _ => return false,
         }
     }
+    let _ = disarm_quit(mut s)
+    clear_approval_selection(mut s)
     match msg {
         .Noop => false,
         .SelectTab { idx } => {
@@ -744,6 +811,63 @@ pub fn handle_msg(mut s: SessionState, msg: UiMsg, now_ns: u64) -> bool {
     }
 }
 
+/// Clear any pending approval key selection (returns the cleared letter if one was set).
+pub fn take_approval_selection(mut s: SessionState) -> str {
+    if s.pending_approval is .Some(req) && !req.selected_key.is_empty() {
+        let k = req.selected_key.clone()
+        s.pending_approval = .Some(ApprovalRequest { selected_key: "", selected_by_arrow: false, ..req })
+        s.input_dirty = true
+        return k
+    }
+    ""
+}
+
+/// Clear the selection and return the letter if the user typed it. A selection moved with the
+/// arrow keys returns "", because that letter never came from the keyboard.
+pub fn take_typed_selection(mut s: SessionState) -> str {
+    let by_arrow = s.pending_approval is .Some(req) && req.selected_by_arrow
+    let k = take_approval_selection(mut s)
+    if by_arrow { "" } else { k }
+}
+
+/// Move the approval selection one button to the left or right, stopping at the ends.
+fn move_approval_selection(mut s: SessionState, right: bool) {
+    if s.pending_approval is .Some(req) {
+        let keys = "yane"
+        let at = keys.find(req.selected_key.lower()) ?? 0u64
+        let next = if right {
+            if at + 1u64 < keys.len() { at + 1u64 } else { at }
+        } else {
+            if at > 0u64 { at - 1u64 } else { 0u64 }
+        }
+        s.pending_approval = .Some(ApprovalRequest { selected_key: keys[next..next + 1u64].clone(), selected_by_arrow: true, ..req })
+        s.input_dirty = true
+    }
+}
+
+/// True for a code that types a character. Keys that type nothing (arrows, F5, Insert, a lone
+/// Shift) come as `KEY_*` codes in the private use range, which would show up as odd symbols.
+pub fn is_text_code(code: u32) -> bool {
+    code >= 32u32 && code != 127u32 && code <= 0x10FFFFu32
+        && !(code >= 0x80u32 && code <= 0x9Fu32)
+        && !(code >= 0xD800u32 && code <= 0xF8FFu32)
+}
+
+/// Drop any pending approval key selection without inserting it into the composer.
+pub fn clear_approval_selection(mut s: SessionState) {
+    let _ = take_approval_selection(mut s)
+}
+
+/// Restart the approval key guard timer whenever the message box transitions from
+/// non-empty to empty, so a stray letter typed right after clearing never approves.
+pub fn restart_approval_guard_if_emptied(mut s: SessionState, had_text: bool, now_ns: u64) {
+    if had_text && s.composer.text.is_empty() {
+        if s.pending_approval is .Some(req) {
+            s.pending_approval = .Some(ApprovalRequest { shown_at_ns: now_ns, ..req })
+        }
+    }
+}
+
 /// Handle a keyboard event following Section 11 key bindings.
 /// While the terminal pane covers the session, keys never reach hidden session controls.
 pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_ns: u64) -> bool {
@@ -753,24 +877,160 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
     if s.pane_visible {
         return false
     }
+    let _ = expire_quit_hint(mut s, now_ns)
+    let _ = expire_copy_status(mut s, now_ns)
+    sync_composer_from_input(mut s)
+    let had_text = !s.composer.text.is_empty()
     let vh = s.viewport_h.to_i64()
     let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let has_alt = (mods & terminal.MOD_ALT) != 0u8
     let has_shift = (mods & terminal.MOD_SHIFT) != 0u8
-    let has_alt_or_super = (mods & (terminal.MOD_ALT | terminal.MOD_SUPER)) != 0u8
+    let has_super = (mods & terminal.MOD_SUPER) != 0u8
+    let has_alt_or_super = has_alt || has_super
+    let tw = composer_text_width(s).to_u64()
 
-    // Control shortcuts
-    if has_ctrl {
-        if code == 99u32 || code == 67u32 { // ^c
-            s.actions.push(.Quit)
-            s.quit = true
-            return false
-        }
-        if code == 106u32 || code == 74u32 { // ^j newline
-            s.input.push("\n")
+    // Ctrl+X / Cmd+X: cut active composer selection (undo restores it).
+    if (has_ctrl || has_super) && (code == 120u32 || code == 88u32) {
+        let _ = disarm_quit(mut s)
+        if composer_selection(s.composer) is .Some((sa, sb)) {
+            let _ = queue_copy_active_selection(mut s, false, false)
+            composer_push_undo(mut s.composer)
+            composer_splice(mut s.composer, sa, sb, "")
+            sync_input_from_composer(mut s)
+            refresh_viewport_h(mut s)
+            restart_approval_guard_if_emptied(mut s, had_text, now_ns)
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
             s.input_dirty = true
             return true
         }
-        if code == 107u32 || code == 75u32 { // ^k palette
+        return false
+    }
+
+    // Ctrl+C / Cmd+C: if there is an active selection (chat or composer), copy & clear it
+    // without clearing composer text or arming quitting. Otherwise Ctrl+C uses two-press quit.
+    if (has_ctrl || has_super) && (code == 99u32 || code == 67u32) {
+        if kind == terminal.KEY_REPEAT {
+            return false
+        }
+        if queue_copy_active_selection(mut s, true, true) {
+            clear_approval_selection(mut s)
+            s.quit_armed_at_ns = 0u64
+            s.input_dirty = true
+            return true
+        }
+        if has_super {
+            return false
+        }
+        clear_approval_selection(mut s)
+        if quit_hint_active(s, now_ns) {
+            s.quit_armed_at_ns = 0u64
+            s.actions.push(.Quit)
+            s.quit = true
+            return true
+        }
+        if !s.composer.text.is_empty() {
+            composer_push_undo(mut s.composer)
+            composer_clear(mut s.composer)
+            sync_input_from_composer(mut s)
+            refresh_viewport_h(mut s)
+            restart_approval_guard_if_emptied(mut s, had_text, now_ns)
+        }
+        s.quit_armed_at_ns = if now_ns == 0u64 { 1u64 } else { now_ns }
+        s.input_dirty = true
+        return true
+    }
+
+    // Any non-Ctrl+C key disarms the quit confirmation hint.
+    let _ = disarm_quit(mut s)
+
+    // Pending approval letter selection (letter selects, Enter confirms, anything else types or drops).
+    let sel_info: Option<str> = match s.pending_approval {
+        .Some(sel_req) => {
+            if !sel_req.selected_key.is_empty() && !sel_req.editing {
+                .Some(sel_req.allow_rule.clone())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    if sel_info is .Some(sel_allow_rule) {
+        if code == terminal.KEY_ENTER && !has_ctrl && !has_shift && !has_alt_or_super {
+            if kind == terminal.KEY_REPEAT {
+                return false
+            }
+            let chosen = take_approval_selection(mut s)
+            if chosen == "y" || chosen == "Y" {
+                return answer_approval(mut s, .AllowOnce)
+            }
+            if chosen == "a" || chosen == "A" {
+                return answer_approval(mut s, .AlwaysAllow { rule: sel_allow_rule })
+            }
+            if chosen == "n" || chosen == "N" {
+                return answer_approval(mut s, .Deny)
+            }
+            if chosen == "e" || chosen == "E" {
+                return handle_msg(mut s, .ApproveEdit, now_ns)
+            }
+            return false
+        }
+        if code == terminal.KEY_ESCAPE && !has_ctrl && !has_alt_or_super {
+            clear_approval_selection(mut s)
+            s.last_esc_ns = 0u64
+            s.composer.pending_esc_meta = false
+            return true
+        }
+        if code == terminal.KEY_BACKSPACE && !has_ctrl && !has_alt_or_super {
+            clear_approval_selection(mut s)
+            return true
+        }
+        if is_text_code(code) && !has_ctrl && !has_alt_or_super {
+            let prefix = take_typed_selection(mut s)
+            let ch = std.text.from_scalar(code)
+            let combined = prefix.clone()
+            combined.push(ch)
+            composer_insert(mut s.composer, combined)
+            sync_input_from_composer(mut s)
+            refresh_viewport_h(mut s)
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+        // Left and Right move along the buttons.
+        if (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT) && !has_ctrl && !has_shift && !has_alt_or_super {
+            move_approval_selection(mut s, code == terminal.KEY_RIGHT)
+            return true
+        }
+        // Any other key (Up, Down, Tab, Ctrl keys, etc.) drops the selection and proceeds normally.
+        clear_approval_selection(mut s)
+    }
+
+    // Support Mac terminals sending ESC b / ESC f as two separate key events.
+    if s.composer.pending_esc_meta {
+        s.composer.pending_esc_meta = false
+        if mods == 0u8 && (code == 98u32 || code == 66u32) { // ESC b => word left
+            s.last_esc_ns = 0u64
+            let next = prev_word(s.composer.text, s.composer.cursor)
+            composer_move_to(mut s.composer, next, false)
+            s.composer.goal_col = .None
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+        if mods == 0u8 && (code == 102u32 || code == 70u32) { // ESC f => word right
+            s.last_esc_ns = 0u64
+            let next = next_word(s.composer.text, s.composer.cursor)
+            composer_move_to(mut s.composer, next, false)
+            s.composer.goal_col = .None
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+    }
+
+    // Control shortcuts
+    if has_ctrl {
+        if code == 107u32 || code == 75u32 { // ^k palette (must stay command palette!)
             s.actions.push(.OpenPalette)
             s.input_dirty = true
             return true
@@ -798,7 +1058,120 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
             s.input_dirty = true
             return true
         }
+        if code == 106u32 || code == 74u32 { // ^j newline at cursor
+            composer_insert(mut s.composer, "\n")
+            sync_input_from_composer(mut s)
+            refresh_viewport_h(mut s)
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+        if code == 97u32 || code == 65u32 { // ^a start of current visual line
+            let lines = composer_layout(s.composer.text, tw)
+            let (crow, _) = composer_cursor_visual(s.composer.text, s.composer.cursor, lines)
+            let next = lines[crow].byte_start
+            composer_move_to(mut s.composer, next, has_shift)
+            s.composer.goal_col = .None
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+        if code == 101u32 || code == 69u32 { // ^e end of current visual line
+            let lines = composer_layout(s.composer.text, tw)
+            let (crow, _) = composer_cursor_visual(s.composer.text, s.composer.cursor, lines)
+            let next = lines[crow].byte_end
+            composer_move_to(mut s.composer, next, has_shift)
+            s.composer.goal_col = .None
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+        if code == 119u32 || code == 87u32 { // ^w delete previous word (or selection)
+            let from = prev_word(s.composer.text, s.composer.cursor)
+            if composer_delete_or_sel(mut s.composer, from, s.composer.cursor) {
+                sync_input_from_composer(mut s)
+                refresh_viewport_h(mut s)
+                restart_approval_guard_if_emptied(mut s, had_text, now_ns)
+                composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+                s.input_dirty = true
+                return true
+            }
+            return false
+        }
+        if code == 117u32 || code == 85u32 { // ^u delete to start of current line (or selection)
+            let lines = composer_layout(s.composer.text, tw)
+            let (crow, _) = composer_cursor_visual(s.composer.text, s.composer.cursor, lines)
+            let from = lines[crow].byte_start
+            if composer_delete_or_sel(mut s.composer, from, s.composer.cursor) {
+                sync_input_from_composer(mut s)
+                refresh_viewport_h(mut s)
+                restart_approval_guard_if_emptied(mut s, had_text, now_ns)
+                composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+                s.input_dirty = true
+                return true
+            }
+            return false
+        }
+        if code == 122u32 || code == 90u32 { // ^z undo edit
+            if composer_undo(mut s.composer) {
+                sync_input_from_composer(mut s)
+                refresh_viewport_h(mut s)
+                restart_approval_guard_if_emptied(mut s, had_text, now_ns)
+                composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+                s.input_dirty = true
+                return true
+            }
+            return false
+        }
+        if code == terminal.KEY_LEFT { // Ctrl+Left word left
+            let next = prev_word(s.composer.text, s.composer.cursor)
+            composer_move_to(mut s.composer, next, has_shift)
+            s.composer.goal_col = .None
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+        if code == terminal.KEY_RIGHT { // Ctrl+Right word right
+            let next = next_word(s.composer.text, s.composer.cursor)
+            composer_move_to(mut s.composer, next, has_shift)
+            s.composer.goal_col = .None
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
         return false
+    }
+
+    // Alt/Option word motions & word backspace (Mac terminals)
+    if has_alt && !has_super {
+        if code == 98u32 || code == 66u32 || code == terminal.KEY_LEFT { // Option+b / Option+Left
+            let next = prev_word(s.composer.text, s.composer.cursor)
+            composer_move_to(mut s.composer, next, has_shift)
+            s.composer.goal_col = .None
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+        if code == 102u32 || code == 70u32 || code == terminal.KEY_RIGHT { // Option+f / Option+Right
+            let next = next_word(s.composer.text, s.composer.cursor)
+            composer_move_to(mut s.composer, next, has_shift)
+            s.composer.goal_col = .None
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+        if code == terminal.KEY_BACKSPACE { // Option+Backspace delete previous word
+            let from = prev_word(s.composer.text, s.composer.cursor)
+            if composer_delete_or_sel(mut s.composer, from, s.composer.cursor) {
+                sync_input_from_composer(mut s)
+                refresh_viewport_h(mut s)
+                restart_approval_guard_if_emptied(mut s, had_text, now_ns)
+                composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+                s.input_dirty = true
+                return true
+            }
+            return false
+        }
     }
 
     // If editing approval command text
@@ -809,13 +1182,17 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
             return true
         }
         if code == terminal.KEY_ENTER {
+            // Holding the Enter that opened the editor must not run the command.
+            if kind == terminal.KEY_REPEAT {
+                return false
+            }
             s.pending_approval = .Some(ApprovalRequest { editing: false, ..req })
             return answer_approval(mut s, .AllowOnce)
         }
         if code == terminal.KEY_BACKSPACE {
             let bl = req.edit_buf.len()
             let next = if bl > 0u64 {
-                let prev = req.edit_buf.floor_char_boundary(bl - 1u64)
+                let prev = prev_grapheme(req.edit_buf, bl)
                 req.edit_buf[0u64..prev].clone()
             } else {
                 ""
@@ -825,9 +1202,7 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
             return true
         }
         if code >= 32u32 && code <= 126u32 && !has_alt_or_super {
-            let b = std.bytes.Bytes.new()
-            b.push_byte(code.to_u8())
-            let ch = b.to_str() catch { std.Malformed { .. } => "?" }
+            let ch = std.text.from_scalar(code)
             let next = req.edit_buf.clone()
             next.push(ch)
             s.pending_approval = .Some(ApprovalRequest { edit_buf: next, ..req })
@@ -837,8 +1212,16 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
         return false
     }
 
-    // Escape: close narrow full-screen panel, stop turn, or double-Esc undo.
+    // Escape: drop chat selection, close narrow full-screen panel, stop turn, or double-Esc undo (and arm ESC b/f).
     if code == terminal.KEY_ESCAPE {
+        if s.chat_sel.is_some() {
+            s.chat_sel = .None
+            s.chat_dragging = false
+            s.chat_press_pos = .None
+            s.last_esc_ns = 0u64
+            s.input_dirty = true
+            return true
+        }
         if agents_full_screen(s) {
             s.panel_open = false
             s.input_dirty = true
@@ -859,6 +1242,7 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
             return true
         }
         s.last_esc_ns = now_ns
+        s.composer.pending_esc_meta = true
         return true
     }
 
@@ -871,16 +1255,33 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
         return true
     }
 
-    // Enter sends/queues; Shift+Enter inserts newline.
+    // Enter sends/queues; Shift+Enter inserts newline at cursor. Option+Enter does the same,
+    // because older terminals send Shift+Enter and ^j as a plain Enter.
     if code == terminal.KEY_ENTER {
-        if has_shift {
-            s.input.push("\n")
+        if has_shift || has_alt {
+            composer_insert(mut s.composer, "\n")
+            sync_input_from_composer(mut s)
+            refresh_viewport_h(mut s)
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
             s.input_dirty = true
             return true
         }
-        if !s.input.is_empty() {
-            let msg = s.input.clone()
-            s.input = ""
+        if !s.composer.text.is_empty() {
+            let trimmed = s.composer.text.trim()
+            if trimmed == "/exit" || trimmed == "/quit" {
+                composer_clear(mut s.composer)
+                sync_input_from_composer(mut s)
+                refresh_viewport_h(mut s)
+                s.quit_armed_at_ns = 0u64
+                s.actions.push(.Quit)
+                s.quit = true
+                return true
+            }
+            let msg = s.composer.text.clone()
+            composer_clear(mut s.composer)
+            sync_input_from_composer(mut s)
+            refresh_viewport_h(mut s)
+            restart_approval_guard_if_emptied(mut s, had_text, now_ns)
             if s.working {
                 s.actions.push(.QueuePrompt { text: msg })
             } else {
@@ -892,30 +1293,134 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
         return false
     }
 
-    // Backspace
+    // Backspace: delete selection or previous grapheme cluster.
     if code == terminal.KEY_BACKSPACE {
-        let il = s.input.len()
-        if il > 0u64 {
-            let prev = s.input.floor_char_boundary(il - 1u64)
-            s.input = s.input[0u64..prev].clone()
+        let from = prev_grapheme(s.composer.text, s.composer.cursor)
+        if composer_delete_or_sel(mut s.composer, from, s.composer.cursor) {
+            sync_input_from_composer(mut s)
+            refresh_viewport_h(mut s)
+            restart_approval_guard_if_emptied(mut s, had_text, now_ns)
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
             s.input_dirty = true
             return true
         }
         return false
     }
 
-    // Navigation keys
-    if code == terminal.KEY_UP {
+    // Delete: delete selection or next grapheme cluster.
+    if code == terminal.KEY_DELETE {
+        let to = next_grapheme(s.composer.text, s.composer.cursor)
+        if composer_delete_or_sel(mut s.composer, s.composer.cursor, to) {
+            sync_input_from_composer(mut s)
+            refresh_viewport_h(mut s)
+            restart_approval_guard_if_emptied(mut s, had_text, now_ns)
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+        return false
+    }
+
+    // Left / Right by grapheme (collapse selection if non-shift)
+    if code == terminal.KEY_LEFT && !has_alt_or_super {
+        let next = if !has_shift {
+            match composer_selection(s.composer) {
+                .Some((sa, _)) => sa,
+                .None => prev_grapheme(s.composer.text, s.composer.cursor),
+            }
+        } else {
+            prev_grapheme(s.composer.text, s.composer.cursor)
+        }
+        composer_move_to(mut s.composer, next, has_shift)
+        s.composer.goal_col = .None
+        composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+        s.input_dirty = true
+        return true
+    }
+    if code == terminal.KEY_RIGHT && !has_alt_or_super {
+        let next = if !has_shift {
+            match composer_selection(s.composer) {
+                .Some((_, sb)) => sb,
+                .None => next_grapheme(s.composer.text, s.composer.cursor),
+            }
+        } else {
+            next_grapheme(s.composer.text, s.composer.cursor)
+        }
+        composer_move_to(mut s.composer, next, has_shift)
+        s.composer.goal_col = .None
+        composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+        s.input_dirty = true
+        return true
+    }
+
+    // Home / End: if composer has text (or Shift), move within current visual line; else transcript.
+    if code == terminal.KEY_HOME && !has_alt_or_super {
+        if !s.composer.text.is_empty() || has_shift {
+            let lines = composer_layout(s.composer.text, tw)
+            let (crow, _) = composer_cursor_visual(s.composer.text, s.composer.cursor, lines)
+            composer_move_to(mut s.composer, lines[crow].byte_start, has_shift)
+            s.composer.goal_col = .None
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+        s.vlist.set_follow_tail(false, vh)
+        s.vlist.scroll_to(0i64, vh)
+        s.input_dirty = true
+        return true
+    }
+    if code == terminal.KEY_END && !has_alt_or_super {
+        if !s.composer.text.is_empty() || has_shift {
+            let lines = composer_layout(s.composer.text, tw)
+            let (crow, _) = composer_cursor_visual(s.composer.text, s.composer.cursor, lines)
+            composer_move_to(mut s.composer, lines[crow].byte_end, has_shift)
+            s.composer.goal_col = .None
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
+        s.vlist.set_follow_tail(true, vh)
+        s.input_dirty = true
+        return true
+    }
+
+    // Up / Down: move between visual lines (incl. wrapped lines) first;
+    // only when cursor cannot move further do they scroll the transcript.
+    if code == terminal.KEY_UP && !has_alt_or_super {
+        let lines = composer_layout(s.composer.text, tw)
+        let (crow, ccol) = composer_cursor_visual(s.composer.text, s.composer.cursor, lines)
+        if crow > 0u64 {
+            let want = s.composer.goal_col ?? ccol
+            s.composer.goal_col = .Some(want)
+            let next = composer_offset_from_visual(s.composer.text, lines, crow - 1u64, want)
+            composer_move_to(mut s.composer, next, has_shift)
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
         s.vlist.set_follow_tail(false, vh)
         s.vlist.scroll_by(-1i64, vh)
         s.input_dirty = true
         return true
     }
-    if code == terminal.KEY_DOWN {
+    if code == terminal.KEY_DOWN && !has_alt_or_super {
+        let lines = composer_layout(s.composer.text, tw)
+        let (crow, ccol) = composer_cursor_visual(s.composer.text, s.composer.cursor, lines)
+        if crow + 1u64 < lines.len() {
+            let want = s.composer.goal_col ?? ccol
+            s.composer.goal_col = .Some(want)
+            let next = composer_offset_from_visual(s.composer.text, lines, crow + 1u64, want)
+            composer_move_to(mut s.composer, next, has_shift)
+            composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+            s.input_dirty = true
+            return true
+        }
         s.vlist.scroll_by(1i64, vh)
         s.input_dirty = true
         return true
     }
+
+    // Transcript paging keys
     if code == terminal.KEY_PAGE_UP {
         s.vlist.set_follow_tail(false, vh)
         s.vlist.scroll_by(-vh, vh)
@@ -927,47 +1432,36 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
         s.input_dirty = true
         return true
     }
-    if code == terminal.KEY_HOME {
-        s.vlist.set_follow_tail(false, vh)
-        s.vlist.scroll_to(0i64, vh)
-        s.input_dirty = true
-        return true
-    }
-    if code == terminal.KEY_END {
-        s.vlist.set_follow_tail(true, vh)
-        s.input_dirty = true
-        return true
-    }
 
-    // Single-key approval shortcuts (only when input empty AND >= 300ms since box appeared)
+    // Single-key approval selection (letter selects, Enter confirms; only when box empty, session visible, >= 300ms, non-repeat).
     if !has_alt_or_super && approval_keys_ready(s, now_ns) {
-        if code == 121u32 || code == 89u32 { // y
-            return answer_approval(mut s, .AllowOnce)
-        }
-        if code == 97u32 || code == 65u32 { // a
-            let rule = match s.pending_approval.clone() {
-                .Some(req) => req.allow_rule,
-                .None => "",
+        if code == 121u32 || code == 89u32 || code == 97u32 || code == 65u32 ||
+           code == 110u32 || code == 78u32 || code == 101u32 || code == 69u32 {
+            if kind == terminal.KEY_REPEAT {
+                return false
             }
-            return answer_approval(mut s, .AlwaysAllow { rule })
-        }
-        if code == 110u32 || code == 78u32 { // n
-            return answer_approval(mut s, .Deny)
-        }
-        if code == 101u32 || code == 69u32 { // e
-            return handle_msg(mut s, .ApproveEdit, now_ns)
+            if s.pending_approval is .Some(req) {
+                let letter = std.text.from_scalar(code)
+                s.pending_approval = .Some(ApprovalRequest { selected_key: letter, ..req })
+                s.input_dirty = true
+                return true
+            }
         }
     }
 
-    // Printable ASCII into composer
-    if code >= 32u32 && code <= 126u32 && !has_alt_or_super {
-        let b = std.bytes.Bytes.new()
-        b.push_byte(code.to_u8())
-        let ch = b.to_str() catch { std.Malformed { .. } => "?" }
-        if s.input.is_empty() && (ch == "/" || ch == "@" || ch == "!") {
+    // Printable Unicode (ASCII, accents, emoji, wide CJK) inserted at cursor.
+    if is_text_code(code) && !has_alt_or_super {
+        s.chat_sel = .None
+        s.chat_dragging = false
+        s.chat_press_pos = .None
+        let ch = std.text.from_scalar(code)
+        if s.composer.text.is_empty() && (ch == "/" || ch == "@" || ch == "!") {
             s.actions.push(.PrefixShortcut { ch: ch.clone() })
         }
-        s.input.push(ch)
+        composer_insert(mut s.composer, ch)
+        sync_input_from_composer(mut s)
+        refresh_viewport_h(mut s)
+        composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
         s.input_dirty = true
         return true
     }
@@ -975,26 +1469,138 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
     false
 }
 
-/// Handle mouse wheel and panel-edge drag events.
-/// Returns `false` immediately when `config.mouse == false`.
-pub fn handle_mouse_event(mut s: SessionState, kind: u8, col: u16, row: u16) -> bool {
-    if !s.config.mouse {
+/// Handle a bracketed paste event into the message box.
+/// Pasted text is sanitized (control chars removed, newlines preserved), inserted at cursor
+/// as ONE undoable edit, and never sends or triggers shortcuts.
+pub fn handle_paste(mut s: SessionState, raw: str) -> bool {
+    if s.pane_visible {
         return false
     }
-    let _ = row
+    let _ = disarm_quit(mut s)
+    let prefix = take_typed_selection(mut s)
+    sync_composer_from_input(mut s)
+    let before = s.composer.text.clone()
+    let combined = if prefix.is_empty() { raw.clone() } else {
+        let tmp = prefix.clone()
+        tmp.push(raw)
+        tmp
+    }
+    composer_paste(mut s.composer, combined)
+    if s.composer.text == before && composer_selection(s.composer).is_none() {
+        return false
+    }
+    sync_input_from_composer(mut s)
+    refresh_viewport_h(mut s)
+    let tw = composer_text_width(s).to_u64()
+    composer_sync_scroll(mut s.composer, tw, composer_visible_rows(s).to_u64())
+    s.input_dirty = true
+    true
+}
+
+/// Handle mouse press/drag/release and wheel events with timestamp for double/triple click.
+/// Returns `false` immediately when `config.mouse == false` or pane is covering the session.
+pub fn handle_mouse_event_at(mut s: SessionState, kind: u8, col: u16, row: u16, now_ns: u64) -> bool {
+    if !s.config.mouse || s.pane_visible {
+        return false
+    }
     let vh = s.viewport_h.to_i64()
     let edge = panel_edge_col(s)
+    let (cx0, cy0, cw, ch) = composer_screen_rect(s)
+    let in_composer = col >= cx0 && col < cx0 + cw && row >= cy0 && row < cy0 + ch
+
     if kind == terminal.MOUSE_PRESS {
+        let _ = disarm_quit(mut s)
+        clear_approval_selection(mut s)
         if show_side_panel(s) && col >= edge - 1u16 && col <= edge + 1u16 {
             s.dragging_panel_edge = true
             return true
         }
+        if in_composer {
+            s.chat_sel = .None
+            s.chat_press_pos = .None
+            s.chat_dragging = false
+            let rel_r = (row - cy0).to_u64()
+            let rel_c = (col - cx0).to_u64()
+            composer_mouse_at(mut s, rel_r, rel_c, false)
+            return true
+        }
+        if transcript_pos_at_screen(s, col, row) is .Some(pos) {
+            let same_row = match s.chat_last_click_pos {
+                .Some(prev) => prev.row == pos.row,
+                .None => false,
+            }
+            let within = s.chat_last_click_ns > 0u64 && now_ns >= s.chat_last_click_ns && now_ns - s.chat_last_click_ns <= MULTI_CLICK_NS
+            if same_row && within {
+                s.chat_click_count = if s.chat_click_count >= 3u8 { 1u8 } else { s.chat_click_count + 1u8 }
+            } else {
+                s.chat_click_count = 1u8
+            }
+            s.chat_last_click_ns = now_ns
+            s.chat_last_click_pos = .Some(pos)
+            s.chat_press_pos = .Some(pos)
+            s.chat_dragging = false
+            if s.chat_click_count == 2u8 {
+                s.chat_sel = .Some(select_chat_word(s, pos))
+                s.input_dirty = true
+                return true
+            }
+            if s.chat_click_count == 3u8 {
+                s.chat_sel = .Some(select_chat_line(s, pos))
+                s.input_dirty = true
+                return true
+            }
+            if s.chat_sel.is_some() {
+                s.chat_sel = .None
+                s.input_dirty = true
+            }
+            return true
+        }
+        if s.chat_sel.is_some() {
+            s.chat_sel = .None
+            s.input_dirty = true
+        }
+        s.chat_press_pos = .None
+        s.chat_dragging = false
         return false
     }
     if kind == terminal.MOUSE_DRAG {
         if s.dragging_panel_edge && s.cols > col {
             set_panel_width(mut s, s.cols - col)
             return true
+        }
+        if s.composer.dragging {
+            let rel_r = if row >= cy0 { (row - cy0).to_u64() } else { 0u64 }
+            let rel_c = if col >= cx0 { (col - cx0).to_u64() } else { 0u64 }
+            composer_mouse_at(mut s, rel_r, rel_c, true)
+            return true
+        }
+        if s.chat_press_pos is .Some(origin) {
+            // Drag past top/bottom edge scrolls transcript and keeps selecting!
+            if row < 1u16 {
+                s.vlist.set_follow_tail(false, vh)
+                s.vlist.scroll_by(-1i64, vh)
+                s.chat_dragging = true
+                s.chat_sel = .Some(ChatSelection { anchor: origin, focus: TextPos { row: s.visible_start, byte: 0u64 } })
+                s.input_dirty = true
+                return true
+            }
+            if row >= 1u16 + s.viewport_h {
+                s.vlist.scroll_by(1i64, vh)
+                s.chat_dragging = true
+                let last_r = if s.visible_start + s.visible_texts.len() > 0u64 { s.visible_start + s.visible_texts.len() - 1u64 } else { origin.row }
+                let last_len = transcript_row_text(s, last_r).len()
+                s.chat_sel = .Some(ChatSelection { anchor: origin, focus: TextPos { row: last_r, byte: last_len } })
+                s.input_dirty = true
+                return true
+            }
+            if transcript_pos_at_screen(s, col, row) is .Some(cur) {
+                if cur != origin || s.chat_dragging {
+                    s.chat_dragging = true
+                    s.chat_sel = .Some(ChatSelection { anchor: origin, focus: cur })
+                    s.input_dirty = true
+                    return true
+                }
+            }
         }
         return false
     }
@@ -1003,6 +1609,24 @@ pub fn handle_mouse_event(mut s: SessionState, kind: u8, col: u16, row: u16) -> 
             s.dragging_panel_edge = false
             return true
         }
+        if s.composer.dragging {
+            s.composer.dragging = false
+            if s.composer.sel_anchor == .Some(s.composer.cursor) {
+                s.composer.sel_anchor = .None
+            } else if composer_selection(s.composer).is_some() {
+                let _ = queue_copy_active_selection(mut s, false, false)
+            }
+            s.input_dirty = true
+            return true
+        }
+        if s.chat_dragging || (s.chat_click_count >= 2u8 && s.chat_sel.is_some()) {
+            s.chat_dragging = false
+            s.chat_press_pos = .None
+            let _ = queue_copy_active_selection(mut s, false, false)
+            s.input_dirty = true
+            return true
+        }
+        s.chat_press_pos = .None
         return false
     }
     if kind == terminal.MOUSE_SCROLL_UP {
@@ -1031,11 +1655,16 @@ pub fn handle_mouse_event(mut s: SessionState, kind: u8, col: u16, row: u16) -> 
     false
 }
 
+/// Backwards-compatible wrapper without a timestamp.
+pub fn handle_mouse_event(mut s: SessionState, kind: u8, col: u16, row: u16) -> bool {
+    handle_mouse_event_at(mut s, kind, col, row, 0u64)
+}
+
 /// Dispatch any `terminal.Event` into `SessionState`.
 pub fn handle_event(mut s: SessionState, ev: terminal.Event, now_ns: u64) -> bool {
     match ev {
         terminal.Event.Key { code, mods, kind, .. } => handle_key_event(mut s, code, mods, kind, now_ns),
-        terminal.Event.Mouse { kind, col, row, .. } => handle_mouse_event(mut s, kind, col.to_u16(), row.to_u16()),
+        terminal.Event.Mouse { kind, col, row, .. } => handle_mouse_event_at(mut s, kind, col.to_u16(), row.to_u16(), now_ns),
         terminal.Event.Resize { cols, rows, .. } => {
             resize_session(mut s, cols.to_u16(), rows.to_u16())
             true

@@ -228,9 +228,21 @@ fn spawn_demo_signin_pane(host_cols: u16, host_rows: u16) -> Option<TermPane> ne
     .Some(p)
 }
 
+/// Draw the session with the message box focused. Focusing needs a second render, and each render
+/// replaces the bytes waiting to be sent, so the first frame is flushed before the second is drawn.
+fn render_session_focused(mut rt: tui.Runtime<UiMsg>, mut h: terminal.Host, state: SessionState, vr: tui.VisibleRange, now: u64) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let _ = rt.render(now) { mut v => draw_session(state, vr, mut v) }
+    if focus_composer_in_runtime(mut rt) {
+        // A failed write is reported by the caller's own flush.
+        let _ = rt.flush(mut h)
+        let _ = rt.render(now) { mut v => draw_session(state, vr, mut v) }
+    }
+}
+
 fn run_demo() -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
+    std.sys.Process,
     std.tasks.Tasks,
     terminal.HostSys,
     terminal.TermWakeCtlSys,
@@ -309,6 +321,8 @@ fn run_demo() -> u8 needs {
             }
 
             let now = std.perf.now_ns()
+            let _ = expire_quit_hint(mut state, now)
+            let _ = expire_copy_status(mut state, now)
             let do_key_paint = state.input_dirty
             let do_stream_paint = should_stream_paint(state.stream_dirty, state.paints, now, state.next_stream_paint_ns)
 
@@ -324,11 +338,11 @@ fn run_demo() -> u8 needs {
                         },
                         .None => {
                             set_pane_visible(mut state, false, now)
-                            let _ = rt.render(now) { mut v => draw_session(state, vr, mut v) }
+                            render_session_focused(mut rt, mut h, state, vr, now)
                         },
                     }
                 } else {
-                    let _ = rt.render(now) { mut v => draw_session(state, vr, mut v) }
+                    render_session_focused(mut rt, mut h, state, vr, now)
                 }
                 if !rt.flush(mut h) {
                     exit_code = 1u8
@@ -346,7 +360,14 @@ fn run_demo() -> u8 needs {
                 },
                 .None => (),
             }
-            let wait_ns = compute_wait_ns(state.stream_dirty, std.perf.now_ns(), state.next_stream_paint_ns)
+            let wait_ns = compute_wait_ns_full(state.stream_dirty, state.quit_armed_at_ns, rt.keys.deadline, std.perf.now_ns(), state.next_stream_paint_ns)
+            if state.copy_status_until_ns > 0u64 {
+                let cnow = std.perf.now_ns()
+                let cwait: i64 = if cnow >= state.copy_status_until_ns { 0i64 } else { (state.copy_status_until_ns - cnow).to_i64() }
+                if wait_ns < 0i64 || cwait < wait_ns {
+                    wait_ns = cwait
+                }
+            }
             let ready = wch.wait_host(mut h, extra_fd, wait_ns)
             if ready == -std.os.EINTR { continue }
             if ready < 0i32 {
@@ -402,18 +423,27 @@ fn run_demo() -> u8 needs {
                     }
                 }
             }
+            let ev_t0 = std.perf.now_ns()
+            let got: i64 = 0i64
+            let is_rep = false
             if (ready & terminal.WAIT_INPUT) != 0i32 {
-                let ev_t0 = std.perf.now_ns()
                 let dl = if ev_t0 == 0u64 { 1u64 } else { ev_t0 }
-                let got = h.read(dl, mut scratch)
+                got = h.read(dl, mut scratch)
                 if got < 0i64 {
                     exit_code = 1u8
                     break
                 }
-                if got > 0i64 {
-                    let is_rep = h.last_read_was_report()
+                is_rep = h.last_read_was_report()
+            }
+            let esc_expired = input_deadline_expired(rt.keys.deadline, ev_t0)
+            if got > 0i64 || esc_expired {
+                if true {
                     events.clear()
-                    rt.step_host_bytes(scratch[0u64..got.to_u64()], is_rep, ev_t0, mut events)
+                    if got > 0i64 {
+                        rt.step_host_bytes(scratch[0u64..got.to_u64()], is_rep, ev_t0, mut events)
+                    } else {
+                        rt.step_bytes([], ev_t0, mut events)
+                    }
                     let changed = false
                     for ev in events {
                         if state.pane_visible {
@@ -503,6 +533,12 @@ fn run_demo() -> u8 needs {
                             }
                         }
                         match ev {
+                            terminal.Event.Paste { span } => {
+                                let ptxt = paste_text_from_runtime(rt, span)
+                                if handle_paste(mut state, ptxt) {
+                                    changed = true
+                                }
+                            },
                             terminal.Event.Mouse { kind, col, row, .. } => {
                                 if state.config.mouse && kind == terminal.MOUSE_PRESS {
                                     match rt.route_event(ev) {
@@ -519,7 +555,7 @@ fn run_demo() -> u8 needs {
                                         .None => (),
                                     }
                                 }
-                                if handle_mouse_event(mut state, kind, col.to_u16(), row.to_u16()) {
+                                if handle_mouse_event_at(mut state, kind, col.to_u16(), row.to_u16(), ev_t0) {
                                     changed = true
                                 }
                             },
@@ -529,6 +565,19 @@ fn run_demo() -> u8 needs {
                                 }
                             },
                         }
+                    }
+                    // Flush any user-initiated clipboard copy (never agent output).
+                    if drain_pending_copy(mut state) is .Some(copy_txt) {
+                        let pb_ok = copy_via_pbcopy(copy_txt)
+                        let seq = osc52_for_copy(copy_txt)
+                        let osc_ok = if !seq.is_empty() {
+                            h.write(std.bytes.of_str(seq).view_of())
+                        } else {
+                            false
+                        }
+                        let cres = finish_copy_result(copy_txt, osc_ok, pb_ok)
+                        set_copy_status(mut state, cres.status, ev_t0)
+                        changed = true
                     }
                     // Handle pane open/close actions emitted by state.
                     let acts = drain_actions(mut state)
@@ -589,11 +638,11 @@ fn run_demo() -> u8 needs {
                                 },
                                 .None => {
                                     set_pane_visible(mut state, false, ev_t0)
-                                    let _ = rt.render(ev_t0) { mut v => draw_session(state, vr, mut v) }
+                                    render_session_focused(mut rt, mut h, state, vr, ev_t0)
                                 },
                             }
                         } else {
-                            let _ = rt.render(ev_t0) { mut v => draw_session(state, vr, mut v) }
+                            render_session_focused(mut rt, mut h, state, vr, ev_t0)
                         }
                         if !rt.flush(mut h) {
                             exit_code = 1u8
@@ -615,11 +664,11 @@ fn run_demo() -> u8 needs {
                         },
                         .None => {
                             set_pane_visible(mut state, false, pnow)
-                            let _ = rt.render(pnow) { mut v => draw_session(state, vr, mut v) }
+                            render_session_focused(mut rt, mut h, state, vr, pnow)
                         },
                     }
                 } else {
-                    let _ = rt.render(pnow) { mut v => draw_session(state, vr, mut v) }
+                    render_session_focused(mut rt, mut h, state, vr, pnow)
                 }
                 if !rt.flush(mut h) {
                     exit_code = 1u8
