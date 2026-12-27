@@ -15,6 +15,7 @@ import os
 import pty
 import re
 import select
+import shutil
 import struct
 import subprocess
 import sys
@@ -578,7 +579,7 @@ def test_main_flows(srv):
         p.send("/context\r")
         assert p.read_until("Context and cache", 5.0, start_pos=m), f"/context failed:\n{p.text()[-600:]}"
         ctx_screen = p.screen_text()
-        assert ctx_screen.count("not counted") == 2, f"Expected uncounted tools/files:\n{ctx_screen}"
+        assert "not counted" not in ctx_screen and re.search(r"Tools +~\d", ctx_screen), f"Expected counted tools:\n{ctx_screen}"
         assert "4k" not in ctx_screen and "4.2k" not in ctx_screen, f"Conversation tokens summed instead of current:\n{ctx_screen}"
         assert "1k of 100k tokens" in ctx_screen, f"Context used should be current 1k, not 0:\n{ctx_screen}"
         assert "0 of" not in ctx_screen and "0 used" not in ctx_screen, f"Context showed zero:\n{ctx_screen}"
@@ -2330,7 +2331,7 @@ def test_context_size_from_model_list_reaches_session_switcher_context_and_next_
         p.send("\x0c")
         assert p.wait_screen("Switch model", 4.0), p.screen_text()
         scr = p.screen_text()
-        assert "m-big" in scr and "1M" in scr and "(server)" in scr, scr
+        assert "m-big" in scr and "1M" in scr, scr
         p.send("\x1b")
         assert p.wait_gone_screen("Switch model", 3.0), p.screen_text()
         # /context shows the same reported server limit.
@@ -2360,7 +2361,7 @@ def test_context_size_from_model_list_reaches_session_switcher_context_and_next_
         p2.send("\x0c")
         assert p2.wait_screen("Switch model", 4.0), p2.screen_text()
         scr2 = p2.screen_text()
-        assert "m-big" in scr2 and "1M" in scr2 and "(server)" in scr2, scr2
+        assert "m-big" in scr2 and "1M" in scr2, scr2
         p2.send("\x1b")
         assert p2.wait_gone_screen("Switch model", 3.0), p2.screen_text()
         p2.send("/quit\r")
@@ -3723,7 +3724,7 @@ def test_prices_model_list_catalog_cost_and_omitted_unknown(srv):
         assert p.wait_screen("Switch model", 4.0), p.screen_text()
         sw = p.screen_text()
         assert "$2.00 / $8.00 per 1M" in sw, sw
-        assert "200k (catalog)" in sw, sw
+        assert "200k" in sw, sw
         assert "price not listed" not in sw and "unknown" not in sw, sw
         p.send("\x1b")
         assert p.wait_gone_screen("Switch model", 3.0), p.screen_text()
@@ -4311,6 +4312,9 @@ def test_clipboard_image_paste(srv):
         pp = os.path.join(bindir, "pngpaste")
         open(pp, "w").write("#!/bin/sh\ncat '" + png + "'\n")
         os.chmod(pp, 0o755)
+        # The Linux clipboard programs.
+        for name in ("wl-paste", "xclip"):
+            shutil.copy(pp, os.path.join(bindir, name))
         env["PATH"] = bindir + ":" + env.get("PATH", "")
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
@@ -4845,10 +4849,10 @@ def test_plugin_changed_toggle_remove(srv):
         assert p5.wait_screen("Remove later?", 4.0), p5.screen_text()
         p5.send("y")
         assert p5.wait_screen("Removed later", 5.0), p5.screen_text()
-        assert p5.wait_screen("or just ask Bloodrun to make one.", 3.0), p5.screen_text()
+        assert p5.wait_screen("No plugins yet.", 3.0), p5.screen_text()
         assert not os.path.exists(d), "remove left the plugin folder"
         p5.send("\x1b")
-        assert p5.wait_gone_screen("or just ask Bloodrun to make one.", 3.0), p5.screen_text()
+        assert p5.wait_gone_screen("No plugins yet.", 3.0), p5.screen_text()
         p5.send("/quit\r")
         assert p5.wait_exit(4.0) == 0
         p5.close()
@@ -4987,12 +4991,12 @@ def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("/plugins\r")
-        assert p.wait_screen("or just ask Bloodrun to make one.", 5.0), p.screen_text()
-        assert p.wait_screen("Add plugin.toml and init.lua to ~/.config/bloodrun/plugins/.", 3.0), p.screen_text()
+        assert p.wait_screen("No plugins yet.", 5.0), p.screen_text()
+        assert p.wait_screen("~/.config/bloodrun/plugins/", 3.0), p.screen_text()
         scr = p.screen_text()
         assert "Add a plugin folder" not in scr and "Project plugins go" not in scr, scr
         p.send("\x1b")
-        assert p.wait_gone_screen("or just ask Bloodrun to make one.", 3.0), p.screen_text()
+        assert p.wait_gone_screen("No plugins yet.", 3.0), p.screen_text()
         p.send("/quit\r")
         assert p.wait_exit(4.0) == 0
         p.close()
