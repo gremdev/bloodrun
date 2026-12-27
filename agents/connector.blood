@@ -48,7 +48,15 @@ pub struct Account {
     pub home: bool = false
     pub file_token: bool = false
     pub login: Vec<str> = []
+    pub logout: Vec<str> = []
     pub status: Vec<str> = []
+    pub usage: Vec<str> = []
+    /// Short wording shown beside an interactive sign-in screen, for example
+    /// when the agent signs in from its own screen rather than a command flag.
+    pub login_hint: str = ""
+    /// Wording shown when an agent has no sign-out command of its own, saying
+    /// what remains before the account folder is removed.
+    pub logout_hint: str = ""
 }
 
 /// Skill loading arguments from `[skills]`, with `{path}` placeholders.
@@ -601,7 +609,11 @@ pub fn validate(c: Connector, allow_risky: bool) -> () fails { Error } {
     check_args("start", c.start)?
     check_args("resume", c.resume)?
     check_args("login", c.account.login)?
+    check_args("logout", c.account.logout)?
     check_args("status", c.account.status)?
+    check_args("usage", c.account.usage)?
+    validate_readonly_account_command("account.status", c.account.status)?
+    validate_readonly_account_command("account.usage", c.account.usage)?
     check_args("skills.option", c.skills.option)?
     check_args("model.option", c.model.option)?
     if !c.account.folder.is_empty() {
@@ -613,19 +625,55 @@ pub fn validate(c: Connector, allow_risky: bool) -> () fails { Error } {
     risky_in("start", c.start, allow_risky)?
     risky_in("resume", c.resume, allow_risky)?
     risky_in("account.login", c.account.login, allow_risky)?
+    risky_in("account.logout", c.account.logout, allow_risky)?
     risky_in("account.status", c.account.status, allow_risky)?
+    risky_in("account.usage", c.account.usage, allow_risky)?
     risky_in("skills.option", c.skills.option, allow_risky)?
     risky_in("model.option", c.model.option, allow_risky)?
+    validate_account_hints(c.account)?
     validate_connector_env(c)?
     validate_unasked(c)?
     validate_files(c)?
 }
 
-/// All risky flags across start, resume, account login/status, skills.option
-/// and model.option arguments.
+priv fn validate_account_hints(account: Account) -> () fails { Error } {
+    for hint in [account.login_hint.clone(), account.logout_hint.clone()] {
+        if hint.len() > 400u64 {
+            fail err(.BadValue, "account hint is longer than 400 characters")
+        }
+        if has_login_ref(hint) {
+            fail err(.LoginFile, "account hint names a login file or credential store")
+        }
+        for ch in hint.chars() {
+            if ch < 32u32 || ch == 127u32 {
+                fail err(.BadValue, "account hint contains a control character")
+            }
+        }
+    }
+}
+
+priv fn credential_dump_arg(arg: str) -> bool {
+    let low = lower_ascii(arg)
+    if low == "export" || low == "--credentials" || low == "credentials" {
+        return true
+    }
+    low.contains("print-api-key") || low.contains("print-bearer-token") || low.contains("print-credentials")
+}
+
+// Status and usage commands may report account state, never dump credentials.
+priv fn validate_readonly_account_command(label: str, args: Vec<str>) -> () fails { Error } {
+    for arg in args {
+        if credential_dump_arg(arg) {
+            fail err(.SecretVariable, "${label} may not run a command that prints credentials: ${arg}")
+        }
+    }
+}
+
+/// All risky flags across start, resume, account login/logout/status/usage,
+/// skills.option and model.option arguments.
 pub fn Connector.risky_args(c: Connector) -> Vec<str> {
     let out = risky_args(c.start)
-    for list in [c.resume.clone(), c.account.login.clone(), c.account.status.clone(), c.skills.option.clone(), c.model.option.clone()] {
+    for list in [c.resume.clone(), c.account.login.clone(), c.account.logout.clone(), c.account.status.clone(), c.account.usage.clone(), c.skills.option.clone(), c.model.option.clone()] {
         for r in risky_args(list) {
             out.push(r.clone())
         }
@@ -742,7 +790,11 @@ pub fn parse(text: str, allow_risky: bool) -> Connector fails { Error } {
             home: toml_opt_bool(atab, "home", false)?,
             file_token: toml_opt_bool(atab, "file_token", false)?,
             login: toml_str_array(atab, "login")?,
+            logout: toml_str_array(atab, "logout")?,
             status: toml_str_array(atab, "status")?,
+            usage: toml_str_array(atab, "usage")?,
+            login_hint: toml_opt_str(atab, "login_hint")?,
+            logout_hint: toml_opt_str(atab, "logout_hint")?,
         },
         skills: Skills { option: toml_str_array(stab, "option")? },
         model: ModelOption { option: toml_str_array(mtab, "option")? },
@@ -857,40 +909,62 @@ priv fn read_nofollow_text(path: str, max_bytes: u64, required: bool) -> Option<
     .Some(text)
 }
 
-/// Refuse `path` when any of its path components (including the final
-/// directory itself) is a symbolic link. Checking every prefix catches
-/// symlinked parent directories, not only a symlinked final component.
-priv fn reject_symlink_path(path: str) -> () needs { std.sys.Fs } fails { Error } {
-    let norm = std.path.normalize(path)
+/// Resolve the parent components of a connector directory (so linked parents
+/// such as `/tmp` or `/var` on macOS, or a linked user config root, work),
+/// but never resolve or accept the final bundle directory when it is a link.
+/// Links inside the bundle are refused separately by `read_nofollow_text`.
+priv fn resolve_bundle_dir(raw: str) -> str needs { std.sys.Fs } fails { Error } {
+    let norm = std.path.normalize(raw)
     if norm.is_empty() {
         fail err(.ReadFailed, "connector directory path is empty")
     }
-    let start: u64 = if norm.starts_with("/") { 1u64 } else { 0u64 }
-    for i in start..norm.len() {
+    if norm == "/" || norm == "." {
+        let resolved = std.path.resolve(norm) ?? norm.clone()
+        let dst = std.sys.Fs.lstat(resolved) catch { std.sys.IoError { .. } => fail err(.ReadFailed, "cannot stat connector directory ${raw}") }
+        if dst.kind != std.sys.FileKind.Dir {
+            fail err(.ReadFailed, "connector path is not a directory: ${raw}")
+        }
+        return resolved
+    }
+    let cut: u64 = norm.len()
+    for i in 0..norm.len() {
         if norm.byte(i) == 47u8 {
-            let prefix = norm[0..i].clone()
-            if !prefix.is_empty() {
-                let st = std.sys.Fs.lstat(prefix) catch { std.sys.IoError { .. } => fail err(.ReadFailed, "cannot stat connector path component ${prefix}") }
-                if st.kind == std.sys.FileKind.Symlink {
-                    fail err(.ReadFailed, "refusing symlinked connector path component: ${prefix}")
-                }
-            }
+            cut = i
         }
     }
-    let dst = std.sys.Fs.lstat(norm) catch { std.sys.IoError { .. } => fail err(.ReadFailed, "cannot stat connector directory ${path}") }
+    let parent_raw: str = if cut == norm.len() {
+        "."
+    } else if cut == 0u64 {
+        "/"
+    } else {
+        norm[0..cut].clone()
+    }
+    let leaf = norm[cut + 1u64..norm.len()].clone()
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        fail err(.ReadFailed, "connector directory path is empty or not a plain folder: ${raw}")
+    }
+    let resolved_parent = std.path.resolve(parent_raw) ?? parent_raw.clone()
+    guard_path(resolved_parent)?
+    let resolved = std.path.join(resolved_parent, leaf)
+    guard_path(resolved)?
+    let dst = std.sys.Fs.lstat(resolved) catch { std.sys.IoError { .. } => fail err(.ReadFailed, "cannot stat connector directory ${raw}") }
     if dst.kind == std.sys.FileKind.Symlink {
-        fail err(.ReadFailed, "refusing symlinked connector directory: ${path}")
+        fail err(.ReadFailed, "refusing symlinked connector directory: ${raw}")
     }
     if dst.kind != std.sys.FileKind.Dir {
-        fail err(.ReadFailed, "connector path is not a directory: ${path}")
+        fail err(.ReadFailed, "connector path is not a directory: ${raw}")
     }
+    resolved
 }
 
 /// Load `connector.toml` (or a directory holding one) and its optional sibling
-/// `map.lua` and `test.jsonl`. Refuses symlinked directories (including `dir`
-/// itself and any symlinked parent component), symlinked or non-regular
-/// files, and files over 1 MiB, and reads through no-follow bounded
-/// descriptors to close the check/read race.
+/// `map.lua` and `test.jsonl`. Parent components are resolved (linked parents
+/// such as /tmp or /var on macOS work), but a symlinked bundle directory
+/// itself, symlinked or non-regular files inside it, and files over 1 MiB
+/// are refused, and reads go through no-follow bounded descriptors. The
+/// bundle hash below is the real guard against a folder swapped between
+/// resolving its parent and reading its files: `load_verified_bundle`
+/// re-hashes against the approved hash before anything starts.
 ///
 /// Project trust is the caller's responsibility: `load` does not check
 /// whether a project folder is trusted. Callers must verify folder trust (or
@@ -900,15 +974,14 @@ priv fn reject_symlink_path(path: str) -> () needs { std.sys.Fs } fails { Error 
 pub fn load(path: str, allow_risky: bool) -> LoadedConnector needs { std.sys.Fs } fails { Error } {
     guard_path(path)?
     let is_toml_file = path.ends_with(".toml")
-    let toml_path = if is_toml_file { path.clone() } else { std.path.join(path, "connector.toml") }
-    let dir = if is_toml_file {
-        std.path.parent(toml_path) ?? "."
+    let raw_dir = if is_toml_file {
+        std.path.parent(path) ?? "."
     } else {
         path.clone()
     }
-    reject_symlink_path(dir)?
-    let resolved_dir = std.path.resolve(dir) ?? dir.clone()
-    guard_path(resolved_dir)?
+    let dir = resolve_bundle_dir(raw_dir)?
+    guard_path(dir)?
+    let toml_path = std.path.join(dir, "connector.toml")
 
     let toml_opt = read_nofollow_text(toml_path, max_bundle_file_bytes(), true)?
     let text = toml_opt ?? ""
@@ -925,7 +998,7 @@ pub fn load(path: str, allow_risky: bool) -> LoadedConnector needs { std.sys.Fs 
         loaded_files.push(BundleFile { name: name.clone(), path: fp, source: src.clone() })
         file_pairs.push((name.clone(), src.clone()))
     }
-    let loaded_connector = Connector { dir: resolved_dir.clone(), ..c }
+    let loaded_connector = Connector { dir: dir.clone(), ..c }
     LoadedConnector {
         connector: loaded_connector,
         dir: dir.clone(),
@@ -996,6 +1069,48 @@ pub fn list_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+priv fn token_at(text: str, at: u64, token: str) -> bool {
+    if at + token.len() > text.len() {
+        return false
+    }
+    for j in 0..token.len() {
+        if text.byte(at + j) != token.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+/// One placeholder name and the value copied into its place.
+@derive(Eq, Show)
+pub struct Placeholder {
+    pub key: str,
+    pub value: str,
+}
+
+/// Replace two placeholders in a single left-to-right pass. Inserted values
+/// are copied verbatim and never scanned again, so a path or id that happens
+/// to contain another placeholder is not expanded.
+pub fn expand_placeholders(template: str, first: Placeholder, second: Placeholder) -> str {
+    let tok1 = std.text.concat(std.text.concat("{", first.key), "}")
+    let tok2 = std.text.concat(std.text.concat("{", second.key), "}")
+    let out = std.bytes.Bytes.with_capacity(template.len() + first.value.len())
+    let i: u64 = 0u64
+    while i < template.len() {
+        if token_at(template, i, tok1) {
+            out.push_str(first.value)
+            i += tok1.len()
+        } else if token_at(template, i, tok2) {
+            out.push_str(second.value)
+            i += tok2.len()
+        } else {
+            out.push_byte(template.byte(i))
+            i += 1u64
+        }
+    }
+    out.to_str() ?? template.clone()
+}
+
 /// Expand `{session}` into `resume` arguments (falling back to `start` when no
 /// resume arguments or no session id exist), then append `skills.option` with
 /// `{path}` expanded when `skill_dir` is given.
@@ -1009,11 +1124,11 @@ pub fn args_for(c: Connector, session: Option<str>, skill_dir: Option<str>) -> V
     let dir_val = c.dir.clone()
     let out = Vec.new<str>()
     for a in base {
-        out.push(a.replace("{dir}", dir_val).replace("{session}", sid_val))
+        out.push(expand_placeholders(a, Placeholder { key: "dir", value: dir_val.clone() }, Placeholder { key: "session", value: sid_val.clone() }))
     }
     if skill_dir is .Some(p) && !c.skills.option.is_empty() {
         for a in c.skills.option {
-            out.push(a.replace("{dir}", dir_val).replace("{path}", p))
+            out.push(expand_placeholders(a, Placeholder { key: "dir", value: dir_val.clone() }, Placeholder { key: "path", value: p.clone() }))
         }
     }
     out
@@ -1057,7 +1172,7 @@ pub fn args_for_model(c: Connector, session: Option<str>, skill_dir: Option<str>
             check_model_name(m)?
             let dir_val = c.dir.clone()
             for a in c.model.option {
-                out.push(a.replace("{dir}", dir_val).replace("{model}", m))
+                out.push(expand_placeholders(a, Placeholder { key: "dir", value: dir_val.clone() }, Placeholder { key: "model", value: m.clone() }))
             }
         },
         .None => {},

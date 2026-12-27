@@ -1,0 +1,1023 @@
+namespace agents
+
+// Accounts for connected agents. Each extra account gets one private folder
+// under the user's data folder; its record saves only the account name, the
+// connector id, the folder path and the last status-command output. The
+// existing agent setup is the pseudo-account "default" and is never touched,
+// moved, signed out or removed. Bloodrun never opens, copies or links any
+// agent login file or keychain entry: sign-in and sign-out run the agent's
+// own official command in a pane, and status runs only the connector's
+// configured status command.
+
+const ACCT_DEFAULT: str = "default"
+const ACCT_MAX_RECORD_BYTES: u64 = 65_536u64
+const ACCT_MAX_STATUS_BYTES: u64 = 65_536u64
+const ACCT_STATUS_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+@derive(Eq, Show, std.Json)
+pub struct AccountRecord {
+    pub name: str
+    pub agent: str
+    pub folder: str
+    pub status: str
+}
+
+@derive(Eq, Show)
+pub struct AccountInfo {
+    pub name: str
+    pub agent: str
+    pub folder: str
+    pub status: str
+    pub is_default: bool
+    pub is_active: bool
+    /// True when a removal stopped halfway (folder or record already gone);
+    /// the account can be removed again to finish. Shown, never skipped.
+    pub half_removed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct AccountLaunch {
+    pub available: bool
+    pub program: str
+    pub args: Vec<str>
+    pub account_dir: Option<str>
+    pub title: str
+    pub note: str
+}
+
+@derive(Eq, Show)
+pub struct AccountSelection {
+    pub agent: str,
+    pub name: str,
+    pub folder: Option<str>,
+    pub is_default: bool,
+}
+
+@derive(Eq, Show)
+pub struct RemovalPlan {
+    pub agent: str,
+    pub name: str,
+    pub folder: str,
+    pub manifest: str,
+    pub would_delete: Vec<str>,
+    pub sign_out: AccountLaunch,
+    pub can_remove: bool,
+    pub reason: str,
+    /// Sessions (live or parked) still using this account's folder, by the
+    /// keys the caller passed in. Removal is refused while any are listed.
+    pub in_use_by: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct RemovalResult {
+    pub folder: str,
+    pub manifest: str,
+    pub folder_deleted: bool,
+    pub manifest_deleted: bool,
+    pub active_reset: bool,
+}
+
+@derive(Eq, Show)
+pub struct AccountStore {
+    pub root: str,
+}
+
+priv fn acct_err(kind: Error.Kind, detail: str) -> Error {
+    Error { kind: kind, detail: detail.clone() }
+}
+
+priv fn acct_io(e: std.sys.IoError, label: str) -> Error {
+    Error { kind: .Io, detail: "${label}: ${e.path}: ${std.sys.IoKind.message(e.kind)}" }
+}
+
+/// `~/.local/share/bloodrun/accounts` (honouring `XDG_DATA_HOME`), or `.None`
+/// when neither variable names a folder.
+pub fn accounts_root_from_env() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(x) => {
+            if x.is_empty() {
+                acct_home_accounts_dir()
+            } else {
+                .Some(std.path.join(x, "bloodrun/accounts"))
+            }
+        },
+        .None => acct_home_accounts_dir(),
+    }
+}
+
+priv fn acct_home_accounts_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => {
+            if h.is_empty() {
+                .None
+            } else {
+                .Some(std.path.join(h, ".local/share/bloodrun/accounts"))
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn AccountStore.from_env() -> AccountStore needs { std.sys.Env } fails { Error } {
+    match accounts_root_from_env() {
+        .Some(root) => AccountStore { root: root },
+        .None => fail acct_err(.BadValue, "cannot find the accounts folder: neither XDG_DATA_HOME nor HOME is set"),
+    }
+}
+
+pub fn AccountStore.new(root: str) -> AccountStore {
+    AccountStore { root: root.clone() }
+}
+
+priv fn acct_parent_opt(path: str) -> Option<str> {
+    match try std.path.parent(path) {
+        .Ok(p) => if p == path { .None } else { .Some(p) },
+        .Err(_) => .None,
+    }
+}
+
+priv fn acct_canonical_root(store: AccountStore) -> str needs { std.sys.Fs } {
+    std.path.resolve(store.root) ?? store.root.clone()
+}
+
+priv fn acct_valid_segment(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_account_name(name: str) -> bool {
+    if name == ACCT_DEFAULT || name.len() > 48u64 {
+        return false
+    }
+    if !acct_valid_segment(name) {
+        return false
+    }
+    // "-" and "_" alone are not account names: require a letter or digit.
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn acct_require_enabled(c: Connector) -> () fails { Error } {
+    if !acct_valid_segment(c.id) {
+        fail acct_err(.BadValue, "connector id is not a safe account folder name: ${c.id}")
+    }
+    if !c.enabled {
+        fail acct_err(.Disabled, "connector ${c.id} is switched off, so it cannot start or sign in; switch it back on in its connector file, or remove its accounts from the accounts list")
+    }
+}
+
+/// For operations that must survive switching a connector off: listing,
+/// signing out, and removing accounts already made. Starting, signing in,
+/// status checks, choosing and resolving still refuse while off.
+priv fn acct_require_id_ok(c: Connector) -> () fails { Error } {
+    if !acct_valid_segment(c.id) {
+        fail acct_err(.BadValue, "connector id is not a safe account folder name: ${c.id}")
+    }
+}
+
+priv fn acct_supports_accounts(c: Connector) -> bool {
+    !c.account.folder.is_empty() || c.account.home
+}
+
+priv fn acct_require_supported(c: Connector) -> () fails { Error } {
+    if !acct_supports_accounts(c) {
+        fail acct_err(.BadValue, "connector ${c.id} has no account folder setting and cannot keep separate accounts")
+    }
+}
+
+priv fn acct_folder_path(root: str, agent: str, name: str) -> str {
+    std.path.join(root, "${agent}-${name}")
+}
+
+priv fn acct_manifest_path(root: str, agent: str, name: str) -> str {
+    std.path.join(root, "${agent}-${name}.account.json")
+}
+
+priv fn acct_active_path(root: str, agent: str) -> str {
+    std.path.join(root, "active-${agent}.txt")
+}
+
+priv fn acct_make_private_dir(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() || path == "/" || path == "." {
+        return
+    }
+    let exists = std.sys.Fs.exists(path) catch { e => fail acct_io(e, "accounts folder") }
+    if exists {
+        let st = std.sys.Fs.lstat(path) catch { e => fail acct_io(e, path) }
+        if st.kind != std.sys.FileKind.Dir {
+            fail acct_err(.BadValue, "accounts path is not a plain directory: ${path}")
+        }
+        return
+    }
+    match acct_parent_opt(path) {
+        .Some(parent) => acct_make_private_dir(parent)?,
+        .None => {},
+    }
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(path, 0o700u32)
+    match move made {
+        .Ok(_) => {},
+        .Err(e) => {
+            if e.kind != std.sys.IoKind.Exists {
+                fail acct_io(e, path)
+            }
+        },
+    }
+}
+
+priv fn acct_read_text(path: str, max: u64, what: str) -> str needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max) catch {
+        e => fail acct_err(.ReadFailed, "${what} ${path}: ${std.sys.IoKind.message(e.kind)}"),
+    }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => fail acct_err(.ReadFailed, "${what} ${path} is not valid UTF-8"),
+    }
+    text
+}
+
+priv fn acct_decode_record(path: str, text: str) -> AccountRecord fails { Error } {
+    std.json.decode<AccountRecord>(text) catch {
+        std.json.Bad { .. } => fail acct_err(.ReadFailed, "account file ${path} is not a valid account record"),
+    }
+}
+
+priv fn acct_load_record(root: str, c: Connector, name: str) -> Option<AccountRecord> needs { std.sys.Fs } fails { Error } {
+    let mpath = acct_manifest_path(root, c.id, name)
+    let exists = std.sys.Fs.exists(mpath) catch { e => fail acct_io(e, mpath) }
+    if !exists {
+        return .None
+    }
+    let st = std.sys.Fs.lstat(mpath) catch { e => fail acct_io(e, mpath) }
+    if st.kind != std.sys.FileKind.File {
+        fail acct_err(.ReadFailed, "refusing non-regular or linked account file: ${mpath}")
+    }
+    let text = acct_read_text(mpath, ACCT_MAX_RECORD_BYTES, "account file")?
+    let rec = acct_decode_record(mpath, text)?
+    let expected = acct_folder_path(root, c.id, name)
+    if rec.name != name || rec.agent != c.id || rec.folder != expected {
+        fail acct_err(.BadValue, "account record ${mpath} does not match the account folder Bloodrun made")
+    }
+    .Some(rec)
+}
+
+
+priv fn acct_lock_path(root: str) -> str {
+    std.path.join(root, "accounts.lock")
+}
+
+/// Take the accounts lock for `root` (sibling sentinel `<root>/.accounts.lock.lock`
+/// via lock_path on a stable path inside root). Serialises record and
+/// active-account writes between Bloodrun processes; released by the defer
+/// in the caller, never unlinked while held.
+priv fn acct_lock(root: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Error } {
+    acct_make_private_dir(root)?
+    let path = acct_lock_path(root)
+    let lock: std.sys.Fs.Lock = std.sys.Fs.lock_path(path, .Exclusive) catch { e => fail acct_io(e, path) }
+    lock
+}
+
+priv fn acct_unlock(move lock: std.sys.Fs.Lock) needs { std.sys.Fs } {
+    std.sys.Fs.Lock.release(move lock)
+}
+
+priv fn acct_write_new_file(path: str, text: str, mode: u32) -> () needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)
+    let fd = match move opened {
+        .Ok(v) => v,
+        .Err(e) => fail acct_io(e, path),
+    }
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match move wr {
+        .Ok(_) => {},
+        .Err(e) => fail acct_io(e, path),
+    }
+}
+
+priv fn acct_write_replace(path: str, text: str) -> () needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_durable(path, bytes.view_of(), std.os.SyncMode.Ordered) catch { e => fail acct_io(e, path) }
+}
+
+priv fn acct_write_record(root: str, rec: AccountRecord, create: bool) -> () needs { std.sys.Fs } fails { Error } {
+    let path = acct_manifest_path(root, rec.agent, rec.name)
+    let text = std.json.encode(rec.clone())
+    if create {
+        acct_write_new_file(path, text, 0o600u32)?
+    } else {
+        acct_write_replace(path, text)?
+    }
+}
+
+priv fn acct_write_active(root: str, agent: str, name: str) -> () needs { std.sys.Fs } fails { Error } {
+    let path = acct_active_path(root, agent)
+    let exists = std.sys.Fs.exists(path) catch { e => fail acct_io(e, path) }
+    if exists {
+        let st = std.sys.Fs.lstat(path) catch { e => fail acct_io(e, path) }
+        if st.kind != std.sys.FileKind.File {
+            fail acct_err(.BadValue, "refusing non-regular active-account file: ${path}")
+        }
+        acct_write_replace(path, name)?
+    } else {
+        acct_write_new_file(path, name, 0o600u32)?
+    }
+}
+
+priv fn acct_clear_active(root: str, agent: str) -> () needs { std.sys.Fs } fails { Error } {
+    let path = acct_active_path(root, agent)
+    let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    match move removed {
+        .Ok(_) => {},
+        .Err(e) => {
+            if e.kind != std.sys.IoKind.NotFound {
+                fail acct_io(e, path)
+            }
+        },
+    }
+}
+
+priv fn acct_read_active(root: str, c: Connector) -> str needs { std.sys.Fs } {
+    let path = acct_active_path(root, c.id)
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 512u64) catch {
+        std.sys.IoError { .. } => return ACCT_DEFAULT,
+    }
+    let text = bytes.to_str() catch { std.Malformed { .. } => return ACCT_DEFAULT }
+    let name = text.trim()
+    if name == ACCT_DEFAULT || valid_account_name(name) {
+        name
+    } else {
+        ACCT_DEFAULT
+    }
+}
+
+priv fn acct_require_folder(root: str, c: Connector, name: str, rec_folder: str, require_private: bool) -> str needs { std.sys.Fs } fails { Error } {
+    let expected = acct_folder_path(root, c.id, name)
+    if rec_folder != expected {
+        fail acct_err(.BadValue, "account folder does not match the folder Bloodrun made: ${rec_folder}")
+    }
+    let st = std.sys.Fs.lstat(expected) catch { e => fail acct_err(.NotFound, "account folder ${expected}: ${std.sys.IoKind.message(e.kind)}") }
+    if st.kind == std.sys.FileKind.Symlink {
+        fail acct_err(.BadValue, "refusing symlinked account folder: ${expected}")
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        fail acct_err(.BadValue, "account path is not a plain directory: ${expected}")
+    }
+    if require_private && st.mode != 0u16 && (st.mode & 0o777u16) != 0o700u16 {
+        fail acct_err(.BadValue, "account folder is not private (0700): ${expected}")
+    }
+    expected
+}
+
+priv fn acct_default_info(c: Connector, active: str) -> AccountInfo {
+    AccountInfo {
+        name: ACCT_DEFAULT,
+        agent: c.id.clone(),
+        folder: "",
+        status: "",
+        is_default: true,
+        is_active: active == ACCT_DEFAULT,
+    }
+}
+
+pub fn AccountStore.list(store: AccountStore, c: Connector) -> Vec<AccountInfo> needs { std.sys.Fs } fails { Error } {
+    acct_require_id_ok(c)?
+    let root = acct_canonical_root(store)
+    let active = acct_read_active(root, c)
+    let out = Vec.new<AccountInfo>()
+    out.push(acct_default_info(c, active))
+    if !acct_supports_accounts(c) {
+        return out
+    }
+    let entries = std.sys.Fs.list(root) catch {
+        e => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return out
+            }
+            fail acct_io(e, root)
+        },
+    }
+    for e in entries {
+        if !e.name.ends_with(".account.json") {
+            continue
+        }
+        let path = std.path.join(root, e.name)
+        let st = std.sys.Fs.lstat(path) catch { e2 => fail acct_io(e2, path) }
+        if st.kind != std.sys.FileKind.File {
+            fail acct_err(.ReadFailed, "account file is not a plain file: ${path}; fix or remove it by hand, then list accounts again")
+        }
+        let text = acct_read_text(path, ACCT_MAX_RECORD_BYTES, "account file")?
+        let rec = acct_decode_record(path, text)?
+        if e.name != "${rec.agent}-${rec.name}.account.json" {
+            fail acct_err(.BadValue, "account file ${path} does not match its contents; fix or remove it by hand, then list accounts again")
+        }
+        if rec.agent != c.id || !valid_account_name(rec.name) {
+            continue
+        }
+        if rec.folder != acct_folder_path(root, c.id, rec.name) {
+            fail acct_err(.BadValue, "account ${rec.name} points at a folder Bloodrun did not make (${rec.folder}); fix or remove ${path} by hand, then list accounts again")
+        }
+        let half: bool = !(std.sys.Fs.exists(rec.folder) ?? false)
+        out.push(AccountInfo {
+            name: rec.name.clone(),
+            agent: rec.agent.clone(),
+            folder: rec.folder.clone(),
+            status: rec.status.clone(),
+            is_default: false,
+            is_active: active == rec.name,
+            half_removed: half,
+        })
+    }
+    out
+}
+
+pub fn AccountStore.add(store: AccountStore, c: Connector, name: str) -> AccountInfo needs { std.sys.Fs } fails { Error } {
+    acct_require_enabled(c)?
+    acct_require_supported(c)?
+    if !valid_account_name(name) {
+        fail acct_err(.BadValue, "invalid account name '${name}': use 1-48 letters, digits, '-' or '_' with at least one letter or digit (not 'default'); fix the name and try again")
+    }
+    let root = acct_canonical_root(store)
+    acct_make_private_dir(root)?
+    let lock = acct_lock(root)?
+    defer acct_unlock(move lock)
+    let folder = acct_folder_path(root, c.id, name)
+    let mpath = acct_manifest_path(root, c.id, name)
+    let manifest_exists = std.sys.Fs.exists(mpath) catch { e => fail acct_io(e, mpath) }
+    if manifest_exists {
+        fail acct_err(.BadValue, "account '${name}' already exists for ${c.id}")
+    }
+    let folder_exists = std.sys.Fs.exists(folder) catch { e => fail acct_io(e, folder) }
+    if folder_exists {
+        fail acct_err(.BadValue, "refusing to touch existing folder ${folder}: Bloodrun did not create it")
+    }
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(folder, 0o700u32)
+    match move made {
+        .Ok(_) => {},
+        .Err(e) => fail acct_io(e, folder),
+    }
+    let rec = AccountRecord { name: name.clone(), agent: c.id.clone(), folder: folder.clone(), status: "" }
+    let wr: Result<(), Error> = try acct_write_record(root, rec, true)
+    match move wr {
+        .Err(e) => {
+            let cleaned: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(folder)
+            match move cleaned {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            fail e
+        },
+        .Ok(_) => {},
+    }
+    let active = acct_read_active(root, c)
+    AccountInfo {
+        name: name.clone(),
+        agent: c.id.clone(),
+        folder: folder,
+        status: "",
+        is_default: false,
+        is_active: active == name,
+    }
+}
+
+priv fn acct_display_name(c: Connector) -> str {
+    if c.id == "claude-code" { return "Claude Code" }
+    if c.id == "antigravity" { return "Antigravity" }
+    if c.id == "opencode" { return "OpenCode" }
+    if c.id == "codex" { return "Codex" }
+    if c.id == "pi" { return "Pi" }
+    c.id.clone()
+}
+
+priv fn acct_sign_in_launch(c: Connector, name: str, folder: str) -> AccountLaunch {
+    let title = "Sign in to ${acct_display_name(c)} — ${name}"
+    if !c.account.login.is_empty() {
+        return AccountLaunch {
+            available: true,
+            program: c.program.clone(),
+            args: c.account.login.clone(),
+            account_dir: .Some(folder.clone()),
+            title: title,
+            note: c.account.login_hint.clone(),
+        }
+    }
+    if !c.account.login_hint.is_empty() {
+        return AccountLaunch {
+            available: true,
+            program: c.program.clone(),
+            args: [],
+            account_dir: .Some(folder.clone()),
+            title: title,
+            note: c.account.login_hint.clone(),
+        }
+    }
+    AccountLaunch {
+        available: false,
+        program: c.program.clone(),
+        args: [],
+        account_dir: .Some(folder.clone()),
+        title: title,
+        note: "There is no sign-in command configured for ${acct_display_name(c)} yet. Add a login command to its connector file, or sign in with the agent directly, then refresh status.",
+    }
+}
+
+priv fn acct_sign_out_launch(c: Connector, name: str, folder: str) -> AccountLaunch {
+    let title = "Sign out of ${acct_display_name(c)} — ${name}"
+    if !c.account.logout.is_empty() {
+        let note = if c.account.logout_hint.is_empty() { "Run this sign-out command in a pane, finish signing out, then confirm removal." } else { c.account.logout_hint.clone() }
+        return AccountLaunch {
+            available: true,
+            program: c.program.clone(),
+            args: c.account.logout.clone(),
+            account_dir: .Some(folder.clone()),
+            title: title,
+            note: note,
+        }
+    }
+    let note = if c.account.logout_hint.is_empty() {
+        "${acct_display_name(c)} has no sign-out command to run for you. Sign out in its own screen if it offers one, then remove the account here. Until you remove it, the folder Bloodrun made and anything the agent saved in it stay; sign-in saved outside that folder (for example in the system keychain) is not deleted by removing the account here. Next: sign out in the agent screen if you can, then confirm removal."
+    } else {
+        c.account.logout_hint.clone()
+    }
+    AccountLaunch {
+        available: false,
+        program: c.program.clone(),
+        args: [],
+        account_dir: .Some(folder.clone()),
+        title: title,
+        note: note,
+    }
+}
+
+pub fn AccountStore.sign_in(store: AccountStore, c: Connector, name: str) -> AccountLaunch needs { std.sys.Fs } fails { Error } {
+    acct_require_enabled(c)?
+    if name == ACCT_DEFAULT {
+        fail acct_err(.BadValue, "the existing default account is never changed; sign in to it with the agent directly")
+    }
+    acct_require_supported(c)?
+    if !valid_account_name(name) {
+        fail acct_err(.BadValue, "invalid account name: ${name}")
+    }
+    let root = acct_canonical_root(store)
+    let loaded = acct_load_record(root, c, name)?
+    let rec = match move loaded {
+        .Some(r) => r,
+        .None => fail acct_err(.NotFound, "no account named ${name} for ${c.id}"),
+    }
+    let folder = acct_require_folder(root, c, name, rec.folder, false)?
+    acct_sign_in_launch(c, name, folder)
+}
+
+pub fn AccountStore.sign_out(store: AccountStore, c: Connector, name: str) -> AccountLaunch needs { std.sys.Fs } fails { Error } {
+    acct_require_id_ok(c)?
+    if name == ACCT_DEFAULT {
+        fail acct_err(.BadValue, "the existing default account is never signed out or changed")
+    }
+    acct_require_supported(c)?
+    if !valid_account_name(name) {
+        fail acct_err(.BadValue, "invalid account name: ${name}")
+    }
+    let root = acct_canonical_root(store)
+    let loaded = acct_load_record(root, c, name)?
+    let rec = match move loaded {
+        .Some(r) => r,
+        .None => fail acct_err(.NotFound, "no account named ${name} for ${c.id}"),
+    }
+    let folder = acct_require_folder(root, c, name, rec.folder, false)?
+    acct_sign_out_launch(c, name, folder)
+}
+
+
+priv fn acct_json_str(doc: std.json.Doc, key: str) -> Option<str> {
+    match doc.root().get(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn acct_json_bool(doc: std.json.Doc, key: str) -> Option<bool> {
+    match doc.root().get(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+/// Keep only a short subject from status output: signed-in state, an email
+/// or account name, and a plan. Everything else is dropped, so a token in
+/// the output can never reach the record, an error or a log. Unreadable
+/// output keeps only "signed in" or "unknown".
+pub fn acct_status_subject(text: str, exit_ok: bool) -> str {
+    let t = text.trim()
+    if t.is_empty() {
+        return if exit_ok { "signed in" } else { "unknown" }
+    }
+    match try std.json.Doc.parse(t) {
+        .Ok(doc) => {
+            let state: str = match acct_json_bool(doc, "loggedIn") {
+                .Some(true) => "signed in",
+                .Some(false) => "not signed in",
+                .None => match acct_json_str(doc, "status") {
+                    .Some(s) => {
+                        let low = lower_ascii(s.clone())
+                        if low.contains("not") || low.contains("signed out") || low.contains("logged out") { "not signed in" } else if low.contains("signed in") || low.contains("ready") || low.contains("ok") { "signed in" } else { "unknown" }
+                    },
+                    .None => if exit_ok { "signed in" } else { "unknown" },
+                },
+            }
+            let who: Option<str> = acct_json_str(doc, "email")
+            let who2: Option<str> = if who.is_some() { who } else { acct_json_str(doc, "account") }
+            let plan: Option<str> = match acct_json_str(doc, "subscriptionType") {
+                .Some(s) => .Some(s),
+                .None => acct_json_str(doc, "plan"),
+            }
+            let parts: Vec<str> = []
+            parts.push(state)
+            match who2 {
+                .Some(w) => {
+                    let wtrim = w.trim()
+                    if !wtrim.is_empty() && wtrim.len() <= 120u64 && !acct_looks_secret(wtrim) {
+                        parts.push(wtrim.clone())
+                    }
+                },
+                .None => {},
+            }
+            match plan {
+                .Some(pl) => {
+                    let ptr = pl.trim()
+                    if !ptr.is_empty() && ptr.len() <= 60u64 && !acct_looks_secret(ptr) {
+                        parts.push(ptr.clone())
+                    }
+                },
+                .None => {},
+            }
+            std.text.join(parts, " ")
+        },
+        .Err(_) => {
+            // Plain text: keep a state word only, never the line itself.
+            let low = lower_ascii(t.clone())
+            if low.contains("not signed in") || low.contains("logged out") || low.contains("signed out") || low.contains("no authenticated") || low.contains("no credentials") {
+                "not signed in"
+            } else if low.contains("signed in") || low.contains("logged in") {
+                "signed in"
+            } else if exit_ok {
+                "signed in"
+            } else {
+                "unknown"
+            }
+        },
+    }
+}
+
+priv fn acct_looks_secret(s: str) -> bool {
+    if credential_dump_arg(s) {
+        return true
+    }
+    for b in std.bytes.of_str(s) {
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    let low = lower_ascii(s.clone())
+    for start in ["sk-", "ghp_", "gho_", "github_pat_", "eyj", "ya29.", "aiza", "xox"] {
+        if low.starts_with(start) {
+            return true
+        }
+    }
+    low.contains("token") || low.contains("api_key") || low.contains("apikey") || low.contains("api-key") || low.contains("secret") || low.contains("password") || low.contains("bearer")
+}
+
+pub fn AccountStore.status(store: AccountStore, c: Connector, name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    acct_require_enabled(c)?
+    if name != ACCT_DEFAULT {
+        acct_require_supported(c)?
+        if !valid_account_name(name) {
+            fail acct_err(.BadValue, "invalid account name: ${name}")
+        }
+    }
+    let root = acct_canonical_root(store)
+    let existing: Option<AccountRecord> = .None
+    let folder = ""
+    if name != ACCT_DEFAULT {
+        let loaded = acct_load_record(root, c, name)?
+        match move loaded {
+            .Some(rec) => {
+                folder = acct_require_folder(root, c, name, rec.folder, false)?
+                existing = .Some(rec)
+            },
+            .None => fail acct_err(.NotFound, "no account named ${name} for ${c.id}"),
+        }
+    }
+    if c.account.status.is_empty() {
+        match existing {
+            .Some(rec) => return rec.status.clone(),
+            .None => return "",
+        }
+    }
+    let account_dir: Option<str> = if name == ACCT_DEFAULT { .None } else { .Some(folder.clone()) }
+    let env_list = build_env_checked(c, std.sys.Env.vars(), account_dir, [], false)?
+    let cmd = std.sys.command(c.program)
+    cmd.args = c.account.status.clone()
+    cmd.env = .Some(env_list)
+    if name != ACCT_DEFAULT && !folder.is_empty() {
+        cmd.cwd = folder.clone()
+    }
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = ACCT_STATUS_TIMEOUT_NS
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let out = match move ran {
+        .Ok(o) => o,
+        .Err(e) => fail acct_err(.Io, "status command for ${c.id} could not run (${std.sys.IoKind.message(e.kind)} at ${e.path}); check the agent is installed, then try status again"),
+    }
+    if out.timed_out {
+        fail acct_err(.Io, "status command for ${c.id} timed out, so nothing was saved; try again in a moment")
+    }
+    let so = out.stdout.trim()
+    let se = out.stderr.trim()
+    let raw: str = if !so.is_empty() { so } else { se }
+    let exit_ok = out.status == std.sys.Exit.Code { code: 0 }
+    let subject = acct_status_subject(raw.clone(), exit_ok)
+    if name != ACCT_DEFAULT {
+        match existing {
+            .Some(rec) => {
+                let updated = AccountRecord { status: subject.clone(), ..rec }
+                let lock = acct_lock(root)?
+                defer acct_unlock(move lock)
+                acct_write_record(root, updated, false)?
+            },
+            .None => {},
+        }
+    }
+    subject
+}
+
+pub fn AccountStore.choose(store: AccountStore, c: Connector, name: str) -> () needs { std.sys.Fs } fails { Error } {
+    acct_require_enabled(c)?
+    let root = acct_canonical_root(store)
+    if name == ACCT_DEFAULT {
+        let lock0 = acct_lock(root)?
+        defer acct_unlock(move lock0)
+        acct_clear_active(root, c.id)?
+        return
+    }
+    acct_require_supported(c)?
+    if !valid_account_name(name) {
+        fail acct_err(.BadValue, "invalid account name: ${name}")
+    }
+    let loaded = acct_load_record(root, c, name)?
+    let rec = match move loaded {
+        .Some(r) => r,
+        .None => fail acct_err(.NotFound, "no account named ${name} for ${c.id}"),
+    }
+    let _folder = acct_require_folder(root, c, name, rec.folder, false)?
+    let lock = acct_lock(root)?
+    defer acct_unlock(move lock)
+    acct_write_active(root, c.id, name)?
+}
+
+pub fn AccountStore.resolve(store: AccountStore, c: Connector, wanted: Option<str>) -> AccountSelection needs { std.sys.Fs } fails { Error } {
+    acct_require_enabled(c)?
+    let root = acct_canonical_root(store)
+    let chosen = ACCT_DEFAULT
+    match wanted {
+        .Some(w) => {
+            let t = w.trim()
+            if !t.is_empty() {
+                if t == ACCT_DEFAULT {
+                    chosen = ACCT_DEFAULT
+                } else {
+                    acct_require_supported(c)?
+                    if !valid_account_name(t) {
+                        fail acct_err(.NotFound, "no account named ${t} for ${c.id}")
+                    }
+                    let loaded = acct_load_record(root, c, t)?
+                    match move loaded {
+                        .Some(rec) => {
+                            let folder = acct_require_folder(root, c, t, rec.folder, false)?
+                            return AccountSelection { agent: c.id.clone(), name: t, folder: .Some(folder), is_default: false }
+                        },
+                        .None => fail acct_err(.NotFound, "no account named ${t} for ${c.id}"),
+                    }
+                }
+            }
+        },
+        .None => {
+            chosen = acct_read_active(root, c)
+        },
+    }
+    if chosen == ACCT_DEFAULT {
+        return AccountSelection { agent: c.id.clone(), name: ACCT_DEFAULT, folder: .None, is_default: true }
+    }
+    acct_require_supported(c)?
+    if !valid_account_name(chosen) {
+        return AccountSelection { agent: c.id.clone(), name: ACCT_DEFAULT, folder: .None, is_default: true }
+    }
+    let loaded = acct_load_record(root, c, chosen)?
+    match move loaded {
+        .Some(rec) => {
+            let folder = acct_require_folder(root, c, chosen, rec.folder, false)?
+            AccountSelection { agent: c.id.clone(), name: chosen, folder: .Some(folder), is_default: false }
+        },
+        .None => AccountSelection { agent: c.id.clone(), name: ACCT_DEFAULT, folder: .None, is_default: true },
+    }
+}
+
+/// Put a resolved account folder on a spawn spec. A parked process keeps the
+/// `account_dir` in its own spec, so changing the active account later never
+/// moves a running or parked session to another account.
+pub fn with_account_selection(spec: ProcessSpec, selection: AccountSelection) -> ProcessSpec {
+    ProcessSpec { account_dir: selection.folder.clone(), ..spec.clone() }
+}
+
+priv fn acct_collect_paths(path: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    out.push(path.clone())
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return }
+    if st.kind != std.sys.FileKind.Dir {
+        return
+    }
+    let entries = std.sys.Fs.list(path) ?? []
+    for e in entries {
+        acct_collect_paths(std.path.join(path, e.name), mut out)
+    }
+}
+
+pub fn AccountStore.plan_remove(store: AccountStore, c: Connector, name: str, in_use_by: Vec<str>) -> RemovalPlan needs { std.sys.Fs } fails { Error } {
+    acct_require_id_ok(c)?
+    if name == ACCT_DEFAULT {
+        fail acct_err(.BadValue, "the existing default account is never removed; leave it as it is, or pick another account to remove")
+    }
+    acct_require_supported(c)?
+    if !valid_account_name(name) {
+        fail acct_err(.BadValue, "invalid account name: ${name}; use 1-48 letters, digits, '-' or '_' with at least one letter or digit")
+    }
+    let root = acct_canonical_root(store)
+    let in_use: Vec<str> = []
+    for k in in_use_by.clone() {
+        let kt = k.trim()
+        if !kt.is_empty() {
+            in_use.push(kt.clone())
+        }
+    }
+    let loaded = acct_load_record(root, c, name)?
+    let rec = match move loaded {
+        .Some(r) => r,
+        .None => fail acct_err(.NotFound, "no account named ${name} for ${c.id}; list accounts to see what is there"),
+    }
+    let folder = acct_folder_path(root, c.id, name)
+    if rec.folder != folder {
+        fail acct_err(.BadValue, "refusing to remove a folder Bloodrun did not make: ${rec.folder}; check the account file by hand, then try again")
+    }
+    let would_delete = Vec.new<str>()
+    let exists = std.sys.Fs.exists(folder) catch { e => fail acct_io(e, folder) }
+    if exists {
+        let st = std.sys.Fs.lstat(folder) catch { e => fail acct_io(e, folder) }
+        if st.kind == std.sys.FileKind.Symlink {
+            fail acct_err(.BadValue, "refusing to remove a symlinked account folder: ${folder}; replace the link with the real folder, then try removal again")
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            fail acct_err(.BadValue, "refusing to remove a non-directory account path: ${folder}; move it aside by hand, then try removal again")
+        }
+        if st.mode != 0u16 && (st.mode & 0o777u16) != 0o700u16 {
+            fail acct_err(.BadValue, "account folder is not private (0700): ${folder}; make it private (chmod 700), then try removal again")
+        }
+        acct_collect_paths(folder, mut would_delete)
+    }
+    let mpath = acct_manifest_path(root, c.id, name)
+    would_delete.push(mpath.clone())
+    let sign_out = acct_sign_out_launch(c, name, folder.clone())
+    if in_use.len() > 0u64 {
+        let keys = std.text.join(in_use.clone(), ", ")
+        return RemovalPlan {
+            agent: c.id.clone(),
+            name: name.clone(),
+            folder: folder.clone(),
+            manifest: mpath.clone(),
+            would_delete: would_delete.clone(),
+            sign_out: sign_out,
+            can_remove: false,
+            reason: "still in use by session(s) ${keys}; stop or forget those sessions first, then plan removal again",
+            in_use_by: in_use.clone(),
+        }
+    }
+    RemovalPlan {
+        agent: c.id.clone(),
+        name: name.clone(),
+        folder: folder.clone(),
+        manifest: mpath.clone(),
+        would_delete: would_delete.clone(),
+        sign_out: sign_out,
+        can_remove: true,
+        reason: "",
+        in_use_by: in_use.clone(),
+    }
+}
+
+/// Delete what a confirmed `RemovalPlan` listed. The screen runs
+/// `plan.sign_out` in a pane first (or shows its note when the agent has no
+/// sign-out command), asks the user to confirm, then calls this with the
+/// folders still in use. The plan is revalidated from disk (record, folder
+/// shape, in-use list) so a changed or foreign folder is never deleted.
+/// The folder goes first and the record last: after a failure or a kill at
+/// any point the account is still in `list`, and removing it again finishes
+/// the job. Nothing changes until every check has passed.
+pub fn AccountStore.remove_confirmed(store: AccountStore, c: Connector, plan: RemovalPlan, in_use_by: Vec<str>) -> RemovalResult needs { std.sys.Fs } fails { Error } {
+    acct_require_id_ok(c)?
+    if plan.agent != c.id {
+        fail acct_err(.BadValue, "removal plan is for ${plan.agent}, not ${c.id}; plan removal again for this agent")
+    }
+    let name = plan.name.clone()
+    if name == ACCT_DEFAULT {
+        fail acct_err(.BadValue, "the existing default account is never removed; leave it as it is, or pick another account to remove")
+    }
+    acct_require_supported(c)?
+    if !valid_account_name(name) {
+        fail acct_err(.BadValue, "invalid account name: ${name}; use 1-48 letters, digits, '-' or '_' with at least one letter or digit")
+    }
+    if !plan.can_remove {
+        fail acct_err(.BadValue, "removal plan is not allowed: ${plan.reason}; fix that, then plan removal again")
+    }
+    let root = acct_canonical_root(store)
+    // Re-check in-use at confirmation time: a session that started using
+    // the folder after planning must stop the removal.
+    let now_in_use: Vec<str> = []
+    for k in in_use_by.clone() {
+        let kt = k.trim()
+        if !kt.is_empty() {
+            now_in_use.push(kt.clone())
+        }
+    }
+    if now_in_use.len() > 0u64 {
+        let keys = std.text.join(now_in_use.clone(), ", ")
+        fail acct_err(.BadValue, "account ${name} is still in use by session(s) ${keys}; stop or forget those sessions first, then confirm removal again")
+    }
+    let lock = acct_lock(root)?
+    defer acct_unlock(move lock)
+    let loaded = acct_load_record(root, c, name)?
+    let rec = match move loaded {
+        .Some(r) => r,
+        .None => fail acct_err(.NotFound, "no account named ${name} for ${c.id}; list accounts to see what is there"),
+    }
+    let folder = acct_folder_path(root, c.id, name)
+    let mpath = acct_manifest_path(root, c.id, name)
+    if rec.folder != folder || plan.folder != folder || plan.manifest != mpath {
+        fail acct_err(.BadValue, "removal plan no longer matches the account Bloodrun made; plan removal again before deleting anything")
+    }
+    let exists = std.sys.Fs.exists(folder.clone()) catch { e => fail acct_io(e, folder.clone()) }
+    if exists {
+        let st = std.sys.Fs.lstat(folder.clone()) catch { e => fail acct_io(e, folder.clone()) }
+        if st.kind == std.sys.FileKind.Symlink {
+            fail acct_err(.BadValue, "refusing to remove a symlinked account folder: ${folder}; nothing was changed. Remove the link by hand, then remove the account again")
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            fail acct_err(.BadValue, "refusing to remove a non-directory account path: ${folder}; nothing was changed. Move it aside by hand, then remove the account again")
+        }
+        if st.mode != 0u16 && (st.mode & 0o777u16) != 0o700u16 {
+            fail acct_err(.BadValue, "account folder is not private (0700): ${folder}; nothing was changed. Make it private (chmod 700), then remove the account again")
+        }
+    }
+    let active_before = acct_read_active(root, c)
+    let active_reset = active_before == name
+    if active_reset {
+        acct_clear_active(root, c.id)?
+    }
+    let folder_deleted = false
+    if exists {
+        let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(folder.clone())
+        match move removed {
+            .Ok(_) => folder_deleted = true,
+            .Err(e) => fail acct_io(e, "${folder} (the account is still listed; remove it again to finish)"),
+        }
+    }
+    let manifest_deleted = false
+    let mr: Result<(), std.sys.IoError> = try std.sys.Fs.remove(mpath.clone())
+    match move mr {
+        .Ok(_) => manifest_deleted = true,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                manifest_deleted = true
+            } else {
+                fail acct_io(e, "${mpath} (the account is still listed; remove it again to finish)")
+            }
+        },
+    }
+    RemovalResult {
+        folder: folder,
+        manifest: mpath,
+        folder_deleted: folder_deleted,
+        manifest_deleted: manifest_deleted,
+        active_reset: active_reset,
+    }
+}

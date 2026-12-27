@@ -1,0 +1,1139 @@
+namespace agents
+
+priv fn act_write_exec(path: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("#!/bin/sh\n")
+    bytes.push_str(body)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755u32)?
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match move w {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn act_write_mode(path: str, text: str, mode: u32) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match move w {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn act_chmod(mode: str, path: str) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("chmod")
+    c.args = [mode.clone(), path.clone()]
+    let _ = std.sys.Process.run_status(c)?
+}
+
+priv fn act_read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+priv fn act_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn act_toml(script: str, account_block: str) -> str {
+    let out = "[connector]\n"
+    out.push("id = \"fakeacct\"\n")
+    out.push("program = \"${script}\"\n")
+    out.push("speaks = \"screen\"\n")
+    out.push("start = [\"run\"]\n")
+    out.push("resume = [\"run\", \"--session\", \"{session}\"]\n")
+    out.push("enabled = true\n\n[account]\n")
+    out.push(account_block)
+    out
+}
+
+priv fn act_fake_script(tmp: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = std.path.join(tmp, "fake-agent")
+    act_write_exec(script, r#"case "$1" in
+  signin) printf 'SIGNIN:%s\n' "$FAKE_ACCOUNT_DIR" ;;
+  signout) printf 'SIGNOUT:%s\n' "$FAKE_ACCOUNT_DIR" ;;
+  status) printf 'STATUS_OK:%s\n' "$FAKE_ACCOUNT_DIR" ;;
+  run) printf 'RUN:%s key=%s\n' "$FAKE_ACCOUNT_DIR" "$ANTHROPIC_API_KEY" ;;
+  *) printf 'OTHER:%s\n' "$*" ;;
+esac
+"#)?
+    script
+}
+
+priv fn act_fake_connector(tmp: str) -> Connector needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let script = act_fake_script(tmp)?
+    parse(act_toml(script, "folder = \"FAKE_ACCOUNT_DIR\"\nlogin = [\"signin\"]\nlogout = [\"signout\"]\nstatus = [\"status\"]\n"), false)?
+}
+
+priv fn act_env_val(pairs: Vec<str>, key: str) -> Option<str> {
+    let prefix = "${key}="
+    let found: Option<str> = .None
+    for p in pairs {
+        if p.starts_with(prefix) {
+            found = .Some(p[prefix.len()..p.len()].clone())
+        }
+    }
+    found
+}
+
+priv fn act_scan_token(dir: str, token: str, skip: str, mut found: bool) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        if p == skip {
+            continue
+        }
+        let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => continue }
+        if st.kind == std.sys.FileKind.Dir {
+            act_scan_token(p, token, skip, mut found)
+        } else if st.kind == std.sys.FileKind.File {
+            let text = std.sys.Fs.read_text(p) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+            if text.contains(token) {
+                found = true
+            }
+        } else if st.kind == std.sys.FileKind.Symlink {
+            // A link is not followed when scanning for planted token copies.
+        }
+    }
+}
+
+priv fn act_wait_text(mut mgr: Manager, key: str, needle: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..80u64 {
+        let lines = mgr.read_lines(key, 100u64) ?? []
+        for l in lines {
+            if l.contains(needle) {
+                return l.clone()
+            }
+        }
+        if !mgr.is_live(key) {
+            break
+        }
+    }
+    ""
+}
+
+priv fn act_find_info(infos: Vec<AccountInfo>, name: str) -> Option<AccountInfo> {
+    for x in infos {
+        if x.name == name {
+            return .Some(x.clone())
+        }
+    }
+    .None
+}
+
+priv fn act_connectors_dir() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("connectors/pi/connector.toml") ?? false {
+        std.path.resolve("connectors") ?? "connectors"
+    } else {
+        std.path.resolve("../connectors") ?? "../connectors"
+    }
+}
+
+test "accounts add list choose status remove and protect default" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracct1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let conn = act_fake_connector(tmp.path())?
+        let root = std.path.join(tmp.path(), "accounts")
+        let store = AccountStore.new(root)
+
+        let initial = store.list(conn)?
+        assert initial.len() == 1u64
+        assert initial[0].name == "default"
+        assert initial[0].is_default
+        assert initial[0].is_active
+        assert initial[0].folder.is_empty()
+
+        let info = store.add(conn, "work")?
+        assert info.name == "work"
+        assert info.agent == "fakeacct"
+        assert !info.is_default
+        assert !info.is_active
+        assert info.folder == std.path.join(root, "fakeacct-work")
+        let fst = std.sys.Fs.lstat(info.folder)?
+        assert fst.kind == std.sys.FileKind.Dir
+        assert (fst.mode & 0o777u16) == 0o700u16
+        let rst = std.sys.Fs.lstat(root)?
+        assert (rst.mode & 0o777u16) == 0o700u16
+
+        let rpath = std.path.join(root, "fakeacct-work.account.json")
+        let raw = act_read(rpath)
+        let rec = std.json.decode<AccountRecord>(raw)?
+        assert rec.name == "work"
+        assert rec.agent == "fakeacct"
+        assert rec.folder == info.folder
+        assert rec.status.is_empty()
+        assert raw.contains("\"name\":\"work\"")
+        assert raw.contains("\"agent\":\"fakeacct\"")
+        assert !raw.contains("login")
+        assert !raw.contains("token")
+
+        match try store.add(conn, "work") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+        match try store.add(conn, "default") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+        match try store.add(conn, "../evil") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+        match try store.sign_in(conn, "default") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+        match try store.sign_out(conn, "default") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+        match try store.plan_remove(conn, "default", []) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("USER", "account-tester")
+            let status_text = store.status(conn, "work")?
+            assert status_text == "signed in"
+            assert !status_text.contains(info.folder)
+            let raw2 = act_read(rpath)
+            let rec2 = std.json.decode<AccountRecord>(raw2)?
+            assert rec2.status == status_text
+            assert rec2.name == "work" && rec2.agent == "fakeacct" && rec2.folder == info.folder
+            let listed = store.list(conn)?
+            let wopt = act_find_info(listed, "work")
+            match move wopt {
+                .Some(w) => {
+                    assert w.status == status_text
+                    assert !w.is_default
+                    assert !w.is_active
+                },
+                .None => assert false,
+            }
+        }
+
+        let si = store.sign_in(conn, "work")?
+        assert si.available
+        assert si.program == conn.program
+        assert si.args == ["signin"]
+        assert si.account_dir == .Some(info.folder.clone())
+        let so = store.sign_out(conn, "work")?
+        assert so.available
+        assert so.program == conn.program
+        assert so.args == ["signout"]
+        assert so.account_dir == .Some(info.folder.clone())
+
+        store.choose(conn, "work")?
+        let r0 = store.resolve(conn, .None)?
+        assert !r0.is_default && r0.name == "work" && r0.folder == .Some(info.folder.clone())
+        let rd = store.resolve(conn, .Some("default"))?
+        assert rd.is_default && rd.name == "default" && rd.folder.is_none()
+        let rw = store.resolve(conn, .Some("work"))?
+        assert !rw.is_default && rw.folder == .Some(info.folder.clone())
+        match try store.resolve(conn, .Some("missing")) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.NotFound,
+        }
+
+        let info2 = store.add(conn, "personal")?
+        assert info2.folder == std.path.join(root, "fakeacct-personal")
+        let l2 = store.list(conn)?
+        assert l2.len() == 3u64
+        let w2 = act_find_info(l2, "work") ?? AccountInfo { name: "", agent: "", folder: "", status: "", is_default: false, is_active: false }
+        assert w2.is_active
+        let store2 = AccountStore.new(root)
+        assert store2.resolve(conn, .None)?.name == "work"
+
+        let plan = store.plan_remove(conn, "work", [])?
+        assert plan.name == "work"
+        assert plan.folder == info.folder
+        assert plan.manifest == rpath
+        assert plan.sign_out.available
+        assert plan.would_delete.contains(info.folder)
+        assert plan.would_delete.contains(rpath)
+        assert std.sys.Fs.exists(info.folder) ?? false
+        let res = store.remove_confirmed(conn, plan, [])?
+        assert res.folder_deleted && res.manifest_deleted && res.active_reset
+        assert !(std.sys.Fs.exists(info.folder) ?? false)
+        assert !(std.sys.Fs.exists(rpath) ?? false)
+        assert store.resolve(conn, .None)?.is_default
+        assert store.resolve(conn, .Some("personal"))?.folder == .Some(info2.folder.clone())
+
+        store.choose(conn, "default")?
+        assert store.resolve(conn, .None)?.is_default
+        store.choose(conn, "personal")?
+        assert store.resolve(conn, .None)?.name == "personal"
+    }
+}
+
+test "account removal returns a plan refuses foreign or linked folders and follows no links" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracct2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let conn = act_fake_connector(tmp.path())?
+        let root = std.path.join(tmp.path(), "accounts")
+        let store = AccountStore.new(root)
+        let victim_dir = std.path.join(tmp.path(), "victim-dir")
+        let victim_file = std.path.join(tmp.path(), "victim.txt")
+        std.sys.Fs.make_dir_all(victim_dir)?
+        std.sys.write_text(victim_file, "keep me outside")?
+
+        let info = store.add(conn, "linked")?
+        std.sys.write_text(std.path.join(info.folder, "agent-state.txt"), "state")?
+        let ln = std.sys.command("ln")
+        ln.args = ["-s", victim_dir.clone(), std.path.join(info.folder, "link-dir")]
+        let _ = std.sys.Process.run(ln)?
+        let ln2 = std.sys.command("ln")
+        ln2.args = ["-s", victim_file.clone(), std.path.join(info.folder, "link-file")]
+        let _ = std.sys.Process.run(ln2)?
+
+        let plan = store.plan_remove(conn, "linked", [])?
+        assert plan.would_delete.contains(std.path.join(info.folder, "link-dir"))
+        assert plan.would_delete.contains(std.path.join(info.folder, "link-file"))
+        let res = store.remove_confirmed(conn, plan, [])?
+        assert res.folder_deleted && res.manifest_deleted
+        assert !(std.sys.Fs.exists(info.folder) ?? false)
+        assert std.sys.Fs.exists(victim_dir) ?? false
+        assert act_read(victim_file) == "keep me outside"
+        assert !(std.sys.Fs.exists(plan.manifest) ?? false)
+
+        // A folder Bloodrun did not make is never overwritten or removed.
+        let foreign = std.path.join(root, "fakeacct-foreign")
+        std.sys.Fs.create_dir_mode(foreign, 0o700u32)?
+        std.sys.write_text(std.path.join(foreign, "mine.txt"), "user file")?
+        match try store.add(conn, "foreign") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+        match try store.plan_remove(conn, "foreign", []) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.NotFound,
+        }
+        assert std.sys.Fs.exists(foreign) ?? false
+
+        // Tampering the saved folder path never lets removal delete another folder.
+        let tampered = store.add(conn, "tampered")?
+        let tmanifest = std.path.join(root, "fakeacct-tampered.account.json")
+        let rec = std.json.decode<AccountRecord>(act_read(tmanifest))?
+        let bad_rec = AccountRecord { folder: victim_dir.clone(), ..rec }
+        std.sys.write_text(tmanifest, std.json.encode(bad_rec))?
+        match try store.plan_remove(conn, "tampered", []) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+        assert std.sys.Fs.exists(victim_dir) ?? false
+        assert std.sys.Fs.exists(tampered.folder) ?? false
+
+        // A symlinked account folder is refused, and its target is untouched.
+        let swapped = store.add(conn, "swapped")?
+        std.sys.Fs.remove_tree(swapped.folder)?
+        let ln3 = std.sys.command("ln")
+        ln3.args = ["-s", victim_dir.clone(), swapped.folder.clone()]
+        let _ = std.sys.Process.run(ln3)?
+        match try store.plan_remove(conn, "swapped", []) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+        assert std.sys.Fs.exists(victim_dir) ?? false
+    }
+}
+
+test "disabled connectors neither start nor offer accounts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracct3")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base_conn = act_fake_connector(tmp.path())?
+        let store0 = AccountStore.new(std.path.join(tmp.path(), "accounts"))
+        let made = store0.add(base_conn, "work")?
+        let _made_folder = made.folder.clone()
+        let disabled_text = act_toml(base_conn.program, "folder = \"FAKE_ACCOUNT_DIR\"\nlogin = [\"signin\"]\nlogout = [\"signout\"]\nstatus = [\"status\"]\n").replace("enabled = true", "enabled = false")
+        let conn = parse(disabled_text, false)?
+        assert !conn.enabled
+        let store = AccountStore.new(std.path.join(tmp.path(), "accounts"))
+        // Listing, sign-out and removal still work while switched off.
+        let listed = store.list(conn)?
+        assert listed.len() == 2u64
+        let so = store.sign_out(conn, "work")?
+        assert so.available
+        let plan = store.plan_remove(conn, "work", [])?
+        assert plan.can_remove
+        let res = store.remove_confirmed(conn, plan, [])?
+        assert res.manifest_deleted
+        // Everything else still refuses while off.
+        match try store.add(conn, "other") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.Disabled,
+        }
+        match try store.sign_in(conn, "work") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.Disabled,
+        }
+        match try store.status(conn, "default") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.Disabled,
+        }
+        match try store.choose(conn, "default") {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.Disabled,
+        }
+        match try store.resolve(conn, .None) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.Disabled,
+        }
+        let spec = ProcessSpec { connector: conn }
+        match try Managed.spawn(spec, SpawnArgs {}) {
+            .Ok(m) => {
+                Managed.kill(move m)
+                assert false
+            },
+            .Err(e) => assert e.kind == Error.Kind.Disabled,
+        }
+    }
+}
+
+test "no sign-out command says so and explains what remains" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracct4")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = act_fake_script(tmp.path())?
+        let conn = parse(act_toml(script, "folder = \"FAKE_ACCOUNT_DIR\"\nlogin = [\"signin\"]\nstatus = [\"status\"]\n"), false)?
+        let store = AccountStore.new(std.path.join(tmp.path(), "accounts"))
+        let info = store.add(conn, "only")?
+        let so = store.sign_out(conn, "only")?
+        assert !so.available
+        assert so.account_dir == .Some(info.folder.clone())
+        let low = act_lower(so.note)
+        assert low.contains("no sign-out command")
+        assert low.contains("stay")
+        assert low.contains("not deleted")
+        assert low.contains("remove the account here")
+        let plan = store.plan_remove(conn, "only", [])?
+        assert !plan.sign_out.available
+        assert act_lower(plan.sign_out.note).contains("no sign-out command")
+    }
+}
+
+priv fn act_concurrent_script(tmp: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = std.path.join(tmp, "fake-session-agent")
+    act_write_exec(script, r#"mode="run"
+sid=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --session) mode="resume"; sid="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+ident="none"
+if [ -f "$FAKE_ACCOUNT_DIR/identity.txt" ]; then
+  ident=$(cat "$FAKE_ACCOUNT_DIR/identity.txt")
+fi
+printf 'HELLO acct=%s id=%s mode=%s sid=%s key=%s\n' "$FAKE_ACCOUNT_DIR" "$ident" "$mode" "$sid" "$ANTHROPIC_API_KEY"
+while IFS= read -r line; do
+  printf 'ECHO %s\n' "$line"
+done
+"#)?
+    script
+}
+
+test "two fake accounts run at once with isolated folders and sessions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracct5")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = act_concurrent_script(tmp.path())?
+        let conn = parse(act_toml(script, "folder = \"FAKE_ACCOUNT_DIR\"\nlogin = [\"signin\"]\nlogout = [\"signout\"]\nstatus = [\"status\"]\n"), false)?
+        let root = std.path.join(tmp.path(), "accounts")
+        let store = AccountStore.new(root)
+        let a = store.add(conn, "work")?
+        let b = store.add(conn, "personal")?
+        std.sys.write_text(std.path.join(a.folder, "identity.txt"), "work-state")?
+        std.sys.write_text(std.path.join(b.folder, "identity.txt"), "personal-state")?
+        store.choose(conn, "work")?
+
+        // New sessions use the active account; a task may name another.
+        let sel_a = store.resolve(conn, .None)?
+        assert sel_a.name == "work" && sel_a.folder == .Some(a.folder.clone())
+        let sel_b = store.resolve(conn, .Some("personal"))?
+        assert sel_b.name == "personal" && sel_b.folder == .Some(b.folder.clone())
+        let spec_a = with_account_selection(ProcessSpec { connector: conn.clone() }, sel_a)
+        let spec_b = with_account_selection(ProcessSpec { connector: conn.clone() }, sel_b)
+        let mgr = Manager.new(default_idle_ms(), 500u64)
+        defer Manager.close(move mgr)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("USER", "account-tester")
+            std.sys.Env.Test.set("ANTHROPIC_API_KEY", "sk-planted-parent-token")
+            let pid_a = mgr.start("job-a", spec_a, false)?
+            let pid_b = mgr.start("job-b", spec_b, false)?
+            assert pid_a != 0u32 && pid_b != 0u32 && pid_a != pid_b
+            assert mgr.is_live("job-a") && mgr.is_live("job-b")
+            mgr.set_session_id("job-a", "sid-a")
+            mgr.set_session_id("job-b", "sid-b")
+            let hello_a = act_wait_text(mut mgr, "job-a", "HELLO")
+            let hello_b = act_wait_text(mut mgr, "job-b", "HELLO")
+            assert hello_a.contains("acct=${a.folder}")
+            assert hello_a.contains("id=work-state")
+            assert hello_a.contains("mode=run")
+            assert !hello_a.contains(b.folder)
+            assert hello_a.contains("key= ") || hello_a.ends_with("key=")
+            assert !hello_a.contains("sk-planted-parent-token")
+            assert hello_b.contains("acct=${b.folder}")
+            assert hello_b.contains("id=personal-state")
+            assert !hello_b.contains(a.folder)
+            assert !hello_b.contains("sk-planted-parent-token")
+
+            mgr.send("job-a", "ping-a")?
+            mgr.send("job-b", "ping-b")?
+            assert act_wait_text(mut mgr, "job-a", "ECHO ping-a").contains("ping-a")
+            assert act_wait_text(mut mgr, "job-b", "ECHO ping-b").contains("ping-b")
+
+            // Change the active account while both are parked: each resumed
+            // session keeps its own folder and session id.
+            mgr.stop("job-a", "idle")
+            mgr.stop("job-b", "idle")
+            assert !mgr.is_live("job-a") && mgr.is_parked("job-a")
+            assert !mgr.is_live("job-b") && mgr.is_parked("job-b")
+            store.choose(conn, "personal")?
+            let rr_a = mgr.resume("job-a", false)?
+            let rr_b = mgr.resume("job-b", false)?
+            assert rr_a.resumed && rr_a.pid != pid_a
+            assert rr_b.resumed && rr_b.pid != pid_b
+            let resumed_a = act_wait_text(mut mgr, "job-a", "HELLO")
+            let resumed_b = act_wait_text(mut mgr, "job-b", "HELLO")
+            assert resumed_a.contains("acct=${a.folder}")
+            assert resumed_a.contains("id=work-state")
+            assert resumed_a.contains("mode=resume sid=sid-a")
+            assert resumed_b.contains("acct=${b.folder}")
+            assert resumed_b.contains("id=personal-state")
+            assert resumed_b.contains("mode=resume sid=sid-b")
+            assert !resumed_a.contains(b.folder) && !resumed_b.contains(a.folder)
+            assert mgr.session_id("job-a") == .Some("sid-a")
+            assert mgr.session_id("job-b") == .Some("sid-b")
+        }
+    }
+}
+
+test "planted tokens and login files never reach account files output or logs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracct6")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "fake-status-agent")
+        act_write_exec(script, r#"if [ "$1" = "status" ]; then
+  printf 'SIGNED_IN account=%s\n' "$FAKE_ACCOUNT_DIR"
+  printf 'ENV_ANTHROPIC=[%s] ENV_OPENAI=[%s]\n' "$ANTHROPIC_API_KEY" "$OPENAI_API_KEY"
+else
+  printf 'OTHER\n'
+fi
+"#)?
+        let conn = parse(act_toml(script, "folder = \"FAKE_ACCOUNT_DIR\"\nlogin = [\"signin\"]\nlogout = [\"signout\"]\nstatus = [\"status\"]\n"), false)?
+        let root = std.path.join(tmp.path(), "accounts")
+        let store = AccountStore.new(root)
+        let info = store.add(conn, "planted")?
+        let planted_login = std.path.join(info.folder, forbidden_names()[1])
+        let token_a = "PLANTED_PARENT_TOKEN_9911"
+        let token_b = "PLANTED_FILE_TOKEN_8822"
+        std.sys.write_text(planted_login, "secret=${token_b}")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("USER", "account-tester")
+            std.sys.Env.Test.set("ANTHROPIC_API_KEY", token_a)
+            std.sys.Env.Test.set("OPENAI_API_KEY", token_a)
+            let text = store.status(conn, "planted")?
+            assert text == "signed in"
+            assert !text.contains("ENV_ANTHROPIC")
+            assert !text.contains(token_a)
+            assert !text.contains(token_b)
+            let listed = store.list(conn)?
+            for item in listed {
+                assert !item.status.contains(token_a)
+                assert !item.status.contains(token_b)
+            }
+            let launched = store.sign_in(conn, "planted")?
+            assert !launched.note.contains(token_a) && !launched.note.contains(token_b)
+        }
+
+        let pst = std.sys.Fs.lstat(planted_login)?
+        assert pst.kind == std.sys.FileKind.File
+        assert pst.len == 7u64 + token_b.len()
+        let copy_found = false
+        act_scan_token(root, token_a, "", mut copy_found)
+        assert !copy_found
+        let file_copy_found = false
+        act_scan_token(root, token_b, planted_login, mut file_copy_found)
+        assert !file_copy_found
+        // The planted file is still the only copy, and not linked from another path.
+        let rpath = std.path.join(root, "fakeacct-planted.account.json")
+        assert !act_read(rpath).contains(token_b)
+        let entries = std.sys.Fs.list(root)?
+        for e in entries {
+            if e.name == forbidden_names()[1] {
+                assert false
+            }
+        }
+    }
+}
+
+test "accounts root follows XDG_DATA_HOME then HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("XDG_DATA_HOME")
+        std.sys.Env.Test.set("HOME", "/fake/home")
+        assert accounts_root_from_env() == .Some("/fake/home/.local/share/bloodrun/accounts")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg/data")
+        assert accounts_root_from_env() == .Some("/xdg/data/bloodrun/accounts")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "")
+        assert accounts_root_from_env() == .Some("/fake/home/.local/share/bloodrun/accounts")
+        let env_store = AccountStore.from_env()?
+        assert env_store.root == "/fake/home/.local/share/bloodrun/accounts"
+        std.sys.Env.Test.unset("HOME")
+        assert accounts_root_from_env() is .None
+        match try AccountStore.from_env() {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+    }
+}
+
+test "connector account commands are exposed with safe status and signout metadata" {
+    provide { std.sys.Host } {
+        let base = act_connectors_dir()
+        let claude = load(std.path.join(base, "claude-code"), false)?
+        assert claude.connector.account.login == ["auth", "login"]
+        assert claude.connector.account.logout == ["auth", "logout"]
+        assert claude.connector.account.status == ["auth", "status", "--json"]
+        let oc = load(std.path.join(base, "opencode"), false)?
+        assert oc.connector.account.login == ["--standalone", "auth", "login"]
+        assert oc.connector.account.logout == ["--standalone", "auth", "logout"]
+        assert oc.connector.account.status == ["--standalone", "auth", "list"]
+        let agy = load(std.path.join(base, "antigravity"), false)?
+        assert agy.connector.account.home && agy.connector.account.file_token
+        assert agy.connector.account.login == ["login"]
+        assert agy.connector.account.logout == ["logout"]
+        assert agy.connector.account.status == ["login", "--status"]
+        assert agy.connector.account.usage == ["usage"]
+        let pi = load(std.path.join(base, "pi"), false)?
+        assert pi.connector.account.folder == "PI_CODING_AGENT_DIR"
+        assert pi.connector.account.login.is_empty() && pi.connector.account.logout.is_empty()
+        assert !pi.connector.account.login_hint.is_empty()
+        assert !pi.connector.account.logout_hint.is_empty()
+        for conn in [claude.connector.clone(), oc.connector.clone(), agy.connector.clone(), pi.connector.clone()] {
+            for arg in conn.account.status {
+                let low = act_lower(arg)
+                assert arg != "export"
+                assert !low.contains("print-api-key")
+                assert !low.contains("print-bearer-token")
+                assert !low.contains("token")
+            }
+        }
+        let tmp_bad = std.r#test.TempDir.new_in("/tmp", "bracctbad")?
+        defer std.r#test.TempDir.close_quiet(move tmp_bad)
+        let bad_script = act_fake_script(tmp_bad.path())?
+        let bad_status = act_toml(bad_script, "folder = \"FAKE_ACCOUNT_DIR\"\nstatus = [\"auth\", \"export\"]\n")
+        match try parse(bad_status, false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.SecretVariable,
+        }
+        let bad_usage = act_toml(bad_script, "folder = \"FAKE_ACCOUNT_DIR\"\nusage = [\"auth\", \"print-bearer-token\"]\n")
+        match try parse(bad_usage, false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.SecretVariable,
+        }
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracct7")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = AccountStore.new(std.path.join(tmp.path(), "accounts"))
+        // Pi has a private-folder account and an interactive sign-in screen.
+        let info = store.add(pi.connector, "second")?
+        let si = store.sign_in(pi.connector, "second")?
+        assert si.available && si.program == "pi" && si.args.is_empty()
+        assert si.account_dir == .Some(info.folder.clone())
+        assert !si.note.is_empty()
+        let so = store.sign_out(pi.connector, "second")?
+        assert !so.available
+        assert act_lower(so.note).contains("no sign-out command")
+        assert act_lower(so.note).contains("folder bloodrun made")
+    }
+}
+
+test "private HOME keeps git settings by include without copying secrets" {
+    provide { std.sys.Host } {
+        let base = act_connectors_dir()
+        let loaded = load(std.path.join(base, "antigravity"), false)?
+        let conn = loaded.connector
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracct8")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let real_home = std.path.join(tmp.path(), "real-home")
+        std.sys.Fs.make_dir_all(std.path.join(real_home, ".config/git"))?
+        std.sys.write_text(std.path.join(real_home, ".config/git/config"), "[user]\n\tname = Xdg User\n")?
+        std.sys.write_text(std.path.join(real_home, ".gitconfig"), "[core]\n\teditor = dot-editor\n[user]\n\temail = dot@example.invalid\n")?
+        let private_home = std.path.join(tmp.path(), "account-home")
+        std.sys.Fs.create_dir_mode(private_home, 0o700u32)?
+        let base_pairs: Vec<(str, str)> = [
+            ("HOME", real_home.clone()),
+            ("USER", "account-tester"),
+            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            ("SSH_AUTH_SOCK", "/tmp/fake-ssh-agent.sock"),
+            ("ANTHROPIC_API_KEY", "sk-planted-secret"),
+            ("GIT_SSH_COMMAND", "my-own-ssh -i key"),
+        ]
+        let built = build_env_checked(conn, base_pairs, .Some(private_home.clone()), [], false)?
+        assert act_env_val(built, "HOME") == .Some(private_home.clone())
+        assert act_env_val(built, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") == .Some("true")
+        // GIT_SSH_COMMAND is removed here as it is for every other agent.
+        assert act_env_val(built, "GIT_SSH_COMMAND").is_none()
+        assert act_env_val(built, "SSH_AUTH_SOCK") == .Some("/tmp/fake-ssh-agent.sock")
+        assert act_env_val(built, "ANTHROPIC_API_KEY").is_none()
+        let inc = act_env_val(built, "GIT_CONFIG_GLOBAL") ?? ""
+        assert inc == std.path.join(private_home.clone(), "gitconfig-includes")
+        let inc_text = act_read(inc.clone())
+        assert inc_text.contains(std.path.join(real_home, ".config/git/config"))
+        assert inc_text.contains(std.path.join(real_home, ".gitconfig"))
+        // Git must not run without the user's settings unnoticed.
+        let blocked = std.path.join(tmp.path(), "blocked-home")
+        std.sys.Fs.make_dir_all(std.path.join(blocked, "gitconfig-includes/x"))?
+        assert (try build_env_checked(conn, base_pairs, .Some(blocked), [], false)).is_err()
+        assert !inc_text.contains("Xdg User")
+        let note = home_passthrough_note()
+        assert note.contains("GIT_CONFIG_GLOBAL")
+        assert note.contains("No setting is copied")
+        assert note.contains("use absolute paths")
+        // Real git (plain reads, as agents run them) sees both files, XDG first.
+        let g1 = std.sys.command("git")
+        g1.args = ["config", "--get", "user.name"]
+        g1.cwd = private_home.clone()
+        g1.env = .Some(built.clone())
+        let o1 = std.sys.Process.run_status(g1)?
+        assert o1.stdout.trim() == "Xdg User"
+        let g2 = std.sys.command("git")
+        g2.args = ["config", "--get", "core.editor"]
+        g2.cwd = private_home.clone()
+        g2.env = .Some(built.clone())
+        let o2 = std.sys.Process.run_status(g2)?
+        assert o2.stdout.trim() == "dot-editor"
+        // Only XDG exists.
+        std.sys.Fs.remove(std.path.join(real_home, ".gitconfig"))?
+        let built_x = build_env_checked(conn, base_pairs.clone(), .Some(private_home.clone()), [], false)?
+        let gx = std.sys.command("git")
+        gx.args = ["config", "--get", "user.name"]
+        gx.cwd = private_home.clone()
+        gx.env = .Some(built_x.clone())
+        let ox = std.sys.Process.run_status(gx)?
+        assert ox.stdout.trim() == "Xdg User"
+        // Only dotfile exists.
+        std.sys.Fs.remove(std.path.join(real_home, ".config/git/config"))?
+        std.sys.write_text(std.path.join(real_home, ".gitconfig"), "[user]\n\tname = Dot Only\n")?
+        let built_d = build_env_checked(conn, base_pairs.clone(), .Some(private_home.clone()), [], false)?
+        let gd = std.sys.command("git")
+        gd.args = ["config", "--get", "user.name"]
+        gd.cwd = private_home.clone()
+        gd.env = .Some(built_d.clone())
+        let od = std.sys.Process.run_status(gd)?
+        assert od.stdout.trim() == "Dot Only"
+        // Neither exists: no GIT_CONFIG_GLOBAL is set.
+        std.sys.Fs.remove(std.path.join(real_home, ".gitconfig"))?
+        let built_n = build_env_checked(conn, base_pairs.clone(), .Some(private_home.clone()), [], false)?
+        assert act_env_val(built_n, "GIT_CONFIG_GLOBAL").is_none()
+        // Inherited GIT_CONFIG_GLOBAL is kept as it is.
+        let base3: Vec<(str, str)> = [
+            ("HOME", real_home.clone()),
+            ("USER", "account-tester"),
+            ("PATH", "/usr/bin:/bin"),
+            ("GIT_CONFIG_GLOBAL", "/custom/global-git-config"),
+        ]
+        let built3 = build_env_checked(conn, base3, .Some(private_home.clone()), [], false)?
+        assert act_env_val(built3, "GIT_CONFIG_GLOBAL") == .Some("/custom/global-git-config")
+        // Paths with spaces and quotes survive in the include file.
+        let spaced_home = std.path.join(tmp.path(), "real home")
+        std.sys.Fs.make_dir_all(std.path.join(spaced_home, ".config/git"))?
+        std.sys.write_text(std.path.join(spaced_home, ".config/git/config"), "[user]\n\tname = Spaced User\n")?
+        let space_dir = std.path.join(spaced_home, ".config/git")
+        let _ = space_dir
+        let base4: Vec<(str, str)> = [
+            ("HOME", spaced_home.clone()),
+            ("USER", "account-tester"),
+            ("PATH", "/usr/bin:/bin"),
+        ]
+        let built4 = build_env_checked(conn, base4, .Some(private_home.clone()), [], false)?
+        let g4 = std.sys.command("git")
+        g4.args = ["config", "--get", "user.name"]
+        g4.cwd = private_home.clone()
+        g4.env = .Some(built4.clone())
+        let o4 = std.sys.Process.run_status(g4)?
+        assert o4.stdout.trim() == "Spaced User"
+    }
+}
+
+test "placeholder expansion is single pass for args skills and model" {
+    let conn = parse(act_toml("/bin/echo", "folder = \"DEMO_DIR\"\n"), false)?
+    let c = Connector {
+        dir: "/tmp/{session}/bundle",
+        skills: Skills { option: ["--skills", "{path}"] },
+        model: ModelOption { option: ["--model", "{model}", "--dir", "{dir}"] },
+        resume: ["run", "--session", "{session}", "--dir", "{dir}"],
+        ..conn
+    }
+    let start = args_for(c.clone(), .None, .Some("/skill/{dir}"))
+    assert start.len() == 3u64
+    assert start[1] == "--skills"
+    assert start[2] == "/skill/{dir}"
+    let resume = args_for(c.clone(), .Some("sid-{dir}"), .None)
+    assert resume.contains("sid-{dir}")
+    assert resume.contains("/tmp/{session}/bundle")
+    let with_model = args_for_model(c, .None, .None, .Some("model-{dir}"))?
+    assert with_model.contains("model-{dir}")
+    assert with_model.contains("/tmp/{session}/bundle")
+}
+
+test "stale bundle snapshots are cleaned only when ours and the process is gone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracct9")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let snap_base = std.path.join(tmp.path(), "snap")
+        std.sys.Fs.create_dir_mode(snap_base, 0o700u32)?
+        let script = std.path.join(tmp.path(), "exit-fast")
+        act_write_exec(script, "exit 0\n")?
+        let quick = parse(act_toml(script, "folder = \"FAKE_ACCOUNT_DIR\"\n"), false)?
+        let m = Managed.spawn(ProcessSpec { connector: quick }, SpawnArgs {})?
+        let dead_pid = m.meta.pid
+        let _ = Managed.close(move m, 500u64)
+        assert dead_pid > 0u32
+
+        let good = std.path.join(snap_base, "bloodrun-bundle-${dead_pid}-100-0")
+        std.sys.Fs.create_dir_mode(good, 0o700u32)?
+        act_write_mode(std.path.join(good, "connector.toml"), "x", 0o400u32)?
+        act_write_mode(std.path.join(good, "gate.txt"), "approved", 0o400u32)?
+        let bad_mode = std.path.join(snap_base, "bloodrun-bundle-${dead_pid}-100-1")
+        std.sys.Fs.create_dir_mode(bad_mode, 0o755u32)?
+        act_write_mode(std.path.join(bad_mode, "connector.toml"), "x", 0o400u32)?
+        let bad_file_mode = std.path.join(snap_base, "bloodrun-bundle-${dead_pid}-100-2")
+        std.sys.Fs.create_dir_mode(bad_file_mode, 0o700u32)?
+        act_write_mode(std.path.join(bad_file_mode, "connector.toml"), "x", 0o600u32)?
+        let no_toml = std.path.join(snap_base, "bloodrun-bundle-${dead_pid}-100-3")
+        std.sys.Fs.create_dir_mode(no_toml, 0o700u32)?
+        act_write_mode(std.path.join(no_toml, "other.txt"), "x", 0o400u32)?
+        let live_pid = std.sys.Process.pid()
+        let alive = std.path.join(snap_base, "bloodrun-bundle-${live_pid}-100-0")
+        std.sys.Fs.create_dir_mode(alive, 0o700u32)?
+        act_write_mode(std.path.join(alive, "connector.toml"), "x", 0o400u32)?
+        let weird = std.path.join(snap_base, "bloodrun-bundle-not-a-pid")
+        std.sys.Fs.create_dir_mode(weird, 0o700u32)?
+        act_write_mode(std.path.join(weird, "connector.toml"), "x", 0o400u32)?
+        let victim = std.path.join(tmp.path(), "victim")
+        std.sys.Fs.create_dir_mode(victim, 0o700u32)?
+        std.sys.write_text(std.path.join(victim, "keep.txt"), "keep")?
+        let linked = std.path.join(snap_base, "bloodrun-bundle-${dead_pid}-100-4")
+        let ln = std.sys.command("ln")
+        ln.args = ["-s", victim.clone(), linked.clone()]
+        let _ = std.sys.Process.run(ln)?
+
+        // Age the good folder past the reuse window so cleanup may take it.
+        let past = std.sys.FileTime.At { value: std.time.Timestamp { ns: std.time.wall_ns() - 120_000_000_000i64 } }
+        match try std.sys.Fs.set_times(good.clone(), past, past) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TMPDIR", "${snap_base}/")
+            cleanup_stale_bundle_snapshots()
+        }
+        assert !(std.sys.Fs.exists(good) ?? false)
+        assert std.sys.Fs.exists(bad_mode) ?? false
+        assert std.sys.Fs.exists(bad_file_mode) ?? false
+        assert std.sys.Fs.exists(no_toml) ?? false
+        assert std.sys.Fs.exists(alive) ?? false
+        assert std.sys.Fs.exists(weird) ?? false
+        assert std.sys.Fs.exists(linked) ?? false
+        assert act_read(std.path.join(victim, "keep.txt")) == "keep"
+    }
+}
+
+test "account and connector sources name no login files or keychain entries" {
+    provide { std.sys.Host } {
+        let needles = forbidden_names()
+        assert needles.len() >= 12u64
+        let agents_dir: str = if std.sys.Fs.exists("agents/package.blood") ?? false { "agents" } else { "." }
+        let conn_dir = act_connectors_dir()
+        let checked = act_scan_source_tree(agents_dir, needles)
+        let checked2 = act_scan_source_tree(conn_dir, needles)
+        assert checked >= 5u64
+        assert checked2 >= 4u64
+    }
+}
+
+priv fn act_scan_source_tree(dir: str, needles: Vec<str>, checked_in: u64 = 0u64) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    let checked = checked_in
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        let st = std.sys.Fs.lstat(p) catch { std.sys.IoError { .. } => continue }
+        if st.kind == std.sys.FileKind.Dir {
+            checked = act_scan_source_tree(p, needles, checked)
+        } else if st.kind == std.sys.FileKind.File {
+            if !(e.name.ends_with(".blood") || e.name.ends_with(".toml") || e.name.ends_with(".lua") || e.name.ends_with(".mjs")) {
+                continue
+            }
+            let text = std.sys.Fs.read_text(p) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+            let low = act_lower(text)
+            for n in needles {
+                assert !text.contains(n)
+                assert !low.contains(act_lower(n))
+            }
+            checked += 1u64
+        }
+    }
+    checked
+}
+
+test "connector load works under /tmp linked parent and refuses links inside bundle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "braclink")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let conn_dir = std.path.join(tmp.path(), "conn")
+        std.sys.Fs.make_dir_all(conn_dir)?
+        std.sys.write_text(std.path.join(conn_dir, "connector.toml"), act_toml("/bin/true", "folder = \"DEMO_DIR\"\n"))?
+        // Build a path through the system /tmp alias, which is a symlink on macOS.
+        let leaf = tmp.path()
+        let cut: u64 = 0u64
+        for i in 0..leaf.len() {
+            if leaf.byte(i) == 47u8 {
+                cut = i + 1u64
+            }
+        }
+        let base_name = leaf[cut..leaf.len()].clone()
+        let alias = std.path.join("/tmp", base_name)
+        let alias_conn = std.path.join(alias, "conn")
+        if std.sys.Fs.exists(alias_conn) ?? false {
+            let loaded = load(alias_conn, false)?
+            assert loaded.connector.id == "fakeacct"
+            assert loaded.connector.dir.starts_with("/private/tmp/") || loaded.connector.dir.starts_with("/tmp/")
+        }
+        let ln = std.sys.command("ln")
+        ln.args = ["-s", "/dev/null", std.path.join(conn_dir, "map.lua")]
+        let _ = std.sys.Process.run(ln)?
+        assert (try load(conn_dir, false)) is .Err(Error { kind: .ReadFailed, .. })
+    }
+}
+
+test "status subject keeps only state email and plan never a token" {
+    assert acct_status_subject("{\"loggedIn\":true,\"email\":\"a@b.c\",\"subscriptionType\":\"pro\",\"token\":\"PLANTED-SECRET-99\"}", true) == "signed in a@b.c pro"
+    assert acct_status_subject("{\"loggedIn\":false}", true) == "not signed in"
+    assert acct_status_subject("{\"loggedIn\":true,\"email\":\"sk-ant-api03-abcdef\"}", true) == "signed in"
+    assert acct_status_subject("{\"loggedIn\":true,\"email\":\"\\u001b[31mred\"}", true) == "signed in"
+    assert acct_status_subject("token=PLANTED-SECRET-99", true) == "signed in"
+    assert acct_status_subject("garbage PLANTED-SECRET-99", false) == "unknown"
+    assert acct_status_subject("", true) == "signed in"
+    assert acct_status_subject("", false) == "unknown"
+    assert !acct_status_subject("{\"loggedIn\":true,\"email\":\"PLANTED-SECRET-99\"}", true).contains("PLANTED")
+}
+
+test "planted token in status output never reaches the account record" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracctstatus")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "fake-agent")
+        act_write_exec(script, "printf 'token=PLANTED-STATUS-TOKEN-77 signed in\\n'\n")?
+        let conn = parse(act_toml(script, "folder = \"FAKE_ACCOUNT_DIR\"\nstatus = [\"status\"]\n"), false)?
+        let root = std.path.join(tmp.path(), "accounts")
+        let store = AccountStore.new(root.clone())
+        let _info = store.add(conn, "leaky")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("USER", "t")
+            let text = store.status(conn, "leaky")?
+            assert text == "signed in"
+            assert !text.contains("PLANTED")
+            let raw = act_read(std.path.join(root, "fakeacct-leaky.account.json"))
+            assert !raw.contains("PLANTED")
+            assert raw.contains("\"status\":\"signed in\"")
+        }
+    }
+}
+
+test "odd account names are refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracctnames")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "fake-agent")
+        act_write_exec(script, "printf 'ok\\n'\n")?
+        let conn = parse(act_toml(script, "folder = \"FAKE_ACCOUNT_DIR\"\n"), false)?
+        let store = AccountStore.new(std.path.join(tmp.path(), "accounts"))
+        for bad in ["-", "_", "--", "-_", "_-", "a..b", "a/b", "..", "a b"] {
+            match try store.add(conn, bad) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == Error.Kind.BadValue,
+            }
+        }
+        let ok1 = store.add(conn, "a-1")?
+        assert ok1.name == "a-1"
+        let ok2 = store.add(conn, "_x")?
+        assert ok2.name == "_x"
+    }
+}
+
+test "removal refused while a session uses the account" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracctuse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "fake-agent")
+        act_write_exec(script, "while IFS= read -r line; do printf 'ECHO\\n'; done\n")?
+        let conn = parse(act_toml(script, "folder = \"FAKE_ACCOUNT_DIR\"\nlogin = [\"signin\"]\nlogout = [\"signout\"]\nstatus = [\"status\"]\n"), false)?
+        let root = std.path.join(tmp.path(), "accounts")
+        let store = AccountStore.new(root.clone())
+        let info = store.add(conn, "busy")?
+        store.choose(conn, "busy")?
+        let sel = store.resolve(conn, .None)?
+        let spec = with_account_selection(ProcessSpec { connector: conn.clone() }, sel)
+        let mgr = Manager.new(default_idle_ms(), 500u64)
+        defer Manager.close(move mgr)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("USER", "t")
+            let _pid = mgr.start("job-busy", spec, false)?
+            let in_use = mgr.keys_using_folder(info.folder.clone())
+            assert in_use.len() == 1u64
+            assert in_use[0] == "job-busy"
+            let plan = store.plan_remove(conn, "busy", in_use.clone())?
+            assert !plan.can_remove
+            assert plan.reason.contains("job-busy")
+            match try store.remove_confirmed(conn, plan.clone(), in_use.clone()) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == Error.Kind.BadValue,
+            }
+            assert std.sys.Fs.exists(info.folder) ?? false
+            // A parked session counts too, and a session started after
+            // planning still stops confirmation.
+            mgr.stop("job-busy", "test")
+            assert mgr.is_parked("job-busy")
+            let parked_use = mgr.keys_using_folder(info.folder.clone())
+            assert parked_use.len() == 1u64
+            let plan2 = store.plan_remove(conn, "busy", [])?
+            assert plan2.can_remove
+            match try store.remove_confirmed(conn, plan2, parked_use.clone()) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == Error.Kind.BadValue,
+            }
+            assert std.sys.Fs.exists(info.folder) ?? false
+            mgr.forget("job-busy")
+            let plan3 = store.plan_remove(conn, "busy", mgr.keys_using_folder(info.folder.clone()))?
+            assert plan3.can_remove
+            let res = store.remove_confirmed(conn, plan3, [])?
+            assert res.folder_deleted && res.manifest_deleted
+            assert !(std.sys.Fs.exists(info.folder) ?? false)
+        }
+    }
+}
+
+test "half removed account is shown and removal can finish it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "braccthalf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "fake-agent")
+        act_write_exec(script, "printf 'ok\\n'\n")?
+        let conn = parse(act_toml(script, "folder = \"FAKE_ACCOUNT_DIR\"\nlogin = [\"signin\"]\nlogout = [\"signout\"]\nstatus = [\"status\"]\n"), false)?
+        let root = std.path.join(tmp.path(), "accounts")
+        let store = AccountStore.new(root.clone())
+        let info = store.add(conn, "halfy")?
+        std.sys.write_text(std.path.join(info.folder, "state.txt"), "state")?
+        // Simulate the halfway state: folder gone, record still there.
+        std.sys.Fs.remove_tree(info.folder)?
+        let listed = store.list(conn)?
+        let found = act_find_info(listed.clone(), "halfy")
+        match move found {
+            .Some(f) => assert f.half_removed,
+            .None => assert false,
+        }
+        // Removal can be planned and confirmed to finish it.
+        let plan = store.plan_remove(conn, "halfy", [])?
+        assert plan.can_remove
+        let res = store.remove_confirmed(conn, plan, [])?
+        assert res.manifest_deleted
+        assert !res.folder_deleted
+        let after = store.list(conn)?
+        assert act_find_info(after, "halfy").is_none()
+    }
+}
+
+test "a failed or refused removal keeps the account listed so it can be tried again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bracctretry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "fake-agent")
+        act_write_exec(script, "printf 'ok\\n'\n")?
+        let conn = parse(act_toml(script, "folder = \"FAKE_ACCOUNT_DIR\"\nlogin = [\"signin\"]\nlogout = [\"signout\"]\nstatus = [\"status\"]\n"), false)?
+        let store = AccountStore.new(std.path.join(tmp.path(), "accounts"))
+        let info = store.add(conn, "work")?
+        store.choose(conn, "work")?
+        let plan = store.plan_remove(conn, "work", [])?
+
+        // The folder was swapped for a link after planning: nothing changes.
+        let aside = std.path.join(tmp.path(), "aside")
+        std.sys.Fs.rename(info.folder, aside)?
+        std.sys.Fs.symlink(aside, info.folder)?
+        assert (try store.remove_confirmed(conn, plan, [])).is_err()
+        match act_find_info(store.list(conn)?, "work") {
+            .Some(f) => assert f.is_active,
+            .None => assert false,
+        }
+        std.sys.Fs.remove(info.folder)?
+        std.sys.Fs.rename(aside, info.folder)?
+
+        // Deleting fails inside the folder: the account stays, then a retry works.
+        let locked = std.path.join(info.folder, "locked")
+        std.sys.Fs.create_dir_mode(locked, 0o700u32)?
+        std.sys.write_text(std.path.join(locked, "state.txt"), "state")?
+        act_chmod("500", locked)?
+        assert (try store.remove_confirmed(conn, plan, [])).is_err()
+        assert act_find_info(store.list(conn)?, "work").is_some()
+        act_chmod("700", locked)?
+        let done = store.remove_confirmed(conn, store.plan_remove(conn, "work", [])?, [])?
+        assert done.folder_deleted && done.manifest_deleted
+        assert act_find_info(store.list(conn)?, "work").is_none()
+    }
+}
+
+test "tampered record is reported by list not skipped" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "braccttamper")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "fake-agent")
+        act_write_exec(script, "printf 'ok\\n'\n")?
+        let conn = parse(act_toml(script, "folder = \"FAKE_ACCOUNT_DIR\"\n"), false)?
+        let root = std.path.join(tmp.path(), "accounts")
+        let store = AccountStore.new(root.clone())
+        let _info = store.add(conn, "tamperx")?
+        let mpath = std.path.join(root, "fakeacct-tamperx.account.json")
+        let rec = std.json.decode<AccountRecord>(act_read(mpath))?
+        let bad = AccountRecord { folder: "/elsewhere/not-ours", ..rec }
+        std.sys.write_text(mpath, std.json.encode(bad))?
+        match try store.list(conn) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.BadValue,
+        }
+    }
+}
+
+test "pane titles use plain display names" {
+    let conn = parse(act_toml("/bin/true", "folder = \"DEMO_DIR\"\nlogin = [\"signin\"]\nlogout = [\"signout\"]\n"), false)?
+    let si = acct_sign_in_launch(conn.clone(), "work", "/some/folder")
+    assert si.title == "Sign in to fakeacct — work"
+    let so = acct_sign_out_launch(conn.clone(), "work", "/some/folder")
+    assert so.title == "Sign out of fakeacct — work"
+}
