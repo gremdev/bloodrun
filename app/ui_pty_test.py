@@ -1070,11 +1070,44 @@ def test_api_key_cleanup(srv):
 
 
 
+def test_reading_needs_no_question(srv):
+    """Looking around a project asks nothing (macOS), a secret stays shut, and anything else still asks."""
+    if sys.platform != "darwin":
+        print("SKIP reading-without-a-question: needs the macOS sandbox")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port)
+        proj = os.path.realpath(proj)
+        _write(os.path.join(proj, "src", "a.ts"), "export const LOOK_AROUND = 1\n")
+        _write(os.path.join(proj, ".env"), "KEY=NEVER_SHOWN_4412\n")
+        base = len(srv.seen)
+        srv.set_script([
+            ("fast", reply(calls=[("r1", "shell", {"command": f"cd {proj} && ls -R src | head -200 && grep -rn 'LOOK_[A-Z]*' ."})])),
+            ("fast", reply(calls=[("r2", "shell", {"command": "true; echo NOW_IT_ASKS"})])),
+            ("fast", reply("READ_DONE")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("look around\r")
+        assert p.wait_screen("Run this command?", 8.0), p.screen_text()
+        assert "NOW_IT_ASKS" in p.screen_text(), f"The first question was for a reading command:\n{p.screen_text()}"
+        body = srv.seen[base + 1][1]
+        assert "a.ts" in body and "LOOK_AROUND" in body, body[-1500:]
+        assert "NEVER_SHOWN_4412" not in body, "a secret file was read without a question"
+        time.sleep(0.4)  # the box ignores keys for a moment
+        p.send("n\r")
+        assert p.wait_screen("READ_DONE", 8.0), p.screen_text()
+        p.send("/quit\r")
+        p.wait_exit(4.0)
+        p.close()
+        print("PASS 29-reading-needs-no-question")
+
+
 def test_ask_again_keeps_flags(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
-            ("fast", reply(calls=[("call_0", "shell", {"command": "echo ASKAGAIN_MARK_555"})])),
+            ("fast", reply(calls=[("call_0", "shell", {"command": "true; echo ASKAGAIN_MARK_555"})])),
             ("fast", reply("ASK_AFTER_DENY")),
         ])
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
@@ -1180,7 +1213,7 @@ def test_hidden_banner_compact(srv):
 
         # Long question in the banner offers no Allow and says to close overlay.
         gate2 = threading.Event()
-        long_cmd = "echo start\n" + "\n".join(f"echo L{i}" for i in range(10)) + "\necho END"
+        long_cmd = "true; echo start\n" + "\n".join(f"echo L{i}" for i in range(10)) + "\necho END"
         srv.set_script([
             ("hold", (gate2, reply(calls=[("call_1", "shell", {"command": long_cmd})]))),
             ("fast", reply("LONG_BANNER_DONE")),
@@ -1253,7 +1286,7 @@ def test_denied_shown_once_in_order(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
-            ("fast", reply(calls=[("call_0", "shell", {"command": "echo DUP_MARK_777"})])),
+            ("fast", reply(calls=[("call_0", "shell", {"command": "true; echo DUP_MARK_777"})])),
             ("fast", reply("AFTER_DENY")),
             ("fast", reply("AFTER_LATER")),
         ])
@@ -1643,7 +1676,7 @@ def test_approval_click_guard(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
-            ("fast", reply(calls=[("call_0", "shell", {"command": "echo CLICK_ALLOWED"})])),
+            ("fast", reply(calls=[("call_0", "shell", {"command": "true; echo CLICK_ALLOWED"})])),
             ("fast", reply("CLICK_DONE", usage=(1000, 50))),
         ])
         base = len(srv.seen)
@@ -1753,7 +1786,7 @@ def test_markdown_composer_scrollbar_motion(srv):
         odd_body += sse("message_stop")
         srv.set_script([
             ("fast", odd_body),
-            ("fast", reply(calls=[("ap1", "shell", {"command": "echo KEEP_APPROVAL_VISIBLE"})])),
+            ("fast", reply(calls=[("ap1", "shell", {"command": "true; echo KEEP_APPROVAL_VISIBLE"})])),
             ("fast", reply("AFTER_APPROVAL", usage=(100, 50))),
         ])
         p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
@@ -2311,6 +2344,7 @@ def main():
         ("test_copy_selected_text", test_copy_selected_text),
         ("test_summary_switch_failures", test_summary_switch_failures),
         ("test_api_key_cleanup", test_api_key_cleanup),
+        ("test_reading_needs_no_question", test_reading_needs_no_question),
         ("test_ask_again_keeps_flags", test_ask_again_keeps_flags),
         ("test_hidden_banner_compact", test_hidden_banner_compact),
         ("test_queued_saved_and_restored", test_queued_saved_and_restored),

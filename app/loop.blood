@@ -54,6 +54,7 @@ pub struct ApprovalRequest {
 /// so. When a UI is present it answers through `Approver`.
 pub service Approver {
     fn decide(req: ApprovalRequest) -> bool;
+    fn headless() -> bool { false }
 }
 
 /// The headless approver: always denies, so nothing is ever allowed silently.
@@ -61,6 +62,7 @@ pub layer Approver.Headless: Approver {
     fn decide(req: ApprovalRequest) -> bool {
         false
     }
+    fn headless() -> bool { true }
 }
 
 /// The outcome of one turn.
@@ -1094,8 +1096,31 @@ priv fn tool_outcome(id: str, r: tools.ToolResult) -> (core.Block, bool) {
 /// then asks for a different reason the call does not run. The result text
 /// is emitted once as ToolOutput so `--json` shows each tool's result;
 /// output is never sent as ToolArgs. The caller saves the result at once.
+priv fn readonly_headless_gate(decision: core.Decision, base: core.Decision) -> core.Decision {
+    match decision {
+        core.Decision.Allow => {
+            match base {
+                core.Decision.Ask { .. } => core.Decision.Ask { why: "headless read-only commands require approval" },
+                _ => decision,
+            }
+        }
+        _ => decision,
+    }
+}
+
 priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, tools.VirtualFiles, Approver } {
     let decision: core.Decision = lp.toolbox.decide(name, args)
+    if name == "shell" && Approver.headless() {
+        if decision is core.Decision.Allow {
+            match tools.shell_command_from_args(args.clone()) {
+                .Some(command) => {
+                    let base = perm.decide_tool(lp.toolbox.settings.clone(), lp.toolbox.context.clone(), "shell", "", command.clone())
+                    decision = readonly_headless_gate(decision, base)
+                }
+                .None => {},
+            }
+        }
+    }
     match decision {
         core.Decision.Deny { why } => {
             emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: "denied: ${why}", error: true })
@@ -1729,4 +1754,70 @@ pub fn Loop.drain_queued(mut lp: Loop) -> TurnResult needs {
         }
     }
     last
+}
+
+priv fn ro_headless_test_model() -> core.Model {
+    core.Model {
+        id: "fake-1",
+        provider: "fake",
+        wire: core.Wire.AnthropicMessages,
+        limits: core.Limits { window: .Some(200000), input: .Some(180000), output: .Some(8192), source: core.LimitSource.Setting, checked_at: 0 },
+        r#in: [core.Modality.Text],
+        tools: true,
+        price: core.Price { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 },
+        cache: core.Cache { mode: core.CacheMode.Explicit, min_tokens: 1, ttls: [300] },
+    }
+}
+
+priv fn ro_headless_test_loop(project: str, root: str) -> (Loop, session.Store) needs { std.sys.Fs, std.sys.Clock } fails { session.Error } {
+    let settings = config.Settings.defaults()
+    let prov = provider.Provider.from_config("fake", config.Provider { wire: core.Wire.AnthropicMessages, url: "http://127.0.0.1:11434/v1", key: "" })
+    let model = ro_headless_test_model()
+    let store = session.Store.new(root.clone())
+    let sess = session.Store.create(store, "test", project.clone())?
+    let sid = sess.meta.id.clone()
+    let prefix = context.Prefix.new("You are a test assistant.", "", Vec.new<context.SkillRef>(), "", Vec.new<wire.Tool>())
+    let opts = context.Options.new(sid)
+    opts.cwd = project.clone()
+    opts.date = "2026-12-28"
+    let ctx = context.Session.new(model.clone(), prefix, opts)
+    let pctx = perm.Context { mode: config.Mode.Ask, project: project.clone() }
+    let tb = tools.Toolbox.new(settings, pctx, std.path.join(root.clone(), "spill"))
+    let ch = std.sync.Channel.new<LoopEvent>(64u64)
+    let sink = ch.sink()
+    let sink2 = sink.share()
+    let lp = Loop.new(prov, model, sess, move ctx, tb, LoopConfig { max_steps: 10, json: false }, Queued.new(), sink2, .Some(ch))
+    std.sync.Sink.release(move sink)
+    (lp, store)
+}
+
+priv fn ro_headless_block_text(block: core.Block) -> str {
+    match block {
+        core.Block.Text { text } => text.clone(),
+        core.Block.ToolResult { blocks, .. } => {
+            let out = ""
+            for inner in blocks { out.push(ro_headless_block_text(inner.clone())) }
+            out
+        }
+        _ => "",
+    }
+}
+
+test "readonly headless candidate is refused before execution" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+        if std.os.target() != std.os.Os.MacOs || !(std.sys.Fs.exists("/usr/bin/sandbox-exec") catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.eprintln("SKIP readonly headless sandbox: macOS and /usr/bin/sandbox-exec are required")
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("ro-headless-gate-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        std.sys.Fs.write(std.path.join(dir.clone(), ".env"), std.bytes.of_str("SECRET=classified-marker\n"))?
+        let (lp, _store) = ro_headless_test_loop(dir.clone(), std.path.join(dir.clone(), "data"))?
+        let (block, _) = run_one_tool(mut lp, "call-read", "shell", "{\"command\":\"grep -r classified-marker\",\"timeout_ms\":5000}")
+        let text = ro_headless_block_text(block.clone())
+        assert text.contains("denied: permission required")
+        assert !text.contains("SECRET=classified-marker")
+        close_loop_session(move lp)
+    }
 }
