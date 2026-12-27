@@ -22,11 +22,12 @@ pub struct ApprovalReply {
 
 pub enum UiEvent {
     LoopEv(LoopEvent)
+    /// The mode the user switched to needs no question.
+    ApprovalWithdrawn { qid: str }
     ApprovalAsk { qid: str, call_id: str, name: str, args: str, why: str }
     ToolStatus { call_id: str, label: str }
     TurnDone { result: TurnResult, duration_ms: u64 }
     CompactDone { outcome: CompactOutcome }
-    ModeApplied { mode: config.Mode }
     AutoCompactApplied { enabled: bool }
     ModelSwitched { provider: str, model: str, limits: core.Limits, price: Option<core.Price>, ok: bool, message: str }
     ProviderConfigured { provider: str, model: str, limits: core.Limits, price: Option<core.Price>, ok: bool, message: str, saved_line: str }
@@ -38,7 +39,6 @@ pub enum UiEvent {
 pub enum WorkerJob {
     RunTurn { prompt: str }
     Compact { focus: str }
-    SetMode { mode: config.Mode }
     SetAutoCompact { enabled: bool }
     SwitchModel { provider: str, model: str, summarize_first: bool }
     FetchModels { fetch_id: u64, provider_name: str, wire: core.Wire, url: str, key: str, local: bool }
@@ -61,6 +61,14 @@ priv fn flag_set(s: std.sync.Shared<std.sync.Mutex<bool>>, v: bool) {
     std.sync.Shared.with_mutex<bool, ()>(s, { mut b => b = v })
 }
 
+priv fn mode_get(s: std.sync.Shared<std.sync.Mutex<config.Mode>>) -> config.Mode {
+    std.sync.Shared.with_mutex<config.Mode, config.Mode>(s, { mut m => m })
+}
+
+priv fn mode_set(s: std.sync.Shared<std.sync.Mutex<config.Mode>>, v: config.Mode) {
+    std.sync.Shared.with_mutex<config.Mode, ()>(s, { mut m => m = v })
+}
+
 priv fn next_counter(s: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
     std.sync.Shared.with_mutex<u64, u64>(s, { mut n => {
         n += 1u64
@@ -74,10 +82,19 @@ pub layer Approver.Ui(
     waker: terminal.Waker,
     next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
     cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
+    mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>>,
 ): Approver needs { terminal.TermWakeSys } {
+    fn mode() -> Option<config.Mode> {
+        .Some(mode_get(mode_now))
+    }
+    // The screen answers through `ask`, which can also end without an answer.
     fn decide(req: ApprovalRequest) -> bool {
+        let _ = req
+        false
+    }
+    fn ask(req: ApprovalRequest) -> Verdict {
         if std.tasks.scope_cancelled() || flag_get(cancel_req) {
-            return false
+            return .Deny
         }
         let seq = next_counter(next_qid)
         let qid = "q-${seq}"
@@ -90,36 +107,49 @@ pub layer Approver.Ui(
             why: req.why.clone(),
         }) {
             .Ok(_) => {},
-            .Err(_) => return false,
+            .Err(_) => return .Deny,
         }
         let _ = waker.wake()
-        let allowed = loop {
+        let verdict: Verdict = loop {
             if std.tasks.scope_cancelled() || flag_get(cancel_req) {
-                break false
+                break .Deny
+            }
+            let now = mode_get(mode_now)
+            let is_free = false
+            for m in req.free_modes {
+                if m == now {
+                    is_free = true
+                }
+            }
+            if is_free {
+                break .ModeChanged
             }
             match std.sync.Channel.recv_timeout(reply_ch, 50_000_000u64) {
                 .Ok(rep) => {
                     if rep.id == qid {
                         // A cancel that arrived with the answer always wins.
                         if std.tasks.scope_cancelled() || flag_get(cancel_req) {
-                            break false
+                            break .Deny
                         }
-                        break rep.allow
+                        break if rep.allow { .Allow } else { .Deny }
                     }
                     // Stale answer for an earlier question id: ignore.
                 },
                 .Err(std.sync.RecvTimeoutError.Timeout) => {
                     if std.tasks.scope_cancelled() || flag_get(cancel_req) {
-                        break false
+                        break .Deny
                     }
                 },
-                .Err(std.sync.RecvTimeoutError.Closed) => break false,
+                .Err(std.sync.RecvTimeoutError.Closed) => break .Deny,
             }
         }
-        let st_lbl = if allowed { "running" } else { "denied" }
+        if verdict == .ModeChanged {
+            let _ = std.sync.Sink.send(ask_sink, UiEvent.ApprovalWithdrawn { qid: qid.clone() })
+        }
+        let st_lbl = if verdict == .Deny { "denied" } else { "running" }
         let _ = std.sync.Sink.send(ask_sink, UiEvent.ToolStatus { call_id: req.id.clone(), label: st_lbl })
         let _ = waker.wake()
-        allowed
+        verdict
     }
 }
 
@@ -309,6 +339,7 @@ priv fn mode_to_tui(m: config.Mode) -> bloodrun_tui.PermMode {
         config.Mode.Ask => .AskFirst,
         config.Mode.AutoEdit => .AutoEdit,
         config.Mode.PlanOnly => .PlanOnly,
+        config.Mode.FullAuto => .FullAuto,
     }
 }
 
@@ -317,6 +348,7 @@ priv fn mode_from_tui(m: bloodrun_tui.PermMode) -> config.Mode {
         .AskFirst => config.Mode.Ask,
         .AutoEdit => config.Mode.AutoEdit,
         .PlanOnly => config.Mode.PlanOnly,
+        .FullAuto => config.Mode.FullAuto,
     }
 }
 
@@ -979,6 +1011,7 @@ priv fn exec_turn(
     move cancel_src: std.tasks.CancelSource,
     next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
     cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
+    mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>>,
     waker: terminal.Waker,
 ) -> (TurnResult, u64) needs {
     std.sys.Fs,
@@ -1018,7 +1051,7 @@ priv fn exec_turn(
             }
             let skill_cat = lp.skill_catalog.clone()
             provide { SkillFiles(skill_cat) } {
-                provide { Approver.Ui(approve_sink, reply_ch, waker_approve, next_qid, cancel_req) } {
+                provide { Approver.Ui(approve_sink, reply_ch, waker_approve, next_qid, cancel_req, mode_now) } {
                     result = Loop.run_turn(mut lp, prompt)
                 }
             }
@@ -1133,6 +1166,7 @@ priv fn ui_worker_loop(
     move csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
     move cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
     move next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
+    move mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>>,
     settings_init: config.Settings,
     cwd: str,
     root: str,
@@ -1204,7 +1238,7 @@ priv fn ui_worker_loop(
                         set_csrc_slot(csrc_slot, .Some(move csrc))
                         let rep_ch = std.sync.Channel.new<ApprovalReply>(4u64)
                         set_sink_slot(rep_sink_slot, .Some(rep_ch.sink()))
-                        let (result, dur) = exec_turn(mut lp, prompt, ui_sink, move rep_ch, move csrc_task, next_qid, cancel_req, waker)
+                        let (result, dur) = exec_turn(mut lp, prompt, ui_sink, move rep_ch, move csrc_task, next_qid, cancel_req, mode_now, waker)
                         set_sink_slot(rep_sink_slot, .None)
                         set_csrc_slot(csrc_slot, .None)
                         flag_set(cancel_req, false)
@@ -1252,18 +1286,6 @@ priv fn ui_worker_loop(
                         let _ = waker.wake()
                     },
                 }
-            },
-            WorkerJob.SetMode { mode } => {
-                settings.mode = mode
-                match move std.mem.replace(mut lp_opt, .None) {
-                    .Some(lp) => {
-                        lp.toolbox.context.mode = mode
-                        put_lp_opt(mut lp_opt, move lp)
-                    },
-                    .None => {},
-                }
-                let _ = std.sync.Sink.send(ui_sink, UiEvent.ModeApplied { mode })
-                let _ = waker.wake()
             },
             WorkerJob.SetAutoCompact { enabled } => {
                 settings.compact.auto = enabled
@@ -1654,6 +1676,7 @@ priv fn ui_worker_loop(
     release_csrc_slot(move csrc_slot)
     std.sync.Shared.release_mutex(move cancel_req)
     std.sync.Shared.release_mutex(move next_qid)
+    std.sync.Shared.release_mutex(move mode_now)
     match move lp_opt {
         .Some(lp) => close_loop_session(move lp),
         .None => {},
@@ -2054,6 +2077,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     let csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
     let cancel_req: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
     let next_qid: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>> = std.sync.Shared.new_mutex<config.Mode>(settings.mode)
     let queued = Queued.new()
 
     let scratch: [u8; 4096] = [0; 4096]
@@ -2070,7 +2094,6 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     let last_notify: Option<(notify.EventKind, u64)> = .None
     let turn_counter: u64 = 0u64
     let active_turn_running = false
-    let pending_mode: Option<config.Mode> = .None
     let pending_auto_compact: Option<bool> = .None
     let pending_model_switch: Option<(str, str, bool)> = .None
     let model_switch_running = false
@@ -2089,6 +2112,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
             let w_cs = csrc_slot.share()
             let w_cr = cancel_req.share()
             let w_qid = next_qid.share()
+            let w_mode = mode_now.share()
             ui_worker_loop(
                 job_ch,
                 move w_lp,
@@ -2097,6 +2121,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                 move w_cs,
                 move w_cr,
                 move w_qid,
+                move w_mode,
                 settings_w,
                 cwd_w,
                 root_w,
@@ -2146,6 +2171,13 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                 state.input_dirty = true
                                 send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", name, why, 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone())
                             },
+                            UiEvent.ApprovalWithdrawn { qid } => {
+                                if state.pending_approval is .Some(req) && req.id == qid {
+                                    state.pending_approval = .None
+                                    bloodrun_tui.refresh_viewport_h(mut state)
+                                    state.input_dirty = true
+                                }
+                            },
                             UiEvent.TurnDone { result, duration_ms } => {
                                 let _ = bloodrun_tui.flush_reveal(mut state)
                                 active_turn_running = false
@@ -2174,11 +2206,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                         send_ui_notification(mut h, notify_enabled, .Failed, "bloodrun", active_tab_title.clone(), safe, duration_ms, focus_state, mut last_notify, notify_target, notify_settings.clone())
                                     },
                                 }
-                                // Flush pending mode / auto-compact changes between turns.
-                                if pending_mode is .Some(pm) {
-                                    pending_mode = .None
-                                    let _ = job_sink.try_send(WorkerJob.SetMode { mode: pm })
-                                }
+                                // Flush a pending auto-compact change between turns.
                                 if pending_auto_compact is .Some(pa) {
                                     pending_auto_compact = .None
                                     let _ = job_sink.try_send(WorkerJob.SetAutoCompact { enabled: pa })
@@ -2228,12 +2256,6 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                                 } else {
                                     let _ = bloodrun_tui.push_inline_row(mut state, "compact failed: ${plain_text(outcome.message)}", bloodrun_tui.KIND_ERROR)
                                 }
-                                state.input_dirty = true
-                            },
-                            UiEvent.ModeApplied { mode } => {
-                                settings.mode = mode
-                                state.mode = mode_to_tui(mode)
-                                state.pending_mode_label = ""
                                 state.input_dirty = true
                             },
                             UiEvent.AutoCompactApplied { enabled } => {
@@ -2660,11 +2682,9 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
                             },
                             .CycleMode { mode } => {
                                 let m = mode_from_tui(mode)
-                                if active_turn_running {
-                                    pending_mode = .Some(m)
-                                } else {
-                                    let _ = job_sink.try_send(WorkerJob.SetMode { mode: m })
-                                }
+                                // In force at once, also for a turn that is running.
+                                mode_set(mode_now, m)
+                                settings.mode = m
                                 changed = true
                             },
                             .OpenPalette => {
@@ -2974,6 +2994,7 @@ pub fn run_ui(args: Vec<str>) -> u8 needs {
     release_csrc_slot(move csrc_slot)
     std.sync.Shared.release_mutex(move cancel_req)
     std.sync.Shared.release_mutex(move next_qid)
+    std.sync.Shared.release_mutex(move mode_now)
     std.sync.Shared.release_mutex_with(move lp_init_slot) { move o =>
         match move o { .Some(lp) => close_loop_session(move lp), .None => {} }
     }

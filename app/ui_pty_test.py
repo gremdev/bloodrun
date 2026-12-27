@@ -632,7 +632,7 @@ def test_main_flows(srv):
         assert p.read_until("LONG_WRITE_OK", 10.0, start_pos=m), p.screen_text()
         print("PASS 2-long-write-allowed-at-once")
 
-        # mode change while working stays pending until turn finishes
+        # a mode change while working counts from the next tool call
         gate = threading.Event()
         srv.set_script([
             ("hold", (gate, reply(calls=[("call_0", "write", {"path": "new.txt", "content": "hello"})]))),
@@ -641,16 +641,38 @@ def test_main_flows(srv):
         m = p.mark()
         p.send("write slow\r")
         p.drain(0.25)
-        p.send("\x1b[Z")  # Shift+Tab / Tab cycles mode
         p.send("\t")
-        assert p.read_until("after turn", 5.0, start_pos=m), f"Expected pending mode notice:\n{strip_ansi(p.buf[m:])}"
+        assert p.wait_screen("auto edit", 5.0), p.screen_text()
         gate.set()
-        assert p.read_until("Allow this action", 10.0, start_pos=m), "Write should still ask while mode change is pending!"
-        assert not os.path.exists(os.path.join(proj, "new.txt"))
+        assert p.read_until("MODE_DONE", 10.0, start_pos=m), p.screen_text()
+        assert open(os.path.join(proj, "new.txt")).read() == "hello"
+        assert "Allow this action" not in strip_ansi(p.buf[m:])
+        print("PASS 3-mode-applies-at-the-next-call")
+
+        # full auto: one Enter, then a waiting question is answered by the change
+        srv.set_script([
+            ("fast", reply(calls=[("call_0", "shell", {"command": "echo $(echo ONE) > one.txt"})])),
+            ("fast", reply(calls=[("call_1", "shell", {"command": "echo $(echo TWO) > two.txt"})])),
+            ("fast", reply(calls=[("call_2", "shell", {"command": "echo x > .bloodrun/config.toml"})])),
+            ("fast", reply("FULL_DONE")),
+        ])
+        m = p.mark()
+        p.send("go\r")
+        assert p.wait_screen("Run this command?", 8.0), p.screen_text()
+        p.send("\t")
+        assert p.wait_screen("Full auto runs every command", 5.0), p.screen_text()
+        assert not os.path.exists(os.path.join(proj, "one.txt"))
+        p.send("\r")
+        assert p.wait_screen("settings folder", 10.0), p.screen_text()
+        assert open(os.path.join(proj, "one.txt")).read() == "ONE\n"
+        assert open(os.path.join(proj, "two.txt")).read() == "TWO\n"
+        assert "full auto" in p.screen_text(), p.screen_text()
         time.sleep(0.35)
         p.send("n\r")
-        assert p.read_until("MODE_DONE", 10.0, start_pos=m)
-        print("PASS 3-mode-applies-after-turn")
+        assert p.read_until("FULL_DONE", 10.0, start_pos=m), p.screen_text()
+        p.send("\t\t")
+        assert p.wait_screen("ask first", 5.0), p.screen_text()
+        print("PASS 3-full-auto")
 
         # quit immediately during a held turn exits promptly
         gate2 = threading.Event()
