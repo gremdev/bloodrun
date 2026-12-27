@@ -3844,7 +3844,7 @@ def test_chat_history_sessions(srv):
         print("PASS history-rename")
 
         p.send("/export\r")
-        assert p.read_until("exported chat to", 5.0), p.screen_text()
+        assert p.read_until("Saved this chat as", 5.0), p.screen_text()
         p.drain(0.2)
         mds = glob.glob(os.path.join(proj, "*.md"))
         assert mds, "no markdown export written"
