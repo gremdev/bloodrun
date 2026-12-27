@@ -1,0 +1,591 @@
+namespace wire.plain_text
+
+// A deterministic, line-oriented tool format for models without native tool
+// calling. A call has a header, one JSON object line, and a closing marker:
+//
+// <bloodrun-tool name="edit" id="call-1">
+// {"path":"a.txt","old_text":"a","new_text":"b"}
+// </bloodrun-tool>
+//
+// The id is optional in model output. Decoders assign stable ids when it is
+// absent. Candidates are held until complete and valid, so bad input becomes
+// text rather than a partial tool call.
+
+priv const CALL_PREFIX: str = "<bloodrun-tool name=\""
+priv const CALL_END: str = "</bloodrun-tool>"
+priv const RESULT_END: str = "</bloodrun-tool-result>"
+
+/// Maximum bytes retained for one incomplete call candidate.
+pub const MAX_CANDIDATE_BYTES: u64 = 65_536
+
+priv struct Header {
+    name: str
+    id: str,
+}
+
+@derive(Copy)
+priv struct FenceLine {
+    char: u8
+    len: u64
+    rest: u64,
+}
+
+/// Describe tools in deterministic system text. Tool order and schema bytes
+/// are preserved; no clock, random value or generated id is used.
+pub fn system_prompt(system: str, tools: [wire.Tool]) -> str fails { wire.Error } {
+    if tools.len() == 0 {
+        return system.clone()
+    }
+    let out = system.clone()
+    if !out.is_empty() {
+        out.push("\n\n")
+    }
+    out.push("TOOLS\n")
+    out.push("To call a tool, emit its header, one JSON object argument line, and the closing marker, each on its own line. Do not nest calls. A call must not be put inside a code block. The id is optional and must be unique. Tool results return as user text with a bloodrun-tool-result header, one JSON string line, and a closing marker.\n")
+    for tool in tools {
+        if !safe_token(tool.name) {
+            fail wire.Error.BadMessage
+        }
+        if !object_json(tool.parameters) {
+            fail wire.Error.BadJson
+        }
+        out.push("Tool: ")
+        out.push(tool.name)
+        out.push("\nDescription: ")
+        out.push(tool.description)
+        out.push("\nParameters (JSON Schema): ")
+        out.push(tool.parameters)
+        out.push("\nCall format:\n<bloodrun-tool name=\"")
+        out.push(tool.name)
+        out.push("\" id=\"call-1\">\n{}\n</bloodrun-tool>\n")
+    }
+    out
+}
+
+/// Encode one history message as plain text. Tool results become user-visible
+/// text blocks; their content is a JSON string so newlines and marker-like
+/// file content cannot change the framing.
+pub fn encode_message(msg: wire.Message) -> str fails { wire.Error } {
+    let out = ""
+    let results: u64 = 0
+    for block in msg.blocks {
+        match block {
+            core.Block.Text { text } => {
+                if msg.role is wire.Role.Tool {
+                    fail wire.Error.BadMessage
+                }
+                out.push(text)
+            },
+            core.Block.Thinking { text: _, sig: _ } => {
+                if msg.role is wire.Role.User || msg.role is wire.Role.Tool {
+                    fail wire.Error.UnsupportedBlock
+                }
+            },
+            core.Block.RedactedThinking { data: _ } => {
+                if msg.role is wire.Role.User || msg.role is wire.Role.Tool {
+                    fail wire.Error.UnsupportedBlock
+                }
+            },
+            core.Block.ToolUse { id, name, args } => {
+                if !(msg.role is wire.Role.Assistant) {
+                    fail wire.Error.BadMessage
+                }
+                append_call(mut out, name, id, args)?
+            },
+            core.Block.ToolResult { id, blocks, error } => {
+                if !(msg.role is wire.Role.Tool) {
+                    fail wire.Error.BadMessage
+                }
+                append_result(mut out, id, blocks, error)?
+                results += 1
+            },
+            core.Block.Media { kind: _, mime: _, blob: _ } => fail wire.Error.UnsupportedMedia,
+        }
+    }
+    if msg.role is wire.Role.Tool && results == 0 {
+        fail wire.Error.BadMessage
+    }
+    out
+}
+
+/// Adapt a neutral request for an existing text-only provider encoder. Tools
+/// move into the system text, assistant calls become marker text, and tool
+/// results become user text. Explicit cache points are cleared because block
+/// positions no longer match the transformed messages.
+pub fn prepare_request(req: wire.Request) -> wire.Request fails { wire.Error } {
+    let prepared = wire.Request {
+        model: req.model.clone(),
+        system: system_prompt(req.system, req.tools)?,
+        messages: Vec.new(),
+        tools: Vec.new(),
+        tool_choice: .None,
+        max_tokens: req.max_tokens,
+        prompt_cache_key: req.prompt_cache_key.clone(),
+        cache: wire.CachePoints.off(),
+    }
+    for msg in req.messages {
+        let text = encode_message(msg)?
+        let role = if msg.role is wire.Role.Tool { wire.Role.User } else { msg.role }
+        prepared.messages.push(wire.Message.new(role, [core.Block.Text { text }]))
+    }
+    prepared
+}
+
+priv fn append_call(mut out: str, name: str, id: str, args: str) fails { wire.Error } {
+    if !safe_token(name) || (!id.is_empty() && !safe_token(id)) {
+        fail wire.Error.BadMessage
+    }
+    if !object_json(args) {
+        fail wire.Error.BadJson
+    }
+    if args.contains("\n") || args.contains("\r") {
+        fail wire.Error.BadMessage
+    }
+    start_line(mut out)
+    out.push(CALL_PREFIX)
+    out.push(name)
+    if !id.is_empty() {
+        out.push("\" id=\"")
+        out.push(id)
+    }
+    out.push("\">\n")
+    out.push(args)
+    out.push("\n")
+    out.push(CALL_END)
+    out.push("\n")
+}
+
+priv fn append_result(mut out: str, id: str, blocks: [core.Block], error: bool) fails { wire.Error } {
+    if !safe_token(id) {
+        fail wire.Error.BadMessage
+    }
+    let text = ""
+    for block in blocks {
+        match block {
+            core.Block.Text { text: part } => text.push(part),
+            core.Block.Media { kind: _, mime: _, blob: _ } => fail wire.Error.UnsupportedMedia,
+            _ => fail wire.Error.UnsupportedBlock,
+        }
+    }
+    start_line(mut out)
+    out.push("<bloodrun-tool-result id=\"")
+    out.push(id)
+    out.push("\" error=\"")
+    out.push(if error { "true" } else { "false" })
+    out.push("\">\n")
+    let w = std.json.Writer.new()
+    w.str(text)
+    out.push(w.finish())
+    out.push("\n")
+    out.push(RESULT_END)
+    out.push("\n")
+}
+
+priv fn start_line(mut out: str) {
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+}
+
+priv fn safe_token(token: str) -> bool {
+    if token.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < token.len() {
+        let b = token.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) ||
+            (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn object_json(text: str) -> bool {
+    try {
+        let doc = std.json.Doc.parse(text)?
+        doc.root().is_object()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum SegmentKind {
+    Text
+    Tool
+}
+
+priv struct Segment {
+    kind: SegmentKind
+    text: str
+    id: str
+    name: str
+    args: str,
+}
+
+/// Incremental decoder for the plain-text tool format. Feed arbitrary byte
+/// chunks and call finish once. Invalid UTF-8 in ordinary text is replaced
+/// deterministically and invalidates a tool candidate; malformed and
+/// incomplete candidates are emitted only as text.
+pub struct Decoder {
+    priv pending: std.bytes.Bytes
+    priv segments: Vec<Segment>
+    priv ids: Vec<str>
+    priv in_call: bool
+    priv call_name: str
+    priv call_id: str
+    priv call_raw: str
+    priv call_args: str
+    priv call_args_seen: bool
+    priv call_valid: bool
+    priv call_depth: u64
+    priv fence_char: u8
+    priv fence_len: u64
+    priv tool_count: u64
+    priv terminal: bool,
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        pending: std.bytes.Bytes.new(),
+        segments: Vec.new(),
+        ids: Vec.new(),
+        in_call: false,
+        call_name: "",
+        call_id: "",
+        call_raw: "",
+        call_args: "",
+        call_args_seen: false,
+        call_valid: false,
+        call_depth: 0,
+        fence_char: 0u8,
+        fence_len: 0,
+        tool_count: 0,
+        terminal: false,
+    }
+}
+
+/// Decode more response bytes. Complete ordinary lines stream as TextDelta;
+/// tool events are released together after a whole valid call arrives.
+pub fn Decoder.feed(mut d: Decoder, chunk: [u8]) -> Vec<core.Event> {
+    let out: Vec<core.Event> = []
+    if d.terminal {
+        return out
+    }
+    d.pending.push_bytes(chunk)
+    drain(mut d, false, mut out)
+    out
+}
+
+/// Flush a final unterminated line, turn any truncated candidate back into
+/// text, and emit exactly one Done event.
+pub fn Decoder.finish(mut d: Decoder) -> Vec<core.Event> {
+    let out: Vec<core.Event> = []
+    if d.terminal {
+        return out
+    }
+    drain(mut d, true, mut out)
+    if d.in_call {
+        let raw = d.call_raw.clone()
+        push_text(mut d, raw, mut out)
+        clear_call(mut d)
+    }
+    let reason = if d.tool_count > 0 { core.StopReason.ToolUse } else { core.StopReason.EndTurn }
+    out.push(core.Event.Done { reason })
+    d.terminal = true
+    out
+}
+
+/// Assemble content blocks in reply order. Adjacent text lines coalesce.
+pub fn Decoder.blocks(d: Decoder) -> Vec<core.Block> {
+    let out: Vec<core.Block> = []
+    for segment in d.segments {
+        if segment.kind is SegmentKind.Text {
+            out.push(core.Block.Text { text: segment.text.clone() })
+        } else {
+            out.push(core.Block.ToolUse {
+                id: segment.id.clone(),
+                name: segment.name.clone(),
+                args: segment.args.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn drain(mut d: Decoder, eof: bool, mut out: Vec<core.Event>) {
+    loop {
+        let total = d.pending.len()
+        if total == 0 {
+            break
+        }
+        let nl = std.bytes.find_byte(d.pending.view_of(), 0, total, 10u8)
+        if nl == total && !eof {
+            break
+        }
+        let end = if nl < total { nl + 1 } else { total }
+        let raw = d.pending.view_range(0, end)
+        let valid_utf8 = std.bytes.is_valid_utf8(raw)
+        let line = std.text.from_utf8_lossy(raw)
+        d.pending.consume(end)
+        process_line(mut d, line, valid_utf8, mut out)
+        if nl == total {
+            break
+        }
+    }
+}
+
+priv fn process_line(mut d: Decoder, line: str, valid_utf8: bool, mut out: Vec<core.Event>) {
+    let content = line_content(line)
+    if d.in_call {
+        // Fence-like argument content is call data, never decoder framing.
+        process_candidate(mut d, line, content, valid_utf8, mut out)
+        return
+    }
+    if d.fence_char != 0u8 {
+        if valid_utf8 && fence_closes(content, d.fence_char, d.fence_len) {
+            d.fence_char = 0u8
+            d.fence_len = 0
+        }
+        push_text(mut d, line, mut out)
+        return
+    }
+    if valid_utf8 {
+        let opening = parse_fence_line(content)
+        if opening is .Some(fence) {
+            d.fence_char = fence.char
+            d.fence_len = fence.len
+            push_text(mut d, line, mut out)
+            return
+        }
+    }
+    let header: Option<Header> = if valid_utf8 { parse_header(content) } else { .None }
+    if header is .Some(h) {
+        if line.len() > MAX_CANDIDATE_BYTES {
+            push_text(mut d, line, mut out)
+            return
+        }
+        d.in_call = true
+        d.call_name = h.name.clone()
+        d.call_id = h.id.clone()
+        d.call_raw = line.clone()
+        d.call_args = ""
+        d.call_args_seen = false
+        d.call_valid = true
+        d.call_depth = 1
+    } else {
+        push_text(mut d, line, mut out)
+    }
+}
+
+priv fn process_candidate(mut d: Decoder, line: str, content: str, valid_utf8: bool, mut out: Vec<core.Event>) {
+    let exceeds = if line.len() > MAX_CANDIDATE_BYTES {
+        true
+    } else {
+        d.call_raw.len() > MAX_CANDIDATE_BYTES - line.len()
+    }
+    if exceeds {
+        let raw = d.call_raw.clone()
+        push_text(mut d, raw, mut out)
+        push_text(mut d, line, mut out)
+        clear_call(mut d)
+        return
+    }
+    d.call_raw.push(line)
+    if !valid_utf8 {
+        d.call_valid = false
+    }
+    let nested = content.starts_with("<bloodrun-tool")
+    if nested {
+        d.call_valid = false
+        d.call_depth += 1
+    }
+    if content == CALL_END {
+        if d.call_depth > 1 {
+            d.call_depth -= 1
+            d.call_valid = false
+            return
+        }
+        if d.call_valid && d.call_args_seen && object_json(d.call_args) {
+            emit_call(mut d, mut out)
+        } else {
+            let raw = d.call_raw.clone()
+            push_text(mut d, raw, mut out)
+            clear_call(mut d)
+        }
+        return
+    }
+    if !d.call_args_seen {
+        d.call_args = content.clone()
+        d.call_args_seen = true
+    } else {
+        // Pretty-printed JSON, raw newlines in strings, and nested markers all
+        // invalidate the candidate instead of being guessed at.
+        d.call_valid = false
+    }
+}
+
+priv fn emit_call(mut d: Decoder, mut out: Vec<core.Event>) {
+    let id = if d.call_id.is_empty() { unused_id(d.ids, d.tool_count + 1) } else { d.call_id.clone() }
+    if contains_id(d.ids, id) {
+        let raw = d.call_raw.clone()
+        push_text(mut d, raw, mut out)
+        clear_call(mut d)
+        return
+    }
+    out.push(core.Event.ToolStart { id: id.clone(), name: d.call_name.clone() })
+    out.push(core.Event.ToolArgs { id: id.clone(), args: d.call_args.clone() })
+    out.push(core.Event.ToolEnd { id: id.clone() })
+    d.ids.push(id.clone())
+    d.segments.push(Segment {
+        kind: SegmentKind.Tool,
+        text: "",
+        id,
+        name: d.call_name.clone(),
+        args: d.call_args.clone(),
+    })
+    d.tool_count += 1
+    clear_call(mut d)
+}
+
+priv fn unused_id(ids: [str], start: u64) -> str {
+    let n = start
+    loop {
+        let id = "call-"
+        std.text.push_u64(mut id, n)
+        if !contains_id(ids, id) {
+            break id
+        }
+        n += 1
+    }
+}
+
+priv fn contains_id(ids: [str], id: str) -> bool {
+    for existing in ids {
+        if existing == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clear_call(mut d: Decoder) {
+    d.in_call = false
+    d.call_name = ""
+    d.call_id = ""
+    d.call_raw = ""
+    d.call_args = ""
+    d.call_args_seen = false
+    d.call_valid = false
+    d.call_depth = 0
+}
+
+priv fn push_text(mut d: Decoder, text: str, mut out: Vec<core.Event>) {
+    if text.is_empty() {
+        return
+    }
+    out.push(core.Event.TextDelta { text: text.clone() })
+    if d.segments.len() > 0 {
+        let last = d.segments.len() - 1
+        if d.segments[last].kind is SegmentKind.Text {
+            d.segments[last].text.push(text)
+            return
+        }
+    }
+    d.segments.push(Segment {
+        kind: SegmentKind.Text,
+        text: text.clone(),
+        id: "",
+        name: "",
+        args: "",
+    })
+}
+
+priv fn parse_fence_line(line: str) -> Option<FenceLine> {
+    let spaces: u64 = 0
+    while spaces < line.len() && spaces < 4 && line.byte(spaces) == 32u8 {
+        spaces += 1
+    }
+    if spaces > 3 || spaces >= line.len() {
+        return .None
+    }
+    let char = line.byte(spaces)
+    if char != 96u8 && char != 126u8 {
+        return .None
+    }
+    let end = spaces
+    while end < line.len() && line.byte(end) == char {
+        end += 1
+    }
+    let len = end - spaces
+    if len < 3 {
+        return .None
+    }
+    .Some(FenceLine { char, len, rest: end })
+}
+
+priv fn fence_closes(line: str, marker: u8, minimum: u64) -> bool {
+    let parsed = parse_fence_line(line)
+    if parsed is .Some(fence) {
+        if fence.char != marker || fence.len < minimum {
+            return false
+        }
+        let i = fence.rest
+        while i < line.len() {
+            let b = line.byte(i)
+            if b != 32u8 && b != 9u8 {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    false
+}
+
+priv fn line_content(line: str) -> str {
+    let end = line.len()
+    if end > 0 && line.byte(end - 1) == 10u8 {
+        let cut = end - 1
+        if cut > 0 && line.byte(cut - 1) == 13u8 {
+            return line[0..cut - 1].clone()
+        }
+        return line[0..cut].clone()
+    }
+    if end > 0 && line.byte(end - 1) == 13u8 {
+        return line[0..end - 1].clone()
+    }
+    line.clone()
+}
+
+priv fn parse_header(line: str) -> Option<Header> {
+    if line.len() < CALL_PREFIX.len() + 2 || !line.starts_with(CALL_PREFIX) || !line.ends_with("\">") {
+        return .None
+    }
+    let rest_end = line.len() - 2
+    if rest_end < CALL_PREFIX.len() {
+        return .None
+    }
+    let rest = line[CALL_PREFIX.len()..rest_end].clone()
+    let id_at = rest.find("\" id=\"") ?? rest.len()
+    let name = rest[0..id_at].clone()
+    if !safe_token(name) {
+        return .None
+    }
+    if id_at == rest.len() {
+        return .Some(Header { name, id: "" })
+    }
+    let id_start = id_at + 6
+    if id_start > rest.len() {
+        return .None
+    }
+    let id = rest[id_start..rest.len()].clone()
+    if !safe_token(id) {
+        return .None
+    }
+    .Some(Header { name, id })
+}
