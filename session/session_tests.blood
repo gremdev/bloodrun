@@ -1,0 +1,1658 @@
+namespace session
+
+priv fn note(text: str) -> core.EntryKind {
+    core.EntryKind.Note { text: text.clone() }
+}
+
+priv fn user(text: str) -> core.EntryKind {
+    core.EntryKind.User { blocks: [core.Block.Text { text: text.clone() }] }
+}
+
+priv fn assistant(text: str, blob: str) -> core.EntryKind {
+    core.EntryKind.Assistant {
+        blocks: [
+            core.Block.Text { text: text.clone() },
+            core.Block.Media { kind: core.Modality.Image, mime: "image/png", blob: blob.clone() },
+        ],
+    }
+}
+
+priv fn sample_kinds(blob: str) -> Vec<core.EntryKind> {
+    let kinds: Vec<core.EntryKind> = []
+    kinds.push(user("hello \"world\"\nsecond line"))
+    kinds.push(assistant("reply with media \u{1F600}", blob))
+    kinds.push(core.EntryKind.Tool {
+        call: "c1",
+        blocks: [core.Block.ToolResult {
+            id: "c1",
+            blocks: [core.Block.Text { text: "tool output" }, core.Block.Thinking { text: "hmm", sig: "sig" }],
+            error: false,
+        }],
+        error: false,
+    })
+    kinds.push(core.EntryKind.Compact { summary: "goal: ship" })
+    kinds.push(core.EntryKind.Model { provider: "openrouter", model: "gpt-oss-120b" })
+    kinds.push(note("AGENTS.md changed"))
+    kinds
+}
+
+priv fn sample_session(store: Store, title: str) -> Session needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let s = Store.create(store, title, "/work/proj")?
+    errdefer Session.close(move s)
+    let blob = Store.put_blob(store, std.bytes.of_str("image-bytes"))?
+    let kinds = sample_kinds(blob)
+    for kind in move kinds {
+        let _ = Session.add(mut s, move kind)?
+    }
+    s
+}
+
+priv fn reopen_count(store: Store, id: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let s = Store.open(store, id)?
+    defer Session.close(move s)
+    Session.count(s)
+}
+
+priv fn meta_for(id: str) -> Meta {
+    Meta {
+        id: id.clone(),
+        title: "T",
+        created: 1,
+        updated: 1,
+        cwd: "/work",
+        model: "",
+        parent: .None,
+        branch_point: .None,
+    }
+}
+
+priv fn line_count(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in bytes {
+        if b == 10u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn ln_cmd(target: str, link: str) -> std.sys.Command {
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c")
+    cmd.args.push("ln -s \"$1\" \"$2\"")
+    cmd.args.push("sh")
+    cmd.args.push(target.clone())
+    cmd.args.push(link.clone())
+    cmd
+}
+
+test "json lines append, reopen and resume" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let (e1, e2, id): (core.Entry, core.Entry, str) = {
+            let s = Store.create(store, "Build the thing", "/work/proj")?
+            defer Session.close(move s)
+            assert !s.meta.id.is_empty()
+            assert s.meta.title == "Build the thing"
+            assert s.meta.cwd == "/work/proj"
+            assert s.meta.created == 0
+            assert s.meta.parent is .None
+            assert Session.count(s) == 0
+
+            let e1 = Session.add(mut s, user("first"))?
+            assert e1.id == "e1"
+            assert e1.parent is .None
+            std.sys.Clock.Test.advance(std.time.millis(7))
+            let e2 = Session.add(mut s, note("second\nline with \"quotes\""))?
+            assert e2.id == "e2"
+            assert e2.parent == .Some("e1")
+            assert e2.time == 7
+            assert Session.count(s) == 2
+
+            let path = session_path("/data", s.meta.id)
+            let raw = std.sys.Fs.read_text(path)?
+            let lines = raw.lines()
+            assert lines.len() == 2
+            assert raw.ends_with("\n")
+            assert raw.contains("\\n")
+            let first = std.json.decode<core.Entry>(lines[0])?
+            assert first == e1
+            let second = std.json.decode<core.Entry>(lines[1])?
+            assert second == e2
+            assert second.kind == core.EntryKind.Note { text: "second\nline with \"quotes\"" }
+            (e1, e2, s.meta.id.clone())
+        }
+
+        let e3: core.Entry = {
+            let reopened = Store.open(store, id)?
+            defer Session.close(move reopened)
+            assert reopened.recovered_bytes == 0
+            assert reopened.recovered_lines == 0
+            assert reopened.corrupt_lines == 0
+            assert Session.count(reopened) == 2
+            let loaded = Session.entries(reopened)?
+            assert loaded[0] == e1
+            assert loaded[1] == e2
+            assert reopened.meta.title == "Build the thing"
+            Session.add(mut reopened, note("third"))?
+        }
+        let again = Store.open(store, id)?
+        defer Session.close(move again)
+        assert Session.count(again) == 3
+        assert Session.entry(again, 2)? == e3
+
+        let dup = core.Entry { id: "e1", parent: .None, time: 1, kind: note("dup") }
+        let duplicate = try {
+            Session.append(mut again, dup)?
+            false
+        } catch {
+            Error.DuplicateEntry { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert duplicate
+        let bad = core.Entry { id: "../escape", parent: .None, time: 1, kind: note("bad") }
+        let rejected = try {
+            Session.append(mut again, bad)?
+            false
+        } catch {
+            Error.BadId => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert rejected
+        assert Session.count(again) == 3
+    }
+}
+
+test "listing, deleting and branching" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let (source_id, source_entries): (str, Vec<core.Entry>) = {
+            let source = sample_session(store, "Source")?
+            defer Session.close(move source)
+            assert Session.count(source) == 6
+            let entries = Session.entries(source)?
+            assert entries[0].parent is .None
+            assert entries[1].parent == .Some("e1")
+            assert entries[5].parent == .Some("e5")
+            (source.meta.id.clone(), entries)
+        }
+
+        {
+            let full = Store.branch(store, source_id, .None, "")?
+            defer Session.close(move full)
+            assert full.meta.id != source_id
+            assert full.meta.parent == .Some(source_id.clone())
+            assert full.meta.branch_point is .None
+            assert full.meta.title == "Source (branch)"
+            assert Session.count(full) == 6
+            assert Session.entry(full, 2)? == source_entries[2]
+            let next = Session.add(mut full, note("branch only"))?
+            assert next.id == "e7"
+            assert next.parent == .Some("e6")
+        }
+        {
+            let source_again = Store.open(store, source_id)?
+            defer Session.close(move source_again)
+            assert Session.count(source_again) == 6
+        }
+
+        {
+            let partial = Store.branch(store, source_id, .Some("e3"), "Partial")?
+            defer Session.close(move partial)
+            assert partial.meta.title == "Partial"
+            assert partial.meta.branch_point == .Some("e3")
+            assert Session.count(partial) == 3
+            assert Session.entry(partial, 2)?.id == "e3"
+            let p4 = Session.add(mut partial, note("after cut"))?
+            assert p4.id == "e4"
+            assert p4.parent == .Some("e3")
+        }
+
+        let missing = try {
+            let none_branch = Store.branch(store, source_id, .Some("nope"), "")?
+            Session.close(move none_branch)
+            false
+        } catch {
+            Error.MissingEntry { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert missing
+
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        let third_id = {
+            let third = Store.create(store, "Third", "/work")?
+            defer Session.close(move third)
+            let _ = Session.add(mut third, note("later"))?
+            third.meta.id.clone()
+        }
+        let metas = Store.list(store)?
+        assert metas.len() == 4
+        assert metas[metas.len() - 1].id == third_id
+        assert metas[0].updated <= metas[metas.len() - 1].updated
+
+        let partial_id: str = {
+            let partial = Store.branch(store, source_id, .Some("e3"), "Partial again")?
+            defer Session.close(move partial)
+            partial.meta.id.clone()
+        }
+        assert Store.delete(store, partial_id)?
+        assert !Store.delete(store, partial_id)?
+        let gone = try {
+            let gone_open = Store.open(store, partial_id)?
+            Session.close(move gone_open)
+            false
+        } catch {
+            Error.MissingSession { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert gone
+
+        let unsafe_open = try {
+            let bad_open = Store.open(store, "../x")?
+            Session.close(move bad_open)
+            false
+        } catch {
+            Error.BadId => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert unsafe_open
+        let unsafe_delete = try {
+            let _ = Store.delete(store, "a/b")?
+            false
+        } catch {
+            Error.BadId => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert unsafe_delete
+    }
+}
+
+test "tasks are saved durably and reloaded" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let t1 = core.Task {
+            id: "t1",
+            title: "Plan",
+            brief: "Plan it",
+            paths: ["src/a.blood"],
+            agent: "claude",
+            account: .Some("work"),
+            needs: [],
+            state: core.AgentState.Working,
+            worktree: .Some("/tmp/wt1"),
+            report: .None,
+        }
+        let t2 = core.Task {
+            id: "t2",
+            title: "Build",
+            brief: "Build it",
+            paths: [],
+            agent: "opencode",
+            account: .None,
+            needs: ["t1"],
+            state: core.AgentState.Queued,
+            worktree: .None,
+            report: .None,
+        }
+        let id: str = {
+            let s = Store.create(store, "Orchestrate", "/work")?
+            defer Session.close(move s)
+            Session.save_tasks(s, [t1.clone(), t2.clone()])?
+            let loaded = Store.load_tasks(store, s.meta.id)?
+            assert loaded.len() == 2
+            assert loaded[0] == t1
+            assert loaded[1] == t2
+            assert Session.load_tasks(s)?.len() == 2
+            s.meta.id.clone()
+        }
+
+        let path = session_path("/data", id)
+        std.sys.Fs.write(path, std.bytes.of_str("{\"id\":\"e1\""))?
+        let done = t1.clone()
+        done.state = core.AgentState.Done
+        {
+            let reopened = Store.open(store, id)?
+            defer Session.close(move reopened)
+            assert reopened.recovered_bytes > 0
+            assert Store.load_tasks(store, id)?.len() == 2
+            Session.save_tasks(reopened, [done.clone(), t2.clone()])?
+            let after = Store.load_tasks(store, id)?
+            assert after[0].state == core.AgentState.Done
+            assert after[0] == done
+        }
+
+        let empty_id = {
+            let empty = Store.create(store, "No tasks", "/work")?
+            defer Session.close(move empty)
+            empty.meta.id.clone()
+        }
+        assert Store.load_tasks(store, empty_id)?.len() == 0
+    }
+}
+
+test "undo originals are content addressed and merged per turn" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let (id, e1): (str, core.Entry) = {
+            let s = Store.create(store, "Edits", "/work")?
+            defer Session.close(move s)
+            let e1 = Session.add(mut s, user("edit files"))?
+            let files: Vec<(str, Option<Vec<u8>>)> = [
+                ("/work/a.txt", .Some(std.bytes.of_str("original a"))),
+                ("/work/empty.txt", .Some(Vec.new())),
+                ("/work/new.txt", .None),
+            ]
+            let snap = Store.save_originals(store, s.meta.id, e1.id, files)?
+            assert snap.session == s.meta.id
+            assert snap.turn == e1.id
+            assert snap.files.len() == 3
+            assert snap.files[0].existed
+            assert snap.files[1].existed
+            assert !snap.files[2].existed
+            assert snap.files[2].blob == ""
+            let blob_count = std.sys.Fs.list("/data/blobs")?.len()
+            assert blob_count == 2
+
+            std.sys.Clock.Test.advance(std.time.millis(5))
+            let more: Vec<(str, Option<Vec<u8>>)> = [
+                ("/work/a.txt", .Some(std.bytes.of_str("changed a"))),
+                ("/work/b.txt", .Some(std.bytes.of_str("original a"))),
+            ]
+            let merged = Store.save_originals(store, s.meta.id, e1.id, more)?
+            assert merged.files.len() == 4
+            assert std.sys.Fs.list("/data/blobs")?.len() == 2
+            let loaded = match Store.load_originals(store, s.meta.id, e1.id)? {
+                .Some(v) => v,
+                .None => fail Error.Corrupt { what: "missing snapshot" },
+            }
+            assert loaded.files.len() == 4
+            assert loaded.files[0].path == "/work/a.txt"
+            let a_bytes = match Store.original_bytes(store, loaded.files[0])? {
+                .Some(v) => v,
+                .None => fail Error.Corrupt { what: "missing original" },
+            }
+            assert std.text.from_utf8(a_bytes)? == "original a"
+            let empty_bytes = match Store.original_bytes(store, loaded.files[1])? {
+                .Some(v) => v,
+                .None => fail Error.Corrupt { what: "missing empty original" },
+            }
+            assert empty_bytes.len() == 0
+            let created = Store.original_bytes(store, loaded.files[2])?
+            assert created is .None
+            assert loaded.files[3].path == "/work/b.txt"
+            assert loaded.files[3].blob == loaded.files[0].blob
+
+            Session.record_undo(mut s, e1.id)?
+            assert Session.count(s) == 2
+            assert Session.entry(s, 1)?.kind == core.EntryKind.Undo { target: e1.id.clone() }
+            (s.meta.id.clone(), e1)
+        }
+        {
+            let reopened = Store.open(store, id)?
+            defer Session.close(move reopened)
+            assert Session.entry(reopened, 1)?.kind == core.EntryKind.Undo { target: e1.id.clone() }
+            let missing = try {
+                Session.record_undo(mut reopened, "nope")?
+                false
+            } catch {
+                Error.MissingEntry { .. } => true,
+                _ => fail Error.Corrupt { what: "unexpected" },
+            }
+            assert missing
+        }
+
+        let branch = Store.branch(store, id, .Some(e1.id.clone()), "Undo branch")?
+        defer Session.close(move branch)
+        let copied = match Store.load_originals(store, branch.meta.id, e1.id)? {
+            .Some(v) => v,
+            .None => fail Error.Corrupt { what: "branch lost originals" },
+        }
+        assert copied.files.len() == 4
+        assert copied.session == branch.meta.id
+        assert copied.turn == e1.id
+        let branch_a = match Store.original_bytes(store, copied.files[0])? {
+            .Some(v) => v,
+            .None => fail Error.Corrupt { what: "missing branch original" },
+        }
+        assert std.text.from_utf8(branch_a)? == "original a"
+        assert Store.load_originals(store, id, "e9")? is .None
+    }
+}
+
+test "blobs are compressed once by content hash and verified" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let raw: str = ""
+        for _ in 0..400 {
+            raw.push("bloodrun blob content line\n")
+        }
+        let bytes = std.bytes.of_str(raw)
+        let hash = Store.put_blob(store, bytes.view_of())?
+        assert hash.len() == 64
+        assert hash == content_hash(bytes.view_of())
+        let path = blob_path("/data", hash)
+        assert std.sys.Fs.exists(path)?
+        let compressed_size = std.sys.Fs.stat(path)?.len
+        assert compressed_size < bytes.len()
+        let first_file = std.sys.Fs.read(path)?
+
+        // Storing again deduplicates without writing another file.
+        let again = Store.put_blob(store, bytes.view_of())?
+        assert again == hash
+        assert std.sys.Fs.list("/data/blobs")?.len() == 1
+        let second_file = std.sys.Fs.read(path)?
+        assert second_file == first_file
+        let back = Store.get_blob(store, hash)?
+        assert back == bytes
+        assert Store.has_blob(store, hash)?
+        assert !Store.has_blob(store, content_hash(std.bytes.of_str("other").view_of()))?
+
+        // Different content gets a different hash.
+        let other = std.bytes.of_str("different bytes")
+        let other_hash = Store.put_blob(store, other.view_of())?
+        assert other_hash != hash
+        assert std.sys.Fs.list("/data/blobs")?.len() == 2
+        assert Store.get_blob(store, other_hash)? == other
+
+        // Missing and damaged blobs are reported clearly.
+        let missing_hash = content_hash(std.bytes.of_str("not stored").view_of())
+        let missing = try {
+            let _ = Store.get_blob(store, missing_hash)?
+            false
+        } catch {
+            Error.MissingBlob { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert missing
+        std.sys.Fs.write(path, std.bytes.of_str("not gzip"))?
+        let damaged = try {
+            let _ = Store.get_blob(store, hash)?
+            false
+        } catch {
+            Error.BadBlob { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert damaged
+        let invalid = try {
+            let _ = Store.get_blob(store, "../bad")?
+            false
+        } catch {
+            Error.BadBlob { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert invalid
+
+        // Wrong gzip content with the right name fails the hash check.
+        let fake = Store.put_blob(store, std.bytes.of_str("real content").view_of())?
+        let fake_path = blob_path("/data", fake)
+        let compressed_other = std.compress.gzip.compress(std.bytes.of_str("different content"))
+        std.sys.Fs.write(fake_path, compressed_other)?
+        let mismatch = try {
+            let _ = Store.get_blob(store, fake)?
+            false
+        } catch {
+            Error.BadBlob { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert mismatch
+    }
+}
+
+test "gzip decompression has a real output cap" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.with_blob_cap("/data", DEFAULT_SIZE_CAP, 1024)
+        // Small content round-trips under the cap.
+        let small = std.bytes.of_str("small enough")
+        let small_hash = Store.put_blob(store, small.view_of())?
+        assert Store.get_blob(store, small_hash)? == small
+
+        // A compressed expansion past the store's cap is refused.
+        let zeros = Vec.filled<u8>(4096, 0u8)
+        let bomb_hash = content_hash(zeros.view_of())
+        let compressed = std.compress.gzip.compress(zeros.view_of())
+        assert compressed.len() < 1024
+        std.sys.Fs.make_dir_all("/data/blobs")?
+        std.sys.Fs.write(blob_path("/data", bomb_hash), compressed)?
+        let refused = try {
+            let _ = Store.get_blob(store, bomb_hash)?
+            false
+        } catch {
+            Error.BadBlob { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert refused
+    }
+}
+
+test "large tool output goes to a blob while head and tail stay in memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let small = std.bytes.of_str("small output")
+        let kept = Store.store_output(store, small.view_of())?
+        assert kept.blob is .None
+        assert !kept.truncated
+        assert kept.size == small.len()
+        assert kept.head == small
+        assert kept.tail.len() == 0
+        assert !std.sys.Fs.exists("/data/blobs")?
+
+        let big = std.bytes.Bytes.with_capacity(OUTPUT_BLOB_THRESHOLD + 1000)
+        for i in 0..(OUTPUT_BLOB_THRESHOLD + 1000) {
+            big.push_byte(65u8 + (i % 26).to_u8())
+        }
+        let big_bytes = std.bytes.Bytes.into_vec(move big)
+        let stored = Store.store_output(store, big_bytes.view_of())?
+        assert stored.truncated
+        assert stored.size == big_bytes.len()
+        assert stored.head.len() == OUTPUT_HEAD_BYTES
+        assert stored.tail.len() == OUTPUT_TAIL_BYTES
+        assert stored.head[0] == big_bytes[0]
+        assert stored.tail[stored.tail.len() - 1] == big_bytes[big_bytes.len() - 1]
+        let hash = match stored.blob {
+            .Some(h) => h,
+            .None => fail Error.Corrupt { what: "large output not stored" },
+        }
+        assert Store.get_blob(store, hash)? == big_bytes
+        let compressed_size = std.sys.Fs.stat(blob_path("/data", hash))?.len
+        assert compressed_size < big_bytes.len()
+
+        let (id, entry): (str, core.Entry) = {
+            let session = Store.create(store, "Media", "/work")?
+            defer Session.close(move session)
+            let entry = Session.add(mut session, assistant("see image", hash))?
+            assert entry.kind == assistant("see image", hash)
+            (session.meta.id.clone(), entry)
+        }
+        let reopened = Store.open(store, id)?
+        defer Session.close(move reopened)
+        assert Session.entry(reopened, 0)? == entry
+    }
+}
+
+test "truncation at every byte offset loses at most the last line" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let (id, original): (str, Vec<core.Entry>) = {
+            let s = sample_session(store, "Truncate me")?
+            defer Session.close(move s)
+            (s.meta.id.clone(), Session.entries(s)?)
+        }
+        let path = session_path("/data", id)
+        let raw = std.sys.Fs.read(path)?
+        assert raw.len() > 0
+        assert raw[raw.len() - 1] == 10u8
+
+        let boundaries: Vec<u64> = []
+        for i in 0..raw.len() {
+            if raw[i] == 10u8 {
+                boundaries.push(i + 1)
+            }
+        }
+        assert boundaries.len() == original.len()
+
+        let offset: u64 = 0
+        while offset <= raw.len() {
+            let prefix: Vec<u8> = if offset == 0 {
+                Vec.new()
+            } else {
+                raw.view_of()[0..offset].to_vec()
+            }
+            std.sys.Fs.write(path, prefix)?
+
+            let expected: u64 = 0
+            let valid_end: u64 = if boundaries.len() == 0 {
+                0
+            } else {
+                let end: u64 = 0
+                for b in boundaries {
+                    if b <= offset {
+                        expected += 1
+                        end = b
+                    }
+                }
+                end
+            }
+            let appended: core.Entry = {
+                let opened = Store.open(store, id)?
+                defer Session.close(move opened)
+                assert Session.count(opened) == expected
+                for i in 0..expected {
+                    assert Session.entry(opened, i)? == original[i]
+                }
+                let dropped = offset - valid_end
+                assert opened.recovered_bytes == dropped
+                if dropped == 0 {
+                    assert opened.recovered_lines == 0
+                } else {
+                    assert opened.recovered_lines == 1
+                }
+                // Every byte that was on disk is still there; a torn line only gains "#\n".
+                let on_disk = std.sys.Fs.read(path)?
+                let sealed: u64 = if dropped == 0 { 0 } else { 2 }
+                assert on_disk.len() == offset + sealed
+                for i in 0..offset {
+                    assert on_disk[i] == raw[i]
+                }
+
+                let appended = Session.add(mut opened, note("after offset ${offset}"))?
+                assert appended.id == "e${expected + 1}"
+                if expected == 0 {
+                    assert appended.parent is .None
+                } else {
+                    assert appended.parent == .Some("e${expected}")
+                }
+                appended
+            }
+            {
+                let again = Store.open(store, id)?
+                defer Session.close(move again)
+                assert Session.count(again) == expected + 1
+                assert Session.entry(again, expected)? == appended
+            }
+            offset += 1
+        }
+    }
+}
+
+test "corrupt middle line is kept and later entries still load and list" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let (id, e1, e3, e4): (str, core.Entry, core.Entry, core.Entry) = {
+            let s = Store.create(store, "Corrupt middle", "/work")?
+            defer Session.close(move s)
+            let e1 = Session.add(mut s, note("one"))?
+            std.sys.Clock.Test.advance(std.time.millis(10))
+            let _ = Session.add(mut s, note("two"))?
+            std.sys.Clock.Test.advance(std.time.millis(10))
+            let e3 = Session.add(mut s, note("three"))?
+            std.sys.Clock.Test.advance(std.time.millis(10))
+            let e4 = Session.add(mut s, note("four"))?
+            assert e4.time == 30
+            (s.meta.id.clone(), e1, e3, e4)
+        }
+
+        let path = session_path("/data", id)
+        let lines = std.sys.Fs.read_text(path)?.lines()
+        assert lines.len() == 4
+        let combined = std.bytes.Bytes.new()
+        combined.push_str(lines[0])
+        combined.push_byte(10u8)
+        combined.push_str("not json\n")
+        combined.push_str(lines[2])
+        combined.push_byte(10u8)
+        combined.push_str(lines[3])
+        combined.push_byte(10u8)
+        let corrupt_raw = std.bytes.Bytes.into_vec(move combined)
+        std.sys.Fs.write(path, corrupt_raw)?
+
+        let e5: core.Entry = {
+            let opened = Store.open(store, id)?
+            defer Session.close(move opened)
+            assert Session.count(opened) == 3
+            assert opened.corrupt_lines == 1
+            assert opened.corrupt_bytes == 9
+            assert opened.recovered_bytes == 0
+            assert opened.recovered_lines == 0
+            assert Session.entry(opened, 0)? == e1
+            assert Session.entry(opened, 1)? == e3
+            assert Session.entry(opened, 2)? == e4
+            assert std.sys.Fs.read(path)? == corrupt_raw
+
+            let metas = Store.list(store)?
+            assert metas.len() == 1
+            assert metas[0].updated == 30
+
+            let e5 = Session.add(mut opened, note("five"))?
+            assert e5.id == "e5"
+            assert e5.parent == .Some("e4")
+            let after = std.sys.Fs.read_text(path)?
+            assert after.contains("not json\n")
+            assert after.ends_with("\n")
+            e5
+        }
+        {
+            let again = Store.open(store, id)?
+            defer Session.close(move again)
+            assert Session.count(again) == 4
+            assert again.corrupt_lines == 1
+            assert Session.entry(again, 3)? == e5
+        }
+
+        let id2: str = {
+            let s2 = Store.create(store, "Bad final", "/work")?
+            defer Session.close(move s2)
+            std.sys.Clock.Test.advance(std.time.millis(20))
+            let _ = Session.add(mut s2, note("ok"))?
+            s2.meta.id.clone()
+        }
+        let p2 = session_path("/data", id2)
+        let raw2 = std.sys.Fs.read(p2)?
+        let with_bad = std.bytes.Bytes.new()
+        with_bad.push_bytes(raw2.view_of())
+        with_bad.push_str("garbage\nmore junk\n")
+        let raw2_bad = std.bytes.Bytes.into_vec(move with_bad)
+        std.sys.Fs.write(p2, raw2_bad)?
+        let opened2 = Store.open(store, id2)?
+        defer Session.close(move opened2)
+        assert opened2.corrupt_lines == 2
+        assert opened2.recovered_bytes == 0
+        assert Session.count(opened2) == 1
+        assert std.sys.Fs.read(p2)? == raw2_bad
+        let listed = Store.list(store)?
+        for meta in listed {
+            if meta.id == id2 {
+                assert meta.updated == 50
+            }
+        }
+    }
+}
+
+test "metadata and entry ids read from disk are validated against the file name" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let good = Store.create(store, "Good", "/work")?
+        let good_id = good.meta.id.clone()
+        Session.close(move good)
+
+        let bad = meta_for("../escape")
+        let bad_text = std.json.encode(bad)
+        std.sys.Fs.write("/data/sessions/innocent.json", std.bytes.of_str(bad_text))?
+        let alias = meta_for("victim")
+        std.sys.Fs.write("/data/sessions/alias.json", std.bytes.of_str(std.json.encode(alias)))?
+
+        let metas = Store.list(store)?
+        assert metas.len() == 1
+        assert metas[0].id == good_id
+
+        let refused = try {
+            let m = Store.open(store, "innocent")?
+            Session.close(move m)
+            false
+        } catch {
+            Error.BadId => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert refused
+        let refused_alias = try {
+            let m = Store.open(store, "alias")?
+            Session.close(move m)
+            false
+        } catch {
+            Error.BadId => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert refused_alias
+
+        // An unsafe entry id in a line is skipped as corrupt; later entries
+        // stay readable.
+        std.sys.Fs.write("/data/sessions/entries.json", std.bytes.of_str(std.json.encode(meta_for("entries"))))?
+        std.sys.Fs.write("/data/sessions/entries.jsonl", std.bytes.of_str(""))?
+        let l1 = std.json.encode(core.Entry { id: "../escape", parent: .None, time: 1, kind: note("bad") })
+        let l2 = std.json.encode(core.Entry { id: "e2", parent: .None, time: 2, kind: note("good") })
+        let body = "${l1}\n${l2}\n"
+        std.sys.Fs.write("/data/sessions/entries.jsonl", std.bytes.of_str(body))?
+        let opened = Store.open(store, "entries")?
+        defer Session.close(move opened)
+        assert opened.corrupt_lines == 1
+        assert Session.count(opened) == 1
+        assert Session.entry(opened, 0)?.id == "e2"
+        assert std.sys.Fs.read_text("/data/sessions/entries.jsonl")? == body
+    }
+}
+
+test "a second writer is refused while a session is open" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let id: str = {
+            let first = Store.create(store, "Locked", "/work")?
+            defer Session.close(move first)
+            let id = first.meta.id.clone()
+            let refused = try {
+                let second = Store.open(store, id)?
+                Session.close(move second)
+                false
+            } catch {
+                Error.Io { .. } => true,
+                _ => fail Error.Corrupt { what: "unexpected" },
+            }
+            assert refused
+            let _ = Session.add(mut first, note("still mine"))?
+            id
+        }
+        let reopened = Store.open(store, id)?
+        defer Session.close(move reopened)
+        assert Session.count(reopened) == 1
+    }
+}
+
+test "pruning removes oldest sessions first and collects unreferenced blobs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let shared_hash = Store.put_blob(store, std.bytes.of_str("shared content").view_of())?
+        let old_hash = Store.put_blob(store, std.bytes.of_str("old only content").view_of())?
+        let mid_hash = Store.put_blob(store, std.bytes.of_str("middle content").view_of())?
+        let new_hash = Store.put_blob(store, std.bytes.of_str("new only content").view_of())?
+
+        let (s1_id, e1): (str, core.Entry) = {
+            let s1 = Store.create(store, "Oldest", "/work")?
+            defer Session.close(move s1)
+            let e1 = Session.add(mut s1, user("one"))?
+            let _ = Session.add(mut s1, assistant("old shared", shared_hash))?
+            let _ = Session.add(mut s1, assistant("old unique", old_hash))?
+            let _ = Store.save_originals(store, s1.meta.id, e1.id, [("/work/orig.txt", .Some(std.bytes.of_str("undo original")))])?
+            Session.save_tasks(s1, [core.Task {
+                id: "t1",
+                title: "One",
+                brief: "First",
+                paths: [],
+                agent: "claude",
+                account: .None,
+                needs: [],
+                state: core.AgentState.Working,
+                worktree: .None,
+                report: .None,
+            }])?
+            (s1.meta.id.clone(), e1)
+        }
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+
+        let s2_id: str = {
+            let s2 = Store.create(store, "Middle", "/work")?
+            defer Session.close(move s2)
+            let _ = Session.add(mut s2, user("two"))?
+            let _ = Session.add(mut s2, assistant("mid", mid_hash))?
+            s2.meta.id.clone()
+        }
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+
+        let s3_id: str = {
+            let s3 = Store.create(store, "Newest", "/work")?
+            defer Session.close(move s3)
+            let _ = Session.add(mut s3, user("three"))?
+            let _ = Session.add(mut s3, assistant("new shared", shared_hash))?
+            let _ = Session.add(mut s3, assistant("new unique", new_hash))?
+            s3.meta.id.clone()
+        }
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+
+        let orphan_hash = Store.put_blob(store, std.bytes.of_str("orphan content never referenced").view_of())?
+        let total_before = Store.total_bytes(store)?
+        assert total_before > 0
+        assert Store.has_blob(store, orphan_hash)?
+        assert Store.has_blob(store, shared_hash)?
+
+        let cap1 = total_before - 1
+        let store1 = Store.with_cap("/data", cap1)
+        let report1 = Store.prune(store1)?
+        assert report1.bytes_before == total_before
+        assert report1.removed_sessions.len() == 0
+        assert report1.removed_blobs == 1
+        assert report1.bytes_after <= cap1
+        assert !Store.has_blob(store, orphan_hash)?
+        {
+            let check1 = Store.open(store, s1_id)?
+            defer Session.close(move check1)
+            assert Session.count(check1) == 3
+        }
+
+        let total_after_orphan = Store.total_bytes(store)?
+        let cap2 = total_after_orphan - 1
+        let store2 = Store.with_cap("/data", cap2)
+        let report2 = Store.prune(store2)?
+        assert report2.removed_sessions.len() == 1
+        assert report2.removed_sessions[0] == s1_id
+        assert report2.removed_blobs == 2
+        assert report2.bytes_after <= cap2
+        assert report2.bytes_after == Store.total_bytes(store)?
+        {
+            let check2 = Store.open(store, s2_id)?
+            defer Session.close(move check2)
+            assert Session.count(check2) == 2
+        }
+        {
+            let check3 = Store.open(store, s3_id)?
+            defer Session.close(move check3)
+            assert Session.count(check3) == 3
+        }
+        assert !Store.has_blob(store, old_hash)?
+        assert Store.has_blob(store, mid_hash)?
+        assert Store.has_blob(store, new_hash)?
+        assert Store.has_blob(store, shared_hash)?
+        assert Store.get_blob(store, shared_hash)? == std.bytes.of_str("shared content")
+        assert Store.load_tasks(store, s1_id)?.len() == 0
+        assert Store.load_originals(store, s1_id, e1.id)? is .None
+        let s1_gone = try {
+            let gone_open = Store.open(store, s1_id)?
+            Session.close(move gone_open)
+            false
+        } catch {
+            Error.MissingSession { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert s1_gone
+
+        let store0 = Store.with_cap("/data", 0)
+        let report3 = Store.prune(store0)?
+        assert report3.removed_sessions.len() == 2
+        assert report3.removed_sessions[0] == s2_id
+        assert report3.removed_sessions[1] == s3_id
+        assert report3.removed_blobs == 3
+        assert report3.bytes_after == 0
+        assert Store.total_bytes(store)? == 0
+        assert Store.list(store)?.len() == 0
+
+        let keep_id: str = {
+            let keep = Store.create(store, "Kept", "/work")?
+            defer Session.close(move keep)
+            let _ = Session.add(mut keep, note("stay"))?
+            keep.meta.id.clone()
+        }
+        let bytes = Store.total_bytes(store)?
+        let report4 = Store.prune(Store.with_cap("/data", bytes))?
+        assert report4.removed_sessions.len() == 0
+        assert report4.removed_blobs == 0
+        assert report4.bytes_after == bytes
+        let kept_open = Store.open(store, keep_id)?
+        defer Session.close(move kept_open)
+        assert Session.count(kept_open) == 1
+    }
+}
+
+test "prune keeps locked sessions and recent blobs, and skips corrupt metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brprune")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = Store.new(root)
+        let (live_id, blob): (str, str) = {
+            let live = Store.create(store, "Live", "/work")?
+            defer Session.close(move live)
+            let live_id = live.meta.id.clone()
+            let _ = Session.add(mut live, note("live entry"))?
+            {
+                let other = Store.create(store, "Other", "/work")?
+                defer Session.close(move other)
+                let _ = Session.add(mut other, note("other entry"))?
+            }
+            let blob = Store.put_blob(store, std.bytes.of_str("recent unreferenced blob").view_of())?
+            std.sys.Fs.write(std.path.join(root, "sessions/bad.json"), std.bytes.of_str("not json"))?
+
+            let total = Store.total_bytes(store)?
+            let report = Store.prune(Store.with_cap(root, total - 1))?
+            assert report.removed_sessions.len() == 1
+            assert report.removed_sessions[0] != live_id
+            assert report.removed_sessions[0] != "bad"
+            assert Store.has_blob(store, blob)?
+            assert Store.list(store)?.len() == 1
+            assert Session.count(live) == 1
+            (live_id.clone(), blob)
+        }
+        assert !live_id.is_empty()
+
+        let report2 = Store.prune(Store.with_cap(root, 0))?
+        // The live session and the corrupt-metadata session are both reported.
+        assert report2.removed_sessions.len() == 2
+        assert Store.has_blob(store, blob)?
+        assert report2.bytes_after > 0
+        assert Store.list(store)?.len() == 0
+
+        let cmd = std.sys.command("sh")
+        cmd.args.push("-c")
+        cmd.args.push("touch -t 200001010000 \"$1\"")
+        cmd.args.push("sh")
+        cmd.args.push(blob_path(root, blob))
+        let _ = std.sys.Process.run(cmd)?
+        let report3 = Store.prune(Store.with_cap(root, 0))?
+        assert report3.removed_blobs == 1
+        assert !Store.has_blob(store, blob)?
+        assert !std.sys.Fs.exists(std.path.join(root, "sessions/bad.json"))?
+        assert Store.total_bytes(store)? == 0
+    }
+}
+
+test "prune handles orphan files and does not let a corrupt metadata file block it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        {
+            let s = Store.create(store, "Keep", "/work")?
+            defer Session.close(move s)
+            let _ = Session.add(mut s, note("entry"))?
+        }
+        std.sys.Fs.write("/data/sessions/bad.json", std.bytes.of_str("not json"))?
+        std.sys.Fs.write("/data/sessions/orph1.jsonl", std.bytes.of_str("{}\n"))?
+        let epoch = std.time.Timestamp { ns: 0 }
+        std.sys.Fs.set_times_nofollow("/data/sessions/orph1.jsonl", std.sys.FileTime.Omit, std.sys.FileTime.At { value: epoch })?
+        std.sys.Fs.make_dir_all("/data/tasks")?
+        std.sys.Fs.write("/data/tasks/orph2.json", std.bytes.of_str("[]"))?
+        std.sys.Fs.make_dir_all("/data/undo/orph3")?
+        std.sys.Fs.write("/data/undo/orph3/e1.json", std.bytes.of_str("{}"))?
+
+        let metas = Store.list(store)?
+        assert metas.len() == 1
+        let report = Store.prune(Store.with_cap("/data", 100_000_000))?
+        assert report.removed_sessions.len() == 0
+        assert !std.sys.Fs.exists("/data/sessions/orph1.jsonl")?
+        assert !std.sys.Fs.exists("/data/tasks/orph2.json")?
+        assert !std.sys.Fs.exists("/data/undo/orph3")?
+        assert std.sys.Fs.exists("/data/sessions/bad.json")?
+
+        let report2 = Store.prune(Store.with_cap("/data", 0))?
+        // The kept session and the corrupt-metadata session are both reported.
+        assert report2.removed_sessions.len() == 2
+        assert Store.list(store)?.len() == 0
+        assert !std.sys.Fs.exists("/data/sessions/bad.json")?
+        assert report2.bytes_after == 0
+    }
+}
+
+test "list reads only the tail even with a large corrupt middle line" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let id: str = {
+            let s = Store.create(store, "Big tail", "/work")?
+            defer Session.close(move s)
+            let _ = Session.add(mut s, note("one"))?
+            std.sys.Clock.Test.advance(std.time.millis(50))
+            let _ = Session.add(mut s, note("last"))?
+            s.meta.id.clone()
+        }
+        let path = session_path("/data", id)
+        let lines = std.sys.Fs.read_text(path)?.lines()
+        let big = std.bytes.Bytes.with_capacity(200_000)
+        big.push_str(lines[0])
+        big.push_byte(10u8)
+        for _ in 0..5000 {
+            big.push_str("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        }
+        big.push_byte(10u8)
+        big.push_str(lines[1])
+        big.push_byte(10u8)
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move big))?
+        let metas = Store.list(store)?
+        assert metas.len() == 1
+        assert metas[0].updated == 50
+        let opened = Store.open(store, id)?
+        defer Session.close(move opened)
+        assert opened.corrupt_lines == 1
+        assert Session.count(opened) == 2
+        assert Session.entry(opened, 1)?.time == 50
+    }
+}
+
+test "store directories are created with mode 0700" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brmode")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = Store.new(root)
+        let id: str = {
+            let s = Store.create(store, "Modes", "/work")?
+            defer Session.close(move s)
+            let id = s.meta.id.clone()
+            let e1 = Session.add(mut s, note("one"))?
+            let _ = Store.save_originals(store, id, e1.id, [("/work/a", .Some(std.bytes.of_str("a")))])?
+            Session.save_tasks(s, [])?
+            let _ = Store.put_blob(store, std.bytes.of_str("blob").view_of())?
+            id
+        }
+        let dirs = [
+            std.path.join(root, "sessions"),
+            std.path.join(root, "tasks"),
+            std.path.join(root, "blobs"),
+            std.path.join(root, "undo"),
+            std.path.join(root, "undo/${id}"),
+        ]
+        for d in dirs {
+            let st = std.sys.Fs.lstat(d)?
+            assert st.kind == std.sys.FileKind.Dir
+            assert (st.mode & 0o777u16) == 0o700u16
+        }
+    }
+}
+
+test "reads and appends do not follow trailing symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brsym")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = Store.new(root)
+        let victim = std.path.join(root, "victim.txt")
+        std.sys.Fs.write(victim, std.bytes.of_str("untouched"))?
+
+        let id: str = {
+            let s = Store.create(store, "Sym", "/work")?
+            defer Session.close(move s)
+            let _ = Session.add(mut s, note("one"))?
+            s.meta.id.clone()
+        }
+        let spath = session_path(root, id)
+        std.sys.Fs.remove(spath)?
+        let cmd1 = ln_cmd(victim, spath)
+        let _ = std.sys.Process.run(cmd1)?
+        let refused = try {
+            let x = Store.open(store, id)?
+            Session.close(move x)
+            false
+        } catch {
+            Error.Io { .. } => true,
+            Error.Corrupt { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert refused
+        assert std.sys.Fs.read_text(victim)? == "untouched"
+
+        let id2: str = {
+            let s2 = Store.create(store, "MetaSym", "/work")?
+            defer Session.close(move s2)
+            s2.meta.id.clone()
+        }
+        let mpath2 = meta_path(root, id2)
+        std.sys.Fs.remove(mpath2)?
+        let cmd2 = ln_cmd(victim, mpath2)
+        let _ = std.sys.Process.run(cmd2)?
+        let refused_meta = try {
+            let x = Store.open(store, id2)?
+            Session.close(move x)
+            false
+        } catch {
+            Error.Io { .. } => true,
+            Error.Corrupt { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert refused_meta
+
+        let hash = Store.put_blob(store, std.bytes.of_str("blob data").view_of())?
+        let bpath = blob_path(root, hash)
+        std.sys.Fs.remove(bpath)?
+        let cmd3 = ln_cmd(victim, bpath)
+        let _ = std.sys.Process.run(cmd3)?
+        let refused_blob = try {
+            let _ = Store.get_blob(store, hash)?
+            false
+        } catch {
+            Error.BadBlob { .. } => true,
+            Error.MissingBlob { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert refused_blob
+        assert !Store.has_blob(store, hash)?
+        assert std.sys.Fs.read_text(victim)? == "untouched"
+
+        {
+            let s3 = Store.create(store, "AppendSym", "/work")?
+            defer Session.close(move s3)
+            let _ = Session.add(mut s3, note("one"))?
+            let spath3 = session_path(root, s3.meta.id)
+            std.sys.Fs.remove(spath3)?
+            let cmd4 = ln_cmd(victim, spath3)
+            let _ = std.sys.Process.run(cmd4)?
+            let _ = try {
+                Session.add(mut s3, note("two"))?
+                true
+            } catch {
+                Error.Io { .. } => false,
+                _ => fail Error.Corrupt { what: "unexpected" },
+            }
+            assert std.sys.Fs.read_text(victim)? == "untouched"
+        }
+    }
+}
+
+test "recovering a torn tail keeps every byte already on disk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brinplace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = Store.new(root)
+        let id: str = {
+            let s = Store.create(store, "In place", "/work")?
+            defer Session.close(move s)
+            let _ = Session.add(mut s, note("one"))?
+            let _ = Session.add(mut s, note("two"))?
+            s.meta.id.clone()
+        }
+        let path = session_path(root, id)
+        let good = std.sys.Fs.read(path)?
+        let partial = std.bytes.of_str("{\"id\":\"e3\",\"parent\":\"e2\",\"time\":3,\"kind\":{\"Note\":{\"text\":\"tor")
+        {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_at(fd, good.len(), partial.view_of())?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        }
+        let before = std.sys.Fs.lstat(path)?
+        {
+            let opened = Store.open(store, id)?
+            defer Session.close(move opened)
+            assert opened.recovered_bytes == partial.len()
+            assert opened.recovered_lines == 1
+            assert Session.count(opened) == 2
+        }
+        let after = std.sys.Fs.lstat(path)?
+        assert after.inode == before.inode
+        assert after.dev == before.dev
+        let text = std.sys.Fs.read_text(path)?
+        assert text.starts_with(std.bytes.to_str(good.view_of())?)
+        assert text.len() == good.len() + partial.len() + 2
+        assert text.ends_with("#\n")
+        let names = std.sys.Fs.list(std.path.join(root, "sessions"))?
+        assert names.len() == 2
+        let rows = Store.list(store)?
+        assert rows.len() == 1
+    }
+}
+
+test "deleting removes metadata before the history file" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let id: str = {
+            let s = Store.create(store, "Delete order", "/work")?
+            defer Session.close(move s)
+            let _ = Session.add(mut s, note("one"))?
+            s.meta.id.clone()
+        }
+        let spath = session_path("/data", id)
+        std.sys.Fs.remove(spath)?
+        std.sys.Fs.make_dir_all(spath)?
+        std.sys.Fs.write(std.path.join(spath, "blocker"), std.bytes.of_str("x"))?
+        let _ = try {
+            Store.delete(store, id)?
+            true
+        } catch {
+            Error.Io { .. } => false,
+            _ => fail Error.Corrupt { what: "unexpected" },
+        }
+        assert !std.sys.Fs.exists(meta_path("/data", id))?
+        assert Store.list(store)?.len() == 0
+    }
+}
+
+test "error messages name what failed" {
+    assert Error.message(Error.BadJson).contains("JSON")
+    assert Error.message(Error.BadId).contains("id")
+    assert Error.message(Error.MissingSession { id: "s1" }).contains("s1")
+    assert Error.message(Error.MissingEntry { id: "e1" }).contains("e1")
+    assert Error.message(Error.DuplicateEntry { id: "e2" }).contains("e2")
+    assert Error.message(Error.MissingBlob { hash: "abc" }).contains("abc")
+    assert Error.message(Error.BadBlob { hash: "def" }).contains("def")
+    assert Error.message(Error.Corrupt { what: "meta" }).contains("meta")
+    assert Error.message(Error.Io { kind: .NotFound, path: "/x" }).contains("/x")
+}
+
+test "real crash recovery: killed sh writer leaves only a torn line" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brsess")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = Store.new(tmp.path())
+        let id: str = {
+            let s = Store.create(store, "Crash", "/work")?
+            defer Session.close(move s)
+            let _ = Session.add(mut s, note("one"))?
+            let _ = Session.add(mut s, note("two"))?
+            let _ = Session.add(mut s, note("three"))?
+            s.meta.id.clone()
+        }
+        let path = session_path(store.root, id)
+        let before = std.sys.Fs.read_text(path)?
+        assert before.ends_with("\n")
+
+        let line4 = std.json.encode(core.Entry { id: "e4", parent: .Some("e3"), time: 4, kind: note("four") })
+        let line5 = std.json.encode(core.Entry { id: "e5", parent: .Some("e4"), time: 5, kind: note("five") })
+        let partial = "{\"id\":\"e6\",\"parent\":\"e5\",\"time\":6,\"kind\":{\"Note\":{\"text\":\"tor"
+        let script = r#"printf '%s\n' "$2" "$3" >> "$1"
+printf '%s' "$4" >> "$1"
+exec sleep 30
+"#
+        let cmd = std.sys.command("sh")
+        cmd.args.push("-c")
+        cmd.args.push(script)
+        cmd.args.push("sh")
+        cmd.args.push(path.clone())
+        cmd.args.push(line4.clone())
+        cmd.args.push(line5.clone())
+        cmd.args.push(partial.clone())
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: false,
+            reset_sigpipe: false,
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+        let seen = false
+        let deadline = std.perf.now_ns() + 5_000_000_000
+        while !seen && std.perf.now_ns() < deadline {
+            let raw_text = match try std.sys.Fs.read(path) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    std.sys.IoChild.abort(move child)
+                    fail io_fail(e)
+                },
+            }
+            let text = match try std.text.from_utf8_slice(raw_text.view_of()) {
+                .Ok(t) => t,
+                .Err(_) => {
+                    std.sys.IoChild.abort(move child)
+                    fail Error.Corrupt { what: "session file is not UTF-8" }
+                },
+            }
+            if text.ends_with(partial) {
+                seen = true
+            }
+        }
+        if !seen {
+            std.sys.IoChild.abort(move child)
+            fail Error.Corrupt { what: "writer did not reach partial line" }
+        }
+        match try std.sys.Process.kill(child.pid().to_u64(), 9) {
+            .Ok(_) => {}
+            .Err(_) => {
+                std.sys.IoChild.abort(move child)
+                fail Error.Corrupt { what: "kill failed" }
+            },
+        }
+        let exit = match try child.wait() {
+            .Ok(e) => e,
+            .Err(_) => fail Error.Corrupt { what: "wait failed" },
+        }
+        assert exit is .Signal { number: 9u8 }
+
+        let torn = std.sys.Fs.read_text(path)?
+        assert torn.len() > before.len()
+        assert !torn.ends_with("\n")
+        assert torn.ends_with(partial)
+
+        let e6: core.Entry = {
+            let recovered = Store.open(store, id)?
+            defer Session.close(move recovered)
+            assert Session.count(recovered) == 5
+            assert recovered.recovered_bytes == partial.len()
+            assert recovered.recovered_lines == 1
+            assert Session.entry(recovered, 3)?.id == "e4"
+            assert Session.entry(recovered, 4)?.id == "e5"
+            assert Session.entry(recovered, 4)?.kind == note("five")
+            let cleaned = std.sys.Fs.read_text(path)?
+            assert cleaned.ends_with("\n")
+            assert cleaned.len() == torn.len() + 2
+            assert cleaned.starts_with(torn)
+            let e6 = Session.add(mut recovered, note("six"))?
+            assert e6.id == "e6"
+            assert e6.parent == .Some("e5")
+            e6
+        }
+        let reopened = Store.open(store, id)?
+        defer Session.close(move reopened)
+        assert Session.count(reopened) == 6
+        assert Session.entry(reopened, 5)? == e6
+    }
+}
+
+test "a real process killed while appending through Session.add loses at most the last line" {
+    provide { std.sys.Host } {
+        let marker_name = "br_real_crash_marker.txt"
+        if std.sys.Fs.exists(marker_name)? {
+            let text = std.sys.Fs.read_text(marker_name)?
+            let parts = text.lines()
+            let root = parts[0].clone()
+            let id = parts[1].clone()
+            let store = Store.new(root)
+            let payload = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            let big = std.bytes.Bytes.with_capacity(2 * 1024 * 1024)
+            for _ in 0..32768 {
+                big.push_str(payload)
+            }
+            let body = big.to_str()?
+            let s = Store.open(store, id)?
+            loop {
+                match try Session.add(mut s, note(body)) {
+                    .Ok(_) => {}
+                    .Err(_) => {
+                        Session.close(move s)
+                        fail Error.Corrupt { what: "child append failed" }
+                    }
+                }
+                if body.len() == 0 {
+                    break
+                }
+            }
+            Session.close(move s)
+        }
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brcrash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = Store.new(root)
+        let id: str = {
+            let seed = Store.create(store, "Real crash", "/work")?
+            defer Session.close(move seed)
+            let _ = Session.add(mut seed, note("seed"))?
+            seed.meta.id.clone()
+        }
+        let path = session_path(root, id)
+        let base_len = std.sys.Fs.stat(path)?.len
+        let marker = std.path.join(root, marker_name)
+        std.sys.Fs.write(marker, std.bytes.of_str("${root}\n${id}\n"))?
+
+        let exe = std.sys.Process.self_path()?
+        // The child appends 2 MB lines in a loop through Session.add. A
+        // single pwrite of that size lands atomically from a polling
+        // parent's point of view (verified empirically: the kill always
+        // lands between writes, never mid-line, even at 32 MB), so a torn
+        // tail cannot be forced by killing a real Session.add writer. We
+        // therefore (a) kill the real child and assert recovery loses at
+        // most the last line, and (b) separately stage a deterministic torn
+        // tail and assert seal_torn_tail recovers exactly it. Together they
+        // cover the claim; (b) is the tear assertion.
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: false,
+            reset_sigpipe: false,
+        }
+        let cmd = std.sys.command(exe)
+        cmd.args.push("-b")
+        for i in 0..63 {
+            cmd.args.push("${i}")
+        }
+        cmd.cwd = root.clone()
+        let child = std.sys.spawn_io(cmd, opts)?
+        let grew = false
+        let deadline = std.perf.now_ns() + 10_000_000_000
+        while !grew && std.perf.now_ns() < deadline {
+            match try std.sys.Fs.stat(path) {
+                .Ok(st) => if st.len > base_len {
+                    grew = true
+                },
+                .Err(_) => {}
+            }
+        }
+        if !grew {
+            std.sys.IoChild.abort(move child)
+            fail Error.Corrupt { what: "child never appended" }
+        }
+        match try std.sys.Process.kill(child.pid().to_u64(), 9) {
+            .Ok(_) => {}
+            .Err(_) => {
+                std.sys.IoChild.abort(move child)
+                fail Error.Corrupt { what: "kill failed" }
+            },
+        }
+        let exit = match try child.wait() {
+            .Ok(e) => e,
+            .Err(_) => fail Error.Corrupt { what: "wait failed" },
+        }
+        assert exit is .Signal { number: 9u8 }
+
+        let raw = std.sys.Fs.read(path)?
+        let raw_len0 = raw.len()
+        let complete0 = line_count(raw.view_of())
+        assert complete0 >= 1
+        let torn0 = raw_len0 > 0 && raw[raw_len0 - 1] != 10u8
+        {
+            let recovered = Store.open(store, id)?
+            defer Session.close(move recovered)
+            assert Session.count(recovered) == complete0
+            if torn0 {
+                assert recovered.recovered_bytes > 0
+                assert recovered.recovered_lines == 1
+            } else {
+                assert recovered.recovered_bytes == 0
+                assert recovered.recovered_lines == 0
+            }
+            assert Session.entry(recovered, 0)?.kind == note("seed")
+        }
+
+        // Deterministic tear: stage a partial line, then prove recovery
+        // seals exactly it (this is the torn-write assertion the kill above
+        // cannot reliably produce).
+        let good_len = std.sys.Fs.stat(path)?.len
+        let partial = "{\"id\":\"e999\",\"parent\":null,\"time\":9,\"kind\":{\"Note\":{\"text\":\"tor"
+        {
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_at(fd, good_len, std.bytes.of_str(partial).view_of())?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        }
+        let torn_text = std.sys.Fs.read_text(path)?
+        assert !torn_text.ends_with("\n")
+        assert torn_text.ends_with(partial)
+        let recovered2 = Store.open(store, id)?
+        defer Session.close(move recovered2)
+        assert Session.count(recovered2) == complete0
+        assert recovered2.recovered_bytes == partial.len()
+        assert recovered2.recovered_lines == 1
+    }
+}
+
+test "a failed append poisons the handle and never overwrites on disk" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Stdio.Null, std.sys.Process.Test, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let (id, e1): (str, core.Entry) = {
+            let s = Store.create(store, "Poison", "/work")?
+            defer Session.close(move s)
+            let e1 = Session.add(mut s, note("one"))?
+            assert e1.id == "e1"
+            let path = session_path("/data", s.meta.id)
+            let base_len = std.sys.Fs.stat(path)?.len
+            let before_text = std.sys.Fs.read_text(path)?
+            // Disk fills: the append fails before its line lands, and the
+            // handle must record that its offset bookkeeping is untrusted.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: base_len + 12 })
+            let failed = try {
+                let _ = Session.add(mut s, note("two"))?
+                false
+            } catch {
+                Error.Io { .. } => true,
+                _ => fail Error.Corrupt { what: "unexpected poison error" },
+            }
+            assert failed
+            // Nothing was (partially) written over the good history.
+            assert std.sys.Fs.read_text(path)? == before_text
+            // Free the disk, then append on the same (poisoned) handle: it
+            // must refuse and write nothing.
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            let refused = try {
+                let _ = Session.add(mut s, note("three"))?
+                false
+            } catch {
+                Error.Corrupt { .. } => true,
+                _ => fail Error.Corrupt { what: "unexpected poison refill error" },
+            }
+            assert refused
+            assert std.sys.Fs.read_text(path)? == before_text
+            assert Session.count(s) == 1
+            let entries = Session.entries(s)?
+            assert entries.len() == 1
+            assert entries[0] == e1
+            (s.meta.id.clone(), e1)
+        }
+        // A reopened handle appends safely after the intact history.
+        let reopened = Store.open(store, id)?
+        defer Session.close(move reopened)
+        assert Session.count(reopened) == 1
+        assert reopened.corrupt_lines == 0
+        assert reopened.recovered_bytes == 0
+        assert Session.entry(reopened, 0)? == e1
+        let e2 = Session.add(mut reopened, note("three"))?
+        assert e2.id == "e2"
+        assert e2.parent == .Some("e1")
+        assert Session.entry(reopened, 1)? == e2
+    }
+}
+
+test "reusing an old blob refreshes its age so prune keeps it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brreuse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = Store.new(root)
+        let data = std.bytes.of_str("reused blob content for prune grace")
+        let hash = Store.put_blob(store, data.view_of())?
+        // Age the blob well past the grace window.
+        let cmd = std.sys.command("sh")
+        cmd.args.push("-c")
+        cmd.args.push("touch -t 200001010000 \"$1\"")
+        cmd.args.push("sh")
+        cmd.args.push(blob_path(root, hash))
+        let _ = std.sys.Process.run(cmd)?
+        // Reuse: same bytes again. The age must refresh.
+        let again = Store.put_blob(store, data.view_of())?
+        assert again == hash
+        // Prune with a zero cap: an aged unreferenced blob goes, a refreshed
+        // one stays.
+        let report = Store.prune(Store.with_cap(root, 0))?
+        assert report.removed_blobs == 0
+        assert Store.has_blob(store, hash)?
+        assert Store.get_blob(store, hash)? == data
+    }
+}
+
+test "prune reports invalid metadata sessions it removes and keeps young orphans" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brinv")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let store = Store.new(root)
+        let keep_id: str = {
+            let keep = Store.create(store, "Keep", "/work")?
+            defer Session.close(move keep)
+            let _ = Session.add(mut keep, note("stay"))?
+            keep.meta.id.clone()
+        }
+        std.sys.Fs.write(std.path.join(root, "sessions/badmeta.json"), std.bytes.of_str("not json"))?
+        std.sys.Fs.write(std.path.join(root, "sessions/badmeta.jsonl"), std.bytes.of_str("{}\n"))?
+        // A just-created orphan with no metadata yet is shielded by grace.
+        std.sys.Fs.write(std.path.join(root, "sessions/youngorphan.jsonl"), std.bytes.of_str("{}\n"))?
+        let report = Store.prune(Store.with_cap(root, 0))?
+        assert report.removed_sessions.len() == 2
+        assert report.removed_sessions.contains(keep_id)
+        assert report.removed_sessions.contains("badmeta")
+        assert !std.sys.Fs.exists(std.path.join(root, "sessions/badmeta.json"))?
+        assert !std.sys.Fs.exists(std.path.join(root, "sessions/badmeta.jsonl"))?
+        assert std.sys.Fs.exists(std.path.join(root, "sessions/youngorphan.jsonl"))?
+        assert Store.list(store)?.len() == 0
+    }
+}
+
+test "opening a session whose history vanished fails instead of recreating it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let store = Store.new("/data")
+        let id: str = {
+            let s = Store.create(store, "Vanish", "/work")?
+            defer Session.close(move s)
+            let _ = Session.add(mut s, note("one"))?
+            s.meta.id.clone()
+        }
+        std.sys.Fs.remove(session_path("/data", id))?
+        let refused = try {
+            let gone_open = Store.open(store, id)?
+            Session.close(move gone_open)
+            false
+        } catch {
+            Error.Io { .. } => true,
+            _ => fail Error.Corrupt { what: "unexpected vanish error" },
+        }
+        assert refused
+        assert !std.sys.Fs.exists(session_path("/data", id))?
+    }
+}

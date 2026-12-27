@@ -1,0 +1,146 @@
+namespace session
+
+// Content-addressed blobs. Each blob is compressed with gzip and stored once
+// under blobs/<blake3-hex>.gz. Reading verifies the uncompressed bytes against
+// the requested hash and caps decompression at the store's blob limit.
+
+/// Tool output larger than this goes to a blob; memory keeps head and tail.
+pub const OUTPUT_BLOB_THRESHOLD: u64 = 32 * 1024
+/// Bytes kept from the start of a large tool output in memory.
+pub const OUTPUT_HEAD_BYTES: u64 = 4096
+/// Bytes kept from the end of a large tool output in memory.
+pub const OUTPUT_TAIL_BYTES: u64 = 4096
+/// Default largest decompressed blob: 64 MiB. Override with Store.with_blob_cap.
+pub const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024
+
+/// What `Store.store_output` keeps in memory for a tool result.
+@derive(Eq, Show)
+pub struct StoredOutput {
+    pub blob: Option<str>,
+    pub size: u64,
+    pub head: Vec<u8>,
+    pub tail: Vec<u8>,
+    pub truncated: bool,
+}
+
+priv fn hex_of(bytes: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        let n = b.to_u64()
+        let hi = n / 16
+        let lo = n % 16
+        out.push(digits[hi..hi + 1].clone())
+        out.push(digits[lo..lo + 1].clone())
+    }
+    out
+}
+
+/// BLAKE3 content hash of `bytes` as 64 lowercase hex characters.
+pub fn content_hash(bytes: [u8]) -> str {
+    let digest = std.hash.blake3(bytes)
+    hex_of(digest)
+}
+
+priv fn valid_hash(hash: str) -> bool {
+    if hash.len() != 64 {
+        return false
+    }
+    for i in 0..hash.len() {
+        let c = hash.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Stores `bytes` compressed and content-addressed. Storing the same bytes
+/// again returns the same hash without writing a second copy, but refreshes
+/// the blob's age: prune keeps blobs younger than its grace window, so a
+/// just-reused blob must not look old and be collected before the caller
+/// appends the entry that references it.
+pub fn Store.put_blob(store: Store, bytes: [u8]) -> str needs { std.sys.Fs } fails { Error } {
+    let hash = content_hash(bytes)
+    let path = blob_path(store.root, hash)
+    if fs_exists(path)? && fs_lstat(path)?.kind == std.sys.FileKind.File {
+        match try std.sys.Fs.set_times_nofollow(path, std.sys.FileTime.Omit, std.sys.FileTime.Now) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        return hash
+    }
+    make_dir_private(blobs_dir(store.root))?
+    let compressed = std.compress.gzip.compress(bytes)
+    write_bytes(path, compressed)?
+    hash
+}
+
+/// Loads and verifies a blob by content hash, refusing to decompress past
+/// `store.max_blob_bytes`.
+pub fn Store.get_blob(store: Store, hash: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    if !valid_hash(hash) {
+        fail Error.BadBlob { hash: hash.clone() }
+    }
+    let path = blob_path(store.root, hash)
+    if !fs_exists(path)? {
+        fail Error.MissingBlob { hash: hash.clone() }
+    }
+    let overhead: u64 = 1024 * 1024
+    let bound = if store.max_blob_bytes > std.u64.MAX - overhead {
+        std.u64.MAX
+    } else {
+        store.max_blob_bytes + overhead
+    }
+    let raw = match try std.sys.Fs.read_regular_bounded_nofollow(path, bound) {
+        .Ok(b) => b,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                fail Error.MissingBlob { hash: hash.clone() }
+            }
+            fail Error.BadBlob { hash: hash.clone() }
+        }
+    }
+    let compressed = raw.view_of().to_vec()
+    let bytes = match try std.compress.gzip.decompress(compressed.view_of(), store.max_blob_bytes) {
+        .Ok(v) => v,
+        .Err(_) => fail Error.BadBlob { hash: hash.clone() },
+    }
+    if content_hash(bytes.view_of()) != hash {
+        fail Error.BadBlob { hash: hash.clone() }
+    }
+    bytes
+}
+
+/// Whether a valid regular blob file with this hash is stored.
+pub fn Store.has_blob(store: Store, hash: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if !valid_hash(hash) {
+        return false
+    }
+    let path = blob_path(store.root, hash)
+    if !fs_exists(path)? {
+        return false
+    }
+    let st = fs_lstat(path)?
+    st.kind == std.sys.FileKind.File
+}
+
+/// Stores tool output: at or below the threshold it stays inline in `head`;
+/// above it the full bytes go to a blob and `head`/`tail` stay in memory.
+pub fn Store.store_output(store: Store, bytes: [u8]) -> StoredOutput needs { std.sys.Fs } fails { Error } {
+    let size = bytes.len()
+    if size <= OUTPUT_BLOB_THRESHOLD {
+        return StoredOutput {
+            blob: .None,
+            size,
+            head: bytes.to_vec(),
+            tail: Vec.new(),
+            truncated: false,
+        }
+    }
+    let hash = Store.put_blob(store, bytes)?
+    let head = bytes[0..OUTPUT_HEAD_BYTES].to_vec()
+    let tail = bytes[size - OUTPUT_TAIL_BYTES..size].to_vec()
+    StoredOutput { blob: .Some(hash), size, head, tail, truncated: true }
+}

@@ -1,0 +1,538 @@
+namespace session
+
+// Pruning brings a store back under its size cap by removing the least
+// recently active unlocked sessions first, then deleting old blobs no
+// remaining session references. Blob references are collected once per prune
+// by streaming every history, task snapshot and undo snapshot file.
+
+/// Newly written blobs are kept this long so a writer that stored a blob can
+/// append the entry referencing it before prune collects it.
+pub const BLOB_GRACE_MS: u64 = 5 * 60 * 1000
+
+/// Total bytes of all data files under `store.root` (lock sentinels excluded).
+pub fn Store.total_bytes(store: Store) -> u64 needs { std.sys.Fs } fails { Error } {
+    tree_size(store.root)?
+}
+
+priv fn is_sentinel_name(name: str) -> bool {
+    name.ends_with(".lock")
+}
+
+priv fn tree_size(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    if !fs_exists(path)? {
+        return 0
+    }
+    let st = fs_lstat(path)?
+    if st.kind == std.sys.FileKind.Dir {
+        let total: u64 = 0
+        for entry in fs_list(path)? {
+            if entry.kind == std.sys.FileKind.File && is_sentinel_name(entry.name) {
+                continue
+            }
+            total += tree_size(std.path.join(path, entry.name))?
+        }
+        return total
+    }
+    if st.kind == std.sys.FileKind.File {
+        return st.len
+    }
+    0
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    if !fs_exists(path)? {
+        return 0
+    }
+    let st = fs_lstat(path)?
+    if st.kind == std.sys.FileKind.File {
+        return st.len
+    }
+    0
+}
+
+priv fn session_disk_bytes(root: str, id: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let total: u64 = 0
+    total += file_size(session_path(root, id))?
+    total += file_size(meta_path(root, id))?
+    total += file_size(tasks_path(root, id))?
+    total += tree_size(session_undo_dir(root, id))?
+    total
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+/// Finds 64-character hex runs in a streamed file and records the ones that
+/// name a stored blob. Chunking keeps at most one line of run state, never the
+/// whole file in memory.
+priv fn collect_hex_refs_file(path: str, all: Map<str, str>, mut refs: Set<str>) needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    if st.kind != std.sys.FileKind.File {
+        return
+    }
+    let fd = match try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let total = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(s) => s.len,
+        .Err(_) => return,
+    }
+    if total == 0 {
+        return
+    }
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let run = std.bytes.Bytes.with_capacity(64)
+    let run_len: u64 = 0
+    let pos: u64 = 0
+    while pos < total {
+        chunk.clear()
+        let want = std.num.min<u64>(65536, total - pos)
+        let got = match try std.sys.Fs.read_at(fd, pos, want, mut chunk) {
+            .Ok(n) => n,
+            .Err(_) => return,
+        }
+        if got == 0 {
+            break
+        }
+        let bytes = chunk.view_of()
+        for i in 0..got {
+            let c = bytes[i]
+            if is_hex_byte(c) {
+                if run_len < 64 {
+                    run.push_byte(c)
+                }
+                run_len += 1
+            } else {
+                if run_len == 64 {
+                    match try std.text.from_utf8_slice(run.view_of()) {
+                        .Ok(text) => {
+                            let lower = std.text.lower(text)
+                            if all.contains(lower) {
+                                let _ = refs.insert(lower)
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                run.clear()
+                run_len = 0
+            }
+        }
+        pos += got
+    }
+    if run_len == 64 {
+        match try std.text.from_utf8_slice(run.view_of()) {
+            .Ok(text) => {
+                let lower = std.text.lower(text)
+                if all.contains(lower) {
+                    let _ = refs.insert(lower)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn is_recent_blob(st: std.sys.Stat) -> bool needs { std.sys.Clock } {
+    is_young(st, BLOB_GRACE_MS)
+}
+
+priv fn invalid_meta_ids(root: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<str> = []
+    let dir = sessions_dir(root)
+    if !fs_exists(dir)? {
+        return out
+    }
+    for entry in fs_list(dir)? {
+        if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".json") && entry.name.len() > 5 {
+            let stem = entry.name[0..entry.name.len() - 5].clone()
+            if valid_component(stem) {
+                let path = std.path.join(dir, entry.name)
+                if load_meta_or_none(path, stem) is .None {
+                    out.push(stem)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Removes data files whose metadata is gone. In-progress creates hold the
+/// session file lock, so prune skips anything locked. A just-created history
+/// file whose creator has not locked it yet is shielded by a grace window on
+/// its modification time, so the create/branch race cannot unlink it.
+priv fn clean_orphans(root: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let ids: Set<str> = Set.new<str>()
+    let sdir = sessions_dir(root)
+    if fs_exists(sdir)? {
+        for entry in fs_list(sdir)? {
+            if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".jsonl") && entry.name.len() > 6 {
+                let id = entry.name[0..entry.name.len() - 6].clone()
+                if valid_component(id) {
+                    let _ = ids.insert(id)
+                }
+            }
+        }
+    }
+    let tdir = tasks_dir(root)
+    if fs_exists(tdir)? {
+        for entry in fs_list(tdir)? {
+            if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".json") && entry.name.len() > 5 {
+                let id = entry.name[0..entry.name.len() - 5].clone()
+                if valid_component(id) {
+                    let _ = ids.insert(id)
+                }
+            }
+        }
+    }
+    let udir = undo_dir(root)
+    if fs_exists(udir)? {
+        for entry in fs_list(udir)? {
+            if entry.kind == std.sys.FileKind.Dir && valid_component(entry.name) {
+                let _ = ids.insert(entry.name.clone())
+            }
+        }
+    }
+    for id in ids.items_view() {
+        // Keep entries that have any metadata file standing, even a corrupt
+        // one: prune must not erase a file it cannot understand.
+        if fs_exists(meta_path(root, id))? {
+            continue
+        }
+        remove_orphan_if_unlocked(root, id)?
+    }
+}
+
+priv fn remove_orphan_if_unlocked(root: str, id: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let spath = session_path(root, id)
+    if fs_exists(spath)? && fs_lstat(spath)?.kind == std.sys.FileKind.File {
+        let fd = match try std.sys.Fs.open(spath, std.sys.OpenHow.ReadWriteNoFollow) {
+            .Ok(f) => f,
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.NotFound {
+                    remove_session_data(root, id)?
+                    return
+                }
+                fail io_fail(e)
+            }
+        }
+        match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+            .Ok(_) => {
+                defer std.sys.Fs.close_quiet(move fd)
+                // A creator may have made this file moments ago without
+                // locking yet; keep it while it is young.
+                let young = match try std.sys.Fs.stat_fd(fd) {
+                    .Ok(st) => is_young(st, ORPHAN_GRACE_MS),
+                    .Err(_) => false,
+                }
+                if young {
+                    return
+                }
+                // Metadata may have appeared since the listing.
+                if fs_exists(meta_path(root, id))? {
+                    return
+                }
+                remove_session_data(root, id)?
+            }
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    return
+                }
+                fail io_fail(e)
+            }
+        }
+    } else {
+        remove_session_data(root, id)?
+    }
+}
+
+/// Prune result internals: blob metadata collected once.
+priv struct BlobTable {
+    paths: Map<str, str>,
+    sizes: Map<str, u64>,
+    recent: Map<str, bool>,
+}
+
+priv fn load_blob_table(root: str) -> BlobTable needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let paths: Map<str, str> = Map.new<str, str>()
+    let sizes: Map<str, u64> = Map.new<str, u64>()
+    let recent: Map<str, bool> = Map.new<str, bool>()
+    let dir = blobs_dir(root)
+    if !fs_exists(dir)? {
+        return BlobTable { paths, sizes, recent }
+    }
+    for entry in fs_list(dir)? {
+        if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".gz") && entry.name.len() > 3 {
+            let hash = entry.name[0..entry.name.len() - 3].clone()
+            if valid_hash(hash) {
+                let path = std.path.join(dir, entry.name)
+                match try std.sys.Fs.lstat(path) {
+                    .Ok(st) => if st.kind == std.sys.FileKind.File {
+                        paths.insert(hash.clone(), path)
+                        sizes.insert(hash.clone(), st.len)
+                        recent.insert(hash.clone(), is_recent_blob(st))
+                    },
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    BlobTable { paths, sizes, recent }
+}
+
+/// Scans all remaining data files once, recording which blob hashes each id
+/// references and how many ids reference each blob.
+priv fn collect_refs(root: str, all: Map<str, str>, mut owners: Map<str, Vec<str>>, mut ref_count: Map<str, u64>) needs { std.sys.Fs } fails { Error } {
+    let ids: Set<str> = Set.new<str>()
+    let sdir = sessions_dir(root)
+    if fs_exists(sdir)? {
+        for entry in fs_list(sdir)? {
+            if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".jsonl") && entry.name.len() > 6 {
+                let id = entry.name[0..entry.name.len() - 6].clone()
+                if valid_component(id) {
+                    let _ = ids.insert(id)
+                }
+            }
+        }
+    }
+    let tdir = tasks_dir(root)
+    if fs_exists(tdir)? {
+        for entry in fs_list(tdir)? {
+            if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".json") && entry.name.len() > 5 {
+                let id = entry.name[0..entry.name.len() - 5].clone()
+                if valid_component(id) {
+                    let _ = ids.insert(id)
+                }
+            }
+        }
+    }
+    let udir = undo_dir(root)
+    if fs_exists(udir)? {
+        for entry in fs_list(udir)? {
+            if entry.kind == std.sys.FileKind.Dir && valid_component(entry.name) {
+                let _ = ids.insert(entry.name.clone())
+            }
+        }
+    }
+    for id in ids.items_view() {
+        let local: Set<str> = Set.new<str>()
+        collect_hex_refs_file(session_path(root, id), all, mut local)
+        collect_hex_refs_file(tasks_path(root, id), all, mut local)
+        let ud = session_undo_dir(root, id)
+        if fs_exists(ud)? {
+            match try std.sys.Fs.lstat(ud) {
+                .Ok(st) => if st.kind == std.sys.FileKind.Dir {
+                    for entry in fs_list(ud)? {
+                        if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".json") {
+                            collect_hex_refs_file(std.path.join(ud, entry.name), all, mut local)
+                        }
+                    }
+                },
+                .Err(_) => {}
+            }
+        }
+        if local.len() > 0 {
+            let list: Vec<str> = []
+            for h in local.items_view() {
+                list.push(h.clone())
+                let n: u64 = match ref_count.lookup(h) {
+                    .Some(v) => v + 1,
+                    .None => 1,
+                }
+                ref_count.insert(h.clone(), n)
+            }
+            owners.insert(id.clone(), list)
+        }
+    }
+}
+
+/// Removes the oldest unlocked sessions until total bytes fit under
+/// `store.cap_bytes`, then deletes old blobs no remaining session references.
+pub fn Store.prune(store: Store) -> PruneReport needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let before = tree_size(store.root)?
+    let removed_sessions: Vec<str> = []
+    let removed_blobs: u64 = 0
+    clean_orphans(store.root)?
+    let total = tree_size(store.root)?
+    if total <= store.cap_bytes {
+        return PruneReport {
+            cap_bytes: store.cap_bytes,
+            bytes_before: before,
+            bytes_after: total,
+            removed_sessions,
+            removed_blobs,
+        }
+    }
+    let table = load_blob_table(store.root)?
+    let owners: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    let ref_count: Map<str, u64> = Map.new<str, u64>()
+    collect_refs(store.root, table.paths, mut owners, mut ref_count)?
+    let delete_set: Set<str> = Set.new<str>()
+    // Unreferenced blobs that are no longer recent can go before any session.
+    for h in table.paths.keys_view() {
+        let refs: bool = ref_count.contains(h)
+        if !refs {
+            let recent: bool = table.recent.get(h) ?? false
+            if !recent {
+                let sz = table.sizes.get(h) ?? 0
+                if delete_set.insert(h.clone()) {
+                    total = if sz > total { 0 } else { total - sz }
+                }
+            }
+        }
+    }
+    let sessions = Store.list(store)?
+    for index in 0..sessions.len() {
+        if total <= store.cap_bytes {
+            break
+        }
+        let id = sessions[index].id.clone()
+        let spath = session_path(store.root, id)
+        if !fs_exists(spath)? || fs_lstat(spath)?.kind != std.sys.FileKind.File {
+            continue
+        }
+        let fd = match try std.sys.Fs.open(spath, std.sys.OpenHow.ReadWriteNoFollow) {
+            .Ok(f) => f,
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.NotFound { continue } else { fail io_fail(e) }
+            }
+        }
+        let got_lock = match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+            .Ok(_) => true,
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    false
+                } else {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail io_fail(e)
+                }
+            }
+        }
+        if !got_lock {
+            std.sys.Fs.close_quiet(move fd)
+            continue
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        // Re-check metadata under the lock: it may have disappeared or changed.
+        let still = match try std.sys.Fs.lstat(meta_path(store.root, id)) {
+            .Ok(st) => st.kind == std.sys.FileKind.File,
+            .Err(_) => false,
+        }
+        if !still {
+            continue
+        }
+        // The path must still name the inode we locked; if it was unlinked
+        // and recreated, removing by path could delete a new session's file.
+        if !path_still_names_fd(spath, fd) {
+            continue
+        }
+        let freed = session_disk_bytes(store.root, id)?
+        remove_session_data(store.root, id)?
+        total = if freed > total { 0 } else { total - freed }
+        removed_sessions.push(id.clone())
+        if owners.lookup(id) is .Some(hashes) {
+            for h in hashes {
+                if ref_count.lookup(h) is .Some(n) {
+                    if n <= 1 {
+                        let _ = ref_count.shift_remove(h)
+                        if !(table.recent.get(h) ?? false) {
+                            let sz = table.sizes.get(h) ?? 0
+                            if delete_set.insert(h.clone()) {
+                                total = if sz > total { 0 } else { total - sz }
+                            }
+                        }
+                    } else {
+                        ref_count.insert(h.clone(), n - 1)
+                    }
+                }
+            }
+        }
+    }
+    if total > store.cap_bytes {
+        // A corrupt metadata file must not keep prune above the cap forever.
+        let invalid = invalid_meta_ids(store.root)?
+        for id in invalid {
+            let spath = session_path(store.root, id)
+            let have_fd = fs_exists(spath)? && fs_lstat(spath)?.kind == std.sys.FileKind.File
+            if have_fd {
+                let fd = match try std.sys.Fs.open(spath, std.sys.OpenHow.ReadWriteNoFollow) {
+                    .Ok(f) => f,
+                    .Err(e) => if e.kind == std.sys.IoKind.NotFound { continue } else { fail io_fail(e) },
+                }
+                let got_lock = match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+                    .Ok(_) => true,
+                    .Err(e) => {
+                        if e.kind == std.sys.IoKind.WouldBlock {
+                            false
+                        } else {
+                            std.sys.Fs.close_quiet(move fd)
+                            fail io_fail(e)
+                        }
+                    }
+                }
+                if !got_lock {
+                    std.sys.Fs.close_quiet(move fd)
+                    continue
+                }
+                defer std.sys.Fs.close_quiet(move fd)
+                if !path_still_names_fd(spath, fd) {
+                    continue
+                }
+                let freed = session_disk_bytes(store.root, id)?
+                remove_session_data(store.root, id)?
+                total = if freed > total { 0 } else { total - freed }
+                removed_sessions.push(id.clone())
+            } else {
+                let freed = session_disk_bytes(store.root, id)?
+                remove_session_data(store.root, id)?
+                total = if freed > total { 0 } else { total - freed }
+                removed_sessions.push(id.clone())
+            }
+            if owners.lookup(id) is .Some(hashes) {
+                for h in hashes {
+                    if ref_count.lookup(h) is .Some(n) {
+                        if n <= 1 {
+                            let _ = ref_count.shift_remove(h)
+                            if !(table.recent.get(h) ?? false) {
+                                let sz = table.sizes.get(h) ?? 0
+                                if delete_set.insert(h.clone()) {
+                                    total = if sz > total { 0 } else { total - sz }
+                                }
+                            }
+                        } else {
+                            ref_count.insert(h.clone(), n - 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for h in delete_set.items_view() {
+        if table.paths.lookup(h) is .Some(path) {
+            match try std.sys.Fs.lstat(path) {
+                .Ok(st) => if st.kind == std.sys.FileKind.File && !is_recent_blob(st) {
+                    match try std.sys.Fs.remove(path) {
+                        .Ok(_) => removed_blobs += 1,
+                        .Err(e) => if e.kind != std.sys.IoKind.NotFound { fail io_fail(e) },
+                    }
+                },
+                .Err(_) => {}
+            }
+        }
+    }
+    let after = tree_size(store.root)?
+    PruneReport {
+        cap_bytes: store.cap_bytes,
+        bytes_before: before,
+        bytes_after: after,
+        removed_sessions,
+        removed_blobs,
+    }
+}

@@ -1,0 +1,1261 @@
+namespace session
+
+// Sessions are append-only JSON Lines files of `core.Entry` records. Each line
+// is one JSON object followed by '\n'; the newline is the commit marker, so a
+// process killed at any byte loses at most the torn final line. A complete bad
+// line in the middle is skipped and reported, never removed, and later valid
+// lines stay readable. One writer at a time holds an advisory lock on the
+// session file; the operating system releases it when the process exits.
+//
+// Layout under the store root:
+//   sessions/<id>.jsonl        entry history (append-only)
+//   sessions/<id>.json         session metadata (replaced atomically)
+//   tasks/<id>.json            last saved task state snapshot (optional)
+//   blobs/<hash>.gz            gzip-compressed content-addressed blobs
+//   undo/<id>/<turn>.json      original files saved before a turn changed them
+
+/// Default data on disk cap: 500 MB.
+pub const DEFAULT_SIZE_CAP: u64 = 500 * 1024 * 1024
+
+/// Largest metadata, task snapshot or undo snapshot read into memory.
+pub const MAX_AUX_BYTES: u64 = 16 * 1024 * 1024
+
+/// Why a session operation failed.
+@derive(Eq, Show)
+pub enum Error {
+    Io { kind: std.sys.IoKind, path: str }
+    BadJson
+    BadId
+    MissingSession { id: str }
+    MissingEntry { id: str }
+    DuplicateEntry { id: str }
+    MissingBlob { hash: str }
+    BadBlob { hash: str }
+    Corrupt { what: str }
+}
+
+/// A plain-language message for a session failure.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.Io { kind, path } => "file operation failed (${std.sys.IoKind.message(kind)}) at ${path}",
+        Error.BadJson => "the session file or metadata contains invalid JSON",
+        Error.BadId => "the session or entry id is empty or contains unsafe characters",
+        Error.MissingSession { id } => "session ${id} does not exist",
+        Error.MissingEntry { id } => "entry ${id} does not exist",
+        Error.DuplicateEntry { id } => "entry ${id} already exists in this session",
+        Error.MissingBlob { hash } => "blob ${hash} does not exist",
+        Error.BadBlob { hash } => "blob ${hash} is missing, damaged or does not match its content hash",
+        Error.Corrupt { what } => "session data is corrupt: ${what}",
+    }
+}
+
+/// Metadata kept beside each session history.
+@derive(Eq, Show, std.Json)
+pub struct Meta {
+    pub id: str
+    pub title: str
+    pub created: u64
+    pub updated: u64
+    pub cwd: str
+    pub model: str
+    pub parent: Option<str>
+    pub branch_point: Option<str>,
+}
+
+/// A session folder: sessions, blobs, task snapshots and undo originals.
+@derive(Eq, Show)
+pub struct Store {
+    pub root: str
+    pub cap_bytes: u64
+    pub max_blob_bytes: u64 = MAX_BLOB_BYTES,
+}
+
+pub fn Store.new(root: str) -> Store {
+    Store { root: root.clone(), cap_bytes: DEFAULT_SIZE_CAP, max_blob_bytes: MAX_BLOB_BYTES }
+}
+
+pub fn Store.with_cap(root: str, cap_bytes: u64) -> Store {
+    Store { root: root.clone(), cap_bytes, max_blob_bytes: MAX_BLOB_BYTES }
+}
+
+/// A store with an explicit total-size cap and blob decompression cap.
+pub fn Store.with_blob_cap(root: str, cap_bytes: u64, max_blob_bytes: u64) -> Store {
+    Store { root: root.clone(), cap_bytes, max_blob_bytes }
+}
+
+/// Where one valid entry line lives in the session file.
+@derive(Copy, Eq, Show)
+pub struct EntrySpan {
+    pub offset: u64
+    pub len: u64,
+}
+
+/// An open session, holding an exclusive writer lock on its history file.
+/// Entry text is not kept in memory: only byte offsets are stored and entries
+/// are loaded on demand with `Session.entry` / `Session.entries`. Call
+/// `Session.close` when done so the lock and descriptor are released.
+pub struct Session {
+    pub meta: Meta,
+    pub recovered_bytes: u64,
+    pub recovered_lines: u64,
+    pub corrupt_lines: u64,
+    pub corrupt_bytes: u64,
+    priv spans: Vec<EntrySpan>,
+    priv ids: Set<str>,
+    priv root: str,
+    priv cap_bytes: u64,
+    priv max_blob_bytes: u64,
+    priv next_entry: u64,
+    priv file_len: u64,
+    priv poisoned: bool = false,
+    priv lock_fd: std.os.Fd,
+}
+
+/// The result of pruning a store back to its size cap.
+@derive(Eq, Show)
+pub struct PruneReport {
+    pub cap_bytes: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub removed_sessions: Vec<str>,
+    pub removed_blobs: u64,
+}
+
+/// Filesystem errors become `Error.Io`; other errors pass through unchanged.
+priv fn io_fail(e: std.sys.IoError) -> Error {
+    Error.Io { kind: e.kind, path: e.path.clone() }
+}
+
+priv fn read_file_nofollow(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) {
+        .Ok(b) => b.view_of().to_vec(),
+        .Err(e) => fail io_fail(e),
+    }
+}
+
+priv fn write_bytes(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.write(path, bytes) {
+        .Ok(_) => {}
+        .Err(e) => fail io_fail(e),
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(v) => v,
+        .Err(e) => fail io_fail(e),
+    }
+}
+
+/// Creates `path` and missing parents with mode 0700.
+priv fn make_dir_private(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    if path.is_empty() || path == "/" || path == "." {
+        return
+    }
+    if fs_exists(path)? {
+        let st = match try std.sys.Fs.lstat(path) {
+            .Ok(v) => v,
+            .Err(e) => fail io_fail(e),
+        }
+        if st.kind == std.sys.FileKind.Dir {
+            return
+        }
+        fail Error.Corrupt { what: "not a directory: ${path}" }
+    }
+    let parent = match try std.path.parent(path) {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    if !parent.is_empty() && parent != path {
+        make_dir_private(parent)?
+    }
+    match try std.sys.Fs.create_dir_mode(path, 0o700u32) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.Exists && fs_exists(path)? {
+                let st = match try std.sys.Fs.lstat(path) {
+                    .Ok(v) => v,
+                    .Err(e2) => fail io_fail(e2),
+                }
+                if st.kind == std.sys.FileKind.Dir {
+                    return
+                }
+            }
+            fail io_fail(e)
+        }
+    }
+}
+
+priv fn fs_list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.list(path) {
+        .Ok(v) => v,
+        .Err(e) => fail io_fail(e),
+    }
+}
+
+priv fn fs_lstat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(v) => v,
+        .Err(e) => fail io_fail(e),
+    }
+}
+
+priv fn fs_remove(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => {}
+        .Err(e) => fail io_fail(e),
+    }
+}
+
+priv fn fs_remove_tree(path: str) needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.remove_tree(path) {
+        .Ok(_) => {}
+        .Err(e) => fail io_fail(e),
+    }
+}
+
+/// Current wall-clock time in Unix milliseconds.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0
+    } else {
+        ns.to_u64() / 1_000_000
+    }
+}
+
+priv fn valid_component(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_id(id: str) -> () fails { Error } {
+    if !valid_component(id) {
+        fail Error.BadId
+    }
+}
+
+priv fn sessions_dir(root: str) -> str {
+    std.path.join(root, "sessions")
+}
+
+priv fn session_path(root: str, id: str) -> str {
+    std.path.join(sessions_dir(root), "${id}.jsonl")
+}
+
+priv fn meta_path(root: str, id: str) -> str {
+    std.path.join(sessions_dir(root), "${id}.json")
+}
+
+priv fn tasks_dir(root: str) -> str {
+    std.path.join(root, "tasks")
+}
+
+priv fn tasks_path(root: str, id: str) -> str {
+    std.path.join(tasks_dir(root), "${id}.json")
+}
+
+priv fn blobs_dir(root: str) -> str {
+    std.path.join(root, "blobs")
+}
+
+priv fn blob_path(root: str, hash: str) -> str {
+    std.path.join(blobs_dir(root), "${hash}.gz")
+}
+
+priv fn undo_dir(root: str) -> str {
+    std.path.join(root, "undo")
+}
+
+priv fn session_undo_dir(root: str, id: str) -> str {
+    std.path.join(undo_dir(root), id)
+}
+
+priv fn undo_path(root: str, id: str, turn: str) -> str {
+    std.path.join(session_undo_dir(root, id), "${turn}.json")
+}
+
+priv fn decode_text(bytes: [u8]) -> str fails { Error } {
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(text) => text,
+        .Err(_) => fail Error.BadJson,
+    }
+}
+
+priv fn save_meta(root: str, meta: Meta) -> () needs { std.sys.Fs } fails { Error } {
+    check_id(meta.id)?
+    make_dir_private(sessions_dir(root))?
+    let text = std.json.encode(meta)
+    write_bytes(meta_path(root, meta.id), std.bytes.of_str(text))?
+}
+
+/// Checks the ids loaded from metadata, including that it names this file.
+priv fn validate_meta(meta: Meta, expected: str) -> Option<Meta> {
+    if !valid_component(meta.id) || meta.id != expected {
+        return .None
+    }
+    if meta.parent is .Some(p) {
+        if !valid_component(p) {
+            return .None
+        }
+    }
+    if meta.branch_point is .Some(b) {
+        if !valid_component(b) {
+            return .None
+        }
+    }
+    .Some(meta.clone())
+}
+
+priv fn load_meta(root: str, id: str) -> Meta needs { std.sys.Fs } fails { Error } {
+    check_id(id)?
+    let path = meta_path(root, id)
+    if !fs_exists(path)? {
+        fail Error.MissingSession { id: id.clone() }
+    }
+    let bytes = read_file_nofollow(path, MAX_AUX_BYTES)?
+    let text = decode_text(bytes.view_of())?
+    let meta = match try std.json.decode<Meta>(text) {
+        .Ok(m) => m,
+        .Err(_) => fail Error.BadJson,
+    }
+    match validate_meta(meta, id) {
+        .Some(m) => m,
+        .None => fail Error.BadId,
+    }
+}
+
+priv fn load_meta_or_none(path: str, expected: str) -> Option<Meta> needs { std.sys.Fs } {
+    let raw = match try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_AUX_BYTES) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let text = match try std.text.from_utf8_slice(raw.view_of()) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let meta = match try std.json.decode<Meta>(text) {
+        .Ok(m) => m,
+        .Err(_) => return .None,
+    }
+    validate_meta(meta, expected)
+}
+
+/// Valid metadata files only. A corrupt or mismatched metadata file is skipped
+/// so it cannot block listing or pruning.
+priv fn list_metas(root: str) -> Vec<Meta> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Meta> = []
+    let dir = sessions_dir(root)
+    if !fs_exists(dir)? {
+        return out
+    }
+    for entry in fs_list(dir)? {
+        if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".json") && entry.name.len() > 5 {
+            let stem = entry.name[0..entry.name.len() - 5].clone()
+            if !valid_component(stem) {
+                continue
+            }
+            let path = std.path.join(dir, entry.name)
+            if load_meta_or_none(path, stem) is .Some(meta) {
+                out.push(meta)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_line(line: [u8]) -> Option<core.Entry> {
+    let text = match try std.text.from_utf8_slice(line) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    match try std.json.decode<core.Entry>(text) {
+        .Ok(entry) => .Some(entry),
+        .Err(_) => .None,
+    }
+}
+
+priv fn valid_parent(parent: Option<str>) -> bool {
+    if parent is .Some(p) {
+        return valid_component(p)
+    }
+    true
+}
+
+priv fn id_number(id: str) -> Option<u64> {
+    if id.len() <= 1 || id.byte(0) != 101u8 {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 1..id.len() {
+        let c = id.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return .None
+        }
+        n = n * 10 + (c - 48u8).to_u64()
+    }
+    .Some(n)
+}
+
+priv fn next_after(next: u64, id: str) -> u64 {
+    match id_number(id) {
+        .Some(n) => if n >= next { n + 1 } else { next },
+        .None => next,
+    }
+}
+
+priv struct Scan {
+    spans: Vec<EntrySpan>,
+    ids: Set<str>,
+    next_entry: u64,
+    valid_end: u64,
+    corrupt_lines: u64,
+    corrupt_bytes: u64,
+    torn_bytes: u64,
+    torn_lines: u64,
+}
+
+/// Streams the session file line by line. Complete invalid lines are counted
+/// and skipped; only an unterminated trailing line is reported as torn.
+priv fn scan_fd(fd: std.os.Fd, total: u64) -> Scan needs { std.sys.Fs } fails { Error } {
+    let spans: Vec<EntrySpan> = []
+    let ids: Set<str> = Set.new<str>()
+    let next_entry: u64 = 1
+    let corrupt_lines: u64 = 0
+    let corrupt_bytes: u64 = 0
+    let line = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let line_start: u64 = 0
+    while pos < total {
+        let want = std.num.min<u64>(65536, total - pos)
+        chunk.clear()
+        let got = match try std.sys.Fs.read_at(fd, pos, want, mut chunk) {
+            .Ok(n) => n,
+            .Err(e) => fail io_fail(e),
+        }
+        if got == 0 {
+            break
+        }
+        let bytes = chunk.view_of()
+        let keep_from: u64 = 0
+        let i: u64 = 0
+        while i < got {
+            if bytes[i] == 10u8 {
+                if i > keep_from {
+                    line.push_bytes(bytes[keep_from..i])
+                }
+                let line_len = line.len()
+                let parsed = parse_line(line.view_of())
+                let valid = false
+                let bump_next = next_entry
+                if parsed is .Some(entry) {
+                    if valid_component(entry.id) && valid_parent(entry.parent) && !ids.contains(entry.id) {
+                        valid = true
+                        let _ = ids.insert(entry.id.clone())
+                        bump_next = next_after(next_entry, entry.id)
+                    }
+                }
+                if valid {
+                    spans.push(EntrySpan { offset: line_start, len: line_len })
+                    next_entry = bump_next
+                } else {
+                    corrupt_lines += 1
+                    corrupt_bytes += line_len + 1
+                }
+                line.clear()
+                line_start = pos + i + 1
+                keep_from = i + 1
+            }
+            i += 1
+        }
+        if keep_from < got {
+            line.push_bytes(bytes[keep_from..got])
+        }
+        pos += got
+    }
+    let torn_bytes = line.len()
+    let torn_lines: u64 = if torn_bytes > 0 { 1 } else { 0 }
+    let valid_end = line_start
+    Scan {
+        spans,
+        ids,
+        next_entry,
+        valid_end,
+        corrupt_lines,
+        corrupt_bytes,
+        torn_bytes,
+        torn_lines,
+    }
+}
+
+/// Ends a torn last line so that it is skipped like any other bad line. Nothing
+/// already on disk is removed or rewritten, so a crash here cannot lose history.
+/// The `#` keeps the line invalid even when only its newline was missing.
+priv fn seal_torn_tail(fd: std.os.Fd, at: u64) -> () needs { std.sys.Fs } fails { Error } {
+    let mark = std.bytes.of_str("#\n")
+    match try std.sys.Fs.write_at(fd, at, mark) {
+        .Ok(_) => {}
+        .Err(e) => fail io_fail(e),
+    }
+    match try std.sys.Fs.sync(fd, std.os.SyncMode.Stable) {
+        .Ok(_) => {}
+        .Err(e) => fail io_fail(e),
+    }
+}
+
+/// Grace window shielding a just-created session file from orphan cleanup while
+/// its creator finishes writing metadata. See `Store.create` and `clean_orphans`.
+pub const ORPHAN_GRACE_MS: u64 = 60 * 1000
+
+/// True while `st` is younger than `window_ms` (wall clock). Zero/unavailable
+/// timestamps count as old, so virtual filesystems without mtimes are not held.
+priv fn is_young(st: std.sys.Stat, window_ms: u64) -> bool needs { std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let modified = st.modified.ns
+    if modified <= 0 {
+        return false
+    }
+    if now <= modified {
+        return true
+    }
+    let window_ns: i64 = (window_ms * 1_000_000).to_i64()
+    now - modified < window_ns
+}
+
+/// True when the file at `path` still names the same inode as the open `fd`.
+/// When either identity is unavailable (virtual filesystems report no inode),
+/// the check passes: there is nothing to compare.
+priv fn path_still_names_fd(path: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let fst = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(v) => v,
+        .Err(_) => return true,
+    }
+    let fid = match std.sys.Stat.file_id(fst) {
+        .Some(v) => v,
+        .None => return true,
+    }
+    let pst = match try std.sys.Fs.lstat(path) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    match std.sys.Stat.file_id(pst) {
+        .Some(v) => v == fid,
+        .None => true,
+    }
+}
+
+priv fn slugify(title: str) -> str {
+    let slug: str = ""
+    for i in 0..title.len() {
+        if slug.len() >= 24 {
+            break
+        }
+        let c = title.byte(i)
+        let lower = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if (lower >= 97u8 && lower <= 122u8) || (lower >= 48u8 && lower <= 57u8) {
+            slug.push_byte(lower)
+        } else if slug.len() > 0 && slug.byte(slug.len() - 1) != 45u8 {
+            slug.push_byte(45u8)
+        }
+    }
+    if slug.is_empty() {
+        slug.push("session")
+    }
+    slug
+}
+
+priv fn id_base(title: str) -> str needs { std.sys.Clock } {
+    "${now_ms()}-${slugify(title)}"
+}
+
+/// Locks a session file descriptor as its exclusive writer.
+priv fn lock_exclusive(fd: std.os.Fd) -> () needs { std.sys.Fs } fails { Error } {
+    match try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive) {
+        .Ok(_) => {}
+        .Err(e) => fail io_fail(e),
+    }
+}
+
+/// Creates a new empty session under `store.root`.
+pub fn Store.create(store: Store, title: str, cwd: str) -> Session needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    make_dir_private(store.root)?
+    make_dir_private(sessions_dir(store.root))?
+    let base = id_base(title)
+    let candidate = base.clone()
+    let n: u64 = 1
+    loop {
+        if !fs_exists(meta_path(store.root, candidate))? {
+            let path = session_path(store.root, candidate)
+            match try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNew) {
+                .Ok(fd) => {
+                    errdefer std.sys.Fs.close_quiet(move fd)
+                    match try std.sys.Fs.stat_fd(fd) {
+                        .Ok(st) => if st.kind != std.sys.FileKind.File {
+                            fail Error.Corrupt { what: "session path is not a regular file" }
+                        },
+                        .Err(e) => fail io_fail(e),
+                    }
+                    lock_exclusive(fd)?
+                    let time = now_ms()
+                    let meta = Meta {
+                        id: candidate.clone(),
+                        title: title.clone(),
+                        created: time,
+                        updated: time,
+                        cwd: cwd.clone(),
+                        model: "",
+                        parent: .None,
+                        branch_point: .None,
+                    }
+                    save_meta(store.root, meta)?
+                    return Session {
+                        meta,
+                        recovered_bytes: 0,
+                        recovered_lines: 0,
+                        corrupt_lines: 0,
+                        corrupt_bytes: 0,
+                        spans: Vec.new(),
+                        ids: Set.new<str>(),
+                        root: store.root.clone(),
+                        cap_bytes: store.cap_bytes,
+                        max_blob_bytes: store.max_blob_bytes,
+                        next_entry: 1,
+                        file_len: 0,
+                        poisoned: false,
+                        lock_fd: fd,
+                    }
+                }
+                .Err(e) => {
+                    if e.kind != std.sys.IoKind.Exists {
+                        fail io_fail(e)
+                    }
+                }
+            }
+        }
+        n += 1
+        candidate = "${base}-${n}"
+    }
+}
+
+/// Opens a session under its writer lock, sealing off only an unterminated
+/// torn final line. Complete bad lines are kept and counted in `corrupt_lines`.
+pub fn Store.open(store: Store, id: str) -> Session needs { std.sys.Fs } fails { Error } {
+    check_id(id)?
+    let mpath = meta_path(store.root, id)
+    if !fs_exists(mpath)? {
+        fail Error.MissingSession { id: id.clone() }
+    }
+    let meta = load_meta(store.root, id)?
+    let path = session_path(store.root, id)
+    let fd = match try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow) {
+        .Ok(f) => f,
+        .Err(e) => fail io_fail(e),
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    // One writer per session: fail fast with WouldBlock if another handle or
+    // process holds the lock; the OS releases it when that process exits.
+    match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+        .Ok(_) => {}
+        .Err(e) => fail io_fail(e),
+    }
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(v) => v,
+        .Err(e) => fail io_fail(e),
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail Error.Corrupt { what: "session path is not a regular file" }
+    }
+    let scan = scan_fd(fd, st.len)?
+    let file_len = st.len
+    if scan.torn_bytes > 0 {
+        seal_torn_tail(fd, file_len)?
+        file_len += 2
+    }
+    Session {
+        meta,
+        recovered_bytes: scan.torn_bytes,
+        recovered_lines: scan.torn_lines,
+        corrupt_lines: scan.corrupt_lines,
+        corrupt_bytes: scan.corrupt_bytes,
+        spans: scan.spans,
+        ids: scan.ids,
+        root: store.root.clone(),
+        cap_bytes: store.cap_bytes,
+        max_blob_bytes: store.max_blob_bytes,
+        next_entry: scan.next_entry,
+        file_len,
+        poisoned: false,
+        lock_fd: fd,
+    }
+}
+
+/// Resume an interrupted session: opens it and recovers a torn final line.
+pub fn Store.resume(store: Store, id: str) -> Session needs { std.sys.Fs } fails { Error } {
+    Store.open(store, id)?
+}
+
+/// Releases the writer lock and closes the history file.
+pub fn Session.close(move s: Session) needs { std.sys.Fs } {
+    match try std.sys.Fs.lock(s.lock_fd, std.os.FlockMode.Unlock) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    std.sys.Fs.close_quiet(move s.lock_fd)
+}
+
+/// Number of valid entries in the open session.
+pub fn Session.count(s: Session) -> u64 {
+    s.spans.len()
+}
+
+/// Loads one entry by index from disk.
+pub fn Session.entry(s: Session, index: u64) -> core.Entry needs { std.sys.Fs } fails { Error } {
+    if index >= s.spans.len() {
+        fail Error.MissingEntry { id: "${index}" }
+    }
+    let span = s.spans[index]
+    let bytes = match try std.sys.Fs.read_exact_at(s.lock_fd, span.offset, span.len) {
+        .Ok(v) => v,
+        .Err(e) => fail io_fail(e),
+    }
+    match parse_line(bytes.view_of()) {
+        .Some(entry) => entry,
+        .None => fail Error.Corrupt { what: "entry line is not valid JSON" },
+    }
+}
+
+/// Loads every valid entry on demand, in order.
+pub fn Session.entries(s: Session) -> Vec<core.Entry> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<core.Entry> = []
+    for i in 0..s.spans.len() {
+        out.push(Session.entry(s, i)?)
+    }
+    out
+}
+
+/// All sessions, oldest activity first. Each returned `Meta.updated` is the
+/// later of its saved value and its last valid entry time. Reads only the tail.
+pub fn Store.list(store: Store) -> Vec<Meta> needs { std.sys.Fs } fails { Error } {
+    let metas = list_metas(store.root)?
+    for m in mut metas {
+        let activity = session_activity(store.root, m)?
+        if activity > m.updated {
+            m.updated = activity
+        }
+    }
+    metas.sort_by { a, b =>
+        if a.updated < b.updated {
+            std.Ordering.Less
+        } else if a.updated > b.updated {
+            std.Ordering.Greater
+        } else {
+            std.text.cmp(a.id, b.id)
+        }
+    }
+    metas
+}
+
+/// Finds the largest newline index strictly below `limit`.
+priv fn newline_before(fd: std.os.Fd, limit: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let end = limit
+    while end > 0 {
+        let start = if end > 4096 { end - 4096 } else { 0 }
+        let chunk = match try std.sys.Fs.read_exact_at(fd, start, end - start) {
+            .Ok(v) => v,
+            .Err(e) => fail io_fail(e),
+        }
+        let i = chunk.len()
+        while i > 0 {
+            i -= 1
+            if chunk[i] == 10u8 {
+                return .Some(start + i)
+            }
+        }
+        end = start
+    }
+    .None
+}
+
+priv fn session_activity(root: str, meta: Meta) -> u64 needs { std.sys.Fs } fails { Error } {
+    let path = session_path(root, meta.id)
+    if !fs_exists(path)? {
+        return meta.updated
+    }
+    let fd = match try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) {
+        .Ok(f) => f,
+        .Err(_) => return meta.updated,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(v) => v,
+        .Err(_) => return meta.updated,
+    }
+    if st.kind != std.sys.FileKind.File {
+        return meta.updated
+    }
+    // Walk backward over complete lines until a valid one gives its time; a
+    // single corrupt line cannot hide earlier activity.
+    let len = st.len
+    let last_nl = match newline_before(fd, len)? {
+        .Some(p) => p,
+        .None => return meta.updated,
+    }
+    let line_end = last_nl
+    let guard: u64 = 0
+    while guard < 100000 {
+        guard += 1
+        let prev = newline_before(fd, line_end)?
+        let start = match prev {
+            .Some(p) => p + 1,
+            .None => 0,
+        }
+        if line_end > start {
+            let line = match try std.sys.Fs.read_exact_at(fd, start, line_end - start) {
+                .Ok(v) => v,
+                .Err(_) => return meta.updated,
+            }
+            if parse_line(line.view_of()) is .Some(entry) {
+                if valid_component(entry.id) {
+                    if entry.time > meta.updated {
+                        return entry.time
+                    }
+                    return meta.updated
+                }
+            }
+        }
+        match prev {
+            .Some(p) => line_end = p,
+            .None => break,
+        }
+    }
+    meta.updated
+}
+
+/// Appends one entry as a single JSON line and syncs it before returning.
+/// After any failed write or sync the handle is poisoned: the failing call
+/// re-checks the file size and seals any partial line before returning, and
+/// later appends on this handle write nothing. Reopen the session to append
+/// again; reopening rescans and seals any torn tail.
+pub fn Session.append(mut s: Session, move entry: core.Entry) -> () needs { std.sys.Fs } fails { Error } {
+    if s.poisoned {
+        fail Error.Corrupt { what: "session handle is poisoned after a failed write; reopen it" }
+    }
+    if !valid_component(entry.id) {
+        fail Error.BadId
+    }
+    if s.ids.contains(entry.id) {
+        fail Error.DuplicateEntry { id: entry.id.clone() }
+    }
+    let encoded = std.json.encode(entry)
+    let line = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+    line.push_str(encoded)
+    line.push_byte(10u8)
+    let offset = s.file_len
+    match try std.sys.Fs.write_at(s.lock_fd, offset, line.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            s.poisoned = true
+            // Re-check the file: a partial line may have landed. Seal it in
+            // place (never removes bytes) so a reopened handle skips it and
+            // this handle can never overwrite it at the stale offset.
+            match try std.sys.Fs.stat_fd(s.lock_fd) {
+                .Ok(st) => if st.len > offset {
+                    let _ = try seal_torn_tail(s.lock_fd, st.len)
+                    s.file_len = st.len + 2
+                },
+                .Err(_) => {}
+            }
+            fail io_fail(e)
+        }
+    }
+    match try std.sys.Fs.sync(s.lock_fd, std.os.SyncMode.Stable) {
+        .Ok(_) => {}
+        .Err(e) => {
+            // The line is fully on disk but not durable, and `file_len` is
+            // still stale. Seal a torn tail only if the file grew past the
+            // line we wrote, then poison: the next append must go through a
+            // reopened handle whose scan sees this line (or seals it).
+            s.poisoned = true
+            match try std.sys.Fs.stat_fd(s.lock_fd) {
+                .Ok(st) => if st.len > offset + line.len() {
+                    let _ = try seal_torn_tail(s.lock_fd, st.len)
+                    s.file_len = st.len + 2
+                },
+                .Err(_) => {}
+            }
+            fail io_fail(e)
+        }
+    }
+    s.spans.push(EntrySpan { offset, len: encoded.len() })
+    let _ = s.ids.insert(entry.id.clone())
+    s.next_entry = next_after(s.next_entry, entry.id)
+    s.file_len = offset + line.len()
+}
+
+/// Appends a new entry with a generated id, current time and the previous
+/// entry as parent.
+pub fn Session.add(mut s: Session, move kind: core.EntryKind) -> core.Entry needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let id = "e${s.next_entry}"
+    let parent: Option<str> = if s.spans.len() == 0 {
+        .None
+    } else {
+        let last = Session.entry(s, s.spans.len() - 1)?
+        .Some(last.id.clone())
+    }
+    let entry = core.Entry { id, parent, time: now_ms(), kind }
+    Session.append(mut s, entry.clone())?
+    entry
+}
+
+/// Appends an `Undo` entry pointing at `target`.
+pub fn Session.record_undo(mut s: Session, target: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if !s.ids.contains(target) {
+        fail Error.MissingEntry { id: target.clone() }
+    }
+    let _ = Session.add(mut s, core.EntryKind.Undo { target: target.clone() })?
+}
+
+/// Creates a branch session copying history through `at_entry` (or all of it
+/// when `.None`). Originals saved for copied turns are copied too.
+pub fn Store.branch(store: Store, source_id: str, at_entry: Option<str>, title: str) -> Session needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    check_id(source_id)?
+    let source = Store.open(store, source_id)?
+    defer Session.close(move source)
+    let total = source.spans.len()
+    let count: u64 = if at_entry is .Some(target) {
+        let found: Option<u64> = .None
+        for i in 0..total {
+            let entry = Session.entry(source, i)?
+            if entry.id == target {
+                found = .Some(i + 1)
+            }
+        }
+        match found {
+            .Some(n) => n,
+            .None => fail Error.MissingEntry { id: target.clone() },
+        }
+    } else {
+        total
+    }
+    let branch_title: str = if title.is_empty() {
+        let t = source.meta.title.clone()
+        t.push(" (branch)")
+        t
+    } else {
+        title.clone()
+    }
+    make_dir_private(store.root)?
+    make_dir_private(sessions_dir(store.root))?
+    let base = id_base(if title.is_empty() { source.meta.title.clone() } else { title.clone() })
+    let candidate = base.clone()
+    let n: u64 = 1
+    loop {
+        if !fs_exists(meta_path(store.root, candidate))? {
+            let path = session_path(store.root, candidate)
+            match try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNew) {
+                .Ok(fd) => {
+                    errdefer std.sys.Fs.close_quiet(move fd)
+                    match try std.sys.Fs.stat_fd(fd) {
+                        .Ok(st) => if st.kind != std.sys.FileKind.File {
+                            fail Error.Corrupt { what: "session path is not a regular file" }
+                        },
+                        .Err(e) => fail io_fail(e),
+                    }
+                    lock_exclusive(fd)?
+                    let time = now_ms()
+                    let meta = Meta {
+                        id: candidate.clone(),
+                        title: branch_title.clone(),
+                        created: time,
+                        updated: time,
+                        cwd: source.meta.cwd.clone(),
+                        model: source.meta.model.clone(),
+                        parent: .Some(source_id.clone()),
+                        branch_point: at_entry.clone(),
+                    }
+                    let spans: Vec<EntrySpan> = []
+                    let ids: Set<str> = Set.new<str>()
+                    let copied_ids: Vec<str> = []
+                    let next_entry: u64 = 1
+                    let offset: u64 = 0
+                    for i in 0..count {
+                        let span = source.spans[i]
+                        let raw = match try std.sys.Fs.read_exact_at(source.lock_fd, span.offset, span.len) {
+                            .Ok(v) => v,
+                            .Err(e) => fail io_fail(e),
+                        }
+                        let entry = match parse_line(raw.view_of()) {
+                            .Some(e) => e,
+                            .None => fail Error.Corrupt { what: "entry line is not valid JSON" },
+                        }
+                        match try std.sys.Fs.write_at(fd, offset, raw.view_of()) {
+                            .Ok(_) => {}
+                            .Err(e) => fail io_fail(e),
+                        }
+                        spans.push(EntrySpan { offset, len: span.len })
+                        let nl = std.bytes.of_str("\n")
+                        match try std.sys.Fs.write_at(fd, offset + span.len, nl.view_of()) {
+                            .Ok(_) => {}
+                            .Err(e) => fail io_fail(e),
+                        }
+                        offset += span.len + 1
+                        let _ = ids.insert(entry.id.clone())
+                        copied_ids.push(entry.id.clone())
+                        next_entry = next_after(next_entry, entry.id)
+                    }
+                    match try std.sys.Fs.sync(fd, std.os.SyncMode.Stable) {
+                        .Ok(_) => {}
+                        .Err(e) => fail io_fail(e),
+                    }
+                    save_meta(store.root, meta)?
+                    for turn in copied_ids {
+                        if valid_component(turn) {
+                            let from = undo_path(store.root, source_id, turn)
+                            if fs_exists(from)? {
+                                let bytes = read_file_nofollow(from, MAX_AUX_BYTES)?
+                                let text = decode_text(bytes.view_of())?
+                                let snap = match try std.json.decode<UndoSnapshot>(text) {
+                                    .Ok(v) => v,
+                                    .Err(_) => fail Error.BadJson,
+                                }
+                                snap.session = candidate.clone()
+                                let encoded = std.json.encode(snap)
+                                make_dir_private(session_undo_dir(store.root, candidate))?
+                                write_bytes(undo_path(store.root, candidate, turn), std.bytes.of_str(encoded))?
+                            }
+                        }
+                    }
+                    return Session {
+                        meta,
+                        recovered_bytes: 0,
+                        recovered_lines: 0,
+                        corrupt_lines: 0,
+                        corrupt_bytes: 0,
+                        spans,
+                        ids,
+                        root: store.root.clone(),
+                        cap_bytes: store.cap_bytes,
+                        max_blob_bytes: store.max_blob_bytes,
+                        next_entry,
+                        file_len: offset,
+                        poisoned: false,
+                        lock_fd: fd,
+                    }
+                }
+                .Err(e) => {
+                    if e.kind != std.sys.IoKind.Exists {
+                        fail io_fail(e)
+                    }
+                }
+            }
+        }
+        n += 1
+        candidate = "${base}-${n}"
+    }
+    fail Error.Corrupt { what: "unreachable branch loop" }
+}
+
+/// Deletes a session, its task snapshot and its undo originals. Returns false
+/// when the session did not exist. Blobs are left for `Store.prune`.
+pub fn Store.delete(store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    check_id(id)?
+    let mpath = meta_path(store.root, id)
+    let spath = session_path(store.root, id)
+    if !fs_exists(mpath)? && !fs_exists(spath)? {
+        return false
+    }
+    if fs_exists(spath)? && fs_lstat(spath)?.kind == std.sys.FileKind.File {
+        let fd = match try std.sys.Fs.open(spath, std.sys.OpenHow.ReadWriteNoFollow) {
+            .Ok(f) => f,
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.NotFound {
+                    remove_session_data(store.root, id)?
+                    return true
+                }
+                fail io_fail(e)
+            }
+        }
+        match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                if e.kind == std.sys.IoKind.WouldBlock {
+                    fail Error.Corrupt { what: "session is open" }
+                }
+                fail io_fail(e)
+            }
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        remove_session_data(store.root, id)?
+    } else {
+        remove_session_data(store.root, id)?
+    }
+    true
+}
+
+/// Removes metadata first so an interrupted delete never leaves a session
+/// listed as empty; any remaining data is an orphan that prune cleans.
+priv fn remove_session_data(root: str, id: str) needs { std.sys.Fs } fails { Error } {
+    let mfile = meta_path(root, id)
+    if fs_exists(mfile)? {
+        fs_remove(mfile)?
+    }
+    let sfile = session_path(root, id)
+    if fs_exists(sfile)? {
+        fs_remove(sfile)?
+    }
+    let tfile = tasks_path(root, id)
+    if fs_exists(tfile)? {
+        fs_remove(tfile)?
+    }
+    let udir = session_undo_dir(root, id)
+    if fs_exists(udir)? {
+        match fs_lstat(udir)? {
+            st if st.kind == std.sys.FileKind.Dir => fs_remove_tree(udir)?,
+            _ => fs_remove(udir)?,
+        }
+    }
+}
+
+/// Saves the current task list for a session as an atomic, durable snapshot.
+/// Call before changing task state so a crash shows what was running.
+pub fn Session.save_tasks(s: Session, tasks: Vec<core.Task>) -> () needs { std.sys.Fs } fails { Error } {
+    check_id(s.meta.id)?
+    make_dir_private(tasks_dir(s.root))?
+    let text = std.json.encode(tasks)
+    write_bytes(tasks_path(s.root, s.meta.id), std.bytes.of_str(text))?
+}
+
+/// Loads the last saved task list, or an empty list when none was saved.
+pub fn Store.load_tasks(store: Store, id: str) -> Vec<core.Task> needs { std.sys.Fs } fails { Error } {
+    check_id(id)?
+    let path = tasks_path(store.root, id)
+    if !fs_exists(path)? {
+        return Vec.new()
+    }
+    let bytes = read_file_nofollow(path, MAX_AUX_BYTES)?
+    let text = decode_text(bytes.view_of())?
+    match try std.json.decode<Vec<core.Task>>(text) {
+        .Ok(tasks) => tasks,
+        .Err(_) => fail Error.BadJson,
+    }
+}
+
+pub fn Session.load_tasks(s: Session) -> Vec<core.Task> needs { std.sys.Fs } fails { Error } {
+    Store.load_tasks(Store { root: s.root.clone(), cap_bytes: s.cap_bytes, max_blob_bytes: s.max_blob_bytes }, s.meta.id)?
+}
+
+/// Updates the model label in metadata.
+pub fn Session.set_model(mut s: Session, model: str) -> () needs { std.sys.Fs } fails { Error } {
+    s.meta.model = model.clone()
+    save_meta(s.root, s.meta)?
+}
+
+/// Updates the title in metadata.
+pub fn Session.set_title(mut s: Session, title: str) -> () needs { std.sys.Fs } fails { Error } {
+    s.meta.title = title.clone()
+    save_meta(s.root, s.meta)?
+}
+
+/// Saves the original contents of files before a turn changes them. `files`
+/// holds `(path, original)` where `.None` means the file did not exist. Calling
+/// again for the same turn adds new paths but keeps the first original saved
+/// for a path. Originals are content-addressed blobs, stored once.
+pub fn Store.save_originals(store: Store, session_id: str, turn: str, files: Vec<(str, Option<Vec<u8>>)>) -> UndoSnapshot needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    check_id(session_id)?
+    check_id(turn)?
+    let mpath = meta_path(store.root, session_id)
+    if !fs_exists(mpath)? {
+        fail Error.MissingSession { id: session_id.clone() }
+    }
+    make_dir_private(session_undo_dir(store.root, session_id))?
+    let path = undo_path(store.root, session_id, turn)
+    let lock = match try std.sys.Fs.lock_path(path, .Exclusive) {
+        .Ok(l) => l,
+        .Err(e) => fail io_fail(e),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let _ = load_meta(store.root, session_id)?
+    let existing: Option<UndoSnapshot> = load_originals_path(path)?
+    let snapshot: UndoSnapshot = match existing {
+        .Some(snap) => snap,
+        .None => UndoSnapshot { session: session_id.clone(), turn: turn.clone(), time: now_ms(), files: Vec.new() },
+    }
+    for i in 0..files.len() {
+        let file_path = files[i].0.clone()
+        let seen: bool = false
+        for f in snapshot.files {
+            if f.path == file_path {
+                seen = true
+            }
+        }
+        if !seen {
+            match files[i].1 {
+                .Some(bytes) => {
+                    let hash = Store.put_blob(store, bytes.view_of())?
+                    snapshot.files.push(UndoFile { path: file_path, existed: true, blob: hash })
+                }
+                .None => {
+                    snapshot.files.push(UndoFile { path: file_path, existed: false, blob: "" })
+                }
+            }
+        }
+    }
+    let text = std.json.encode(snapshot)
+    write_bytes(path, std.bytes.of_str(text))?
+    snapshot
+}
+
+/// One original file saved before a turn changed it.
+@derive(Eq, Show, std.Json)
+pub struct UndoFile {
+    pub path: str
+    pub existed: bool
+    pub blob: str,
+}
+
+/// The originals saved for one turn, keyed by the turn entry id.
+@derive(Eq, Show, std.Json)
+pub struct UndoSnapshot {
+    pub session: str
+    pub turn: str
+    pub time: u64
+    pub files: Vec<UndoFile>,
+}
+
+priv fn load_originals_path(path: str) -> Option<UndoSnapshot> needs { std.sys.Fs } fails { Error } {
+    if !fs_exists(path)? {
+        return .None
+    }
+    let bytes = read_file_nofollow(path, MAX_AUX_BYTES)?
+    let text = decode_text(bytes.view_of())?
+    match try std.json.decode<UndoSnapshot>(text) {
+        .Ok(snap) => .Some(snap),
+        .Err(_) => fail Error.BadJson,
+    }
+}
+
+/// Loads the originals saved for a turn, if any.
+pub fn Store.load_originals(store: Store, session_id: str, turn: str) -> Option<UndoSnapshot> needs { std.sys.Fs } fails { Error } {
+    check_id(session_id)?
+    check_id(turn)?
+    load_originals_path(undo_path(store.root, session_id, turn))?
+}
+
+/// Reads the original bytes for a saved file, or `.None` when it did not exist.
+pub fn Store.original_bytes(store: Store, file: UndoFile) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    if !file.existed {
+        return .None
+    }
+    .Some(Store.get_blob(store, file.blob)?)
+}
