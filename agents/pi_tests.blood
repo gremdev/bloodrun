@@ -1,0 +1,1111 @@
+namespace agents
+
+priv fn pi_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000u64).to_i64() })
+}
+
+priv fn pi_conn_dir() -> str needs { std.sys.Fs } {
+    let local = "connectors/pi"
+    if std.sys.Fs.exists(std.path.join(local, "connector.toml")) ?? false {
+        return std.path.resolve(local) ?? local
+    }
+    let parent = "../connectors/pi"
+    if std.sys.Fs.exists(std.path.join(parent, "connector.toml")) ?? false {
+        return std.path.resolve(parent) ?? parent
+    }
+    std.path.resolve(local) ?? local
+}
+
+priv fn pi_write_exec(path: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("#!/bin/sh\n")
+    bytes.push_str(body)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0x1ED)?
+    let w: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match move w {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn pi_copy_bundle(src: str, dst: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(dst)?
+    std.sys.write_text(std.path.join(dst, "connector.toml"), std.sys.Fs.read_text(std.path.join(src, "connector.toml"))?)?
+    std.sys.write_text(std.path.join(dst, "map.lua"), std.sys.Fs.read_text(std.path.join(src, "map.lua"))?)?
+    std.sys.write_text(std.path.join(dst, "test.jsonl"), std.sys.Fs.read_text(std.path.join(src, "test.jsonl"))?)?
+    std.sys.write_text(std.path.join(dst, "gate.mjs"), std.sys.Fs.read_text(std.path.join(src, "gate.mjs"))?)?
+}
+
+priv fn pi_count_substr(hay: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0u64
+    }
+    let count: u64 = 0u64
+    let from: u64 = 0u64
+    let done = false
+    while !done && from <= hay.len() {
+        let rest = hay[from..hay.len()].clone()
+        match try rest.find(needle) {
+            .Ok(i) => {
+                count += 1u64
+                from += i + needle.len()
+            },
+            .Err(_) => done = true,
+        }
+    }
+    count
+}
+
+priv fn pi_core_events(move events: Vec<DriverEvent>) -> Vec<core.Event> {
+    let out = Vec.new<core.Event>()
+    for ev in move events {
+        match move ev {
+            DriverEvent.Event(e) => out.push(e),
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn pi_has_failed_with(move events: Vec<DriverEvent>, message: str) -> bool {
+    for e in pi_core_events(move events) {
+        match e {
+            core.Event.Failed { message: m } => {
+                if m == message {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn pi_has_denied(events: Vec<DriverEvent>, id: str, why_part: str) -> bool {
+    for ev in events {
+        match ev {
+            DriverEvent.ApprovalDenied { id: got, why } => {
+                if got == id && why.contains(why_part) {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn pi_has_cancelled_id(events: Vec<DriverEvent>, id: str) -> bool {
+    for ev in events {
+        match ev {
+            DriverEvent.ApprovalCancelled { id: got } => {
+                if got == id {
+                    return true
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn pi_pump_turn(mut d: JsonlDriver, timeout_ms: u64) -> Vec<DriverEvent> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let out = Vec.new<DriverEvent>()
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    while std.perf.now_ns() < deadline {
+        let batch = d.poll(100u64)?
+        for item in move batch {
+            let done = match item {
+                DriverEvent.Event(e) => e is core.Event.Done || e is core.Event.Failed,
+                _ => false,
+            }
+            out.push(item)
+            if done {
+                return out
+            }
+        }
+        if !d.is_live() {
+            break
+        }
+    }
+    out
+}
+
+priv fn pi_pump_approval(mut d: JsonlDriver, timeout_ms: u64) -> Vec<DriverEvent> needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let out = Vec.new<DriverEvent>()
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    while std.perf.now_ns() < deadline {
+        let batch = d.poll(100u64)?
+        for item in move batch {
+            out.push(item)
+        }
+        if d.pending_approvals().len() > 0u64 {
+            return out
+        }
+        if !d.is_live() {
+            break
+        }
+    }
+    out
+}
+
+priv fn pi_fake_body() -> str {
+    r#"#!/bin/sh
+SESSION_FILE=@1
+DENY_MARKER=@2
+printf 'ARGS:%s\n' "@*" >> args.log
+DENY_GATE=0
+if [ -f "@2" ]; then DENY_GATE=1; fi
+PENDING=""
+UI_REPLIES=0
+while IFS= read -r line; do
+  printf '%s\n' "@line" >> stdin.log
+  case "@line" in
+    *'"type":"get_state"'*)
+      id=@(printf '%s' "@line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionFile":"%s","sessionId":"fake-id"}}\n' "@id" "@SESSION_FILE"
+      ;;
+    *'"type":"get_commands"'*)
+      id=@(printf '%s' "@line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      if [ "@DENY_GATE" = "1" ]; then
+        printf '{"id":"%s","type":"response","command":"get_commands","success":true,"data":{"commands":[]}}\n' "@id"
+      else
+        printf '{"id":"%s","type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"bloodrun-approval-gate","source":"extension"}]}}\n' "@id"
+      fi
+      ;;
+    *'"type":"extension_ui_response"'*)
+      if [ "@PENDING" = "nonconfirm" ]; then
+        UI_REPLIES=@((UI_REPLIES + 1))
+        if [ "@UI_REPLIES" = "3" ]; then
+          printf '%s\n' '{"type":"agent_settled","aborted":false}'
+          PENDING=""
+        fi
+      fi
+      if [ "@PENDING" = "ask" ] || [ "@PENDING" = "reemit" ]; then
+        if [ "@PENDING" = "reemit" ]; then
+          printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"REEMIT_DENIED"}}'
+        else
+          printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ALLOWED"}}'
+        fi
+        printf '%s\n' '{"type":"agent_end","messages":[],"willRetry":false}'
+        printf '%s\n' '{"type":"agent_settled","aborted":false}'
+        PENDING=""
+      fi
+      ;;
+    *'"type":"clear_queue"'*)
+      printf '%s\n' '{"type":"response","command":"clear_queue","success":true,"data":{"steering":[],"followUp":[]}}'
+      ;;
+    *'"type":"abort"'*)
+      id=@(printf '%s' "@line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      printf '%s\n' '{"type":"agent_settled","aborted":true}'
+      printf '{"id":"%s","type":"response","command":"abort","success":true}\n' "@id"
+      PENDING=""
+      ;;
+    *'"type":"prompt"'*)
+      id=@(printf '%s' "@line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      case "@line" in
+        *REFUSE*)
+          printf '{"id":"%s","type":"response","command":"prompt","success":false,"error":"no model configured"}\n' "@id"
+          ;;
+        *HANDLED*)
+          printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}\n' "@id"
+          ;;
+        *NONCONFIRM*)
+          printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "@id"
+          printf '%s\n' '{"type":"extension_ui_request","id":"dlg-select","method":"select","title":"Pick","options":["a","b"]}'
+          printf '%s\n' '{"type":"extension_ui_request","id":"dlg-input","method":"input","title":"Value"}'
+          printf '%s\n' '{"type":"extension_ui_request","id":"dlg-editor","method":"editor","title":"Edit"}'
+          UI_REPLIES=0
+          PENDING="nonconfirm"
+          ;;
+        *PI_ENDS*)
+          printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "@id"
+          printf '%s\n' '{"type":"extension_ui_request","id":"req-end","method":"confirm","title":"Allow bash?","message":"run"}'
+          printf '%s\n' '{"type":"agent_settled","aborted":true}'
+          PENDING=""
+          ;;
+        *ASK_CANCEL*)
+          printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "@id"
+          printf '%s\n' '{"type":"extension_ui_request","id":"req-2","method":"confirm","title":"Allow bash?","message":"run"}'
+          PENDING="cancel"
+          ;;
+        *REEMIT*)
+          printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "@id"
+          printf '%s\n' '{"type":"extension_ui_request","id":"req-1","method":"confirm","title":"Allow bash?","message":"run"}'
+          PENDING="reemit"
+          ;;
+        *ASK*)
+          printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "@id"
+          printf '%s\n' '{"type":"extension_ui_request","id":"req-1","method":"confirm","title":"Allow bash?","message":"run"}'
+          printf '%s\n' '{"type":"extension_ui_request","id":"req-1","method":"confirm","title":"Allow bash?","message":"run"}'
+          PENDING="ask"
+          ;;
+        *)
+          printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}\n' "@id"
+          printf '%s\n' '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"HELLO"}}'
+          printf '%s\n' '{"type":"agent_end","messages":[],"willRetry":false}'
+          printf '%s\n' '{"type":"agent_settled","aborted":false}'
+          ;;
+      esac
+      ;;
+  esac
+done"#
+}
+
+priv fn pi_fail_body() -> str {
+    r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "@line" >> stdin.log
+  case "@line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{"id":"bloodrun-pi-state","type":"response","command":"get_state","success":true,"data":{"sessionFile":"/tmp/never-gate.jsonl"}}'
+      ;;
+    *'"type":"get_commands"'*)
+      printf '%s\n' '{"id":"bloodrun-pi-gate","type":"response","command":"get_commands","success":true,"data":{"commands":[]}}'
+      ;;
+    *'"type":"prompt"'*)
+      printf 'x' > prompt_sent
+      ;;
+  esac
+done
+"#
+}
+
+priv fn pi_write_fake_bundle(root: str, id: str, session_file: str, marker_file: str) -> LoadedConnector needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let script = std.path.join(root, "fake-pi")
+    let dollar = "\u{24}"
+    let body = pi_fake_body().replace("@", dollar)
+    pi_write_exec(script, body)?
+    let cdir = std.path.join(root, "conn")
+    std.sys.Fs.make_dir_all(cdir)?
+    std.sys.write_text(std.path.join(cdir, "map.lua"), std.sys.Fs.read_text(std.path.join(pi_conn_dir(), "map.lua"))?)?
+    std.sys.write_text(std.path.join(cdir, "test.jsonl"), "{\"line\":{\"x\":1},\"events\":[]}\n")?
+    std.sys.write_text(std.path.join(cdir, "gate.txt"), "approved-gate-contents")?
+    let toml_text = """
+[connector]
+id = "${id}"
+program = "${script}"
+speaks = "jsonl"
+start = ["${session_file}", "${marker_file}", "{dir}"]
+resume = ["${session_file}", "${marker_file}", "{dir}", "--session", "{session}"]
+files = ["gate.txt"]
+
+[account]
+folder = "PI_CODING_AGENT_DIR"
+"""
+    std.sys.write_text(std.path.join(cdir, "connector.toml"), toml_text)?
+    load(cdir, false)?
+}
+
+priv fn pi_write_fail_bundle(root: str) -> LoadedConnector needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let script = std.path.join(root, "fake-pi")
+    let dollar = "\u{24}"
+    pi_write_exec(script, pi_fail_body().replace("@", dollar))?
+    let cdir = std.path.join(root, "conn")
+    std.sys.Fs.make_dir_all(cdir)?
+    std.sys.write_text(std.path.join(cdir, "map.lua"), std.sys.Fs.read_text(std.path.join(pi_conn_dir(), "map.lua"))?)?
+    std.sys.write_text(std.path.join(cdir, "test.jsonl"), "{\"line\":{\"x\":1},\"events\":[]}\n")?
+    let toml_text = """
+[connector]
+id = "fake-pi-fail"
+program = "${script}"
+speaks = "jsonl"
+start = []
+resume = []
+"""
+    std.sys.write_text(std.path.join(cdir, "connector.toml"), toml_text)?
+    load(cdir, false)?
+}
+
+test "pi connector bundle validates replays scrubbed transcript and hashes the gate" {
+    provide { std.sys.Host } {
+        let dir = pi_conn_dir()
+        let loaded = load(dir, false)?
+        assert loaded.connector.id == "pi"
+        assert loaded.connector.program == "pi"
+        assert loaded.connector.speaks == .Jsonl
+        assert loaded.connector.enabled
+        assert loaded.connector.risky.is_empty()
+        assert loaded.connector.unasked.is_empty()
+        assert loaded.connector.account.folder == "PI_CODING_AGENT_DIR"
+        assert loaded.connector.skills.option == ["--skill", "{path}"]
+        assert loaded.connector.model.option == ["--model", "{model}"]
+        assert loaded.connector.files == ["gate.mjs"]
+        assert loaded.files.len() == 1u64
+        assert loaded.files[0].name == "gate.mjs"
+        assert loaded.files[0].source.contains("tool_call")
+        assert loaded.files[0].source.contains("user_bash")
+        assert loaded.files[0].source.contains("registerCommand")
+        assert loaded.hash.len() == 64u64
+        assert loaded.hash_matches(loaded.hash)
+        assert loaded.connector.dir.len() > 0u64
+        assert loaded.connector.dir.starts_with("/")
+        assert risky_args(loaded.connector.start).is_empty()
+        assert risky_args(loaded.connector.resume).is_empty()
+        for flag in ["--mode", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--offline", "--extension"] {
+            assert loaded.connector.start.contains(flag)
+            assert loaded.connector.resume.contains(flag)
+        }
+        for flag in ["--provider", "--thinking", "--model", "--dangerously-skip-permissions", "--yolo"] {
+            assert !loaded.connector.start.contains(flag)
+            assert !loaded.connector.resume.contains(flag)
+        }
+        let gate_path = std.path.join(loaded.connector.dir, "gate.mjs")
+        let start_args = args_for_model(loaded.connector, .None, .Some("/tmp/skill-one"), .None)?
+        assert start_args.contains("--skill")
+        assert start_args.contains("/tmp/skill-one")
+        assert start_args.contains(gate_path)
+        assert !start_args.contains("--model")
+        assert !start_args.contains("--session")
+        let named_args = args_for_model(loaded.connector, .None, .None, .Some("deepseek/deepseek-flash"))?
+        assert named_args.contains("--model")
+        assert named_args.contains("deepseek/deepseek-flash")
+        let session_file = "/tmp/pi-session-one.jsonl"
+        let resume_args = args_for_model(loaded.connector, .Some(session_file.clone()), .None, .None)?
+        assert resume_args.contains("--session")
+        assert resume_args.contains(session_file)
+        assert resume_args.contains(gate_path)
+        assert !resume_args.contains("--model")
+
+        let sr = check_samples(loaded)
+        if !sr.ok() {
+            for f in sr.failures {
+                std.sys.Stdio.eprintln("pi sample line ${f.line}: ${f.detail}")
+            }
+        }
+        assert sr.ok()
+        assert sr.total >= 250u64
+        assert sr.passed == sr.total
+        let text = loaded.sample_text ?? ""
+        assert !text.contains("/Users/")
+        assert !text.contains("/home/")
+        assert !text.contains(".nvm")
+        assert !text.contains("private-var-folders")
+        assert !text.contains("sk-")
+        assert !has_login_ref(text)
+        let rep = connector_test(loaded, TestOptions { live: false })
+        assert rep.ok
+
+        let base: Vec<(str, str)> = [
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/home/person"),
+            ("USER", "person"),
+            ("DEEPSEEK_API_KEY", "sk-planted-should-not-leak"),
+            ("PI_CODING_AGENT_DIR", "/parent/pi"),
+        ]
+        let built = build_env_checked(loaded.connector, base, .Some("/data/pi-acct"), [], false)?
+        let saw_acct = false
+        let saw_user = false
+        let saw_path = false
+        for item in built {
+            assert !item.contains("DEEPSEEK_API_KEY")
+            assert !item.contains("sk-planted")
+            if item == "PI_CODING_AGENT_DIR=/data/pi-acct" {
+                saw_acct = true
+            }
+            if item == "USER=person" {
+                saw_user = true
+            }
+            if item == "PATH=/usr/bin:/bin" {
+                saw_path = true
+            }
+        }
+        assert saw_acct && saw_user && saw_path
+
+        let h1 = hash_bundle_with_files("t", .None, .None, [("gate.mjs", "a")])
+        let h2 = hash_bundle_with_files("t", .None, .None, [("gate.mjs", "b")])
+        let h3 = hash_bundle_files("t", .None, .None)
+        assert h1 != h2
+        assert h1 != h3
+        assert h3 == hash_bundle_with_files("t", .None, .None, [])
+
+        let bad_toml = """
+[connector]
+id = "bad-files"
+program = "plain-cli"
+speaks = "screen"
+start = []
+files = ["../gate.mjs"]
+"""
+        assert (try parse(bad_toml, false)) is .Err(Error { kind: .BadValue, .. })
+        let dup_toml = """
+[connector]
+id = "dup-files"
+program = "plain-cli"
+speaks = "screen"
+start = []
+files = ["gate.mjs", "GATE.mjs"]
+"""
+        assert (try parse(dup_toml, false)) is .Err(Error { kind: .BadValue, .. })
+
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brpihash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let copy = std.path.join(tmp.path(), "bundle")
+        pi_copy_bundle(dir, copy)?
+        let l2 = load(copy, false)?
+        assert l2.hash == loaded.hash
+        let changed_gate = l2.files[0].source.clone()
+        changed_gate.push("\n// changed\n")
+        std.sys.write_text(std.path.join(copy, "gate.mjs"), changed_gate)?
+        let l3 = load(copy, false)?
+        assert l3.hash != loaded.hash
+        assert !l3.hash_matches(loaded.hash)
+        std.sys.Fs.remove(std.path.join(copy, "gate.mjs"))?
+        match try load(copy, false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.kind == Error.Kind.ReadFailed,
+        }
+    }
+}
+
+test "pi mapper preflight completion cancel and approval encoding" {
+    provide { std.sys.Host } {
+        let map_src = std.sys.Fs.read_text(std.path.join(pi_conn_dir(), "map.lua"))?
+        let m = Mapper.new(map_src)?
+        assert m.has_preflight
+        assert m.has_prompt && m.has_cancel && m.has_approval
+        let pre = m.encode_preflight()?
+        assert pre.len() == 2u64
+        assert pre[0].contains("get_state")
+        assert pre[1].contains("get_commands")
+        let state_out = m.map_line("{\"id\":\"bloodrun-pi-state\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionFile\":\"/tmp/s.jsonl\"}}")?
+        let saw_session = false
+        for ev in state_out {
+            match ev {
+                DriverEvent.Session { id } => {
+                    if id == "/tmp/s.jsonl" {
+                        saw_session = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        assert saw_session
+        let gate_out = m.map_line("{\"id\":\"bloodrun-pi-gate\",\"type\":\"response\",\"command\":\"get_commands\",\"success\":true,\"data\":{\"commands\":[{\"name\":\"bloodrun-approval-gate\",\"source\":\"extension\"}]}}")?
+        assert gate_out.contains(DriverEvent.Ready)
+        let m2 = Mapper.new(std.sys.Fs.read_text(std.path.join(pi_conn_dir(), "map.lua"))?)?
+        let _pre2 = m2.encode_preflight()?
+        let missing_gate = m2.map_line("{\"id\":\"bloodrun-pi-gate\",\"type\":\"response\",\"command\":\"get_commands\",\"success\":true,\"data\":{\"commands\":[]}}")?
+        let saw_ready_failed = false
+        for ev in missing_gate {
+            match ev {
+                DriverEvent.ReadyFailed { message } => {
+                    if message.contains("approval gate") {
+                        saw_ready_failed = true
+                    }
+                },
+                _ => {},
+            }
+        }
+        assert saw_ready_failed
+
+        let prompt_lines = m.encode_prompt("hello")?
+        assert prompt_lines.len() == 1u64
+        assert prompt_lines[0].contains("\"type\":\"prompt\"")
+        assert prompt_lines[0].contains("hello")
+        let refused = m.map_line("{\"id\":\"bloodrun-prompt-1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":false,\"error\":\"no model configured\"}")?
+        assert pi_has_failed_with(refused, "no model configured")
+        let m3 = Mapper.new(std.sys.Fs.read_text(std.path.join(pi_conn_dir(), "map.lua"))?)?
+        let _p3 = m3.encode_prompt("x")?
+        let handled = m3.map_line("{\"id\":\"bloodrun-prompt-1\",\"type\":\"response\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"handled\"}}")?
+        assert pi_core_events(handled.clone()).contains(core.Event.Done { reason: core.StopReason.EndTurn })
+        let ignored = m.map_line("{\"type\":\"agent_end\",\"messages\":[]}")?
+        assert ignored.is_empty()
+        let settled = m.map_line("{\"type\":\"agent_settled\",\"aborted\":false}")?
+        assert pi_core_events(settled.clone()).contains(core.Event.Done { reason: core.StopReason.EndTurn })
+        let aborted = m.map_line("{\"type\":\"agent_settled\",\"aborted\":true}")?
+        assert aborted.contains(DriverEvent.Cancelled)
+        assert pi_core_events(aborted.clone()).contains(core.Event.Done { reason: core.StopReason.Other })
+        let cancel_lines = m.encode_cancel()?
+        assert cancel_lines.len() == 2u64
+        assert cancel_lines[0].contains("clear_queue")
+        assert cancel_lines[1].contains("abort")
+        let allow = m.encode_approval("req-1", true, "")?
+        assert allow.len() == 1u64
+        assert allow[0].contains("extension_ui_response")
+        assert allow[0].contains("req-1")
+        assert allow[0].contains("\"confirmed\":true")
+        let deny = m.encode_approval("req-1", false, "no")?
+        assert deny[0].contains("\"confirmed\":false")
+    }
+}
+
+test "pi gate extension asks shows full input no timeout and fails closed" {
+    provide { std.sys.Host } {
+        if std.sys.which("node", .BinaryOnly) is .None {
+            std.test.skip("node is not on PATH; the gate extension test needs Node")
+        }
+        {
+            let tmp = std.r#test.TempDir.new_in("/tmp", "brpinode")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let script = std.path.join(tmp.path(), "gate_check.mjs")
+            std.sys.write_text(script, r#"import { pathToFileURL } from "node:url";
+import assert from "node:assert/strict";
+
+const gatePath = process.argv[2];
+const mod = await import(pathToFileURL(gatePath).href);
+assert.equal(typeof mod.default, "function");
+assert.equal(typeof mod.createGate, "function");
+assert.ok(mod.MAX_APPROVAL_BYTES >= 256 * 1024);
+
+function mount(factory) {
+    const handlers = new Map();
+    const commands = new Map();
+    const pi = {
+        on(name, handler) {
+            if (!handlers.has(name)) handlers.set(name, []);
+            handlers.get(name).push(handler);
+            return () => {};
+        },
+        registerCommand(name, options) {
+            commands.set(name, options);
+        },
+    };
+    factory(pi);
+    return { handlers, commands };
+}
+
+function ctxFor(answer, signal) {
+    const calls = [];
+    return {
+        calls,
+        signal,
+        ui: {
+            confirm(title, message, opts) {
+                calls.push({ title, message, opts });
+                if (typeof answer === "function") return answer(title, message, opts);
+                return Promise.resolve(answer);
+            },
+        },
+    };
+}
+
+const loaded = mount(mod.default);
+assert.ok(loaded.handlers.get("tool_call")?.length >= 1);
+assert.ok(loaded.handlers.get("user_bash")?.length >= 1);
+assert.ok(loaded.commands.has(mod.GATE_COMMAND));
+await loaded.commands.get(mod.GATE_COMMAND).handler("", {});
+
+async function toolCall(toolName, input, answer, gateObj) {
+    const handler = (gateObj || loaded).handlers.get("tool_call")[0];
+    const ctx = ctxFor(answer);
+    const result = await handler({ type: "tool_call", toolCallId: "t1", toolName, input }, ctx);
+    return { result, ctx };
+}
+
+let r = await toolCall("bash", { command: "touch x" }, true);
+assert.equal(r.result, undefined);
+assert.equal(r.ctx.calls.length, 1);
+assert.ok(r.ctx.calls[0].title.includes("bash"));
+assert.ok(r.ctx.calls[0].message.includes("run"));
+assert.ok(r.ctx.calls[0].message.includes("touch x"));
+assert.equal(r.ctx.calls[0].opts.timeout, undefined);
+
+r = await toolCall("read", { path: "a.txt" }, true);
+assert.equal(r.result, undefined);
+assert.equal(r.ctx.calls.length, 1);
+assert.ok(r.ctx.calls[0].message.includes("read"));
+
+r = await toolCall("custom_tool", { x: 1 }, true);
+assert.equal(r.result, undefined);
+assert.equal(r.ctx.calls.length, 1);
+assert.ok(r.ctx.calls[0].title.includes("custom_tool"));
+
+r = await toolCall("write", { path: "a.txt" }, false);
+assert.equal(r.result.block, true);
+assert.ok(r.result.reason.includes("denied"));
+
+r = await toolCall("bash", { command: "echo hi" }, () => { throw new Error("ui broke"); });
+assert.equal(r.result.block, true);
+assert.ok(r.result.reason.includes("ui broke"));
+
+r = await toolCall("bash", { command: "echo hi" }, () => Promise.reject(new Error("rejected")));
+assert.equal(r.result.block, true);
+assert.ok(r.result.reason.includes("rejected"));
+
+{
+    const handler = loaded.handlers.get("tool_call")[0];
+    const result = await handler({ type: "tool_call", toolCallId: "t2", toolName: "bash", input: {} }, {});
+    assert.equal(result.block, true);
+}
+
+{
+    const controller = new AbortController();
+    controller.abort();
+    const handler = loaded.handlers.get("tool_call")[0];
+    let called = false;
+    const ctx = {
+        signal: controller.signal,
+        ui: { confirm() { called = true; return Promise.resolve(true); } },
+    };
+    const result = await handler({ type: "tool_call", toolCallId: "t3", toolName: "read", input: {} }, ctx);
+    assert.equal(called, false);
+    assert.equal(result.block, true);
+    assert.ok(result.reason.includes("cancelled"));
+}
+
+{
+    const longCmd = "echo " + "a".repeat(20000) + "; touch dangerous-end";
+    r = await toolCall("bash", { command: longCmd }, true);
+    assert.equal(r.result, undefined);
+    assert.equal(r.ctx.calls.length, 1);
+    assert.ok(r.ctx.calls[0].message.includes(longCmd));
+    assert.ok(r.ctx.calls[0].message.includes("dangerous-end"));
+    assert.equal(r.ctx.calls[0].opts.timeout, undefined);
+    const bashHandler = loaded.handlers.get("user_bash")[0];
+    const bashCtx = ctxFor(true);
+    const bashOk = await bashHandler({ type: "user_bash", command: longCmd }, bashCtx);
+    assert.equal(bashOk, undefined);
+    assert.equal(bashCtx.calls.length, 1);
+    assert.ok(bashCtx.calls[0].message.includes(longCmd));
+    assert.ok(bashCtx.calls[0].message.includes("dangerous-end"));
+}
+
+{
+    const huge = "x".repeat(mod.MAX_APPROVAL_BYTES + 10) + "touch hidden";
+    const handler = loaded.handlers.get("tool_call")[0];
+    const ctx = ctxFor(true);
+    const blocked = await handler({ type: "tool_call", toolCallId: "t-big", toolName: "bash", input: { command: huge } }, ctx);
+    assert.equal(ctx.calls.length, 0);
+    assert.equal(blocked.block, true);
+    assert.ok(blocked.reason.includes("approval display limit"));
+    const bashHandler = loaded.handlers.get("user_bash")[0];
+    const bashCtx = ctxFor(true);
+    const bashBlocked = await bashHandler({ type: "user_bash", command: huge }, bashCtx);
+    assert.equal(bashCtx.calls.length, 0);
+    assert.equal(bashBlocked.result.exitCode, 1);
+    assert.ok(bashBlocked.result.output.includes("approval display limit"));
+}
+
+{
+    const controller = new AbortController();
+    const handler = loaded.handlers.get("tool_call")[0];
+    const pending = handler({ type: "tool_call", toolCallId: "t-wait", toolName: "bash", input: { command: "echo wait" } }, {
+        signal: controller.signal,
+        ui: { confirm(title, message, opts) { assert.equal(opts.timeout, undefined); return new Promise(() => {}); } },
+    });
+    const outcome = await Promise.race([
+        pending.then(() => "settled", () => "error"),
+        new Promise((resolve) => setTimeout(() => resolve("pending"), 40)),
+    ]);
+    assert.equal(outcome, "pending");
+    controller.abort();
+    const after = await pending;
+    assert.equal(after.block, true);
+    assert.ok(after.reason.includes("cancelled"));
+}
+
+{
+    const handler = loaded.handlers.get("tool_call")[0];
+    const pending = handler({ type: "tool_call", toolCallId: "t-dead", toolName: "bash", input: { command: "echo dead" } }, {
+        ui: { confirm() { return new Promise(() => {}); } },
+    });
+    const outcome = await Promise.race([
+        pending.then(() => "settled", () => "error"),
+        new Promise((resolve) => setTimeout(() => resolve("pending"), 40)),
+    ]);
+    assert.equal(outcome, "pending");
+}
+
+{
+    const bashHandler = loaded.handlers.get("user_bash")[0];
+    const ctx = ctxFor(true);
+    const ok = await bashHandler({ type: "user_bash", command: "echo allowed" }, ctx);
+    assert.equal(ok, undefined);
+    assert.equal(ctx.calls.length, 1);
+    assert.ok(ctx.calls[0].message.includes("echo allowed"));
+    const ctx2 = ctxFor(false);
+    const denied = await bashHandler({ type: "user_bash", command: "touch nope" }, ctx2);
+    assert.equal(denied.result.exitCode, 1);
+    assert.ok(denied.result.output.includes("denied"));
+    const ctx3 = ctxFor(() => { throw new Error("boom"); });
+    const failed = await bashHandler({ type: "user_bash", command: "touch nope" }, ctx3);
+    assert.equal(failed.result.exitCode, 1);
+    assert.ok(failed.result.output.includes("boom"));
+}
+
+console.log("GATE_OK");"#)?
+            let cmd = std.sys.command("node")
+            cmd.args.push(script)
+            cmd.args.push(std.path.join(pi_conn_dir(), "gate.mjs"))
+            let r: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+            match move r {
+                .Ok(o) => {
+                    if !(o.status == std.sys.Exit.Code { code: 0u8 }) {
+                        std.sys.Stdio.eprintln("node gate check stderr: ${o.stderr}")
+                        std.sys.Stdio.eprintln("node gate check stdout: ${o.stdout}")
+                    }
+                    assert o.status == std.sys.Exit.Code { code: 0u8 }
+                    assert o.stdout.contains("GATE_OK")
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("node gate check failed: ${e}")
+                    assert false
+                },
+            }
+        }
+    }
+}
+
+test "pi jsonl driver checks preflight approvals cancel resume and session file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brpifake")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cwd = std.path.join(tmp.path(), "work")
+        let acct = std.path.join(tmp.path(), "acct")
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.make_dir_all(acct)?
+        let session_file = "/tmp/fake-pi-session.jsonl"
+        let marker = std.path.join(tmp.path(), "deny_gate")
+        let loaded = pi_write_fake_bundle(tmp.path(), "fake-pi", session_file, marker)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("USER", "piuser")
+            std.sys.Env.Test.set("TMPDIR", "/tmp/")
+            std.sys.Env.Test.set("LANG", "C")
+            let d = JsonlDriver.open(loaded, loaded.hash, JsonlStartOptions {
+                cwd: cwd.clone(),
+                account_dir: .Some(acct.clone()),
+            })?
+            let md = d
+            defer JsonlDriver.close(move md)
+            assert md.is_live()
+            assert md.session_id == .Some(session_file.clone())
+            let log0 = std.sys.Fs.read_text(std.path.join(cwd, "stdin.log"))?
+            assert log0.contains("get_state")
+            assert log0.contains("get_commands")
+            assert !log0.contains("\"type\":\"prompt\"")
+
+            JsonlDriver.prompt(mut md, "HELLO")?
+            let t1 = pi_pump_turn(mut md, 5_000)?
+            let e1 = pi_core_events(t1)
+            assert e1.contains(core.Event.TextDelta { text: "HELLO" })
+            assert e1.contains(core.Event.Done { reason: core.StopReason.EndTurn })
+            assert !md.last_turn_cancelled
+
+            JsonlDriver.prompt(mut md, "REFUSE")?
+            let t2 = pi_pump_turn(mut md, 5_000)?
+            let e2 = pi_core_events(t2)
+            assert e2.contains(core.Event.Failed { message: "no model configured" })
+            for ev in e2 {
+                assert !(ev is core.Event.Done)
+            }
+            assert !md.busy
+            assert md.is_live()
+
+            JsonlDriver.prompt(mut md, "ASK")?
+            let _a = pi_pump_approval(mut md, 5_000)?
+            pi_sleep_ms(100u64)
+            let _dup = md.poll(100u64)?
+            let pend = md.pending_approvals()
+            assert pend.len() == 1u64
+            assert pend[0].id == "req-1"
+            assert pend[0].tool == "Allow bash?"
+            assert pend[0].detail == "run"
+            match try JsonlDriver.answer_approval(mut md, "bogus", true, "") {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == Error.Kind.NotFound,
+            }
+            JsonlDriver.answer_approval(mut md, "req-1", true, "")?
+            let t3 = pi_pump_turn(mut md, 5_000)?
+            let e3 = pi_core_events(t3)
+            assert e3.contains(core.Event.TextDelta { text: "ALLOWED" })
+            assert e3.contains(core.Event.Done { reason: core.StopReason.EndTurn })
+            assert md.pending_approvals().is_empty()
+            match try JsonlDriver.answer_approval(mut md, "req-1", true, "") {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == Error.Kind.NotFound,
+            }
+
+            JsonlDriver.prompt(mut md, "REEMIT")?
+            let t4 = pi_pump_turn(mut md, 5_000)?
+            assert pi_has_denied(t4, "req-1", "already answered")
+            let e4 = pi_core_events(t4)
+            assert e4.contains(core.Event.TextDelta { text: "REEMIT_DENIED" })
+            assert e4.contains(core.Event.Done { reason: core.StopReason.EndTurn })
+            assert md.pending_approvals().is_empty()
+
+            JsonlDriver.prompt(mut md, "ASK_CANCEL")?
+            let _c1 = pi_pump_approval(mut md, 5_000)?
+            assert md.pending_approvals().len() == 1u64
+            JsonlDriver.cancel(mut md)
+            assert md.pending_approvals().is_empty()
+            match try JsonlDriver.answer_approval(mut md, "req-2", true, "") {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == Error.Kind.NotFound,
+            }
+            let t5 = pi_pump_turn(mut md, 5_000)?
+            let e5 = pi_core_events(t5)
+            assert e5.contains(core.Event.Done { reason: core.StopReason.Other })
+            for ev in e5 {
+                assert !(ev is core.Event.Failed)
+            }
+            assert md.last_turn_cancelled
+            assert !md.busy
+            assert md.is_live()
+            let log1 = std.sys.Fs.read_text(std.path.join(cwd, "stdin.log"))?
+            let pc = log1.find("clear_queue") ?? 0u64
+            let pa = log1.find("bloodrun-abort-") ?? 0u64
+            assert pc > 0u64 && pa > pc
+            assert !log1.contains("req-2")
+            assert log1.contains("\"confirmed\":true")
+            assert log1.contains("\"confirmed\":false")
+
+            JsonlDriver.prompt(mut md, "HANDLED")?
+            let t6 = pi_pump_turn(mut md, 5_000)?
+            assert pi_core_events(t6).contains(core.Event.Done { reason: core.StopReason.EndTurn })
+
+            JsonlDriver.prompt(mut md, "NONCONFIRM")?
+            let t6b = pi_pump_turn(mut md, 5_000)?
+            assert pi_core_events(t6b).contains(core.Event.Done { reason: core.StopReason.EndTurn })
+            assert md.pending_approvals().is_empty()
+            let log_ui = std.sys.Fs.read_text(std.path.join(cwd, "stdin.log"))?
+            assert pi_count_substr(log_ui, "\"cancelled\":true") >= 3u64
+            assert log_ui.contains("dlg-select")
+            assert log_ui.contains("dlg-input")
+            assert log_ui.contains("dlg-editor")
+
+            JsonlDriver.prompt(mut md, "PI_ENDS")?
+            let t6c = pi_pump_turn(mut md, 5_000)?
+            assert pi_has_cancelled_id(t6c, "req-end")
+            let e6c = pi_core_events(t6c)
+            assert e6c.contains(core.Event.Done { reason: core.StopReason.Other })
+            assert md.pending_approvals().is_empty()
+            match try JsonlDriver.answer_approval(mut md, "req-end", true, "") {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == Error.Kind.NotFound,
+            }
+            let log_end = std.sys.Fs.read_text(std.path.join(cwd, "stdin.log"))?
+            assert !log_end.contains("req-end")
+
+            JsonlDriver.stop(mut md)
+            assert !md.is_live()
+            let rr = JsonlDriver.resume(mut md)?
+            assert rr.resumed
+            assert md.is_live()
+            assert md.session_id == .Some(session_file.clone())
+            let args = std.sys.Fs.read_text(std.path.join(cwd, "args.log"))?
+            assert args.contains("--session ${session_file}")
+            assert pi_count_substr(args, "ARGS:") >= 2u64
+
+            JsonlDriver.prompt(mut md, "ASK")?
+            let _a2 = pi_pump_approval(mut md, 5_000)?
+            assert md.pending_approvals().len() == 1u64
+            assert md.pending_approvals()[0].id == "req-1"
+            JsonlDriver.answer_approval(mut md, "req-1", false, "no")?
+            let t7 = pi_pump_turn(mut md, 5_000)?
+            assert pi_core_events(t7).contains(core.Event.Done { reason: core.StopReason.EndTurn })
+
+            JsonlDriver.stop(mut md)
+            std.sys.write_text(marker, "1")?
+            match try JsonlDriver.resume(mut md) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind == Error.Kind.Preflight
+                    assert e.detail.contains("approval gate")
+                },
+            }
+            assert !md.is_live()
+            assert md.session_id == .Some(session_file.clone())
+        }
+    }
+}
+
+test "pi jsonl driver refuses opening when preflight gate check fails" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brpifail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cwd = std.path.join(tmp.path(), "work")
+        std.sys.Fs.make_dir_all(cwd)?
+        let loaded = pi_write_fail_bundle(tmp.path())?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("USER", "piuser")
+            std.sys.Env.Test.set("TMPDIR", "/tmp/")
+            std.sys.Env.Test.set("LANG", "C")
+            match try JsonlDriver.open(loaded, loaded.hash, JsonlStartOptions { cwd: cwd.clone() }) {
+                .Ok(d) => {
+                    JsonlDriver.close(move d)
+                    assert false
+                },
+                .Err(e) => {
+                    assert e.kind == Error.Kind.Preflight
+                    assert e.detail.contains("approval gate")
+                },
+            }
+            assert !(std.sys.Fs.exists(std.path.join(cwd, "prompt_sent")) ?? true)
+            let log = std.sys.Fs.read_text(std.path.join(cwd, "stdin.log"))?
+            assert log.contains("get_commands")
+            assert !log.contains("\"type\":\"prompt\"")
+        }
+    }
+}
+
+test "pi jsonl driver rechecks bundle hash on start and uses a private snapshot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brpirecheck")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cwd = std.path.join(tmp.path(), "work")
+        let acct = std.path.join(tmp.path(), "acct")
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.make_dir_all(acct)?
+        let session_file = "/tmp/fake-recheck-session.jsonl"
+        let marker = std.path.join(tmp.path(), "not_deny")
+        let loaded = pi_write_fake_bundle(tmp.path(), "fake-recheck", session_file, marker)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            std.sys.Env.Test.set("HOME", tmp.path())
+            std.sys.Env.Test.set("USER", "piuser")
+            std.sys.Env.Test.set("TMPDIR", "/tmp/")
+            std.sys.Env.Test.set("LANG", "C")
+            let d = JsonlDriver.open(loaded, loaded.hash, JsonlStartOptions {
+                cwd: cwd.clone(),
+                account_dir: .Some(acct.clone()),
+                idle_limit_ms: 1u64,
+            })?
+            let md = d
+            defer JsonlDriver.close(move md)
+            assert md.is_live()
+            let args = std.sys.Fs.read_text(std.path.join(cwd, "args.log"))?
+            assert pi_count_substr(args, "ARGS:") == 1u64
+            assert args.contains("bloodrun-bundle-")
+            assert !args.contains(std.path.join(tmp.path(), "conn"))
+            let arg_lines = args.lines()
+            assert arg_lines.len() >= 1u64
+            let parts = arg_lines[0].split(" ")
+            assert parts.len() >= 3u64
+            let p0 = parts[0].clone()
+            assert p0.starts_with("ARGS:")
+            let snap = parts[2].clone()
+            assert snap.contains("bloodrun-bundle-")
+            assert std.sys.Fs.exists(std.path.join(snap, "gate.txt")) ?? false
+            assert std.sys.Fs.read_text(std.path.join(snap, "gate.txt"))? == "approved-gate-contents"
+
+            pi_sleep_ms(20u64)
+            let stopped = JsonlDriver.sweep_idle(mut md)
+            assert stopped.len() == 1u64
+            assert !md.is_live()
+            assert md.mgr.is_parked(md.key)
+
+            std.sys.write_text(std.path.join(std.path.join(tmp.path(), "conn"), "gate.txt"), "changed-after-approval")?
+            match try JsonlDriver.resume(mut md) {
+                .Ok(_) => assert false,
+                .Err(e) => {
+                    assert e.kind == Error.Kind.HashMismatch
+                    assert e.detail.contains("changed on disk")
+                },
+            }
+            assert !md.is_live()
+            assert md.mgr.parked_count() == 1u64
+            match try JsonlDriver.resume_with_model(mut md, .Some("other-model")) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.kind == Error.Kind.HashMismatch,
+            }
+            let args_after = std.sys.Fs.read_text(std.path.join(cwd, "args.log"))?
+            assert pi_count_substr(args_after, "ARGS:") == 1u64
+
+            match try JsonlDriver.open(loaded, loaded.hash, JsonlStartOptions {
+                cwd: cwd.clone(),
+                account_dir: .Some(acct.clone()),
+            }) {
+                .Ok(bad) => {
+                    JsonlDriver.close(move bad)
+                    assert false
+                },
+                .Err(e) => assert e.kind == Error.Kind.HashMismatch,
+            }
+            assert pi_count_substr(std.sys.Fs.read_text(std.path.join(cwd, "args.log"))?, "ARGS:") == 1u64
+        }
+    }
+}
+
+test "pi connector real offline rpc loads gate and blocks direct shell without a model" {
+    provide { std.sys.Host } {
+        if std.sys.which("pi", .BinaryOnly) is .None {
+            std.test.skip("pi is not on PATH; the real Pi offline check needs it")
+        }
+        if std.sys.which("node", .BinaryOnly) is .None {
+            std.test.skip("node is not on PATH; pi starts via #!/usr/bin/env node")
+        }
+        {
+            let dir = pi_conn_dir()
+            let loaded = load(dir, false)?
+            let tmp = std.r#test.TempDir.new_in("/tmp", "brpireal")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let cwd = std.path.join(tmp.path(), "work")
+            let acct = std.path.join(tmp.path(), "acct")
+            std.sys.Fs.make_dir_all(cwd)?
+            std.sys.Fs.make_dir_all(acct)?
+            let d = JsonlDriver.open(loaded, loaded.hash, JsonlStartOptions {
+                cwd: cwd.clone(),
+                account_dir: .Some(acct.clone()),
+            })?
+            let md = d
+            defer JsonlDriver.close(move md)
+            assert md.is_live()
+            assert !md.busy
+            match md.session_id() {
+                .Some(sf) => {
+                    assert sf.ends_with(".jsonl")
+                    assert sf.contains("sessions")
+                    assert sf.contains("brpireal")
+                },
+                .None => assert false,
+            }
+            let marker = std.path.join(cwd, "direct_shell_must_not_exist")
+            let k = md.key.clone()
+            md.mgr.send(k, "{\"id\":\"b0\",\"type\":\"bash\",\"command\":\"touch direct_shell_must_not_exist\"}")?
+            let denied = false
+            let deadline = std.perf.now_ns() + 5_000_000_000u64
+            while std.perf.now_ns() < deadline && !denied {
+                let batch = md.poll(100u64)?
+                for ev in move batch {
+                    match ev {
+                        DriverEvent.ApprovalDenied { why, .. } => {
+                            if why.contains("no turn") {
+                                denied = true
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            assert denied
+            pi_sleep_ms(200u64)
+            assert !(std.sys.Fs.exists(marker) ?? true)
+
+            let missing_dir = std.path.join(tmp.path(), "missing-gate")
+            pi_copy_bundle(dir, missing_dir)?
+            let missing_loaded = load(missing_dir, false)?
+            std.sys.Fs.remove(std.path.join(missing_dir, "gate.mjs"))?
+            match try JsonlDriver.open(missing_loaded, missing_loaded.hash, JsonlStartOptions {
+                cwd: cwd.clone(),
+                account_dir: .Some(acct.clone()),
+            }) {
+                .Ok(bad) => {
+                    JsonlDriver.close(move bad)
+                    assert false
+                },
+                .Err(e) => assert e.kind == Error.Kind.ReadFailed || e.kind == Error.Kind.HashMismatch,
+            }
+
+            let throw_dir = std.path.join(tmp.path(), "throw-gate")
+            pi_copy_bundle(dir, throw_dir)?
+            std.sys.write_text(std.path.join(throw_dir, "gate.mjs"), "export default function () { throw new Error(\"gate failed\"); }\n")?
+            let throw_loaded = load(throw_dir, false)?
+            match try JsonlDriver.open(throw_loaded, throw_loaded.hash, JsonlStartOptions {
+                cwd: cwd.clone(),
+                account_dir: .Some(acct.clone()),
+            }) {
+                .Ok(bad) => {
+                    JsonlDriver.close(move bad)
+                    assert false
+                },
+                .Err(e) => assert e.kind == Error.Kind.Preflight,
+            }
+        }
+    }
+}

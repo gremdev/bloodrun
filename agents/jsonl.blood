@@ -31,6 +31,9 @@ pub enum DriverEvent {
     ApprovalCancelled { id: str }
     ApprovalDenied { id: str, why: str }
     Cancelled
+    Ready
+    ReadyFailed { message: str }
+    ProtocolReply { line: str }
     LineError { line: str, message: str }
 }
 
@@ -344,6 +347,12 @@ pub fn default_cancel_timeout_ms() -> u64 {
     5_000u64
 }
 
+/// Default deadline for a connector with a `preflight()` handshake to confirm
+/// its startup checks before any prompt may be sent (8 seconds).
+pub fn default_preflight_timeout_ms() -> u64 {
+    8_000u64
+}
+
 /// Translates one agent protocol into `DriverEvent`s and outbound protocol
 /// lines. A `map.lua` connector runs its Lua script inside the sandboxed
 /// `plugin.Host`; an ACP connector uses the generic protocol state machine in
@@ -355,6 +364,7 @@ pub struct Mapper {
     pub has_prompt: bool
     pub has_cancel: bool
     pub has_approval: bool
+    pub has_preflight: bool
 }
 
 fn lua_global_is_fn(mut host: plugin.Host, name: str) -> bool {
@@ -395,7 +405,8 @@ pub fn Mapper.new(map_source: str) -> Mapper fails { Error } {
     let hp = lua_global_is_fn(mut host, "prompt")
     let hc = lua_global_is_fn(mut host, "cancel")
     let ha = lua_global_is_fn(mut host, "approval")
-    Mapper { host: .Some(host), acp: .None, has_prompt: hp, has_cancel: hc, has_approval: ha }
+    let hpf = lua_global_is_fn(mut host, "preflight")
+    Mapper { host: .Some(host), acp: .None, has_prompt: hp, has_cancel: hc, has_approval: ha, has_preflight: hpf }
 }
 
 /// Build the native ACP mapper (no `map.lua` required). `protocol_model` is
@@ -408,6 +419,7 @@ pub fn Mapper.new_acp(cwd: str, session: Option<str>, model: Option<str>, setup:
         has_prompt: true,
         has_cancel: true,
         has_approval: true,
+        has_preflight: false,
     }
 }
 
@@ -537,6 +549,20 @@ fn output_from_lua(t: plugin.Value) -> Vec<DriverEvent> fails { Error } {
             }
         },
         "ApprovalCancelled" => out.push(DriverEvent.ApprovalCancelled { id: val_str(t, "id") }),
+        "Ready" => out.push(DriverEvent.Ready),
+        "ReadyFailed" => out.push(DriverEvent.ReadyFailed { message: val_str(t, "message") }),
+        "Reply" => {
+            let line_v = field(t, "line")
+            let line = if line_v is .Str {
+                plugin.Value.to_str(line_v) ?? ""
+            } else {
+                json_of_value(line_v)
+            }
+            if line.is_empty() || line == "null" {
+                fail jerr(.BadValue, "map.lua produced a Reply without a line")
+            }
+            out.push(DriverEvent.ProtocolReply { line: line })
+        },
         "Approval" => {
             let id = val_str(t, "id")
             if id.is_empty() {
@@ -667,6 +693,32 @@ pub fn Mapper.encode_prompt(mut m: Mapper, text: str) -> Vec<str> fails { Error 
         },
         .None => fail jerr(.Map, "mapper has no backend"),
     }
+}
+
+/// Build the startup preflight line(s) via Lua `preflight()`. Connectors
+/// without an optional `preflight` global need no handshake. The driver sends
+/// these lines immediately after spawn and waits (before allowing any prompt)
+/// for `map` to emit `Ready` or `ReadyFailed` while mapping the replies.
+pub fn Mapper.encode_preflight(mut m: Mapper) -> Vec<str> fails { Error } {
+    if !m.has_preflight {
+        return []
+    }
+    let taken_h = std.Option.take(mut m.host)
+    if move taken_h is .Some(host) {
+        let mut_host = host
+        let call_res: Result<plugin.Value, plugin.Error> = try mut_host.call("preflight", [])
+        m.host = .Some(mut_host)
+        let ret = match move call_res {
+            .Ok(v) => v,
+            .Err(e) => fail lua_error(e),
+        }
+        let lines = lines_from_lua(ret)
+        if lines.is_empty() {
+            fail jerr(.Map, "preflight() produced no stdin lines")
+        }
+        return lines
+    }
+    []
 }
 
 /// Build protocol cancel line(s) via Lua `cancel()`. When `has_cancel` is
@@ -858,7 +910,10 @@ fn run_sample_row(mut m: Mapper, row: plugin.Value) -> Option<str> fails { Error
     let actual_sessions: Vec<str> = Vec.new<str>()
     let actual_approvals: Vec<ApprovalRequest> = Vec.new<ApprovalRequest>()
     let saw_cancelled = false
+    let saw_ready = false
+    let ready_failed_message = ""
     let approval_cancelled_ids: Vec<str> = Vec.new<str>()
+    let actual_replies: Vec<str> = Vec.new<str>()
     for ev in move out {
         match ev {
             DriverEvent.Event(e) => actual_events.push(e),
@@ -867,6 +922,9 @@ fn run_sample_row(mut m: Mapper, row: plugin.Value) -> Option<str> fails { Error
             DriverEvent.ApprovalCancelled { id } => approval_cancelled_ids.push(id),
             DriverEvent.ApprovalDenied { .. } => {},
             DriverEvent.Cancelled => saw_cancelled = true,
+            DriverEvent.Ready => saw_ready = true,
+            DriverEvent.ReadyFailed { message } => ready_failed_message = message,
+            DriverEvent.ProtocolReply { line } => actual_replies.push(line),
             DriverEvent.LineError { .. } => {},
         }
     }
@@ -923,6 +981,21 @@ fn run_sample_row(mut m: Mapper, row: plugin.Value) -> Option<str> fails { Error
 
     if val_bool(row, "cancelled") && !saw_cancelled {
         return .Some("expected cancelled marker was not emitted")
+    }
+    if val_bool(row, "ready") && !saw_ready {
+        return .Some("expected Ready was not emitted")
+    }
+    if has_field(row, "ready_failed") {
+        let want = val_str(row, "ready_failed")
+        if ready_failed_message.is_empty() {
+            return .Some("expected ReadyFailed was not emitted")
+        }
+        if !want.is_empty() && !ready_failed_message.contains(want) {
+            return .Some("ReadyFailed message mismatch: got '${ready_failed_message}', want '${want}'")
+        }
+    }
+    if has_field(row, "replies") {
+        return compare_strings_list(actual_replies, field(row, "replies"), "reply lines")?
     }
 
     .None
@@ -1078,12 +1151,113 @@ pub linear struct JsonlDriver {
     priv allow_risky: bool
     priv pending: Vec<ApprovalRequest>
     priv pending_events: Vec<DriverEvent>
+    priv preflight_required: bool
+    priv preflight_ready: bool
+    priv preflight_error: Option<str>
+    priv bundle_path: str
+    priv bundle_approved_hash: str
+    priv snapshot_dir: Option<str>
+}
+
+priv fn load_verified_bundle(bundle_path: str, approved_hash: str, allow_risky: bool) -> LoadedConnector needs { std.sys.Fs } fails { Error } {
+    let fresh = load(bundle_path, allow_risky)?
+    if !fresh.hash_matches(approved_hash) {
+        fail jerr(.HashMismatch, "connector bundle changed on disk after approval; refusing to start")
+    }
+    fresh
+}
+
+priv fn verify_bundle_hash(bundle_path: str, approved_hash: str, allow_risky: bool) -> () needs { std.sys.Fs } fails { Error } {
+    let _fresh = load_verified_bundle(bundle_path, approved_hash, allow_risky)?
+}
+
+priv fn remove_snapshot_dir(snapshot: Option<str>) needs { std.sys.Fs } {
+    match snapshot {
+        .Some(path) => {
+            let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(path)
+            match move removed {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn write_private_bundle_file(path: str, text: str) -> () needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.of_str(text)
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o400u32)
+    let fd = match move opened {
+        .Ok(v) => v,
+        .Err(e) => fail jerr(.Io, "cannot create private bundle file ${path}: ${e.path}"),
+    }
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match move wr {
+        .Ok(_) => {},
+        .Err(e) => fail jerr(.Io, "cannot write private bundle file ${path}: ${e.path}"),
+    }
+}
+
+priv fn fill_snapshot_dir(dir: str, fresh: LoadedConnector) -> () needs { std.sys.Fs } fails { Error } {
+    write_private_bundle_file(std.path.join(dir, "connector.toml"), fresh.toml_text)?
+    match fresh.map_source {
+        .Some(m) => write_private_bundle_file(std.path.join(dir, "map.lua"), m)?,
+        .None => {},
+    }
+    match fresh.sample_text {
+        .Some(t) => write_private_bundle_file(std.path.join(dir, "test.jsonl"), t)?,
+        .None => {},
+    }
+    for f in fresh.files {
+        write_private_bundle_file(std.path.join(dir, f.name), f.source)?
+    }
+}
+
+priv fn create_bundle_snapshot(fresh: LoadedConnector) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    if fresh.files.is_empty() {
+        return .None
+    }
+    let base = std.sys.temp_dir()
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let dir = ""
+    let attempt: u64 = 0u64
+    while dir.is_empty() && attempt < 32u64 {
+        let candidate = std.path.join(base, "bloodrun-bundle-${pid}-${now}-${attempt}")
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(candidate, 0o700u32)
+        match move made {
+            .Ok(_) => dir = candidate,
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.Exists {
+                    fail jerr(.Io, "cannot create private bundle copy in ${base}: ${e.path}")
+                }
+            },
+        }
+        attempt += 1u64
+    }
+    if dir.is_empty() {
+        fail jerr(.Io, "cannot create a unique private bundle copy in ${base}")
+    }
+    let filled: Result<(), Error> = try fill_snapshot_dir(dir, fresh)
+    match move filled {
+        .Ok(_) => {},
+        .Err(e) => {
+            remove_snapshot_dir(.Some(dir))
+            fail e
+        },
+    }
+    .Some(dir)
 }
 
 /// Open `loaded` (pinned to `approved_hash`) and spawn its process.
 /// Refuses hash mismatch, non-JSONL connectors and missing `map.lua` before
-/// starting any process; `Manager` then enforces consent, risky-flag and
-/// environment rules. Never passes permission-skipping flags itself.
+/// starting any process; re-reads the bundle from disk before every start and
+/// again right before spawning so any post-approval change is refused. When
+/// the bundle has extra files, the process starts from a private read-only
+/// snapshot of the approved contents rather than the mutable bundle folder.
+/// `Manager` then enforces consent, risky-flag and environment rules. Never
+/// passes permission-skipping flags itself.
 pub fn JsonlDriver.open(loaded: LoadedConnector, approved_hash: str, opts: JsonlStartOptions) -> JsonlDriver needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
     open_driver(loaded, approved_hash, opts, false)?
 }
@@ -1099,9 +1273,11 @@ priv fn open_driver(loaded: LoadedConnector, approved_hash: str, opts: JsonlStar
     if !loaded.hash_matches(approved_hash) {
         fail jerr(.HashMismatch, "connector bundle hash does not match the approved hash")
     }
-    let mapper = if loaded.connector.speaks == .Acp {
+    let bundle_path = std.path.resolve(loaded.path) ?? loaded.path.clone()
+    let fresh = load_verified_bundle(bundle_path, approved_hash, opts.allow_risky)?
+    let mapper = if fresh.connector.speaks == .Acp {
         let acp_cwd = if opts.cwd.is_empty() { std.path.resolve(".") ?? "." } else { opts.cwd.clone() }
-        let proto_model = loaded.connector.model.option.is_empty()
+        let proto_model = fresh.connector.model.option.is_empty()
         let want_sid: Option<str> = match opts.session_id {
             .Some(sid) => if sid.is_empty() { .None } else { .Some(sid.clone()) },
             .None => .None,
@@ -1109,11 +1285,16 @@ priv fn open_driver(loaded: LoadedConnector, approved_hash: str, opts: JsonlStar
         let req_model: Option<str> = if proto_model { opts.model.clone() } else { .None }
         Mapper.new_acp(acp_cwd, want_sid, req_model, AcpMapperSetup { protocol_model: proto_model, loose: false })
     } else {
-        let map_src = loaded.map_source ?? ""
+        let map_src = fresh.map_source ?? ""
         Mapper.new(map_src)?
     }
+    let snapshot = create_bundle_snapshot(fresh)?
+    let spec_connector = match snapshot {
+        .Some(snap) => Connector { dir: snap.clone(), ..fresh.connector.clone() },
+        .None => fresh.connector.clone(),
+    }
     let spec = ProcessSpec {
-        connector: loaded.connector.clone(),
+        connector: spec_connector,
         cwd: opts.cwd.clone(),
         account_dir: opts.account_dir.clone(),
         skill_dir: opts.skill_dir.clone(),
@@ -1122,8 +1303,18 @@ priv fn open_driver(loaded: LoadedConnector, approved_hash: str, opts: JsonlStar
         session_id: opts.session_id.clone(),
         model: opts.model.clone(),
     }
-    let key = if opts.key.is_empty() { loaded.connector.id } else { opts.key.clone() }
+    let key = if opts.key.is_empty() { fresh.connector.id } else { opts.key.clone() }
     let mgr = Manager.new(opts.idle_limit_ms, opts.close_grace_ms)
+    // Final check immediately before the process is created.
+    let rechecked: Result<(), Error> = try verify_bundle_hash(bundle_path, approved_hash, opts.allow_risky)
+    match move rechecked {
+        .Ok(_) => {},
+        .Err(e) => {
+            Manager.close(move mgr)
+            remove_snapshot_dir(snapshot)
+            fail e
+        },
+    }
     let want_resume = opts.session_id is .Some(s0) && !s0.is_empty()
     let started: Result<u32, Error> = if want_resume {
         try mgr.restore(key, spec, opts.allow_risky)
@@ -1134,12 +1325,14 @@ priv fn open_driver(loaded: LoadedConnector, approved_hash: str, opts: JsonlStar
         .Ok(_) => {},
         .Err(e) => {
             Manager.close(move mgr)
+            remove_snapshot_dir(snapshot)
             fail e
         },
     }
     let sid = mgr.session_id(key)
     let cancel_timeout = if opts.cancel_timeout_ms == 0u64 { default_cancel_timeout_ms() } else { opts.cancel_timeout_ms }
-    JsonlDriver {
+    let preflight_required = mapper.has_preflight
+    let d = JsonlDriver {
         key: key,
         session_id: sid,
         model: opts.model.clone(),
@@ -1156,6 +1349,121 @@ priv fn open_driver(loaded: LoadedConnector, approved_hash: str, opts: JsonlStar
         allow_risky: opts.allow_risky,
         pending: Vec.new<ApprovalRequest>(),
         pending_events: Vec.new<DriverEvent>(),
+        preflight_required: preflight_required,
+        preflight_ready: !preflight_required,
+        preflight_error: .None,
+        bundle_path: bundle_path,
+        bundle_approved_hash: approved_hash.clone(),
+        snapshot_dir: snapshot,
+    }
+    if preflight_required {
+        let perr = d.run_preflight()
+        match perr {
+            .Some(msg) => {
+                JsonlDriver.close(move d)
+                fail jerr(.Preflight, msg)
+            },
+            .None => {},
+        }
+    }
+    d
+}
+
+// Send the connector's optional startup preflight lines and wait for the
+// mapped `Ready` or `ReadyFailed` result before any prompt is allowed through.
+// Returns the failure message on failure and leaves the process alive for the
+// caller to close or kill. Other mapped events are queued for `poll`.
+priv fn JsonlDriver.run_preflight(mut d: JsonlDriver) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    if !d.preflight_required {
+        d.preflight_ready = true
+        d.preflight_error = .None
+        return .None
+    }
+    d.preflight_ready = false
+    d.preflight_error = .None
+    let lines = match try d.mapper.encode_preflight() {
+        .Ok(ls) => ls,
+        .Err(e) => {
+            d.preflight_error = .Some(e.detail.clone())
+            return .Some(e.detail)
+        },
+    }
+    let k = d.key.clone()
+    for line in lines {
+        let sent: Result<(), Error> = try d.mgr.send(k, line)
+        match move sent {
+            .Ok(_) => {},
+            .Err(e) => {
+                d.preflight_error = .Some(e.detail.clone())
+                return .Some(e.detail)
+            },
+        }
+    }
+    let timeout_ms = default_preflight_timeout_ms()
+    let deadline = clock_ms() + timeout_ms
+    loop {
+        if clock_ms() >= deadline {
+            let msg = "the agent did not confirm its startup checks within ${timeout_ms} ms"
+            d.preflight_error = .Some(msg.clone())
+            return .Some(msg)
+        }
+        let batch = match try d.mgr.read_lines(k, 50u64) {
+            .Ok(ls) => ls,
+            .Err(e) => {
+                d.preflight_error = .Some(e.detail.clone())
+                return .Some(e.detail)
+            },
+        }
+        for line in batch {
+            let trimmed = line.trim()
+            if trimmed.is_empty() {
+                continue
+            }
+            let val = match try json_value_of_str(trimmed) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    d.preflight_error = .Some(e.detail.clone())
+                    return .Some(e.detail)
+                },
+            }
+            let mapped = match try d.mapper.map_value_ctx(val, false) {
+                .Ok(m) => m,
+                .Err(e) => {
+                    d.preflight_error = .Some(e.detail.clone())
+                    return .Some(e.detail)
+                },
+            }
+            let got_ready = false
+            for item in move mapped {
+                match item {
+                    DriverEvent.Ready => {
+                        d.preflight_ready = true
+                        d.preflight_error = .None
+                        got_ready = true
+                    },
+                    DriverEvent.ReadyFailed { message } => {
+                        let msg = if message.is_empty() { "startup check failed" } else { message.clone() }
+                        d.preflight_error = .Some(msg.clone())
+                        return .Some(msg)
+                    },
+                    other => {
+                        let sink = Vec.new<DriverEvent>()
+                        let _ap = d.apply_event(move other, mut sink, false)
+                        for ev in move sink {
+                            d.pending_events.push(move ev)
+                        }
+                    },
+                }
+            }
+            if got_ready {
+                return .None
+            }
+        }
+        if !d.mgr.is_live(k) {
+            let msg = "the agent stopped before confirming its startup checks"
+            d.preflight_error = .Some(msg.clone())
+            return .Some(msg)
+        }
     }
 }
 
@@ -1215,6 +1523,23 @@ priv fn JsonlDriver.close_pending(mut d: JsonlDriver) {
                 if !is_acp {
                     d.mark_answered(p.id)
                 }
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn JsonlDriver.close_pending_cancelled(mut d: JsonlDriver, mut out: Vec<DriverEvent>) {
+    let is_acp = d.mapper.is_acp()
+    while d.pending.len() > 0u64 {
+        let taken = d.pending.try_remove(0u64)
+        match move taken {
+            .Some(p) => {
+                d.mapper.forget_approval(p.id)
+                if !is_acp {
+                    d.mark_answered(p.id)
+                }
+                out.push(DriverEvent.ApprovalCancelled { id: p.id.clone() })
             },
             .None => {},
         }
@@ -1289,14 +1614,16 @@ priv fn JsonlDriver.notify_pending_cancelled(mut d: JsonlDriver) needs { std.sys
 
 // The one place a turn ends: later approvals and late results no longer belong to it, and the
 // manager may park the process once it has been idle long enough.
-priv fn JsonlDriver.end_turn(mut d: JsonlDriver) needs { std.sys.Process, std.sys.Clock } {
+priv fn JsonlDriver.end_turn(mut d: JsonlDriver) -> Vec<DriverEvent> needs { std.sys.Process, std.sys.Clock } {
     d.busy = false
     d.turn_active = false
     d.cancel_sent = false
     d.cancel_deadline_ms = 0u64
     d.notify_pending_cancelled()
-    d.close_pending()
+    let cancelled = Vec.new<DriverEvent>()
+    d.close_pending_cancelled(mut cancelled)
     d.mgr.set_busy(d.key.clone(), false)
+    cancelled
 }
 
 pub fn JsonlDriver.reset_process_state(mut d: JsonlDriver) {
@@ -1309,6 +1636,8 @@ pub fn JsonlDriver.reset_process_state(mut d: JsonlDriver) {
     d.pending_events = []
     d.answered_ids = []
     d.staged_model = .None
+    d.preflight_ready = !d.preflight_required
+    d.preflight_error = .None
 }
 
 // Send protocol lines queued by the mapper while processing incoming messages.
@@ -1335,6 +1664,10 @@ priv fn JsonlDriver.flush_outbound(mut d: JsonlDriver, mut out: Vec<DriverEvent>
 pub fn JsonlDriver.prompt(mut d: JsonlDriver, text: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
     if d.busy || d.turn_active || d.cancel_sent {
         fail jerr(.Busy, "agent is busy: a turn is already running or being cancelled")
+    }
+    if d.preflight_required && !d.preflight_ready {
+        let why = d.preflight_error ?? "the agent's startup checks have not passed"
+        fail jerr(.Preflight, why)
     }
     let lines = d.mapper.encode_prompt(text)?
     let k = d.key.clone()
@@ -1400,13 +1733,21 @@ pub fn JsonlDriver.cancel_at(mut d: JsonlDriver, now_ms: u64) needs { std.sys.Pr
         d.cancel_sent = true
         d.cancel_deadline_ms = now_ms + d.cancel_timeout_ms
         d.notify_pending_cancelled()
-        d.close_pending()
+        let cancelled = Vec.new<DriverEvent>()
+        d.close_pending_cancelled(mut cancelled)
+        for ev in move cancelled {
+            d.pending_events.push(move ev)
+        }
         return
     }
     d.notify_pending_cancelled()
-    d.close_pending()
+    let cancelled = Vec.new<DriverEvent>()
+    d.close_pending_cancelled(mut cancelled)
+    for ev in move cancelled {
+        d.pending_events.push(move ev)
+    }
     d.mgr.kill(k, "cancelled")
-    d.end_turn()
+    let _end_events = d.end_turn()
     d.last_turn_cancelled = true
 }
 
@@ -1492,10 +1833,30 @@ pub fn JsonlDriver.apply_event(mut d: JsonlDriver, move item: DriverEvent, mut o
                 // A late abort from a turn that has already ended.
                 return allow_paired_done
             }
-            d.end_turn()
+            let cancelled = d.end_turn()
+            for ev in move cancelled {
+                out.push(move ev)
+            }
             d.last_turn_cancelled = true
             allow_paired_done = true
             out.push(DriverEvent.Cancelled)
+        },
+        DriverEvent.Ready => {
+            d.preflight_ready = true
+            d.preflight_error = .None
+        },
+        DriverEvent.ReadyFailed { message } => {
+            d.preflight_ready = false
+            let msg = if message.is_empty() { "startup check failed" } else { message.clone() }
+            d.preflight_error = .Some(msg.clone())
+            out.push(DriverEvent.ReadyFailed { message: msg })
+        },
+        DriverEvent.ProtocolReply { line } => {
+            let sent: Result<(), Error> = try d.mgr.send(k, line)
+            match move sent {
+                .Ok(_) => {},
+                .Err(e) => out.push(DriverEvent.LineError { line: line, message: "cannot send protocol reply: ${e.detail}" }),
+            }
         },
         DriverEvent.LineError { line, message } => {
             out.push(DriverEvent.LineError { line: line, message: message })
@@ -1503,7 +1864,10 @@ pub fn JsonlDriver.apply_event(mut d: JsonlDriver, move item: DriverEvent, mut o
         DriverEvent.Event(ev) => {
             if ev is core.Event.Done || ev is core.Event.Failed {
                 if d.turn_active {
-                    d.end_turn()
+                    let cancelled = d.end_turn()
+                    for cev in move cancelled {
+                        out.push(move cev)
+                    }
                     out.push(DriverEvent.Event(ev))
                 } else if allow_paired_done {
                     allow_paired_done = false
@@ -1557,7 +1921,10 @@ pub fn JsonlDriver.poll_at(mut d: JsonlDriver, wait_ms: u64, now_ms: u64) -> Vec
     }
     if d.cancel_sent && now_ms >= d.cancel_deadline_ms {
         d.mgr.stop(k, "cancel deadline")
-        d.end_turn()
+        let cancelled = d.end_turn()
+        for ev in move cancelled {
+            out.push(move ev)
+        }
         d.last_turn_cancelled = true
         out.push(DriverEvent.Cancelled)
         out.push(DriverEvent.Event(core.Event.Done { reason: core.StopReason.Other }))
@@ -1565,7 +1932,10 @@ pub fn JsonlDriver.poll_at(mut d: JsonlDriver, wait_ms: u64, now_ms: u64) -> Vec
     // The process is gone and everything it wrote has been read, so no result can still come.
     if d.turn_active && d.mgr.has_ended(k) {
         let was_cancelled = d.cancel_sent
-        d.end_turn()
+        let cancelled = d.end_turn()
+        for ev in move cancelled {
+            out.push(move ev)
+        }
         if was_cancelled {
             d.last_turn_cancelled = true
             out.push(DriverEvent.Cancelled)
@@ -1618,7 +1988,10 @@ pub fn JsonlDriver.answer_approval(mut d: JsonlDriver, request_id: str, allow: b
 /// Stop the live process gracefully and park it for `resume`. Any unanswered
 /// approvals of the stopped turn are closed and can never be answered.
 pub fn JsonlDriver.stop(mut d: JsonlDriver) needs { std.sys.Process, std.sys.Clock } {
-    d.end_turn()
+    let cancelled = d.end_turn()
+    for ev in move cancelled {
+        d.pending_events.push(move ev)
+    }
     d.staged_model = .None
     d.mgr.stop(d.key, "driver stop")
 }
@@ -1627,7 +2000,10 @@ pub fn JsonlDriver.stop(mut d: JsonlDriver) needs { std.sys.Process, std.sys.Clo
 pub fn JsonlDriver.sweep_idle(mut d: JsonlDriver) -> Vec<str> needs { std.sys.Process, std.sys.Clock } {
     let stopped = d.mgr.sweep_idle()
     if !d.mgr.is_live(d.key) {
-        d.end_turn()
+        let cancelled = d.end_turn()
+        for ev in move cancelled {
+            d.pending_events.push(move ev)
+        }
     }
     stopped
 }
@@ -1637,12 +2013,21 @@ pub fn JsonlDriver.sweep_idle(mut d: JsonlDriver) -> Vec<str> needs { std.sys.Pr
 /// with no running turn, fresh pending/answered approval state for the new
 /// process, and the model recorded on the process.
 pub fn JsonlDriver.resume(mut d: JsonlDriver) -> ResumeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    verify_bundle_hash(d.bundle_path, d.bundle_approved_hash, d.allow_risky)?
     let rr = d.mgr.resume(d.key, d.allow_risky)?
-    d.session_id = d.mgr.session_id(d.key)
-    d.model = d.mgr.model_of(d.key)
     if !rr.already_running {
         d.reset_process_state()
+        let perr = d.run_preflight()
+        if perr is .Some(msg) {
+            let k = d.key.clone()
+            d.mgr.kill(k, "preflight failed")
+            d.reset_process_state()
+            d.preflight_error = .Some(msg.clone())
+            fail jerr(.Preflight, msg)
+        }
     }
+    d.session_id = d.mgr.session_id(d.key)
+    d.model = d.mgr.model_of(d.key)
     rr
 }
 
@@ -1655,6 +2040,7 @@ pub fn JsonlDriver.resume(mut d: JsonlDriver) -> ResumeResult needs { std.sys.Pr
 /// the call fails with an error and `is_live()` reports false. The old process
 /// may already be gone (it is replaced once the new process has spawned).
 pub fn JsonlDriver.resume_with_model(mut d: JsonlDriver, model: Option<str>) -> ResumeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    verify_bundle_hash(d.bundle_path, d.bundle_approved_hash, d.allow_risky)?
     let tried: Result<ResumeResult, Error> = try d.mgr.resume_with_model(d.key, model, d.allow_risky)
     let rr = match move tried {
         .Ok(v) => v,
@@ -1668,13 +2054,23 @@ pub fn JsonlDriver.resume_with_model(mut d: JsonlDriver, model: Option<str>) -> 
     d.session_id = d.mgr.session_id(d.key)
     d.model = d.mgr.model_of(d.key)
     d.reset_process_state()
+    let perr = d.run_preflight()
+    if perr is .Some(msg) {
+        let k = d.key.clone()
+        d.mgr.kill(k, "preflight failed")
+        d.reset_process_state()
+        d.preflight_error = .Some(msg.clone())
+        fail jerr(.Preflight, msg)
+    }
     d.staged_model = .Some(model.clone())
     rr
 }
 
 /// Consume the driver, stopping and killing every child process group it owns.
-pub fn JsonlDriver.close(move d: JsonlDriver) needs { std.sys.Process } {
+pub fn JsonlDriver.close(move d: JsonlDriver) needs { std.sys.Process, std.sys.Fs } {
     let local = d
+    let snapshot = local.snapshot_dir.clone()
     let JsonlDriver { mgr, .. } = move local
     Manager.close(move mgr)
+    remove_snapshot_dir(snapshot)
 }
