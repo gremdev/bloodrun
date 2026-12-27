@@ -1,0 +1,641 @@
+namespace transport
+
+priv const LOOPBACK_NOPROXY: str = "localhost,127.0.0.0/8,::1"
+priv const MAX_INTERIM_HEADS: u64 = 8
+
+priv fn cleanup_path(path: Option<str>) needs { std.sys.Fs } {
+    if path is .Some(p) {
+        std.sys.Fs.remove(p) ?? ()
+    }
+}
+
+priv fn has_bad_url(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn valid_method(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// RFC 9110 token character (`tchar`).
+priv fn is_tchar(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) {
+        return true
+    }
+    b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 ||
+        b == 39u8 || b == 42u8 || b == 43u8 || b == 45u8 || b == 46u8 ||
+        b == 94u8 || b == 95u8 || b == 96u8 || b == 124u8 || b == 126u8
+}
+
+priv fn valid_header_name(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_tchar(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn starts_with_ignore_ascii_case(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if lower_ascii(s.byte(i)) != lower_ascii(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_url(s: str) -> bool {
+    if s.is_empty() || has_bad_url(s) {
+        return false
+    }
+    if starts_with_ignore_ascii_case(s, "http://") {
+        return s.len() > 7
+    }
+    if starts_with_ignore_ascii_case(s, "https://") {
+        return s.len() > 8
+    }
+    false
+}
+
+/// Validate every request field before any temporary file or curl process is
+/// created. The fake layer calls the same checks so its errors match curl's.
+fn validate_request(req: Request) fails { Error } {
+    if !valid_url(req.url) {
+        fail .BadUrl
+    }
+    if !valid_method(req.method) {
+        fail .BadMethod
+    }
+    if has_control(req.user_agent) {
+        fail .BadField
+    }
+    if req.cacert is .Some(v) && has_control(v) {
+        fail .BadField
+    }
+    if req.proxy is .Some(v) && has_control(v) {
+        fail .BadField
+    }
+    if req.noproxy is .Some(v) && has_control(v) {
+        fail .BadField
+    }
+    for h in req.headers {
+        if !valid_header_name(h.name) || has_control(h.value) {
+            fail .BadHeader
+        }
+    }
+}
+
+priv fn push_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_escaped_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn push_line(mut cfg: std.bytes.Bytes, key: str, value: str) {
+    cfg.push_str(key)
+    cfg.push_str(" = \"")
+    push_escaped(mut cfg, value)
+    cfg.push_str("\"\n")
+}
+
+/// Escaped size of a body inside the stdin config, capped at the inline limit.
+/// Returns None when the body must go through the private temp file: leading
+/// `@` (curl reads it as a filename), raw control bytes (the config cannot
+/// express them), or an escaped config exceeding the safe inline cap.
+fn escaped_body_len(body: [u8]) -> Option<u64> {
+    if body.len() == 0 {
+        return .Some(0)
+    }
+    if body[0] == 64u8 {
+        return .None
+    }
+    let total: u64 = 0
+    for i in 0..body.len() {
+        let b = body[i]
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            total += 2
+        } else if b < 32u8 || b == 127u8 {
+            return .None
+        } else {
+            total += 1
+        }
+        if total > INLINE_BODY_MAX {
+            return .None
+        }
+    }
+    .Some(total)
+}
+
+fn body_needs_temp(body: [u8]) -> bool {
+    escaped_body_len(body) is .None
+}
+
+/// Whether an already validated URL points at this machine. Only then do we add
+/// our own `noproxy` line, because that line replaces the user's `NO_PROXY`.
+priv fn is_loopback_url(url: str) -> bool {
+    let start: u64 = if starts_with_ignore_ascii_case(url, "https://") { 8 } else { 7 }
+    let end = start
+    while end < url.len() && url.byte(end) != 47u8 && url.byte(end) != 63u8 && url.byte(end) != 35u8 {
+        end += 1
+    }
+    let host_start = start
+    for i in start..end {
+        if url.byte(i) == 64u8 {
+            host_start = i + 1
+        }
+    }
+    let host_end = host_start
+    if host_start < end && url.byte(host_start) == 91u8 {
+        host_start += 1
+        host_end = host_start
+        while host_end < end && url.byte(host_end) != 93u8 {
+            host_end += 1
+        }
+    } else {
+        while host_end < end && url.byte(host_end) != 58u8 {
+            host_end += 1
+        }
+    }
+    let host = url[host_start..host_end]
+    if std.text.eq_ignore_ascii_case(host, "localhost") || host == "::1" {
+        return true
+    }
+    if !starts_with_ignore_ascii_case(host, "127.") {
+        return false
+    }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b != 46u8 && (b < 48u8 || b > 57u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Build the config fed to `curl -q -K -`. If `body_path` is some, curl reads
+/// the request body from that file; otherwise `req.body` is embedded.
+fn build_config(req: Request, body_path: Option<str>) -> std.bytes.Bytes fails { Error } {
+    validate_request(req)?
+    let cfg = std.bytes.Bytes.new()
+    push_line(mut cfg, "url", req.url)
+    push_line(mut cfg, "request", req.method)
+    push_line(mut cfg, "user-agent", req.user_agent)
+    push_line(mut cfg, "proto", "=http,https")
+    push_line(mut cfg, "proto-redir", "=http,https")
+    cfg.push_str("header = \"Expect:\"\n")
+    for h in req.headers {
+        cfg.push_str("header = \"")
+        push_escaped(mut cfg, h.name)
+        cfg.push_str(": ")
+        push_escaped(mut cfg, h.value)
+        cfg.push_str("\"\n")
+    }
+    if body_path is .Some(path) {
+        cfg.push_str("data-binary = \"@")
+        push_escaped(mut cfg, path)
+        cfg.push_str("\"\n")
+    } else if !req.body.is_empty() {
+        if req.body[0] == 64u8 {
+            fail .BadField
+        }
+        cfg.push_str("data-binary = \"")
+        push_escaped_bytes(mut cfg, req.body.view_of())
+        cfg.push_str("\"\n")
+    } else if !std.text.eq_ignore_ascii_case(req.method, "GET") && !std.text.eq_ignore_ascii_case(req.method, "HEAD") {
+        cfg.push_str("data-binary = \"\"\n")
+    }
+    cfg.push_str("silent\nshow-error\ninclude\nsuppress-connect-headers\nno-buffer\n")
+    if req.insecure {
+        cfg.push_str("insecure\n")
+    }
+    if req.cacert is .Some(path) {
+        push_line(mut cfg, "cacert", path)
+    }
+    if req.proxy is .Some(proxy) {
+        push_line(mut cfg, "proxy", proxy)
+        let np = req.noproxy ?? ""
+        push_line(mut cfg, "noproxy", np)
+    } else if is_loopback_url(req.url) {
+        let np = if req.noproxy is .Some(v) && !v.is_empty() {
+            "${v},${LOOPBACK_NOPROXY}"
+        } else {
+            LOOPBACK_NOPROXY
+        }
+        push_line(mut cfg, "noproxy", np)
+    } else if req.noproxy is .Some(v) {
+        push_line(mut cfg, "noproxy", v)
+    }
+    cfg
+}
+
+fn write_temp_body(temp_dir: str, body: [u8]) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if temp_dir.is_empty() || has_control(temp_dir) {
+        fail .BadField
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("curl-body")
+    let now = std.sys.Clock.now()
+    let name = "bloodrun-curl-body-${pid}-${nonce}-${now}.bin"
+    let path = std.path.join(temp_dir, name)
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0x180)?
+    }
+    let fd = match move opened {
+        .Ok(f) => f,
+        .Err(_) => fail .Io,
+    }
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, body)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match move written {
+        .Ok(_) => path,
+        .Err(_) => {
+            cleanup_path(.Some(path))
+            fail .Io
+        },
+    }
+}
+
+priv fn map_io(e: std.sys.IoError) -> Error {
+    match e.kind {
+        std.sys.IoKind.TimedOut => Error.Timeout,
+        _ => if std.tasks.scope_cancelled() { Error.Cancelled } else { Error.Io },
+    }
+}
+
+fn exit_code_of(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128 + number.to_i32(),
+        .Unknown => -1,
+    }
+}
+
+/// Wait briefly for curl to exit and collect its stderr, bounded in time and
+/// size. Header values and bodies never appear in argv or stderr config lines.
+fn collect_curl_failure(mut child: std.sys.IoChild, timeout_ns: u64) -> Error {
+    let wait_ns = if timeout_ns > 100_000_000 { 100_000_000 } else { timeout_ns }
+    let waited: Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+        child.wait_within(wait_ns)?
+    }
+    let code: i32 = match move waited {
+        .Ok(ex) => match ex {
+            .Some(exit) => exit_code_of(exit),
+            .None => -1,
+        },
+        .Err(_) => -1,
+    }
+    let errbuf = std.bytes.Bytes.with_capacity(1024)
+    let deadline = std.u64.saturating_add(std.perf.now_ns(), 50_000_000)
+    loop {
+        if errbuf.len() >= 8192 {
+            break
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            break
+        }
+        let remaining = deadline - now
+        let read: Result<u64, std.sys.IoError> = try {
+            child.read_stderr_within(mut errbuf, remaining)?
+        }
+        match move read {
+            .Ok(n) => if n == 0 { break },
+            .Err(_) => break,
+        }
+    }
+    if errbuf.len() > 4096 {
+        errbuf.truncate(4096)
+    }
+    let raw = std.text.from_utf8_lossy(errbuf.view_of())
+    let text = raw.trim()
+    Error.CurlFailed { exit_code: code, stderr: text.clone() }
+}
+
+/// Write the config to curl's stdin without blocking past `timeout_ns` or
+/// ignoring task cancellation.
+fn write_config_bounded(mut child: std.sys.IoChild, cfg: std.bytes.Bytes, timeout_ns: u64) -> () needs { std.sys.Clock } fails { Error } {
+    let deadline = std.u64.saturating_add(std.perf.now_ns(), timeout_ns)
+    let offset: u64 = 0
+    while offset < cfg.len() {
+        if std.tasks.scope_cancelled() {
+            fail .Cancelled
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            fail .Timeout
+        }
+        let written: Result<u64, std.sys.IoError> = try {
+            child.write_some(cfg.view_of()[offset..cfg.len()])?
+        }
+        match move written {
+            .Ok(n) => {
+                if n == 0 {
+                    fail .Io
+                }
+                offset += n
+            },
+            .Err(e) => {
+                match e.kind {
+                    std.sys.IoKind.WouldBlock => {
+                        let now2 = std.perf.now_ns()
+                        if now2 >= deadline {
+                            fail .Timeout
+                        }
+                        let remaining = deadline - now2
+                        let step = if remaining > 1_000_000 { 1_000_000 } else { remaining }
+                        std.sys.Clock.sleep(std.time.nanos(step))
+                    },
+                    std.sys.IoKind.BrokenPipe => {
+                        let err = collect_curl_failure(mut child, timeout_ns)
+                        fail err
+                    },
+                    _ => fail map_io(e),
+                }
+            },
+        }
+    }
+}
+
+fn start_curl(program: str, temp_dir: str, req: Request, options: Options) -> Exchange needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let timeout_ns = normalize_timeout(options.timeout_ns)
+    validate_request(req)?
+    let temp_path: Option<str> = .None
+    if body_needs_temp(req.body.view_of()) {
+        temp_path = .Some(write_temp_body(temp_dir, req.body.view_of())?)
+    }
+    errdefer cleanup_path(temp_path)
+    let cfg = build_config(req, temp_path)?
+    let cmd = std.sys.command(program)
+    cmd.args.push("-q")
+    cmd.args.push("-K")
+    cmd.args.push("-")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.sys.spawn_io(cmd, opts)?
+    }
+    let child = match move spawned {
+        .Ok(c) => c,
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.NotFound {
+                fail .CurlMissing
+            }
+            fail .Io
+        },
+    }
+    let wrote: Result<(), Error> = try {
+        write_config_bounded(mut child, cfg, timeout_ns)?
+    }
+    match move wrote {
+        .Ok(_) => (),
+        .Err(e) => {
+            child.abort()
+            fail e
+        },
+    }
+    child.close_stdin()
+    Exchange {
+        backend: Backend.Curl,
+        child: .Some(child),
+        temp_path,
+        pending: std.bytes.Bytes.new(),
+        timeout_ns,
+        fake: empty_fake_cursor(),
+    }
+}
+
+priv fn parse_head_block(block: [u8]) -> ResponseHead fails { Error } {
+    let n = block.len()
+    if n == 0 {
+        fail .BadStatus
+    }
+    let status_end = std.bytes.find_byte_opt(block, 10u8) ?? n
+    let status_len = if status_end > 0 && block[status_end - 1] == 13u8 { status_end - 1 } else { status_end }
+    let status_decoded: Result<str, std.Malformed> = try {
+        std.text.from_utf8_slice(block[0..status_len])?
+    }
+    let status_line = match move status_decoded {
+        .Ok(t) => t,
+        .Err(_) => fail .BadStatus,
+    }
+    let parts = status_line.split(" ").filter { p => !p.is_empty() }
+    if parts.len() < 2 {
+        fail .BadStatus
+    }
+    if !parts[0].starts_with("HTTP/") {
+        fail .BadStatus
+    }
+    if parts[1].len() != 3 {
+        fail .BadStatus
+    }
+    let status = std.num.parse_u64(parts[1]) ?? 0
+    if status < 100 || status > 999 {
+        fail .BadStatus
+    }
+    let headers: Vec<Header> = []
+    let i: u64 = if status_end < n { status_end + 1 } else { n }
+    while i < n {
+        let end = std.bytes.find(block, i, n, b"\n")
+        let line_end = if end > i && block[end - 1] == 13u8 { end - 1 } else { end }
+        if line_end > i {
+            let line_decoded: Result<str, std.Malformed> = try {
+                std.text.from_utf8_slice(block[i..line_end])?
+            }
+            let line = match move line_decoded {
+                .Ok(t) => t,
+                .Err(_) => fail .BadHeader,
+            }
+            let colon = line.find(":") ?? line.len()
+            if colon == 0 || colon == line.len() {
+                fail .BadHeader
+            }
+            let name = line[0..colon].clone()
+            if !valid_header_name(name) {
+                fail .BadHeader
+            }
+            let value = line[colon + 1..line.len()].trim()
+            headers.push(Header { name, value })
+        }
+        i = if end < n { end + 1 } else { n }
+    }
+    ResponseHead { status, headers }
+}
+
+/// Offset of `\r\n\r\n` or `\n\n`, with the separator length.
+priv fn find_head_end(buf: [u8]) -> Option<(u64, u64)> {
+    let a = std.bytes.find(buf, 0, buf.len(), b"\r\n\r\n")
+    let b = std.bytes.find(buf, 0, buf.len(), b"\n\n")
+    if a == buf.len() && b == buf.len() {
+        return .None
+    }
+    if a <= b {
+        .Some((a, 4))
+    } else {
+        .Some((b, 2))
+    }
+}
+
+fn curl_read_head(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, timeout_ns: u64) -> ResponseHead fails { Error } {
+    let deadline = std.u64.saturating_add(std.perf.now_ns(), timeout_ns)
+    let interim: u64 = 0
+    loop {
+        let found = find_head_end(pending.view_of())
+        if found is .Some((end, sep_len)) {
+            if end + sep_len > MAX_HEADER_BYTES {
+                fail .HeaderTooLarge
+            }
+            let block = std.bytes.Bytes.new()
+            block.push_bytes(pending.view_of()[0..end])
+            let consumed = end + sep_len
+            let rest = std.bytes.Bytes.new()
+            if consumed < pending.len() {
+                rest.push_bytes(pending.view_of()[consumed..pending.len()])
+            }
+            pending = rest
+            let head = parse_head_block(block.view_of())?
+            if head.status == 101 {
+                fail .UpgradeUnsupported
+            }
+            if head.status >= 100 && head.status < 200 {
+                interim += 1
+                if interim > MAX_INTERIM_HEADS {
+                    fail .TooManyInterim
+                }
+            } else {
+                return head
+            }
+        } else {
+            if pending.len() > MAX_HEADER_BYTES {
+                fail .HeaderTooLarge
+            }
+            if std.tasks.scope_cancelled() {
+                fail .Cancelled
+            }
+            let now = std.perf.now_ns()
+            if now >= deadline {
+                fail .Timeout
+            }
+            let remaining = deadline - now
+            let chunk = std.bytes.Bytes.with_capacity(4096)
+            let read: Result<u64, std.sys.IoError> = try {
+                child.read_stdout_within(mut chunk, remaining)?
+            }
+            let n = match move read {
+                .Ok(v) => v,
+                .Err(e) => {
+                    match e.kind {
+                        std.sys.IoKind.TimedOut => fail .Timeout,
+                        _ => if std.tasks.scope_cancelled() { fail .Cancelled } else { fail .Io },
+                    }
+                },
+            }
+            if n == 0 {
+                if std.tasks.scope_cancelled() {
+                    fail .Cancelled
+                }
+                let now2 = std.perf.now_ns()
+                let left = if deadline > now2 { deadline - now2 } else { 0 }
+                let err = collect_curl_failure(mut child, left)
+                fail err
+            }
+            pending.push_bytes(chunk.view_of())
+        }
+    }
+}
+
+fn curl_read_body(mut child: std.sys.IoChild, mut pending: std.bytes.Bytes, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { Error } {
+    if pending.len() > 0 {
+        let n = pending.len()
+        into.push_bytes(pending.view_of())
+        pending.clear()
+        return n
+    }
+    if std.tasks.scope_cancelled() {
+        fail .Cancelled
+    }
+    let read: Result<u64, std.sys.IoError> = try {
+        child.read_stdout_within(mut into, timeout_ns)?
+    }
+    match move read {
+        .Ok(n) => n,
+        .Err(e) => fail map_io(e),
+    }
+}

@@ -1,0 +1,566 @@
+namespace transport
+
+// A streaming HTTP(S) transport behind one service: a `curl` child process in
+// production and an in-memory scripted layer for tests.
+//
+// Secrets (headers and bodies up to `INLINE_BODY_MAX` escaped bytes) are written
+// to curl's standard input as a `-q -K -` config, never to process arguments.
+// Larger bodies, awkward bodies, and bodies starting with `@` go through a
+// private 0600 file removed when the exchange finishes or cancels. Only
+// `http://` and `https://` URLs are allowed. Proxy variables in the process
+// environment (http_proxy, https_proxy, ALL_PROXY) are honored unless the
+// request names a proxy, but loopback hosts (localhost, 127.0.0.0/8, ::1) are
+// never sent through a proxy unless `Request.proxy` is set explicitly. The
+// service does not retry; retry policy belongs to the provider.
+
+/// Default per-operation timeout for the response head, each body read, the
+/// config write, and waiting for curl to finish.
+pub const DEFAULT_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// Maximum escaped body size embedded in curl's stdin config. curl refuses a
+/// config file near 10 MiB, so stay well below it.
+pub const INLINE_BODY_MAX: u64 = 5 * 1024 * 1024
+
+/// Response headers larger than this fail with `HeaderTooLarge`.
+pub const MAX_HEADER_BYTES: u64 = 64 * 1024
+
+/// Default directory for temporary request bodies. Layers can install a
+/// different directory explicitly with `Transport.CurlIn`.
+pub const DEFAULT_TEMP_DIR: str = "/tmp"
+
+@derive(Eq, Show)
+pub enum Error {
+    CurlMissing,
+    Io,
+    CurlFailed { exit_code: i32, stderr: str },
+    BadUrl,
+    BadMethod,
+    BadHeader,
+    BadField,
+    BadStatus,
+    UpgradeUnsupported,
+    TooManyInterim,
+    HeaderTooLarge,
+    UnexpectedEof,
+    Timeout,
+    Cancelled,
+    FakeExhausted,
+    BadFake,
+}
+
+/// A plain-language message for a transport failure. `CurlMissing` names the
+/// program to install; `CurlFailed` carries curl's exit code and bounded
+/// stderr (request keys never enter argv or stderr).
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.CurlMissing => "curl is not installed or not on PATH; install curl so HTTPS requests can run through it",
+        Error.Io => "the transport could not read or write its process or temporary file",
+        Error.CurlFailed { exit_code, stderr } => {
+            if stderr.is_empty() {
+                "curl exited with code ${exit_code} before a response head arrived"
+            } else {
+                "curl exited with code ${exit_code} before a response head arrived: ${stderr}"
+            }
+        },
+        Error.BadUrl => "the request URL must be an http:// or https:// URL without control characters",
+        Error.BadMethod => "the request method is empty or invalid",
+        Error.BadHeader => "a request header name or value is invalid",
+        Error.BadField => "a request field contains a control byte or invalid value",
+        Error.BadStatus => "the response status line is malformed",
+        Error.UpgradeUnsupported => "the server asked to switch protocols (101), which this transport does not support",
+        Error.TooManyInterim => "the server sent too many 1xx interim response heads",
+        Error.HeaderTooLarge => "the response headers are too large",
+        Error.UnexpectedEof => "the connection closed before a complete response head arrived",
+        Error.Timeout => "the request timed out before the response completed",
+        Error.Cancelled => "the request was cancelled",
+        Error.FakeExhausted => "the fake transport has no scripted response left",
+        Error.BadFake => "the fake exchange was read out of order",
+    }
+}
+
+pub struct Header {
+    pub name: str
+    pub value: str,
+}
+
+pub struct Request {
+    pub url: str,
+    pub method: str,
+    pub headers: Vec<Header>,
+    pub body: Vec<u8>,
+    /// Explicit proxy URL. When set, that proxy is used even for loopback
+    /// hosts. When None, curl's environment proxy variables (http_proxy,
+    /// https_proxy, ALL_PROXY) are honored, but loopback hosts are always
+    /// bypassed and never sent through an environment proxy.
+    pub proxy: Option<str>,
+    /// Extra no-proxy list, comma-separated. When `proxy` is None, the
+    /// loopback bypass list (localhost, 127.0.0.0/8, ::1) is always added;
+    /// when `proxy` is set, an absent value means no bypass list.
+    pub noproxy: Option<str>,
+    pub cacert: Option<str>,
+    pub insecure: bool,
+    pub user_agent: str,
+}
+
+pub fn Request.new(url: str) -> Request {
+    Request {
+        url: url.clone(),
+        method: "GET",
+        headers: Vec.new(),
+        body: Vec.new(),
+        proxy: .None,
+        noproxy: .None,
+        cacert: .None,
+        insecure: false,
+        user_agent: "bloodrun/0.1",
+    }
+}
+
+/// Per-request transport choices. `timeout_ns` bounds the response head (one
+/// overall deadline, including all 1xx blocks), each body read, writing the
+/// config to curl, and waiting for curl in finish. Zero means
+/// `DEFAULT_TIMEOUT_NS`.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub timeout_ns: u64,
+}
+
+pub fn Options.new() -> Options {
+    Options { timeout_ns: DEFAULT_TIMEOUT_NS }
+}
+
+pub fn Options.with_timeout(o: Options, timeout_ns: u64) -> Options {
+    Options { timeout_ns, ..o }
+}
+
+pub struct ResponseHead {
+    pub status: u64,
+    pub headers: Vec<Header>,
+}
+
+pub fn ResponseHead.header(h: ResponseHead, name: str) -> Option<str> {
+    for item in h.headers {
+        if std.text.eq_ignore_ascii_case(item.name, name) {
+            return .Some(item.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn ResponseHead.retry_after(h: ResponseHead) -> Option<str> {
+    h.header("retry-after")
+}
+
+/// What a completed exchange reports in addition to the head already read.
+@derive(Eq, Show)
+pub struct Finished {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub stderr: str,
+}
+
+/// One scripted body piece for the fake layer. `delay_ns` is modelled against
+/// the read timeout without sleeping, so fake tests stay fast and deterministic.
+pub struct FakeChunk {
+    pub data: Vec<u8>,
+    pub delay_ns: u64,
+}
+
+pub fn FakeChunk.text(data: str) -> FakeChunk {
+    FakeChunk { data: std.bytes.of_str(data), delay_ns: 0 }
+}
+
+pub fn FakeChunk.text_after(data: str, delay_ns: u64) -> FakeChunk {
+    FakeChunk { data: std.bytes.of_str(data), delay_ns }
+}
+
+/// One scripted response for the fake layer.
+pub struct FakeResponse {
+    pub status: u64,
+    pub headers: Vec<Header>,
+    pub chunks: Vec<FakeChunk>,
+    pub head_delay_ns: u64,
+}
+
+pub fn FakeResponse.new(status: u64) -> FakeResponse {
+    FakeResponse { status, headers: Vec.new(), chunks: Vec.new(), head_delay_ns: 0 }
+}
+
+pub fn FakeResponse.text(status: u64, body: str) -> FakeResponse {
+    let r = FakeResponse.new(status)
+    r.chunks.push(FakeChunk.text(body))
+    r
+}
+
+pub fn FakeResponse.with_header(move r: FakeResponse, move name: str, move value: str) -> FakeResponse {
+    r.headers.push(Header { name, value })
+    r
+}
+
+pub fn FakeResponse.with_chunk(move r: FakeResponse, move chunk: FakeChunk) -> FakeResponse {
+    r.chunks.push(chunk)
+    r
+}
+
+pub fn FakeResponse.with_head_delay(move r: FakeResponse, delay_ns: u64) -> FakeResponse {
+    r.head_delay_ns = delay_ns
+    r
+}
+
+/// Scripted state for a fake exchange. Kept inside `Exchange` directly.
+priv struct FakeCursor {
+    status: u64,
+    headers: Vec<Header>,
+    chunks: Vec<FakeChunk>,
+    next: u64,
+    head_done: bool,
+    head_delay_ns: u64,
+}
+
+fn empty_fake_cursor() -> FakeCursor {
+    FakeCursor {
+        status: 0,
+        headers: Vec.new(),
+        chunks: Vec.new(),
+        next: 0,
+        head_done: false,
+        head_delay_ns: 0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Backend {
+    Curl
+    Fake
+}
+
+/// A running exchange. Linear: consume with `finish` or `cancel`. Reads may
+/// fail; the exchange stays owned by the caller, who must still `cancel` it
+/// (or `finish`) on every failure path.
+pub linear struct Exchange {
+    priv backend: Backend,
+    priv child: Option<std.sys.IoChild>,
+    priv temp_path: Option<str>,
+    priv pending: std.bytes.Bytes,
+    priv timeout_ns: u64,
+    priv fake: FakeCursor,
+}
+
+/// The transport service. Production code needs `Transport.Curl` (with
+/// `std.sys.Process`, `std.sys.Fs` and `std.sys.Clock` provided); tests can
+/// provide `Transport.Fake` instead, which needs no host capabilities.
+pub service Transport default Transport.Curl {
+    /// Start an exchange. The returned handle must be consumed with `finish`
+    /// or `cancel`.
+    fn start(req: Request, options: Options) -> Exchange from {} fails { Error };
+    /// Stops the running exchange and removes any temporary body file.
+    fn cancel(move ex: Exchange) from {};
+    /// Reads the response head, skipping a bounded number of 1xx interim blocks
+    /// under one overall deadline.
+    fn read_head(mut ex: Exchange) -> ResponseHead fails { Error };
+    /// Reads some body bytes into `into`, respecting the request timeout.
+    fn read_body_some(mut ex: Exchange, mut into: std.bytes.Bytes) -> u64 fails { Error };
+    /// Waits at most `timeout_ns` for body bytes into `into`; zero means the
+    /// default timeout, as in `read_body_some`.
+    fn read_body_within(mut ex: Exchange, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { Error };
+    /// Waits for the exchange to finish, bounded by the request timeout, then
+    /// releases it.
+    fn finish(move ex: Exchange) -> Finished fails { Error };
+}
+
+/// `Transport.Curl` runs the system `curl` program with `-q -K -` and writes
+/// temporary bodies under `DEFAULT_TEMP_DIR`.
+pub layer Transport.Curl: Transport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    fn start(req: Request, options: Options) -> Exchange fails { Error } {
+        start_curl("curl", DEFAULT_TEMP_DIR, req, options)?
+    }
+    fn cancel(move ex: Exchange) {
+        Exchange.cancel(move ex)
+    }
+    fn read_head(mut ex: Exchange) -> ResponseHead fails { Error } {
+        Exchange.read_head(mut ex)?
+    }
+    fn read_body_some(mut ex: Exchange, mut into: std.bytes.Bytes) -> u64 fails { Error } {
+        Exchange.read_body_some(mut ex, mut into)?
+    }
+    fn read_body_within(mut ex: Exchange, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { Error } {
+        Exchange.read_body_within(mut ex, mut into, timeout_ns)?
+    }
+    fn finish(move ex: Exchange) -> Finished fails { Error } {
+        Exchange.finish(move ex)?
+    }
+}
+
+/// `Transport.CurlAt` is the same layer with an explicit program path and the
+/// default temp directory, used to test the missing-curl error and deployments
+/// with curl elsewhere.
+pub layer Transport.CurlAt(move program: str): Transport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    fn start(req: Request, options: Options) -> Exchange fails { Error } {
+        start_curl(program, DEFAULT_TEMP_DIR, req, options)?
+    }
+    fn cancel(move ex: Exchange) {
+        Exchange.cancel(move ex)
+    }
+    fn read_head(mut ex: Exchange) -> ResponseHead fails { Error } {
+        Exchange.read_head(mut ex)?
+    }
+    fn read_body_some(mut ex: Exchange, mut into: std.bytes.Bytes) -> u64 fails { Error } {
+        Exchange.read_body_some(mut ex, mut into)?
+    }
+    fn read_body_within(mut ex: Exchange, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { Error } {
+        Exchange.read_body_within(mut ex, mut into, timeout_ns)?
+    }
+    fn finish(move ex: Exchange) -> Finished fails { Error } {
+        Exchange.finish(move ex)?
+    }
+}
+
+/// `Transport.CurlIn` selects both the curl program and the private directory
+/// for temporary request bodies. The installer chooses the directory; no
+/// environment lookup is done, so the package needs no Env capability.
+pub layer Transport.CurlIn(move program: str, move temp_dir: str): Transport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    fn start(req: Request, options: Options) -> Exchange fails { Error } {
+        start_curl(program, temp_dir, req, options)?
+    }
+    fn cancel(move ex: Exchange) {
+        Exchange.cancel(move ex)
+    }
+    fn read_head(mut ex: Exchange) -> ResponseHead fails { Error } {
+        Exchange.read_head(mut ex)?
+    }
+    fn read_body_some(mut ex: Exchange, mut into: std.bytes.Bytes) -> u64 fails { Error } {
+        Exchange.read_body_some(mut ex, mut into)?
+    }
+    fn read_body_within(mut ex: Exchange, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { Error } {
+        Exchange.read_body_within(mut ex, mut into, timeout_ns)?
+    }
+    fn finish(move ex: Exchange) -> Finished fails { Error } {
+        Exchange.finish(move ex)?
+    }
+}
+
+/// The process id of the curl child, or 0 for a fake exchange.
+pub fn Exchange.pid(ex: Exchange) -> u32 {
+    if ex.backend is Backend.Fake {
+        return 0
+    }
+    if ex.child is .Some(c) {
+        c.pid()
+    } else {
+        0
+    }
+}
+
+/// The temporary request body file in use, if this exchange made one.
+pub fn Exchange.temp_path(ex: Exchange) -> Option<str> {
+    ex.temp_path.clone()
+}
+
+pub fn Exchange.read_head(mut ex: Exchange) -> ResponseHead needs { std.sys.Process } fails { Error } {
+    if ex.backend is Backend.Fake {
+        return fake_read_head(mut ex.fake, ex.timeout_ns)?
+    }
+    let taken = std.Option.take(mut ex.child)
+    if move taken is .Some(child) {
+        let outcome = try {
+            curl_read_head(mut child, mut ex.pending, ex.timeout_ns)?
+        }
+        let old = std.mem.replace<Option<std.sys.IoChild>>(mut ex.child, .Some(child))
+        if move old is .Some(stale) {
+            stale.abort()
+        }
+        match move outcome {
+            .Ok(head) => head,
+            .Err(e) => fail e,
+        }
+    } else {
+        fail .UnexpectedEof
+    }
+}
+
+pub fn Exchange.read_body_some(mut ex: Exchange, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Process } fails { Error } {
+    if ex.backend is Backend.Fake {
+        return fake_read_body(mut ex.fake, mut into, ex.timeout_ns)?
+    }
+    let timeout_ns = ex.timeout_ns
+    let taken = std.Option.take(mut ex.child)
+    if move taken is .Some(child) {
+        let outcome = try {
+            curl_read_body(mut child, mut ex.pending, mut into, timeout_ns)?
+        }
+        let old = std.mem.replace<Option<std.sys.IoChild>>(mut ex.child, .Some(child))
+        if move old is .Some(stale) {
+            stale.abort()
+        }
+        match move outcome {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
+    } else {
+        0
+    }
+}
+
+pub fn Exchange.read_body_within(mut ex: Exchange, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 needs { std.sys.Process } fails { Error } {
+    let effective = normalize_timeout(timeout_ns)
+    if ex.backend is Backend.Fake {
+        return fake_read_body(mut ex.fake, mut into, effective)?
+    }
+    let taken = std.Option.take(mut ex.child)
+    if move taken is .Some(child) {
+        let outcome = try {
+            curl_read_body(mut child, mut ex.pending, mut into, effective)?
+        }
+        let old = std.mem.replace<Option<std.sys.IoChild>>(mut ex.child, .Some(child))
+        if move old is .Some(stale) {
+            stale.abort()
+        }
+        match move outcome {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
+    } else {
+        0
+    }
+}
+
+pub fn Exchange.finish(move ex: Exchange) -> Finished needs { std.sys.Process, std.sys.Fs } fails { Error } {
+    let Exchange { backend, child, temp_path, pending: _, timeout_ns, fake: _ } = move ex
+    if backend is Backend.Fake {
+        if move child is .Some(c) {
+            c.abort()
+        }
+        cleanup_path(temp_path)
+        return Finished { ok: true, exit_code: 0, stderr: "" }
+    }
+    let outcome: Result<Finished, Error> = try {
+        if move child is .Some(c) {
+            if std.tasks.scope_cancelled() {
+                c.abort()
+                fail .Cancelled
+            }
+            let waited: Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+                c.wait_within(timeout_ns)?
+            }
+            match move waited {
+                .Ok(exited) => {
+                    if exited is .None {
+                        c.abort()
+                        if std.tasks.scope_cancelled() {
+                            fail .Cancelled
+                        }
+                        fail .Timeout
+                    }
+                    let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                        c.close()?
+                    }
+                    let out = match move closed {
+                        .Ok(o) => o,
+                        .Err(_) => fail .Io,
+                    }
+                    let code = exit_code_of(out.status)
+                    Finished { ok: code == 0, exit_code: code, stderr: out.stderr }
+                },
+                .Err(e) => {
+                    let err = map_io(e)
+                    c.abort()
+                    fail err
+                },
+            }
+        } else {
+            Finished { ok: false, exit_code: -1, stderr: "" }
+        }
+    }
+    cleanup_path(temp_path)
+    match move outcome {
+        .Ok(done) => done,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn Exchange.cancel(move ex: Exchange) needs { std.sys.Process, std.sys.Fs } {
+    let Exchange { backend: _, child, temp_path, pending: _, timeout_ns: _, fake: _ } = move ex
+    if move child is .Some(c) {
+        c.abort()
+    }
+    cleanup_path(temp_path)
+}
+
+fn normalize_timeout(timeout_ns: u64) -> u64 {
+    if timeout_ns == 0 {
+        DEFAULT_TIMEOUT_NS
+    } else {
+        timeout_ns
+    }
+}
+
+/// Fake-layer script control. Provide `Transport.Fake` to wire both services;
+/// tests push scripted responses and read back the requests seen.
+pub service FakeControl {
+    fn push(response: FakeResponse);
+    fn requests() -> Vec<Request>;
+    fn reset();
+}
+
+/// Scripted in-memory layer behind `Transport`. It requires no Process, Fs,
+/// Clock, or Env capability from its caller and validates requests and
+/// timeouts the same way as `Transport.Curl`.
+pub layer Transport.Fake: Transport, FakeControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> =
+        std.sync.Shared.new_mutex<FakeState>(FakeState.empty())
+    fn start(req: Request, options: Options) -> Exchange fails { Error } {
+        fake_start(state, req, options)?
+    }
+    fn cancel(move ex: Exchange) {
+        provide { std.sys.Process.Test, std.sys.Fs.Empty } {
+            Exchange.cancel(move ex)
+        }
+    }
+    fn read_head(mut ex: Exchange) -> ResponseHead fails { Error } {
+        provide { std.sys.Process.Test, std.sys.Fs.Empty } {
+            Exchange.read_head(mut ex)?
+        }
+    }
+    fn read_body_some(mut ex: Exchange, mut into: std.bytes.Bytes) -> u64 fails { Error } {
+        provide { std.sys.Process.Test, std.sys.Fs.Empty } {
+            Exchange.read_body_some(mut ex, mut into)?
+        }
+    }
+    fn read_body_within(mut ex: Exchange, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { Error } {
+        provide { std.sys.Process.Test, std.sys.Fs.Empty } {
+            Exchange.read_body_within(mut ex, mut into, timeout_ns)?
+        }
+    }
+    fn finish(move ex: Exchange) -> Finished fails { Error } {
+        provide { std.sys.Process.Test, std.sys.Fs.Empty } {
+            Exchange.finish(move ex)?
+        }
+    }
+    fn push(response: FakeResponse) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| {
+            s.scripts.push(response.clone())
+        })
+    }
+    fn requests() -> Vec<Request> {
+        std.sync.Shared.with_mutex<FakeState, Vec<Request>>(state, |mut s: FakeState| {
+            s.requests.clone()
+        })
+    }
+    fn reset() {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, |mut s: FakeState| {
+            s.scripts.clear()
+            s.requests.clear()
+            s.next = 0
+        })
+    }
+}
+
+priv struct FakeState {
+    scripts: Vec<FakeResponse>,
+    requests: Vec<Request>,
+    next: u64,
+}
+
+fn FakeState.empty() -> FakeState {
+    FakeState { scripts: Vec.new(), requests: Vec.new(), next: 0 }
+}

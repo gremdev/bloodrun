@@ -1,0 +1,1393 @@
+namespace transport
+
+const FAKE_KEY: str = "sk-s2-FAKE-KEY-9f3a7c1d"
+
+@derive(Show)
+priv struct SetupError {
+    reason: str,
+}
+
+priv fn server_script() -> str needs { std.sys.Fs } fails { SetupError } {
+    if std.sys.Fs.exists("transport/server.py") ?? false {
+        return "transport/server.py"
+    }
+    if std.sys.Fs.exists("server.py") ?? false {
+        return "server.py"
+    }
+    fail SetupError { reason: "fixture server.py not found" }
+}
+
+priv fn start_server(mode: str, extra: Vec<str>) -> (std.sys.IoChild, u16) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, SetupError } {
+    let script = server_script()?
+    let cmd = std.sys.command("python3")
+    cmd.args.push(script)
+    cmd.args.push(mode.clone())
+    cmd.args.push("--port")
+    cmd.args.push("0")
+    cmd.args.push("--parent-pid")
+    cmd.args.push("${std.sys.Process.pid()}")
+    for a in extra {
+        cmd.args.push(a.clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    errdefer std.sys.IoChild.abort(move child)
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_within(mut buf, 5_000_000_000)?
+        if n == 0 {
+            fail SetupError { reason: "server exited before PORT line" }
+        }
+        if buf.len() > 4096 {
+            fail SetupError { reason: "server PORT line too long" }
+        }
+        let nl = std.bytes.find_byte_opt(buf.view_of(), 10u8)
+        if nl is .Some(pos) {
+            let line = std.text.from_utf8_slice(buf.view_of()[0..pos])?
+            if line.starts_with("PORT=") {
+                let port = std.num.parse_u64(line[5..line.len()]) ?? 0
+                if port == 0 || port > 65535 {
+                    fail SetupError { reason: "bad server port" }
+                }
+                return (child, port.to_u16())
+            }
+            fail SetupError { reason: "unexpected server line" }
+        }
+    }
+}
+
+priv fn make_body(total: u64) -> Vec<u8> {
+    let chunk = std.bytes.Bytes.with_capacity(1024)
+    for i in 0..1024 {
+        chunk.push_byte(97u8 + (i % 26).to_u8())
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    let made: u64 = 0
+    while made < total {
+        out.push_bytes(chunk.view_of())
+        made += 1024
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fnv1a64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..bytes.len() {
+        h = std.u64.wrapping_mul(h ^ bytes[i].to_u64(), 0x100000001b3)
+    }
+    h
+}
+
+priv fn fnv_hex(bytes: [u8]) -> str {
+    std.text.lower(std.text.fmt_hex_u64_upper(fnv1a64(bytes), 16))
+}
+
+priv fn make_repeated(total: u64, byte: u8) -> Vec<u8> {
+    let chunk = std.bytes.Bytes.with_capacity(1024)
+    for _ in 0..1024 {
+        chunk.push_byte(byte)
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    let made: u64 = 0
+    while made < total {
+        out.push_bytes(chunk.view_of())
+        made += 1024
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn config_error(req: Request, want: Error) -> bool {
+    try {
+        let _ = build_config(req, .None)?
+        false
+    } catch {
+        e => e == want,
+    }
+}
+
+priv fn parse_error(bytes: [u8], want: Error) -> bool {
+    try {
+        let _ = parse_head_block(bytes)?
+        false
+    } catch {
+        e => e == want,
+    }
+}
+
+priv fn parse_body(s: str, want: Error) -> bool {
+    let bytes = std.bytes.of_str(s)
+    parse_error(bytes, want)
+}
+
+priv fn read_all_body(mut ex: Exchange) -> Vec<u8> needs { Transport } fails { Error } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = Transport.read_body_some(mut ex, mut buf)?
+        if n == 0 {
+            break
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn process_gone(pid: u32) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        false
+    } catch {
+        std.os.Errno { code } => code == std.os.ESRCH,
+    }
+}
+
+test "headers and body go through stdin and reach the server" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let req = Request.new("http://127.0.0.1:${port}/echo")
+        req.method = "POST"
+        req.headers.push(Header { name: "Authorization", value: "Bearer ${FAKE_KEY}" })
+        req.headers.push(Header { name: "Content-Type", value: "application/json" })
+        let payload = "{\"model\":\"fake\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"
+        req.body.push_str(payload)
+        let ex = Transport.start(req, Options.new())?
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        let body = try {
+            read_all_body(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        assert done.exit_code == 0
+        assert done.stderr.is_empty()
+        let text = std.text.from_utf8(body)?
+        assert text.contains("\"authorization\":\"Bearer ${FAKE_KEY}\"")
+        assert text.contains("\"content-type\":\"application/json\"")
+        assert text.contains("\"body_len\":${payload.len()}")
+        assert text.contains("\"body_fnv1a64\":\"${fnv_hex(std.bytes.of_str(payload))}\"")
+        assert text.contains("\"body_first_hex\":\"7b226d6f64656c22")
+    }
+}
+
+test "key is absent from process arguments and curl args are only -q -K -" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let req = Request.new("http://127.0.0.1:${port}/slow")
+        req.noproxy = .Some("*")
+        req.headers.push(Header { name: "Authorization", value: "Bearer ${FAKE_KEY}" })
+        let ex = Transport.start(req, Options.new())?
+        let pid = Exchange.pid(ex)
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        let hidden = try {
+            let mine = std.sys.command("ps")
+            mine.args.push("-p")
+            mine.args.push("${pid}")
+            mine.args.push("-o")
+            mine.args.push("command=")
+            let line = std.sys.Process.run(mine)?.stdout.trim()
+            assert line == "curl -q -K -"
+            assert !line.contains(FAKE_KEY)
+            assert !line.contains("Authorization")
+            let all = std.sys.command("ps")
+            all.args.push("-axo")
+            all.args.push("pid,command")
+            let every = std.sys.Process.run(all)?
+            assert !every.stdout.contains(FAKE_KEY)
+            true
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert hidden
+        Transport.cancel(move ex)
+    }
+}
+
+test "5 MB body goes through stdin config" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let body = make_body(5 * 1024 * 1024)
+        assert body.len() == 5 * 1024 * 1024
+        let req = Request.new("http://127.0.0.1:${port}/echo")
+        req.method = "POST"
+        req.noproxy = .Some("*")
+        req.headers.push(Header { name: "Authorization", value: "Bearer ${FAKE_KEY}" })
+        req.headers.push(Header { name: "Content-Type", value: "application/json" })
+        req.body = body.clone()
+        let ex = Transport.start(req, Options.new())?
+        assert Exchange.temp_path(ex) is .None
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        let resp = try {
+            read_all_body(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        let text = std.text.from_utf8(resp)?
+        assert text.contains("\"body_len\":${body.len()}")
+        assert text.contains("\"body_fnv1a64\":\"${fnv_hex(body.view_of())}\"")
+        assert text.contains("\"authorization\":\"Bearer ${FAKE_KEY}\"")
+    }
+}
+
+test "12 MB body uses a 0600 temporary file deleted after finish" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let body = make_body(12 * 1024 * 1024)
+        let req = Request.new("http://127.0.0.1:${port}/echo")
+        req.method = "POST"
+        req.noproxy = .Some("*")
+        req.headers.push(Header { name: "Authorization", value: "Bearer ${FAKE_KEY}" })
+        req.headers.push(Header { name: "Content-Type", value: "application/json" })
+        req.body = body.clone()
+        let ex = Transport.start(req, Options.new())?
+        let temp = Exchange.temp_path(ex) ?? ""
+        assert !temp.is_empty()
+        let mode_ok = try {
+            let st = std.sys.Fs.stat(temp)?
+            (st.mode & 0x1FF) == 0x180
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert mode_ok
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        let resp = try {
+            read_all_body(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        assert !std.sys.Fs.exists(temp)?
+        let text = std.text.from_utf8(resp)?
+        assert text.contains("\"body_len\":${body.len()}")
+        assert text.contains("\"body_fnv1a64\":\"${fnv_hex(body.view_of())}\"")
+        assert text.contains("\"authorization\":\"Bearer ${FAKE_KEY}\"")
+    }
+}
+
+test "temp file is deleted on cancel" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let body = make_body(12 * 1024 * 1024)
+        let req = Request.new("http://127.0.0.1:${port}/slow_post")
+        req.method = "POST"
+        req.noproxy = .Some("*")
+        req.body = body
+        let ex = Transport.start(req, Options.new())?
+        let temp = Exchange.temp_path(ex) ?? ""
+        assert !temp.is_empty()
+        let exists_before = std.sys.Fs.exists(temp) ?? false
+        assert exists_before
+        let pid = Exchange.pid(ex)
+        Transport.cancel(move ex)
+        assert !std.sys.Fs.exists(temp)?
+        assert process_gone(pid)
+    }
+}
+
+test "streaming response arrives incrementally" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let req = Request.new("http://127.0.0.1:${port}/stream?chunks=5&delay_ms=120")
+        req.noproxy = .Some("*")
+        let ex = Transport.start(req, Options.new())?
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        assert head.header("content-type") == .Some("text/event-stream")
+        let buf = std.bytes.Bytes.new()
+        let reads: u64 = 0
+        let first_ns: u64 = 0
+        let last_ns: u64 = 0
+        let stream_ok = try {
+            loop {
+                let n = Transport.read_body_within(mut ex, mut buf, 2_000_000_000)?
+                if n == 0 {
+                    break
+                }
+                let now = std.perf.now_ns()
+                if reads == 0 {
+                    first_ns = now
+                }
+                last_ns = now
+                reads += 1
+            }
+            true
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert stream_ok
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        let text = std.text.from_utf8(std.bytes.Bytes.into_vec(move buf))?
+        assert text.contains("data: chunk-0")
+        assert text.contains("data: chunk-4")
+        assert reads >= 3
+        assert last_ns > first_ns
+        assert (last_ns - first_ns) >= 300_000_000
+    }
+}
+
+test "cancel stops the child within 50 ms" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let worst_ms: u64 = 0
+        let round: u64 = 0
+        while round < 10 {
+            let req = Request.new("http://127.0.0.1:${port}/slow")
+            req.noproxy = .Some("*")
+            let ex = Transport.start(req, Options.new())?
+            let pid = Exchange.pid(ex)
+            let ready = try {
+                let head = Transport.read_head(mut ex)?
+                head.status == 200
+            } catch {
+                e => {
+                    Transport.cancel(move ex)
+                    fail e
+                },
+            }
+            assert ready
+            let t0 = std.perf.now_ns()
+            Transport.cancel(move ex)
+            let t1 = std.perf.now_ns()
+            let ms = (t1 - t0) / 1_000_000
+            if ms > worst_ms {
+                worst_ms = ms
+            }
+            assert process_gone(pid)
+            assert ms < 50
+            round += 1
+        }
+        assert worst_ms < 50
+    }
+}
+
+test "HTTP error status and Retry-After reach the caller" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let req = Request.new("http://127.0.0.1:${port}/status?code=429&retry=7")
+        req.noproxy = .Some("*")
+        let ex = Transport.start(req, Options.new())?
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 429
+        assert head.retry_after() == .Some("7")
+        assert head.header("x-fixture") == .Some("status")
+        let body = try {
+            read_all_body(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        let text = std.text.from_utf8(body)?
+        assert text.contains("fixture 429")
+    }
+}
+
+test "proxy config routes requests through a local proxy" {
+    provide { std.sys.Host, Transport.Curl } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brproxy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log_path = std.path.join(tmp.path(), "proxy.log")
+        let extra: Vec<str> = []
+        extra.push("--log")
+        extra.push(log_path.clone())
+        let (proxy, proxy_port) = start_server("proxy", extra)?
+        defer std.sys.IoChild.abort(move proxy)
+        let req = Request.new("http://example.invalid/echo")
+        req.proxy = .Some("http://127.0.0.1:${proxy_port}")
+        req.noproxy = .Some("")
+        req.headers.push(Header { name: "Authorization", value: "Bearer ${FAKE_KEY}" })
+        let ex = Transport.start(req, Options.new())?
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        assert head.header("x-from-proxy") == .Some("yes")
+        let body = try {
+            read_all_body(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        let text = std.text.from_utf8(body)?
+        assert text.contains("\"proxied\": true")
+        assert text.contains("http://example.invalid/echo")
+        let log = std.sys.Fs.read_text(log_path)?
+        assert log.contains("\"command\":\"GET\"")
+        assert log.contains("http://example.invalid/echo")
+        assert log.contains("Bearer ${FAKE_KEY}")
+    }
+}
+
+test "HTTPS through a CONNECT proxy with a local certificate" {
+    provide { std.sys.Host, Transport.Curl } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brtls")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cert = std.path.join(tmp.path(), "cert.pem")
+        let key = std.path.join(tmp.path(), "key.pem")
+        let openssl = std.sys.command("openssl")
+        openssl.args.push("req")
+        openssl.args.push("-x509")
+        openssl.args.push("-newkey")
+        openssl.args.push("rsa:2048")
+        openssl.args.push("-nodes")
+        openssl.args.push("-keyout")
+        openssl.args.push(key.clone())
+        openssl.args.push("-out")
+        openssl.args.push(cert.clone())
+        openssl.args.push("-days")
+        openssl.args.push("1")
+        openssl.args.push("-subj")
+        openssl.args.push("/CN=127.0.0.1")
+        openssl.args.push("-addext")
+        openssl.args.push("subjectAltName=IP:127.0.0.1")
+        let _ = std.sys.Process.run(openssl)?
+        let tls_extra: Vec<str> = []
+        tls_extra.push("--tls-cert")
+        tls_extra.push(cert.clone())
+        tls_extra.push("--tls-key")
+        tls_extra.push(key.clone())
+        let (tls_server, tls_port) = start_server("http", tls_extra)?
+        defer std.sys.IoChild.abort(move tls_server)
+        let log_path = std.path.join(tmp.path(), "proxy.log")
+        let proxy_extra: Vec<str> = []
+        proxy_extra.push("--log")
+        proxy_extra.push(log_path.clone())
+        let (proxy, proxy_port) = start_server("proxy", proxy_extra)?
+        defer std.sys.IoChild.abort(move proxy)
+        let req = Request.new("https://127.0.0.1:${tls_port}/tls")
+        req.proxy = .Some("http://127.0.0.1:${proxy_port}")
+        req.noproxy = .Some("")
+        req.cacert = .Some(cert.clone())
+        req.headers.push(Header { name: "Authorization", value: "Bearer ${FAKE_KEY}" })
+        let ex = Transport.start(req, Options.new())?
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        let body = try {
+            read_all_body(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        let text = std.text.from_utf8(body)?
+        assert text.contains("\"scheme\":\"https\"")
+        assert text.contains("\"authorization\":\"Bearer ${FAKE_KEY}\"")
+        let log = std.sys.Fs.read_text(log_path)?
+        assert log.contains("\"command\":\"CONNECT\"")
+        assert log.contains("127.0.0.1:${tls_port}")
+    }
+}
+
+test "header timeout from Options cancels the wait with Timeout" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let req = Request.new("http://127.0.0.1:${port}/hang")
+        req.noproxy = .Some("*")
+        let opts = Options { timeout_ns: 250_000_000 }
+        let ex = Transport.start(req, opts)?
+        let pid = Exchange.pid(ex)
+        let t0 = std.perf.now_ns()
+        let timed_out = try {
+            let _ = Transport.read_head(mut ex)?
+            false
+        } catch {
+            Error.Timeout => true,
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+        Transport.cancel(move ex)
+        assert timed_out
+        assert elapsed_ms >= 200
+        assert elapsed_ms < 2000
+        assert process_gone(pid)
+    }
+}
+
+test "body read timeout from Options returns Timeout" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let req = Request.new("http://127.0.0.1:${port}/slow")
+        req.noproxy = .Some("*")
+        let opts = Options { timeout_ns: 250_000_000 }
+        let ex = Transport.start(req, opts)?
+        let pid = Exchange.pid(ex)
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        let first = std.bytes.Bytes.new()
+        let got_first = try {
+            Transport.read_body_some(mut ex, mut first)? > 0
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert got_first
+        let t0 = std.perf.now_ns()
+        let timed_out = try {
+            let second = std.bytes.Bytes.new()
+            let _ = Transport.read_body_some(mut ex, mut second)?
+            false
+        } catch {
+            Error.Timeout => true,
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+        Transport.cancel(move ex)
+        assert timed_out
+        assert elapsed_ms >= 200
+        assert elapsed_ms < 2000
+        assert process_gone(pid)
+    }
+}
+
+test "missing curl fails with a clear CurlMissing error" {
+    provide { std.sys.Host, Transport.CurlAt("bloodrun-definitely-no-such-curl-7f3a") } {
+        let req = Request.new("http://127.0.0.1:1/never")
+        let missing = try {
+            let ex = Transport.start(req, Options.new())?
+            Transport.cancel(move ex)
+            false
+        } catch {
+            Error.CurlMissing => true,
+            e => fail e,
+        }
+        assert missing
+        let message = Error.message(Error.CurlMissing)
+        assert message.contains("curl")
+        assert message.contains("PATH")
+    }
+}
+
+test "fake layer streams scripted chunks, records requests and honours timeout" {
+    provide { Transport.Fake } {
+        let response = FakeResponse {
+            status: 200,
+            headers: [Header { name: "Content-Type", value: "application/json" }],
+            chunks: [FakeChunk.text("{\"ok\":"), FakeChunk.text_after("true}", 10_000_000)],
+            head_delay_ns: 0,
+        }
+        FakeControl.push(response)
+        let req = Request.new("https://fake.local/v1/chat")
+        req.method = "POST"
+        req.headers.push(Header { name: "Authorization", value: "Bearer ${FAKE_KEY}" })
+        req.body.push_str("{\"model\":\"fake\"}")
+        let ex = Transport.start(req, Options.new())?
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        assert head.header("content-type") == .Some("application/json")
+        let body = try {
+            read_all_body(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        let text = std.text.from_utf8(body)?
+        assert text == "{\"ok\":true}"
+        let seen = FakeControl.requests()
+        assert seen.len() == 1
+        assert seen[0].url == "https://fake.local/v1/chat"
+        assert seen[0].method == "POST"
+        assert seen[0].headers[0].value == "Bearer ${FAKE_KEY}"
+        assert std.text.from_utf8(seen[0].body.clone())? == "{\"model\":\"fake\"}"
+
+        // A scripted read delay larger than the timeout fails with Timeout.
+        FakeControl.reset()
+        let slow = FakeResponse {
+            status: 200,
+            headers: Vec.new(),
+            chunks: [FakeChunk.text_after("late", 500_000_000)],
+            head_delay_ns: 0,
+        }
+        FakeControl.push(slow)
+        let ex2 = Transport.start(Request.new("https://fake.local/slow"), Options { timeout_ns: 250_000_000 })?
+        let head2 = try {
+            Transport.read_head(mut ex2)?
+        } catch {
+            e => {
+                Transport.cancel(move ex2)
+                fail e
+            },
+        }
+        assert head2.status == 200
+        let timed_out = try {
+            let buf = std.bytes.Bytes.new()
+            Transport.read_body_some(mut ex2, mut buf)?
+            false
+        } catch {
+            Error.Timeout => true,
+            e => {
+                Transport.cancel(move ex2)
+                fail e
+            },
+        }
+        Transport.cancel(move ex2)
+        assert timed_out
+
+        // No scripted response left is a clear error.
+        let exhausted = try {
+            let ex3 = Transport.start(Request.new("https://fake.local/none"), Options.new())?
+            Transport.cancel(move ex3)
+            false
+        } catch {
+            Error.FakeExhausted => true,
+            e => fail e,
+        }
+        assert exhausted
+    }
+}
+
+test "inline body starting with @ is sent literally through a temp file" {
+    provide { std.sys.Host, Transport.Curl } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let secret = std.path.join(tmp.path(), "secret.txt")
+        std.sys.Fs.write(secret, std.bytes.of_str("TOP-SECRET-SHOULD-NOT-LEAVE"))?
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let payload = "@${secret}"
+        let req = Request.new("http://127.0.0.1:${port}/echo")
+        req.method = "POST"
+        req.body.push_str(payload)
+        let ex = Transport.start(req, Options.new())?
+        assert Exchange.temp_path(ex) is .Some(_)
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        let resp = try {
+            read_all_body(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        let text = std.text.from_utf8(resp)?
+        assert text.contains("\"body_len\":${payload.len()}")
+        assert text.contains("\"body_fnv1a64\":\"${fnv_hex(std.bytes.of_str(payload))}\"")
+        assert !text.contains("TOP-SECRET-SHOULD-NOT-LEAVE")
+    }
+}
+
+test "5 MB body of escapable quotes uses the temp file and arrives intact" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let body = make_repeated(5 * 1024 * 1024, 34u8)
+        assert body_needs_temp(body.view_of())
+        let req = Request.new("http://127.0.0.1:${port}/echo")
+        req.method = "POST"
+        req.headers.push(Header { name: "Authorization", value: "Bearer ${FAKE_KEY}" })
+        req.body = body.clone()
+        let ex = Transport.start(req, Options.new())?
+        let temp = Exchange.temp_path(ex) ?? ""
+        assert !temp.is_empty()
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        let resp = try {
+            read_all_body(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        assert !std.sys.Fs.exists(temp)?
+        let text = std.text.from_utf8(resp)?
+        assert text.contains("\"body_len\":${body.len()}")
+        assert text.contains("\"body_fnv1a64\":\"${fnv_hex(body.view_of())}\"")
+    }
+}
+
+test "URL schemes are restricted to http and https" {
+    assert config_error(Request.new("file:///etc/hosts"), Error.BadUrl)
+    assert config_error(Request.new("gopher://127.0.0.1/x"), Error.BadUrl)
+    assert config_error(Request.new("http://"), Error.BadUrl)
+    assert config_error(Request.new("http://127.0.0.1/ space"), Error.BadUrl)
+    assert config_error(Request.new("http://127.0.0.1/\u{0}bad"), Error.BadUrl)
+    let req = Request.new("HTTP://127.0.0.1:1/x")
+    let cfg = build_config(req, .None)?
+    let text = std.text.from_utf8_slice(cfg.view_of())?
+    assert text.contains("proto = \"=http,https\"")
+    assert text.contains("proto-redir = \"=http,https\"")
+    provide { std.sys.Host, Transport.Curl } {
+        let failed = try {
+            let ex = Transport.start(Request.new("file:///etc/hosts"), Options.new())?
+            Transport.cancel(move ex)
+            false
+        } catch {
+            Error.BadUrl => true,
+            e => fail e,
+        }
+        assert failed
+    }
+}
+
+test "loopback hosts bypass environment proxies unless a proxy is set explicitly" {
+    let req = Request.new("http://127.0.0.1:1/x")
+    let cfg = build_config(req, .None)?
+    let text = std.text.from_utf8_slice(cfg.view_of())?
+    assert text.contains("noproxy = \"localhost,127.0.0.0/8,::1\"")
+    let req2 = Request.new("http://localhost:1/x")
+    req2.noproxy = .Some("example.com")
+    let cfg2 = build_config(req2, .None)?
+    let text2 = std.text.from_utf8_slice(cfg2.view_of())?
+    assert text2.contains("noproxy = \"example.com,localhost,127.0.0.0/8,::1\"")
+    let req3 = Request.new("http://127.0.0.1:1/x")
+    req3.proxy = .Some("http://127.0.0.1:9")
+    let cfg3 = build_config(req3, .None)?
+    let text3 = std.text.from_utf8_slice(cfg3.view_of())?
+    assert text3.contains("proxy = \"http://127.0.0.1:9\"")
+    assert text3.contains("noproxy = \"\"")
+    assert !text3.contains("localhost")
+}
+
+test "request fields reject control bytes and non-token header names" {
+    let a = Request.new("http://127.0.0.1:1/x")
+    a.user_agent = "ok\u{0}tail"
+    assert config_error(a, Error.BadField)
+    let b = Request.new("http://127.0.0.1:1/x")
+    b.cacert = .Some("/tmp/cert\nInjected")
+    assert config_error(b, Error.BadField)
+    let c = Request.new("http://127.0.0.1:1/x")
+    c.proxy = .Some("http://127.0.0.1:9\t")
+    assert config_error(c, Error.BadField)
+    let d = Request.new("http://127.0.0.1:1/x")
+    d.noproxy = .Some("localhost\r")
+    assert config_error(d, Error.BadField)
+    let e = Request.new("http://127.0.0.1:1/x")
+    e.method = "GET\r\n"
+    assert config_error(e, Error.BadMethod)
+    let f = Request.new("http://127.0.0.1:1/x")
+    f.headers.push(Header { name: "Bad Name", value: "x" })
+    assert config_error(f, Error.BadHeader)
+    let g = Request.new("http://127.0.0.1:1/x")
+    g.headers.push(Header { name: "@", value: "x" })
+    assert config_error(g, Error.BadHeader)
+    let h = Request.new("http://127.0.0.1:1/x")
+    h.headers.push(Header { name: "X-Test", value: "ok\r\nInjected: x" })
+    assert config_error(h, Error.BadHeader)
+    let i = Request.new("http://127.0.0.1:1/x")
+    i.headers.push(Header { name: "X-Test", value: "a\u{0}b" })
+    assert config_error(i, Error.BadHeader)
+}
+
+test "response head parser rejects bad status lines and accepts strict headers" {
+    assert parse_body("GARBAGE 200 OK\r\n\r\n", Error.BadStatus)
+    assert parse_body("HTTP/1.1 20 OK\r\n\r\n", Error.BadStatus)
+    assert parse_body("HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n", Error.BadHeader)
+    assert parse_body("HTTP/1.1 200 OK\r\nX-Test : x\r\n\r\n", Error.BadHeader)
+    let good = std.bytes.of_str("HTTP/1.1  200 OK\r\nX-A: 1\r\n\r\n")
+    let head = parse_head_block(good)?
+    assert head.status == 200
+    assert head.header("x-a") == .Some("1")
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_str("HTTP/1.1 200 OK\r\nX-Bad: ")
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_str("\r\n\r\n")
+    assert parse_error(bad_utf8.view_of(), Error.BadHeader)
+}
+
+test "overall head deadline, 1xx cap, 101 and oversized headers" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+
+        // A slow-dripped head must hit the one overall deadline, not reset it.
+        let drip_req = Request.new("http://127.0.0.1:${port}/drip")
+        let drip_opts = Options { timeout_ns: 250_000_000 }
+        let drip = Transport.start(drip_req, drip_opts)?
+        let t0 = std.perf.now_ns()
+        let drip_timed_out = try {
+            let _ = Transport.read_head(mut drip)?
+            false
+        } catch {
+            Error.Timeout => true,
+            e => {
+                Transport.cancel(move drip)
+                fail e
+            },
+        }
+        let drip_ms = (std.perf.now_ns() - t0) / 1_000_000
+        Transport.cancel(move drip)
+        assert drip_timed_out
+        assert drip_ms >= 200
+        assert drip_ms < 1200
+
+        // A few 1xx blocks before the final head are fine.
+        let interim_req = Request.new("http://127.0.0.1:${port}/interim?count=3")
+        let iex = Transport.start(interim_req, Options.new())?
+        let ihead = try {
+            Transport.read_head(mut iex)?
+        } catch {
+            e => {
+                Transport.cancel(move iex)
+                fail e
+            },
+        }
+        assert ihead.status == 200
+        let ibody = try {
+            read_all_body(mut iex)?
+        } catch {
+            e => {
+                Transport.cancel(move iex)
+                fail e
+            },
+        }
+        let idone = Transport.finish(move iex)?
+        assert idone.ok
+        assert std.text.from_utf8(ibody)?.contains("interim")
+
+        // Too many interim blocks fail clearly instead of looping forever.
+        let many_req = Request.new("http://127.0.0.1:${port}/interim?count=50")
+        let mex = Transport.start(many_req, Options.new())?
+        let too_many = try {
+            let _ = Transport.read_head(mut mex)?
+            false
+        } catch {
+            Error.TooManyInterim => true,
+            e => {
+                Transport.cancel(move mex)
+                fail e
+            },
+        }
+        Transport.cancel(move mex)
+        assert too_many
+
+        // 101 fails clearly rather than being skipped.
+        let switch_req = Request.new("http://127.0.0.1:${port}/switch")
+        let sex = Transport.start(switch_req, Options.new())?
+        let upgrade = try {
+            let _ = Transport.read_head(mut sex)?
+            false
+        } catch {
+            Error.UpgradeUnsupported => true,
+            e => {
+                Transport.cancel(move sex)
+                fail e
+            },
+        }
+        Transport.cancel(move sex)
+        assert upgrade
+
+        // Oversized head fails even if it is large enough to reach the limit.
+        let big_req = Request.new("http://127.0.0.1:${port}/bighead")
+        let bex = Transport.start(big_req, Options.new())?
+        let too_large = try {
+            let _ = Transport.read_head(mut bex)?
+            false
+        } catch {
+            Error.HeaderTooLarge => true,
+            e => {
+                Transport.cancel(move bex)
+                fail e
+            },
+        }
+        Transport.cancel(move bex)
+        assert too_large
+    }
+}
+
+test "redirects are returned as 302 and not followed" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let req = Request.new("http://127.0.0.1:${port}/redirect")
+        let ex = Transport.start(req, Options.new())?
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 302
+        assert head.header("x-fixture") == .Some("redirect")
+        assert head.header("location") is .Some(_)
+        let body = try {
+            read_all_body(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        assert body.is_empty()
+    }
+}
+
+test "config write is bounded when curl never reads stdin" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.new_in("/tmp", "brstall")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let pid_path = std.path.join(tmp.path(), "stall.pid")
+    let script_path = std.path.join(tmp.path(), "stall.sh")
+    let content = "#!/bin/sh\necho $$$$ > ${pid_path}\nsleep 120\n"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(script_path), .CreateNew, 0x1C0)?
+    let written: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(content))?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match move written {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    provide { Transport.CurlAt(script_path.clone()) } {
+        let req = Request.new("http://127.0.0.1:1/stall")
+        req.method = "POST"
+        req.body = make_body(1024 * 1024)
+        let opts = Options { timeout_ns: 1_000_000_000 }
+        let t0 = std.perf.now_ns()
+        let timed_out = try {
+            let ex = Transport.start(req, opts)?
+            Transport.cancel(move ex)
+            false
+        } catch {
+            Error.Timeout => true,
+            e => fail e,
+        }
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+        assert timed_out
+        assert elapsed_ms >= 800
+        assert elapsed_ms < 3000
+        let pid_text = std.sys.Fs.read_text(pid_path)?
+        let pid = std.num.parse_u64(pid_text.trim()) ?? 0
+        assert pid > 0
+        assert process_gone(pid.to_u32())
+    }
+    }
+}
+
+test "finish is bounded when curl is still streaming" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let req = Request.new("http://127.0.0.1:${port}/slow")
+        let opts = Options { timeout_ns: 300_000_000 }
+        let ex = Transport.start(req, opts)?
+        let pid = Exchange.pid(ex)
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        let t0 = std.perf.now_ns()
+        let timed_out = try {
+            let _ = Transport.finish(move ex)?
+            false
+        } catch {
+            Error.Timeout => true,
+            e => fail e,
+        }
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+        assert timed_out
+        assert elapsed_ms >= 200
+        assert elapsed_ms < 2000
+        assert process_gone(pid)
+    }
+}
+
+test "CurlIn writes temporary bodies in the installer's directory" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.new_in("/tmp", "brtemp")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let dir = tmp.path().clone()
+    provide { Transport.CurlIn("curl", dir.clone()) } {
+        let (server, port) = start_server("http", [])?
+        defer std.sys.IoChild.abort(move server)
+        let payload = "@custom-directory"
+        let req = Request.new("http://127.0.0.1:${port}/echo")
+        req.method = "POST"
+        req.body.push_str(payload)
+        let ex = Transport.start(req, Options.new())?
+        let temp = Exchange.temp_path(ex) ?? ""
+        assert !temp.is_empty()
+        assert temp.starts_with(dir)
+        let exists = std.sys.Fs.exists(temp) ?? false
+        assert exists
+        let mode_ok = try {
+            let st = std.sys.Fs.stat(temp)?
+            (st.mode & 0x1FF) == 0x180
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert mode_ok
+        let head = try {
+            Transport.read_head(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        assert head.status == 200
+        let body = try {
+            read_all_body(mut ex)?
+        } catch {
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        let done = Transport.finish(move ex)?
+        assert done.ok
+        assert !std.sys.Fs.exists(temp)?
+        assert std.text.from_utf8(body)?.contains("\"body_len\":${payload.len()}")
+    }
+    }
+}
+
+test "fake layer needs no host services and matches curl validation and timeouts" {
+    provide { Transport.Fake } {
+        let bad_url = try {
+            let ex = Transport.start(Request.new("file:///etc/hosts"), Options.new())?
+            Transport.cancel(move ex)
+            false
+        } catch {
+            Error.BadUrl => true,
+            e => fail e,
+        }
+        assert bad_url
+        let bad_method = try {
+            let req = Request.new("http://127.0.0.1/x")
+            req.method = "BAD METHOD"
+            let ex = Transport.start(req, Options.new())?
+            Transport.cancel(move ex)
+            false
+        } catch {
+            Error.BadMethod => true,
+            e => fail e,
+        }
+        assert bad_method
+        let bad_header = try {
+            let req = Request.new("http://127.0.0.1/x")
+            req.headers.push(Header { name: "@", value: "x" })
+            let ex = Transport.start(req, Options.new())?
+            Transport.cancel(move ex)
+            false
+        } catch {
+            Error.BadHeader => true,
+            e => fail e,
+        }
+        assert bad_header
+        let bad_field = try {
+            let req = Request.new("http://127.0.0.1/x")
+            req.user_agent = "ok\u{0}tail"
+            let ex = Transport.start(req, Options.new())?
+            Transport.cancel(move ex)
+            false
+        } catch {
+            Error.BadField => true,
+            e => fail e,
+        }
+        assert bad_field
+
+        // head_delay_ns is bounded by the same timeout normalization.
+        let delayed = FakeResponse {
+            status: 200,
+            headers: Vec.new(),
+            chunks: Vec.new(),
+            head_delay_ns: 500_000_000,
+        }
+        FakeControl.push(delayed)
+        let ex = Transport.start(Request.new("http://127.0.0.1/x"), Options { timeout_ns: 250_000_000 })?
+        let head_timeout = try {
+            let _ = Transport.read_head(mut ex)?
+            false
+        } catch {
+            Error.Timeout => true,
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        Transport.cancel(move ex)
+        assert head_timeout
+
+        // read_body_within(0) uses the default timeout on Fake too.
+        FakeControl.reset()
+        let chunk = FakeResponse {
+            status: 200,
+            headers: Vec.new(),
+            chunks: [FakeChunk.text_after("ok", 10_000_000)],
+            head_delay_ns: 0,
+        }
+        FakeControl.push(chunk)
+        let ex2 = Transport.start(Request.new("http://127.0.0.1/x"), Options.new())?
+        let head2 = try {
+            Transport.read_head(mut ex2)?
+        } catch {
+            e => {
+                Transport.cancel(move ex2)
+                fail e
+            },
+        }
+        assert head2.status == 200
+        let buf = std.bytes.Bytes.new()
+        let n = try {
+            Transport.read_body_within(mut ex2, mut buf, 0)?
+        } catch {
+            e => {
+                Transport.cancel(move ex2)
+                fail e
+            },
+        }
+        assert n == 2
+        let done = Transport.finish(move ex2)?
+        assert done.ok
+        assert std.text.from_utf8(std.bytes.Bytes.into_vec(move buf))? == "ok"
+
+        // 101 fails clearly on Fake too.
+        FakeControl.reset()
+        let switch_resp = FakeResponse {
+            status: 101,
+            headers: Vec.new(),
+            chunks: Vec.new(),
+            head_delay_ns: 0,
+        }
+        FakeControl.push(switch_resp)
+        let ex3 = Transport.start(Request.new("http://127.0.0.1/x"), Options.new())?
+        let upgrade = try {
+            let _ = Transport.read_head(mut ex3)?
+            false
+        } catch {
+            Error.UpgradeUnsupported => true,
+            e => {
+                Transport.cancel(move ex3)
+                fail e
+            },
+        }
+        Transport.cancel(move ex3)
+        assert upgrade
+    }
+}
+
+test "curl failures surface exit code and stderr without keys" {
+    provide { std.sys.Host, Transport.Curl } {
+        let (proxy, proxy_port) = start_server("proxy", [])?
+        defer std.sys.IoChild.abort(move proxy)
+        let req = Request.new("https://127.0.0.1:9/tls")
+        req.proxy = .Some("http://127.0.0.1:${proxy_port}")
+        req.noproxy = .Some("")
+        req.headers.push(Header { name: "Authorization", value: "Bearer ${FAKE_KEY}" })
+        let ex = Transport.start(req, Options.new())?
+        let (code, text) = try {
+            let _ = Transport.read_head(mut ex)?
+            let fallback: (i32, str) = (-1, "no error")
+            fallback
+        } catch {
+            Error.CurlFailed { exit_code, stderr } => (exit_code, stderr),
+            e => {
+                Transport.cancel(move ex)
+                fail e
+            },
+        }
+        Transport.cancel(move ex)
+        assert code != 0
+        assert !text.is_empty()
+        assert text.contains("502")
+        assert !text.contains(FAKE_KEY)
+        let message = Error.message(Error.CurlFailed { exit_code: code, stderr: text.clone() })
+        assert message.contains("${code}")
+        assert message.contains("502")
+        assert !message.contains(FAKE_KEY)
+    }
+}
+
+test "invalid requests are rejected before any temp body file is attempted" {
+    provide { std.sys.Host, Transport.CurlIn("curl", "/bloodrun-no-such-temp-dir-xyz") } {
+        let req = Request.new("file:///etc/hosts")
+        req.method = "POST"
+        req.body.push_byte(1u8)
+        let bad = try {
+            let ex = Transport.start(req, Options.new())?
+            Transport.cancel(move ex)
+            false
+        } catch {
+            Error.BadUrl => true,
+            e => fail e,
+        }
+        assert bad
+    }
+}
+
+test "fixture server exits when its stdin closes" {
+    provide { std.sys.Host } {
+        let (server, _port) = start_server("http", [])?
+        let pid = server.pid()
+        server.close_stdin()
+        let exit = server.wait()?
+        assert exit is .Code { code: 0u8 }
+        assert process_gone(pid)
+    }
+}
+
+priv fn writes_noproxy(url: str) -> bool fails { Error } {
+    let cfg = build_config(Request.new(url), .None)?
+    (std.bytes.to_str(cfg.view_of()) ?? "").contains("noproxy")
+}
+
+test "only loopback urls override the user's NO_PROXY" {
+    assert writes_noproxy("http://localhost:11434/v1")?
+    assert writes_noproxy("http://127.0.0.1/x")?
+    assert writes_noproxy("http://user@[::1]:8080/x")?
+    assert !writes_noproxy("https://api.example.invalid/v1")?
+    assert !writes_noproxy("http://127.example.invalid/x")?
+    assert !writes_noproxy("http://localhost@example.invalid/x")?
+    assert !writes_noproxy("http://example.invalid/?u=@localhost")?
+}
