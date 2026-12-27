@@ -31,10 +31,11 @@ int main(int argc, char **argv) {
     const char *app = argv[1];
     const char *stats_path = argv[2];
     char *child_args[argc - 1];
-    for (int i = 2; i < argc; i++) {
-        child_args[i - 2] = argv[i + 1];
+    child_args[0] = argv[1];
+    for (int i = 3; i < argc; i++) {
+        child_args[i - 2] = argv[i];
     }
-    child_args[argc - 3] = NULL;
+    child_args[argc - 2] = NULL;
     pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "measure_child: fork: %s\n", strerror(errno));
