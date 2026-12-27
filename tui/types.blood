@@ -3,6 +3,18 @@ namespace bloodrun_tui
 /// Frame coalescing interval (~60 paints/second while streaming).
 pub const FRAME_INTERVAL_NS: u64 = 16666667u64
 
+/// Motion frame interval (~12 frames/second for calm spinner and shimmer).
+pub const MOTION_FRAME_NS: u64 = 83333333u64
+
+/// Maximum lag allowed between arriving reply text and smoothly revealed text (~100 ms).
+pub const REVEAL_MAX_LAG_NS: u64 = 100000000u64
+
+/// Tool execution status values stored in `ToolBlock.status`.
+pub const TOOL_STATUS_RUNNING: u8 = 0u8
+pub const TOOL_STATUS_DONE: u8 = 1u8
+pub const TOOL_STATUS_FAILED: u8 = 2u8
+pub const TOOL_STATUS_DENIED: u8 = 3u8
+
 /// Guard delay before single-key approval shortcuts (y/a/n/e) become active.
 pub const APPROVAL_GUARD_NS: u64 = 300000000u64
 
@@ -174,6 +186,9 @@ pub struct ToolBlock {
     pub is_diff: bool
     pub open: bool
     pub lines: Vec<ToolLine>
+    pub started_at_ns: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub status: u8 = 0u8
 }
 
 /// A single in-memory row entry used when no backing transcript file is open
@@ -287,6 +302,7 @@ pub struct SessionConfig {
     pub dark: bool = true
     pub no_color: bool = false
     pub depth: terminal.ColorDepth = .Truecolor
+    pub motion: bool = true
 }
 
 /// Main UI state for Screen 1 (session) and Screen 6 (compact 80x24).
@@ -301,6 +317,7 @@ pub struct SessionState {
     pub panel_width: u16
     pub panel_open: bool
     pub dragging_panel_edge: bool
+    pub dragging_scrollbar: bool
     pub compact_override: Option<bool>
 
     // Session chrome
@@ -336,6 +353,10 @@ pub struct SessionState {
     pub visible_texts: Vec<str>
     pub visible_start: u64
     pub file_end: u64
+    pub md_flags: Vec<u8>
+    pub md_langs: Vec<u8>
+    pub md_in_fence: bool
+    pub md_cur_lang: u8
 
     // Approvals
     pub pending_approval: Option<ApprovalRequest>
@@ -362,6 +383,13 @@ pub struct SessionState {
     pub next_stream_paint_ns: u64
     pub quit_armed_at_ns: u64
     pub quit: bool
+    pub focused: bool
+    pub turn_started_ns: u64
+    pub motion_tick: u64
+    pub next_motion_ns: u64
+    pub reveal_queued: str
+    pub reveal_oldest_ns: u64
+    pub next_reveal_ns: u64
 
     // Outbox of actions for the host / agent loop
     pub actions: Vec<UiAction>
@@ -432,6 +460,7 @@ pub fn SessionState.new(cols: u16, rows: u16, config: SessionConfig) -> SessionS
         panel_width: DEFAULT_PANEL_WIDTH,
         panel_open: true,
         dragging_panel_edge: false,
+        dragging_scrollbar: false,
         compact_override: .None,
         tabs: [],
         cwd_label: "",
@@ -461,6 +490,10 @@ pub fn SessionState.new(cols: u16, rows: u16, config: SessionConfig) -> SessionS
         visible_texts: Vec.with_capacity<str>(64u64),
         visible_start: 0u64,
         file_end: 0u64,
+        md_flags: [],
+        md_langs: [],
+        md_in_fence: false,
+        md_cur_lang: LANG_NONE,
         pending_approval: .None,
         answered_approval: .None,
         tasks: [],
@@ -479,6 +512,13 @@ pub fn SessionState.new(cols: u16, rows: u16, config: SessionConfig) -> SessionS
         next_stream_paint_ns: 0u64,
         quit_armed_at_ns: 0u64,
         quit: false,
+        focused: true,
+        turn_started_ns: 0u64,
+        motion_tick: 0u64,
+        next_motion_ns: 0u64,
+        reveal_queued: "",
+        reveal_oldest_ns: 0u64,
+        next_reveal_ns: 0u64,
         actions: [],
         config,
         palette: pal,
@@ -503,10 +543,18 @@ pub fn SessionState.new(cols: u16, rows: u16, config: SessionConfig) -> SessionS
     s
 }
 
-pub fn compute_viewport_h(rows: u16, has_approval: bool, attachment_count: u64, approval_cmd_rows: u16 = 1u16, composer_rows: u16 = 1u16) -> u16 {
+pub fn compute_viewport_h(
+    rows: u16,
+    has_approval: bool,
+    attachment_count: u64,
+    approval_cmd_rows: u16 = 1u16,
+    composer_rows: u16 = 1u16,
+    has_live_line: bool = false,
+) -> u16 {
     // header(1) + composer border(2) + composer_rows + status(1) = 4 + composer_rows fixed rows
     let cr: u16 = if composer_rows < 1u16 { 1u16 } else { composer_rows }
-    let reserved: u16 = 4u16 + cr
+    let live: u16 = if has_live_line { 1u16 } else { 0u16 }
+    let reserved: u16 = 4u16 + cr + live
     let extra_cmd: u16 = if approval_cmd_rows > 1u16 { approval_cmd_rows - 1u16 } else { 0u16 }
     let extra: u16 = if has_approval { 5u16 + extra_cmd } else { 0u16 }
     let att: u16 = if attachment_count > 0u64 { 1u16 } else { 0u16 }
@@ -606,6 +654,10 @@ pub fn row_wrapped_height(s: SessionState, row_i: u64, text: str) -> i64 {
     } else {
         transcript_text_width(s).to_u64()
     }
+    if meta.kind == KIND_ASST {
+        let (fl, lg) = row_md_state(s, row_i)
+        return md_row_height(text, fl, lg, max_c.to_u16())
+    }
     wrapped_height(text, max_c)
 }
 
@@ -660,6 +712,41 @@ pub fn agent_state_glyph(st: core.AgentState) -> str {
         .Queued => "○",
         .Failed => "!",
         .Stopped => "×",
+    }
+}
+
+/// Look up the cached Markdown `(flag, lang)` state for transcript row `row_i`.
+pub fn row_md_state(s: SessionState, row_i: u64) -> (u8, u8) {
+    let fl = if row_i < s.md_flags.len() { s.md_flags[row_i] } else { MD_NORMAL }
+    let lg = if row_i < s.md_langs.len() { s.md_langs[row_i] } else { LANG_NONE }
+    (fl, lg)
+}
+
+/// True when calm motion is allowed by user config, terminal capabilities, and window focus.
+pub fn motion_allowed(s: SessionState) -> bool {
+    s.config.motion && !s.config.no_color && !s.palette.is_plain && s.config.depth != .Mono && s.focused
+}
+
+/// True when the live status line above the chat box should be shown.
+pub fn show_live_line(s: SessionState) -> bool {
+    s.working && s.pending_approval.is_none()
+}
+
+/// True when a motion animation timer should currently tick.
+pub fn motion_active(s: SessionState) -> bool {
+    motion_allowed(s) && s.working && s.pending_approval.is_none()
+}
+
+/// Screen column of the thin scrollbar (65535 when hidden).
+pub fn scrollbar_col(s: SessionState) -> u16 {
+    if is_compact(s) {
+        return 65535u16
+    }
+    if show_side_panel(s) {
+        let edge = panel_edge_col(s)
+        if edge >= 2u16 { edge - 2u16 } else { 65535u16 }
+    } else {
+        if s.cols > 0u16 { s.cols - 1u16 } else { 65535u16 }
     }
 }
 

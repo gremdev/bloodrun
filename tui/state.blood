@@ -24,8 +24,9 @@ pub fn compute_wait_ns_with_quit(stream_dirty: bool, quit_armed_at_ns: u64, now_
     if base < 0i64 || qwait < base { qwait } else { base }
 }
 
-/// Compute wait timeout (ns) including an active Ctrl+C confirmation deadline and any
-/// pending decoder ambiguity deadline (e.g. a lone Escape in a non-Kitty terminal).
+/// Compute wait timeout (ns) including an active Ctrl+C confirmation deadline, any
+/// pending decoder ambiguity deadline, and calm motion / smooth reveal deadlines.
+/// Returns `-1` when idle and no motion or reveal is active (zero timer wakeups).
 pub fn compute_wait_ns_full(
     stream_dirty: bool,
     quit_armed_at_ns: u64,
@@ -39,6 +40,97 @@ pub fn compute_wait_ns_full(
     }
     let dwait: i64 = if now_ns >= input_deadline_ns { 0i64 } else { (input_deadline_ns - now_ns).to_i64() }
     if base < 0i64 || dwait < base { dwait } else { base }
+}
+
+/// Include motion (~12 fps) and smooth reveal deadlines when active.
+/// Adds NO timer when idle, unfocused, waiting for approval, NO_COLOR, plain, or motion=off.
+pub fn compute_wait_ns_with_motion(
+    s: SessionState,
+    base_wait_ns: i64,
+    now_ns: u64,
+) -> i64 {
+    let w = base_wait_ns
+    if !s.reveal_queued.is_empty() {
+        let target = if s.next_reveal_ns > 0u64 { s.next_reveal_ns } else { now_ns + MOTION_FRAME_NS }
+        let rwait: i64 = if now_ns >= target { 0i64 } else { (target - now_ns).to_i64() }
+        let lag_target = s.reveal_oldest_ns + REVEAL_MAX_LAG_NS
+        let lwait: i64 = if now_ns >= lag_target { 0i64 } else { (lag_target - now_ns).to_i64() }
+        let best = if rwait < lwait { rwait } else { lwait }
+        if w < 0i64 || best < w {
+            w = best
+        }
+    }
+    if motion_active(s) {
+        let mwait: i64 = if s.next_motion_ns == 0u64 || now_ns >= s.next_motion_ns {
+            0i64
+        } else {
+            (s.next_motion_ns - now_ns).to_i64()
+        }
+        if w < 0i64 || mwait < w {
+            w = mwait
+        }
+    }
+    w
+}
+
+/// Flush all smoothly buffered reply text into the transcript immediately.
+pub fn flush_reveal(mut s: SessionState) -> bool {
+    if s.reveal_queued.is_empty() {
+        return false
+    }
+    let pending = s.reveal_queued.clone()
+    s.reveal_queued = ""
+    s.reveal_oldest_ns = 0u64
+    s.next_reveal_ns = 0u64
+    append_text_delta_immediate(mut s, pending)
+    s.stream_dirty = true
+    true
+}
+
+/// Reveal the next smooth chunk of buffered reply text, never falling more than ~100 ms behind.
+pub fn step_reveal(mut s: SessionState, now_ns: u64) -> bool {
+    if s.reveal_queued.is_empty() {
+        return false
+    }
+    if !motion_active(s) || (s.reveal_oldest_ns > 0u64 && now_ns >= s.reveal_oldest_ns && now_ns - s.reveal_oldest_ns >= REVEAL_MAX_LAG_NS) {
+        return flush_reveal(mut s)
+    }
+    if s.next_reveal_ns > 0u64 && now_ns < s.next_reveal_ns {
+        return false
+    }
+    let n = s.reveal_queued.len()
+    // Reveal roughly half the buffer (at least 16 bytes, snapped to a UTF-8 char boundary).
+    let half = n / 2u64
+    let take_raw = if half < 16u64 { if n < 16u64 { n } else { 16u64 } } else { half }
+    let take = s.reveal_queued.floor_char_boundary(take_raw)
+    if take == 0u64 {
+        let dec = std.text.decode_char(s.reveal_queued, 0u64)
+        take = if dec.len > 0u64 { dec.len } else { n }
+    }
+    if take >= n {
+        return flush_reveal(mut s)
+    }
+    let chunk = s.reveal_queued[0u64..take].clone()
+    s.reveal_queued = s.reveal_queued[take..n].clone()
+    s.next_reveal_ns = now_ns + MOTION_FRAME_NS
+    append_text_delta_immediate(mut s, chunk)
+    s.stream_dirty = true
+    true
+}
+
+/// Advance calm motion spinner/shimmer tick (~12 fps) and reveal buffer.
+/// Returns `true` if a visual frame should be painted.
+pub fn step_motion(mut s: SessionState, now_ns: u64) -> bool {
+    let changed = step_reveal(mut s, now_ns)
+    if motion_active(s) {
+        if s.next_motion_ns == 0u64 || now_ns >= s.next_motion_ns {
+            s.motion_tick += 1u64
+            s.next_motion_ns = now_ns + MOTION_FRAME_NS
+            s.stream_dirty = true
+            changed = true
+        }
+    }
+    changed
 }
 
 /// True when the input decoder has a pending deadline that has elapsed at `now_ns`.
@@ -117,7 +209,11 @@ pub fn refresh_viewport_h(mut s: SessionState) {
     }
     sync_composer_from_input(mut s)
     let comp_rows = composer_visible_rows(s)
-    s.viewport_h = compute_viewport_h(s.rows, s.pending_approval.is_some(), s.attachments.len(), cmd_rows, comp_rows)
+    s.viewport_h = compute_viewport_h(s.rows, s.pending_approval.is_some(), s.attachments.len(), cmd_rows, comp_rows, show_live_line(s))
+    // Keep the chat pinned to the bottom when the composer or approval box grows.
+    if s.vlist.is_following_tail() {
+        s.vlist.set_follow_tail(true, s.viewport_h.to_i64())
+    }
 }
 
 /// Recompute wrapped heights in `VList` for all inline rows and tool blocks.
@@ -137,7 +233,12 @@ pub fn rewrap_transcript(mut s: SessionState) {
             tool_block_height(s, m.tool_ix)
         } else if m.offset < s.inline_rows.len() {
             let max_c = if m.kind == KIND_USER { uw } else { tw_u64 }
-            wrapped_height(s.inline_rows[m.offset].text, max_c)
+            if m.kind == KIND_ASST {
+                let (fl, lg) = row_md_state(s, r)
+                md_row_height(s.inline_rows[m.offset].text, fl, lg, max_c.to_u16())
+            } else {
+                wrapped_height(s.inline_rows[m.offset].text, max_c)
+            }
         } else {
             1i64
         }
@@ -166,10 +267,20 @@ pub fn drain_actions(mut s: SessionState) -> Vec<UiAction> {
 /// Append an inline transcript row (sanitized) and register its wrapped height in `VList`.
 pub fn push_inline_row(mut s: SessionState, raw_text: str, kind: u8, tool_ix: u32 = 4294967295u32, file_path: str = "", file_line: u32 = 0u32) -> u64 {
     let text = clean_text(raw_text)
+    let (md_fl, md_lg) = if kind == KIND_ASST {
+        let (fl, lg, nf, nl) = md_step_state(text, s.md_in_fence, s.md_cur_lang)
+        s.md_in_fence = nf
+        s.md_cur_lang = nl
+        (fl, lg)
+    } else {
+        (MD_NORMAL, LANG_NONE)
+    }
     let h = if kind == KIND_TOOL_HEAD && tool_ix.to_u64() < s.tools.len() {
         tool_block_height(s, tool_ix)
     } else if kind == KIND_USER {
         wrapped_height(text, user_text_width(s).to_u64())
+    } else if kind == KIND_ASST {
+        md_row_height(text, md_fl, md_lg, transcript_text_width(s))
     } else {
         wrapped_height(text, transcript_text_width(s).to_u64())
     }
@@ -188,6 +299,8 @@ pub fn push_inline_row(mut s: SessionState, raw_text: str, kind: u8, tool_ix: u3
         tool_ix,
         on_disk: false,
     })
+    s.md_flags.push(md_fl)
+    s.md_langs.push(md_lg)
     let _ = s.vlist.push(h)
     row_ix
 }
@@ -202,6 +315,8 @@ pub fn push_disk_row(mut s: SessionState, offset: u64, len: u32, kind: u8, tool_
         tool_ix,
         on_disk: true,
     })
+    s.md_flags.push(MD_NORMAL)
+    s.md_langs.push(LANG_NONE)
     let _ = s.vlist.push(1i64)
     row_ix
 }
@@ -327,38 +442,71 @@ pub fn format_context_label(s: SessionState, compact: bool) -> str {
     }
 }
 
+/// Append text immediately to the streaming assistant row(s), updating Markdown state incrementally.
+pub fn append_text_delta_immediate(mut s: SessionState, text: str) {
+    let safe = clean_multiline(text)
+    let parts = safe.split("\n")
+    for p_ix in 0u64..parts.len() {
+        if p_ix > 0u64 {
+            s.streaming_buf = ""
+            s.streaming_row_ix = .None
+        }
+        let piece = parts[p_ix]
+        if s.streaming_row_ix is .Some(rix) && rix < s.inline_rows.len() {
+            s.streaming_buf.push(piece)
+            s.inline_rows[rix].text = s.streaming_buf.clone()
+            let tw = transcript_text_width(s)
+            // Update Markdown flag/lang incrementally for just this row.
+            let n_idx = s.index.len()
+            let idx_r = n_idx
+            while idx_r > 0u64 {
+                idx_r -= 1u64
+                if !s.index[idx_r].on_disk && s.index[idx_r].offset == rix {
+                    let prev_in_fence = if idx_r > 0u64 && idx_r - 1u64 < s.md_flags.len() {
+                        let pf = s.md_flags[idx_r - 1u64]
+                        pf == MD_FENCE_OPEN || pf == MD_FENCE_BODY
+                    } else {
+                        false
+                    }
+                    let prev_lang = if idx_r > 0u64 && idx_r - 1u64 < s.md_langs.len() && prev_in_fence {
+                        s.md_langs[idx_r - 1u64]
+                    } else {
+                        LANG_NONE
+                    }
+                    let (fl, lg, nf, nl) = md_step_state(s.streaming_buf, prev_in_fence, prev_lang)
+                    if idx_r < s.md_flags.len() {
+                        s.md_flags[idx_r] = fl
+                    }
+                    if idx_r < s.md_langs.len() {
+                        s.md_langs[idx_r] = lg
+                    }
+                    s.md_in_fence = nf
+                    s.md_cur_lang = nl
+                    let h = md_row_height(s.streaming_buf, fl, lg, tw)
+                    if s.vlist.height(idx_r) != h {
+                        let _ = s.vlist.set_height(idx_r, h)
+                    }
+                    break
+                }
+            }
+        } else {
+            s.streaming_buf = piece.clone()
+            let rix = push_inline_row(mut s, piece, KIND_ASST)
+            s.streaming_row_ix = .Some(rix)
+        }
+    }
+}
+
 /// Apply one `core.Event` from the running agent turn.
 pub fn apply_event(mut s: SessionState, ev: core.Event) {
     match ev {
         .TextDelta { text } => {
             s.working = true
             s.status_note = "streaming"
-            let safe = clean_multiline(text)
-            let parts = safe.split("\n")
-            for p_ix in 0u64..parts.len() {
-                if p_ix > 0u64 {
-                    s.streaming_buf = ""
-                    s.streaming_row_ix = .None
-                }
-                let piece = parts[p_ix]
-                if s.streaming_row_ix is .Some(rix) && rix < s.inline_rows.len() {
-                    s.streaming_buf.push(piece)
-                    s.inline_rows[rix].text = s.streaming_buf.clone()
-                    let h = wrapped_height(s.streaming_buf, transcript_text_width(s).to_u64())
-                    // Update corresponding VList row height if changed.
-                    for idx_r in 0u64..s.index.len() {
-                        if !s.index[idx_r].on_disk && s.index[idx_r].offset == rix {
-                            if s.vlist.height(idx_r) != h {
-                                let _ = s.vlist.set_height(idx_r, h)
-                            }
-                            break
-                        }
-                    }
-                } else {
-                    s.streaming_buf = piece.clone()
-                    let rix = push_inline_row(mut s, piece, KIND_ASST)
-                    s.streaming_row_ix = .Some(rix)
-                }
+            if motion_active(s) && !text.is_empty() {
+                s.reveal_queued.push(text)
+            } else {
+                append_text_delta_immediate(mut s, text)
             }
             s.stream_dirty = true
         },
@@ -369,11 +517,13 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
             s.stream_dirty = true
         },
         .ToolStart { id, name } => {
+            let _ = flush_reveal(mut s)
             s.working = true
             s.streaming_row_ix = .None
             s.streaming_buf = ""
             s.active_tool_id = id.clone()
             let verb = clean_text(name)
+            s.status_note = verb.clone()
             let _ = push_tool_block(mut s, ToolBlock {
                 id: id.clone(),
                 verb,
@@ -386,6 +536,9 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
                 is_diff: false,
                 open: false,
                 lines: [],
+                started_at_ns: s.next_motion_ns,
+                duration_ms: 0u64,
+                status: TOOL_STATUS_RUNNING,
             })
             s.stream_dirty = true
         },
@@ -413,6 +566,7 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
             apply_usage(mut s, usage)
         },
         .Done { reason } => {
+            let _ = flush_reveal(mut s)
             // The turn is still working until app emits TurnDone (tools/approval may follow).
             s.status_note = "running"
             s.streaming_row_ix = .None
@@ -421,6 +575,7 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
             s.stream_dirty = true
         },
         .Failed { message } => {
+            let _ = flush_reveal(mut s)
             s.status_note = "failed"
             s.streaming_row_ix = .None
             s.streaming_buf = ""
@@ -982,6 +1137,7 @@ pub fn handle_key_event(mut s: SessionState, code: u32, mods: u8, kind: u8, now_
     }
     let _ = expire_quit_hint(mut s, now_ns)
     let _ = expire_copy_status(mut s, now_ns)
+    let _ = flush_reveal(mut s)
     sync_composer_from_input(mut s)
     let had_text = !s.composer.text.is_empty()
     let vh = s.viewport_h.to_i64()
@@ -1653,6 +1809,27 @@ pub fn handle_paste(mut s: SessionState, raw: str) -> bool {
     true
 }
 
+/// Scroll the transcript proportionally when clicking or dragging the thin scrollbar.
+pub fn scrollbar_scroll_to_row(mut s: SessionState, row: u16) {
+    let total = s.vlist.total_rows()
+    let vh = s.viewport_h.to_i64()
+    if total <= vh || vh <= 0i64 {
+        return
+    }
+    let max_off = total - vh
+    let rel: i64 = if row > 1u16 { (row - 1u16).to_i64() } else { 0i64 }
+    let denom: i64 = if vh > 1i64 { vh - 1i64 } else { 1i64 }
+    let clamped = if rel > denom { denom } else { rel }
+    if clamped >= denom {
+        s.vlist.set_follow_tail(true, vh)
+    } else {
+        let target = (clamped * max_off) / denom
+        s.vlist.set_follow_tail(false, vh)
+        s.vlist.scroll_to(target, vh)
+    }
+    s.input_dirty = true
+}
+
 /// Handle mouse press/drag/release and wheel events with timestamp for double/triple click.
 /// Returns `false` immediately when `config.mouse == false` or pane is covering the session.
 pub fn handle_mouse_event_at(mut s: SessionState, kind: u8, col: u16, row: u16, now_ns: u64) -> bool {
@@ -1661,12 +1838,19 @@ pub fn handle_mouse_event_at(mut s: SessionState, kind: u8, col: u16, row: u16, 
     }
     let vh = s.viewport_h.to_i64()
     let edge = panel_edge_col(s)
+    let sb = scrollbar_col(s)
     let (cx0, cy0, cw, ch) = composer_screen_rect(s)
     let in_composer = col >= cx0 && col < cx0 + cw && row >= cy0 && row < cy0 + ch
 
     if kind == terminal.MOUSE_PRESS {
         let _ = disarm_quit(mut s)
         clear_approval_selection(mut s)
+        if sb != 65535u16 && col == sb && row >= 1u16 && row < 1u16 + s.viewport_h {
+            let _ = flush_reveal(mut s)
+            s.dragging_scrollbar = true
+            scrollbar_scroll_to_row(mut s, row)
+            return true
+        }
         if show_side_panel(s) && col >= edge - 1u16 && col <= edge + 1u16 {
             s.dragging_panel_edge = true
             return true
@@ -1720,6 +1904,10 @@ pub fn handle_mouse_event_at(mut s: SessionState, kind: u8, col: u16, row: u16, 
         return false
     }
     if kind == terminal.MOUSE_DRAG {
+        if s.dragging_scrollbar {
+            scrollbar_scroll_to_row(mut s, row)
+            return true
+        }
         if s.dragging_panel_edge && s.cols > col {
             set_panel_width(mut s, s.cols - col)
             return true
@@ -1761,6 +1949,10 @@ pub fn handle_mouse_event_at(mut s: SessionState, kind: u8, col: u16, row: u16, 
         return false
     }
     if kind == terminal.MOUSE_RELEASE {
+        if s.dragging_scrollbar {
+            s.dragging_scrollbar = false
+            return true
+        }
         if s.dragging_panel_edge {
             s.dragging_panel_edge = false
             return true
@@ -1786,6 +1978,7 @@ pub fn handle_mouse_event_at(mut s: SessionState, kind: u8, col: u16, row: u16, 
         return false
     }
     if kind == terminal.MOUSE_SCROLL_UP {
+        let _ = flush_reveal(mut s)
         if show_side_panel(s) && col >= edge {
             if s.agents_scroll > 0u32 {
                 s.agents_scroll -= 1u32
@@ -1798,6 +1991,7 @@ pub fn handle_mouse_event_at(mut s: SessionState, kind: u8, col: u16, row: u16, 
         return true
     }
     if kind == terminal.MOUSE_SCROLL_DOWN {
+        let _ = flush_reveal(mut s)
         if show_side_panel(s) && col >= edge {
             if s.agents_scroll.to_u64() + 1u64 < s.tasks.len() {
                 s.agents_scroll += 1u32

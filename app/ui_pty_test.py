@@ -1574,6 +1574,122 @@ def test_approval_click_guard(srv):
         print("PASS 21-approval-click-300ms-guard")
 
 
+def test_markdown_composer_scrollbar_motion(srv):
+    md_full = (
+        "# Heading One\n"
+        "Here is **bold**, *italic*, and `inline code` with [Docs](https://example.com/docs).\n"
+        "- first item\n"
+        "  - nested item that wraps nicely across narrow columns\n"
+        "1. ordered one\n"
+        "2. ordered two\n"
+        "> quoted line\n"
+        "---\n"
+        "```rust\n"
+        "// comment line\n"
+        "pub fn greet(name: str) -> u64 { let msg = \"hi\"; 42 }\n"
+        "```\n"
+        "| Name | Role |\n"
+        "| --- | --- |\n"
+        "| alice | build |\n"
+    )
+    for (cols, rows, tag) in ((80, 24, "80x24"), (120, 40, "120x40")):
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+            srv.set_script([("fast", reply(md_full, usage=(100, 80)))])
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=cols, rows=rows)
+            assert p.read_until("m1", 5.0), p.screen_text()
+            # Welcome shown on empty session.
+            empty_scr = p.screen_text()
+            assert "bloodrun" in empty_scr and "Try:" in empty_scr, f"Welcome missing on {tag}:\n{empty_scr}"
+            # Send prompt and wait for Markdown reply.
+            m = p.mark()
+            p.send("show md\r")
+            assert p.read_until("alice", 10.0, start_pos=m), f"Markdown reply missing on {tag}:\n{p.screen_text()}"
+            # Wait for the turn to finish so the live line clears before checking idle output.
+            assert p.wait_gone_screen("esc to stop", 5.0), f"Live line stuck on {tag}:\n{p.screen_text()}"
+            p.drain(0.25)
+            scr = p.screen_text()
+            if rows >= 30:
+                assert "Heading One" in scr, f"Heading missing on {tag}:\n{scr}"
+            else:
+                # On 80x24 with a 3-row composer, scroll up once to verify the heading row.
+                p.send("\x1b[5~")  # PageUp
+                time.sleep(0.15)
+                p.drain(0.15)
+                assert "Heading One" in p.screen_text(), f"Heading missing after scroll on {tag}:\n{p.screen_text()}"
+            assert "# Heading One" not in scr, f"Heading # leaked on {tag}:\n{scr}"
+            assert "**bold**" not in scr and "bold" in scr, f"Bold marks leaked on {tag}:\n{scr}"
+            assert "`inline code`" not in scr and "inline code" in scr, f"Inline code ticks leaked on {tag}:\n{scr}"
+            assert "https://example.com/docs" in scr, f"Link URL missing on {tag}:\n{scr}"
+            assert "Docs" in scr, f"Link text missing on {tag}:\n{scr}"
+            assert "```rust" not in scr, f"Fence ticks leaked on {tag}:\n{scr}"
+            assert "greet" in scr, f"Code block missing on {tag}:\n{scr}"
+            assert "quoted line" in scr, f"Quote missing on {tag}:\n{scr}"
+            # Idle screen writes 0 bytes over 3 seconds.
+            p.drain(0.2)
+            idle_before = len(p.buf)
+            time.sleep(3.0)
+            p.drain(0.05)
+            idle_delta = len(p.buf) - idle_before
+            assert idle_delta == 0, f"Idle screen wrote {idle_delta} bytes in 3s on {tag}"
+            p.send("/quit\r")
+            rc = p.wait_exit(4.0)
+            p.close()
+            assert rc == 0
+            print(f"PASS 22-markdown-and-idle-zero-{tag}")
+
+    # Stream cut in odd places + approval open with growing composer.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        chunks = ["Cut **bo", "ld** and `co", "de` and [li", "nk](https://ex", "ample.com/x) done."]
+        odd_body = sse(
+            "message_start",
+            message=dict(
+                id="m", type="message", role="assistant", model="replay", content=[], stop_reason=None,
+                usage=dict(input_tokens=50, cache_creation_input_tokens=0, cache_read_input_tokens=0, output_tokens=1),
+            ),
+        )
+        odd_body += sse("content_block_start", index=0, content_block=dict(type="text", text=""))
+        for ch in chunks:
+            odd_body += sse("content_block_delta", index=0, delta=dict(type="text_delta", text=ch))
+        odd_body += sse("content_block_stop", index=0)
+        odd_body += sse("message_delta", delta=dict(stop_reason="end_turn"), usage=dict(output_tokens=20))
+        odd_body += sse("message_stop")
+        srv.set_script([
+            ("fast", odd_body),
+            ("fast", reply(calls=[("ap1", "shell", {"command": "echo KEEP_APPROVAL_VISIBLE"})])),
+            ("fast", reply("AFTER_APPROVAL", usage=(100, 50))),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("stream odd\r")
+        assert p.read_until("done.", 10.0, start_pos=m), p.screen_text()
+        time.sleep(0.35)
+        p.drain(0.2)
+        scr = p.screen_text()
+        assert "bold" in scr and "**" not in scr, f"Odd stream bold leaked:\n{scr}"
+        assert "code" in scr and "`" not in scr, f"Odd stream code leaked:\n{scr}"
+        assert "https://example.com/x" in scr, f"Odd stream link URL missing:\n{scr}"
+
+        # Now trigger approval and grow composer with multiple newlines.
+        m2 = p.mark()
+        p.send("ask me\r")
+        assert p.wait_screen("Run this command?", 8.0), p.screen_text()
+        p.send("l1\x0al2\x0al3\x0al4\x0al5\x0al6\x0al7\x0al8")
+        time.sleep(0.2)
+        p.drain(0.2)
+        scr_ap = p.screen_text()
+        assert "Run this command?" in scr_ap and "KEEP_APPROVAL_VISIBLE" in scr_ap, f"Approval pushed off screen:\n{scr_ap}"
+        p.send("\x03")  # clear composer
+        time.sleep(0.1)
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 23-odd-stream-and-approval-stays-visible")
+
+
 def main():
     srv = LoopbackServer()
     try:
@@ -1594,6 +1710,7 @@ def main():
         test_memory_skip_warning_and_notify_config(srv)
         test_first_run_custom_url_validation(srv)
         test_approval_click_guard(srv)
+        test_markdown_composer_scrollbar_motion(srv)
     finally:
         srv.close()
     print("ALL APP UI PTY TESTS PASSED")
