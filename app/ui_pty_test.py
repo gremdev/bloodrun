@@ -579,8 +579,8 @@ def test_main_flows(srv):
         p.send("run long\r")
         assert p.read_until("waiting for you", 10.0, start_pos=m), f"Missing waiting for you:\n{strip_ansi(p.buf[m:])}"
         assert p.read_until("Show more", 5.0, start_pos=m), f"Allow should be blocked before scroll:\n{strip_ansi(p.buf[m:])}"
-        q_screen = strip_ansi(p.buf[m:])
-        assert "echo start" in q_screen and "rm -rf ./important" in q_screen
+        assert p.wait_screen("echo start", 5.0) and p.wait_screen("rm -rf ./important", 5.0), p.screen_text()
+        q_screen = p.screen_text()
         assert "echo startrm -rf" not in q_screen, "Lines were joined together!"
         print("PASS 1-multiline-scroll-gate + 11-waiting-for-you")
         # Deny immediately without scrolling (after the 300ms approval guard)
@@ -617,7 +617,8 @@ def test_main_flows(srv):
         m = p.mark()
         p.send("write file\r")
         assert p.read_until("new content", 10.0, start_pos=m)
-        assert "hello world" in strip_ansi(p.buf[m:])
+        # Only changed cells are sent, so the text is looked for on the screen.
+        assert p.wait_screen("hello world", 5.0), f"No content in the question:\n{p.screen_text()}"
         time.sleep(0.35)
         p.send("n\r")
         assert p.read_until("WRITE_DENIED", 10.0, start_pos=m)
