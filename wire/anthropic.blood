@@ -1,0 +1,577 @@
+namespace wire.anthropic
+
+// Anthropic Messages wire format: request encoding and incremental SSE
+// response decoding into `core` events and blocks.
+
+/// Encode a request as an Anthropic Messages API JSON body.
+pub fn encode_request(req: wire.Request) -> str fails { wire.Error } {
+    try {
+        encode_inner(req)?
+    } catch {
+        std.json.Bad { .. } => fail wire.Error.BadJson,
+        e => fail e,
+    }
+}
+
+priv fn encode_inner(req: wire.Request) -> str fails { wire.Error, std.json.Bad } {
+    if req.max_tokens is .None {
+        fail wire.Error.MissingMaxTokens
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", req.model)
+    if req.max_tokens is .Some(n) {
+        w.field_u64("max_tokens", n)
+    }
+    w.field_bool("stream", true)
+    if !req.system.is_empty() {
+        if req.cache.system {
+            w.key("system")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("text", req.system)
+            w.key("cache_control")
+            write_cache_control(mut w, req.cache.ttl)
+            w.end_object()
+            w.end_array()
+        } else {
+            w.field_str("system", req.system)
+        }
+    }
+    w.key("messages")
+    w.begin_array()
+    let count = req.messages.len()
+    for i in 0..count {
+        let msg = req.messages[i]
+        let last_msg = i + 1 == count
+        w.begin_object()
+        w.field_str("role", anthropic_role(msg.role))
+        w.key("content")
+        write_content(mut w, msg, i, last_msg, req.cache)?
+        w.end_object()
+    }
+    w.end_array()
+    if req.tools.len() > 0 {
+        w.key("tools")
+        w.begin_array()
+        let tool_count = req.tools.len()
+        for i in 0..tool_count {
+            let tool = req.tools[i]
+            w.begin_object()
+            w.field_str("name", tool.name)
+            w.field_str("description", tool.description)
+            w.field_raw("input_schema", tool.parameters)?
+            if req.cache.tools && i + 1 == tool_count {
+                w.key("cache_control")
+                write_cache_control(mut w, req.cache.ttl)
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if req.tool_choice is .Some(choice) {
+        w.key("tool_choice")
+        write_tool_choice(mut w, choice)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn anthropic_role(role: wire.Role) -> str {
+    match role {
+        wire.Role.User => "user",
+        wire.Role.Assistant => "assistant",
+        wire.Role.Tool => "user",
+    }
+}
+
+priv fn write_cache_control(mut w: std.json.Writer, ttl: wire.CacheTtl) {
+    w.begin_object()
+    w.field_str("type", "ephemeral")
+    if ttl is wire.CacheTtl.OneHour {
+        w.field_str("ttl", "1h")
+    }
+    w.end_object()
+}
+
+priv fn write_tool_choice(mut w: std.json.Writer, choice: wire.ToolChoice) {
+    w.begin_object()
+    match choice.mode {
+        wire.ToolChoiceMode.Auto => {
+            w.field_str("type", "auto")
+        },
+        wire.ToolChoiceMode.None => {
+            w.field_str("type", "none")
+        },
+        wire.ToolChoiceMode.Required => {
+            w.field_str("type", "any")
+        },
+        wire.ToolChoiceMode.Tool => {
+            w.field_str("type", "tool")
+            w.field_str("name", choice.name)
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_content(
+    mut w: std.json.Writer,
+    msg: wire.Message,
+    msg_index: u64,
+    last_msg: bool,
+    cache: wire.CachePoints,
+) fails { wire.Error, std.json.Bad } {
+    let count = msg.blocks.len()
+    if count == 0 {
+        w.str("")
+        return
+    }
+    w.begin_array()
+    for i in 0..count {
+        let block = msg.blocks[i]
+        let mark = last_msg && cache.last_block && i + 1 == count
+        if cache.extra is .Some(point) {
+            if point.message == msg_index && point.block == i {
+                mark = true
+            }
+        }
+        write_block(mut w, block, mark, cache.ttl)?
+    }
+    w.end_array()
+}
+
+priv fn write_block(
+    mut w: std.json.Writer,
+    block: core.Block,
+    mark: bool,
+    ttl: wire.CacheTtl,
+) fails { wire.Error, std.json.Bad } {
+    match block {
+        core.Block.Text { text } => {
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("text", text)
+            if mark {
+                w.key("cache_control")
+                write_cache_control(mut w, ttl)
+            }
+            w.end_object()
+        },
+        core.Block.Thinking { text, sig } => {
+            w.begin_object()
+            w.field_str("type", "thinking")
+            w.field_str("thinking", text)
+            w.field_str("signature", sig)
+            if mark {
+                w.key("cache_control")
+                write_cache_control(mut w, ttl)
+            }
+            w.end_object()
+        },
+        core.Block.ToolUse { id, name, args } => {
+            w.begin_object()
+            w.field_str("type", "tool_use")
+            w.field_str("id", id)
+            w.field_str("name", name)
+            if args.is_empty() {
+                w.field_raw("input", "{}")?
+            } else {
+                w.field_raw("input", args)?
+            }
+            if mark {
+                w.key("cache_control")
+                write_cache_control(mut w, ttl)
+            }
+            w.end_object()
+        },
+        core.Block.ToolResult { id, blocks, error } => {
+            w.begin_object()
+            w.field_str("type", "tool_result")
+            w.field_str("tool_use_id", id)
+            write_tool_result_content(mut w, blocks)?
+            if error {
+                w.field_bool("is_error", true)
+            }
+            if mark {
+                w.key("cache_control")
+                write_cache_control(mut w, ttl)
+            }
+            w.end_object()
+        },
+        core.Block.Media { kind: _, mime: _, blob: _ } => {
+            fail wire.Error.UnsupportedMedia
+        },
+    }
+}
+
+priv fn write_tool_result_content(
+    mut w: std.json.Writer,
+    blocks: Vec<core.Block>,
+) fails { wire.Error } {
+    let count = blocks.len()
+    if count == 0 {
+        w.field_str("content", "")
+        return
+    }
+    w.key("content")
+    w.begin_array()
+    for i in 0..count {
+        let block = blocks[i]
+        match block {
+            core.Block.Text { text } => {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", text)
+                w.end_object()
+            },
+            core.Block.Media { kind: _, mime: _, blob: _ } => {
+                fail wire.Error.UnsupportedMedia
+            },
+            _ => fail wire.Error.UnsupportedBlock,
+        }
+    }
+    w.end_array()
+}
+
+// --- Streaming decoder ---
+
+@derive(Copy, Eq, Show)
+priv enum BlockKind {
+    Text
+    Thinking
+    ToolUse
+    Other
+}
+
+priv struct BlockState {
+    index: u64
+    kind: BlockKind
+    id: str
+    name: str
+    text: str
+    sig: str
+    args: str
+    closed: bool,
+}
+
+/// Incremental Anthropic Messages stream decoder. Feed response body bytes in
+/// any chunk sizes; call `finish` at end of stream.
+pub struct Decoder {
+    priv sse: wire.sse.Parser
+    priv blocks: Vec<BlockState>
+    priv usage: core.Usage
+    priv usage_seen: bool
+    priv usage_emitted: bool
+    priv terminal: bool
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        sse: wire.sse.Parser.new(),
+        blocks: Vec.new(),
+        usage: core.Usage { fresh: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 },
+        usage_seen: false,
+        usage_emitted: false,
+        terminal: false,
+    }
+}
+
+/// Decode more stream bytes into core events.
+pub fn Decoder.feed(mut d: Decoder, chunk: [u8]) -> Vec<core.Event> fails { wire.Error } {
+    let out: Vec<core.Event> = []
+    if d.terminal {
+        return out
+    }
+    let frames = wire.sse.Parser.feed(mut d.sse, chunk)?
+    for frame in frames {
+        if d.terminal {
+            break
+        }
+        process_frame(mut d, frame, mut out)?
+    }
+    out
+}
+
+/// Finish the stream and return any final events.
+pub fn Decoder.finish(mut d: Decoder) -> Vec<core.Event> fails { wire.Error } {
+    let out: Vec<core.Event> = []
+    if d.terminal {
+        return out
+    }
+    let frames = wire.sse.Parser.finish(mut d.sse)?
+    for frame in frames {
+        if d.terminal {
+            break
+        }
+        process_frame(mut d, frame, mut out)?
+    }
+    if !d.terminal {
+        fail wire.Error.UnexpectedEof
+    }
+    out
+}
+
+/// The assembled message content from what has been decoded so far.
+pub fn Decoder.blocks(d: Decoder) -> Vec<core.Block> {
+    let out: Vec<core.Block> = []
+    for state in d.blocks {
+        match state.kind {
+            BlockKind.Text => {
+                out.push(core.Block.Text { text: state.text.clone() })
+            },
+            BlockKind.Thinking => {
+                out.push(core.Block.Thinking { text: state.text.clone(), sig: state.sig.clone() })
+            },
+            BlockKind.ToolUse => {
+                let args = if state.args.is_empty() { "{}" } else { state.args.clone() }
+                out.push(core.Block.ToolUse {
+                    id: state.id.clone(),
+                    name: state.name.clone(),
+                    args,
+                })
+            },
+            BlockKind.Other => {},
+        }
+    }
+    out
+}
+
+priv fn process_frame(mut d: Decoder, payload: str, mut out: Vec<core.Event>) fails { wire.Error } {
+    let doc = parse_doc(payload)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail wire.Error.BadEvent
+    }
+    let ty = field_str(root, "type") ?? ""
+    if ty == "message_start" {
+        if root.get("message") is .Some(message) {
+            if message.get("usage") is .Some(usage_node) {
+                d.usage = read_usage(usage_node, d.usage)
+                d.usage_seen = true
+            }
+        }
+    } else if ty == "content_block_start" {
+        let index = require_u64(root, "index")?
+        let content = require_node(root, "content_block")?
+        let kind_name = require_str(content, "type")?
+        if find_block(d.blocks, index) is .Some(_) {
+            fail wire.Error.BadEvent
+        }
+        if kind_name == "text" {
+            let initial = field_str(content, "text") ?? ""
+            d.blocks.push(BlockState {
+                index,
+                kind: BlockKind.Text,
+                id: "",
+                name: "",
+                text: initial.clone(),
+                sig: "",
+                args: "",
+                closed: false,
+            })
+            if !initial.is_empty() {
+                out.push(core.Event.TextDelta { text: initial })
+            }
+        } else if kind_name == "thinking" {
+            let initial = field_str(content, "thinking") ?? ""
+            d.blocks.push(BlockState {
+                index,
+                kind: BlockKind.Thinking,
+                id: "",
+                name: "",
+                text: initial.clone(),
+                sig: "",
+                args: "",
+                closed: false,
+            })
+            if !initial.is_empty() {
+                out.push(core.Event.ThinkDelta { text: initial })
+            }
+        } else if kind_name == "tool_use" {
+            let id = require_str(content, "id")?
+            let name = require_str(content, "name")?
+            d.blocks.push(BlockState {
+                index,
+                kind: BlockKind.ToolUse,
+                id: id.clone(),
+                name: name.clone(),
+                text: "",
+                sig: "",
+                args: "",
+                closed: false,
+            })
+            out.push(core.Event.ToolStart { id, name })
+        } else {
+            d.blocks.push(BlockState {
+                index,
+                kind: BlockKind.Other,
+                id: "",
+                name: "",
+                text: "",
+                sig: "",
+                args: "",
+                closed: false,
+            })
+        }
+    } else if ty == "content_block_delta" {
+        let index = require_u64(root, "index")?
+        let delta = require_node(root, "delta")?
+        let delta_type = require_str(delta, "type")?
+        let pos = match find_block(d.blocks, index) {
+            .Some(p) => p,
+            .None => fail wire.Error.BadEvent,
+        }
+        if delta_type == "text_delta" {
+            if !(d.blocks[pos].kind is BlockKind.Text) {
+                fail wire.Error.BadEvent
+            }
+            let text = require_str(delta, "text")?
+            d.blocks[pos].text.push(text)
+            if !text.is_empty() {
+                out.push(core.Event.TextDelta { text })
+            }
+        } else if delta_type == "thinking_delta" {
+            if !(d.blocks[pos].kind is BlockKind.Thinking) {
+                fail wire.Error.BadEvent
+            }
+            let text = require_str(delta, "thinking")?
+            d.blocks[pos].text.push(text)
+            if !text.is_empty() {
+                out.push(core.Event.ThinkDelta { text })
+            }
+        } else if delta_type == "signature_delta" {
+            if !(d.blocks[pos].kind is BlockKind.Thinking) {
+                fail wire.Error.BadEvent
+            }
+            let signature = require_str(delta, "signature")?
+            d.blocks[pos].sig.push(signature)
+        } else if delta_type == "input_json_delta" {
+            if !(d.blocks[pos].kind is BlockKind.ToolUse) {
+                fail wire.Error.BadEvent
+            }
+            let partial = require_str(delta, "partial_json")?
+            d.blocks[pos].args.push(partial)
+            if !partial.is_empty() {
+                out.push(core.Event.ToolArgs {
+                    id: d.blocks[pos].id.clone(),
+                    args: partial,
+                })
+            }
+        }
+    } else if ty == "content_block_stop" {
+        let index = require_u64(root, "index")?
+        let pos = match find_block(d.blocks, index) {
+            .Some(p) => p,
+            .None => fail wire.Error.BadEvent,
+        }
+        if d.blocks[pos].closed {
+            fail wire.Error.BadEvent
+        }
+        d.blocks[pos].closed = true
+        if d.blocks[pos].kind is BlockKind.ToolUse {
+            out.push(core.Event.ToolEnd { id: d.blocks[pos].id.clone() })
+        }
+    } else if ty == "message_delta" {
+        if root.get("usage") is .Some(usage_node) {
+            d.usage = read_usage(usage_node, d.usage)
+            d.usage_seen = true
+        }
+        if d.usage_seen {
+            out.push(core.Event.Usage { usage: d.usage })
+            d.usage_emitted = true
+        }
+    } else if ty == "message_stop" {
+        if d.usage_seen && !d.usage_emitted {
+            out.push(core.Event.Usage { usage: d.usage })
+            d.usage_emitted = true
+        }
+        out.push(core.Event.Done)
+        d.terminal = true
+    } else if ty == "error" {
+        let message = if root.get("error") is .Some(err) {
+            field_str(err, "message") ?? field_str(err, "type") ?? "provider stream error"
+        } else {
+            field_str(root, "message") ?? "provider stream error"
+        }
+        out.push(core.Event.Failed { message })
+        d.terminal = true
+    }
+}
+
+priv fn find_block(states: [BlockState], index: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < states.len() {
+        if states[i].index == index {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn read_usage(node: std.json.DocNode, base: core.Usage) -> core.Usage {
+    let out = base
+    if field_u64(node, "input_tokens") is .Some(v) {
+        out.fresh = v
+    }
+    if field_u64(node, "cache_creation_input_tokens") is .Some(v) {
+        out.cache_write = v
+    }
+    if field_u64(node, "cache_read_input_tokens") is .Some(v) {
+        out.cache_read = v
+    }
+    if field_u64(node, "output_tokens") is .Some(v) {
+        out.output = v
+    }
+    out
+}
+
+priv fn parse_doc(payload: str) -> std.json.Doc fails { wire.Error } {
+    try {
+        std.json.Doc.parse_bytes(payload)?
+    } catch {
+        std.json.Bad { .. } => fail wire.Error.BadJson,
+    }
+}
+
+priv fn field_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(value) {
+        value.as_str()
+    } else {
+        .None
+    }
+}
+
+priv fn field_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(value) {
+        value.as_u64()
+    } else {
+        .None
+    }
+}
+
+priv fn require_str(node: std.json.DocNode, key: str) -> str fails { wire.Error } {
+    if node.get(key) is .Some(value) {
+        if value.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fail wire.Error.BadEvent
+}
+
+priv fn require_u64(node: std.json.DocNode, key: str) -> u64 fails { wire.Error } {
+    if node.get(key) is .Some(value) {
+        if value.as_u64() is .Some(n) {
+            return n
+        }
+    }
+    fail wire.Error.BadEvent
+}
+
+priv fn require_node(node: std.json.DocNode, key: str) -> std.json.DocNode fails { wire.Error } {
+    if node.get(key) is .Some(value) {
+        return value
+    }
+    fail wire.Error.BadEvent
+}

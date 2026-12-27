@@ -1,0 +1,597 @@
+namespace wire.openai_chat
+
+// OpenAI Chat Completions wire format: request encoding and incremental SSE
+// response decoding into `core` events and blocks.
+
+/// Encode a request as an OpenAI Chat Completions API JSON body.
+pub fn encode_request(req: wire.Request) -> str fails { wire.Error } {
+    try {
+        encode_inner(req)?
+    } catch {
+        std.json.Bad { .. } => fail wire.Error.BadJson,
+        e => fail e,
+    }
+}
+
+priv fn encode_inner(req: wire.Request) -> str fails { wire.Error, std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", req.model)
+    if req.max_tokens is .Some(n) {
+        w.field_u64("max_tokens", n)
+    }
+    w.field_bool("stream", true)
+    w.key("stream_options")
+    w.begin_object()
+    w.field_bool("include_usage", true)
+    w.end_object()
+    if req.prompt_cache_key is .Some(key) {
+        w.field_str("prompt_cache_key", key)
+    }
+    w.key("messages")
+    w.begin_array()
+    if !req.system.is_empty() {
+        w.begin_object()
+        w.field_str("role", "system")
+        w.field_str("content", req.system)
+        w.end_object()
+    }
+    for msg in req.messages {
+        write_message(mut w, msg)?
+    }
+    w.end_array()
+    if req.tools.len() > 0 {
+        w.key("tools")
+        w.begin_array()
+        for tool in req.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", tool.name)
+            w.field_str("description", tool.description)
+            w.field_raw("parameters", tool.parameters)?
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    if req.tool_choice is .Some(choice) {
+        w.key("tool_choice")
+        write_tool_choice(mut w, choice)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_tool_choice(mut w: std.json.Writer, choice: wire.ToolChoice) {
+    match choice.mode {
+        wire.ToolChoiceMode.Auto => w.str("auto"),
+        wire.ToolChoiceMode.None => w.str("none"),
+        wire.ToolChoiceMode.Required => w.str("required"),
+        wire.ToolChoiceMode.Tool => {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", choice.name)
+            w.end_object()
+            w.end_object()
+        },
+    }
+}
+
+priv fn write_message(mut w: std.json.Writer, msg: wire.Message) fails { wire.Error } {
+    match msg.role {
+        wire.Role.User => {
+            let text = collect_text(msg.blocks)?
+            w.begin_object()
+            w.field_str("role", "user")
+            w.field_str("content", text)
+            w.end_object()
+        },
+        wire.Role.Assistant => {
+            write_assistant(mut w, msg.blocks)?
+        },
+        wire.Role.Tool => {
+            let found: u64 = 0
+            for block in msg.blocks {
+                match block {
+                    core.Block.ToolResult { id, blocks, error: _ } => {
+                        let text = collect_text(blocks)?
+                        w.begin_object()
+                        w.field_str("role", "tool")
+                        w.field_str("tool_call_id", id)
+                        w.field_str("content", text)
+                        w.end_object()
+                        found += 1
+                    },
+                    core.Block.Media { kind: _, mime: _, blob: _ } => {
+                        fail wire.Error.UnsupportedMedia
+                    },
+                    _ => fail wire.Error.BadMessage,
+                }
+            }
+            if found == 0 {
+                fail wire.Error.BadMessage
+            }
+        },
+    }
+}
+
+priv fn collect_text(blocks: Vec<core.Block>) -> str fails { wire.Error } {
+    let out = ""
+    for block in blocks {
+        match block {
+            core.Block.Text { text } => out.push(text),
+            core.Block.Media { kind: _, mime: _, blob: _ } => {
+                fail wire.Error.UnsupportedMedia
+            },
+            _ => fail wire.Error.UnsupportedBlock,
+        }
+    }
+    out
+}
+
+priv fn write_assistant(mut w: std.json.Writer, blocks: Vec<core.Block>) fails { wire.Error } {
+    let text = ""
+    let calls: u64 = 0
+    for block in blocks {
+        match block {
+            core.Block.Text { text: part } => text.push(part),
+            core.Block.Thinking { text: _, sig: _ } => {},
+            core.Block.ToolUse { id: _, name: _, args: _ } => calls += 1,
+            core.Block.ToolResult { id: _, blocks: _, error: _ } => fail wire.Error.BadMessage,
+            core.Block.Media { kind: _, mime: _, blob: _ } => fail wire.Error.UnsupportedMedia,
+        }
+    }
+    w.begin_object()
+    w.field_str("role", "assistant")
+    if text.is_empty() && calls > 0 {
+        w.field_null("content")
+    } else {
+        w.field_str("content", text)
+    }
+    if calls > 0 {
+        w.key("tool_calls")
+        w.begin_array()
+        for block in blocks {
+            if block is core.Block.ToolUse { id, name, args } {
+                w.begin_object()
+                w.field_str("id", id)
+                w.field_str("type", "function")
+                w.key("function")
+                w.begin_object()
+                w.field_str("name", name)
+                let arguments = if args.is_empty() { "{}" } else { args.clone() }
+                w.field_str("arguments", arguments)
+                w.end_object()
+                w.end_object()
+            }
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+// --- Streaming decoder ---
+
+
+@derive(Copy, Eq, Show)
+priv enum Tag {
+    Text
+    Thinking
+    Tool { choice: u64, index: u64 }
+}
+
+priv struct ToolState {
+    choice: u64
+    index: u64
+    id: str
+    name: str
+    args: str
+    started: bool
+    ended: bool
+}
+
+/// Incremental OpenAI Chat Completions stream decoder.
+pub struct Decoder {
+    priv sse: wire.sse.Parser
+    priv text: str
+    priv thinking: str
+    priv text_seen: bool
+    priv thinking_seen: bool
+    priv tools: Vec<ToolState>
+    priv seq: Vec<Tag>
+    priv finish_seen: bool
+    priv terminal: bool
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        sse: wire.sse.Parser.new(),
+        text: "",
+        thinking: "",
+        text_seen: false,
+        thinking_seen: false,
+        tools: Vec.new(),
+        seq: Vec.new(),
+        finish_seen: false,
+        terminal: false,
+    }
+}
+
+/// Decode more stream bytes into core events.
+pub fn Decoder.feed(mut d: Decoder, chunk: [u8]) -> Vec<core.Event> fails { wire.Error } {
+    let out: Vec<core.Event> = []
+    if d.terminal {
+        return out
+    }
+    let frames = wire.sse.Parser.feed(mut d.sse, chunk)?
+    for frame in frames {
+        if d.terminal {
+            break
+        }
+        process_frame(mut d, frame, mut out)?
+    }
+    out
+}
+
+/// Finish the stream and return any final events. A stream that saw a
+/// `finish_reason` closes with `Done` even if `[DONE]` was omitted.
+pub fn Decoder.finish(mut d: Decoder) -> Vec<core.Event> fails { wire.Error } {
+    let out: Vec<core.Event> = []
+    if d.terminal {
+        return out
+    }
+    let frames = wire.sse.Parser.finish(mut d.sse)?
+    for frame in frames {
+        if d.terminal {
+            break
+        }
+        process_frame(mut d, frame, mut out)?
+    }
+    if !d.terminal {
+        if d.finish_seen {
+            close_all_tools(mut d, mut out)
+            out.push(core.Event.Done)
+            d.terminal = true
+        } else {
+            fail wire.Error.UnexpectedEof
+        }
+    }
+    out
+}
+
+/// The assembled content blocks from what has been decoded so far.
+pub fn Decoder.blocks(d: Decoder) -> Vec<core.Block> {
+    let out: Vec<core.Block> = []
+    for tag in d.seq {
+        match tag {
+            Tag.Text => out.push(core.Block.Text { text: d.text.clone() }),
+            Tag.Thinking => out.push(core.Block.Thinking { text: d.thinking.clone(), sig: "" }),
+            Tag.Tool { choice, index } => {
+                if find_tool(d.tools, choice, index) is .Some(pos) {
+                    let state = d.tools[pos]
+                    let args = if state.args.is_empty() { "{}" } else { state.args.clone() }
+                    out.push(core.Block.ToolUse {
+                        id: state.id.clone(),
+                        name: state.name.clone(),
+                        args,
+                    })
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn process_frame(mut d: Decoder, payload: str, mut out: Vec<core.Event>) fails { wire.Error } {
+    if payload.trim() == "[DONE]" {
+        close_all_tools(mut d, mut out)
+        out.push(core.Event.Done)
+        d.terminal = true
+        return
+    }
+    let doc = parse_doc(payload)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail wire.Error.BadEvent
+    }
+    if root.get("error") is .Some(err) {
+        let message = field_str(err, "message") ?? field_str(root, "message") ?? "provider stream error"
+        out.push(core.Event.Failed { message })
+        d.terminal = true
+        return
+    }
+    if root.get("usage") is .Some(usage_node) {
+        if usage_node.is_object() {
+            out.push(core.Event.Usage { usage: read_usage(usage_node) })
+        }
+    }
+    if root.get("choices") is .Some(choices) {
+        if choices.is_array() {
+            let it = choices.elems()
+            while it.next(choices) is .Some(choice) {
+                process_choice(mut d, choice, mut out)?
+            }
+        } else if !choices.is_null() {
+            fail wire.Error.BadEvent
+        }
+    }
+}
+
+priv fn process_choice(mut d: Decoder, choice: std.json.DocNode, mut out: Vec<core.Event>) fails { wire.Error } {
+    let choice_index = field_u64(choice, "index") ?? 0
+    if choice.get("delta") is .Some(delta) {
+        if delta.is_object() {
+            process_delta(mut d, choice_index, delta, mut out)?
+        } else if !delta.is_null() {
+            fail wire.Error.BadEvent
+        }
+    }
+    if choice.get("finish_reason") is .Some(reason_node) {
+        if reason_node.as_str() is .Some(reason) {
+            if !reason.is_empty() {
+                close_choice_tools(mut d, choice_index, mut out)
+                d.finish_seen = true
+            }
+        } else if !reason_node.is_null() {
+            fail wire.Error.BadEvent
+        }
+    }
+}
+
+priv fn process_delta(
+    mut d: Decoder,
+    choice_index: u64,
+    delta: std.json.DocNode,
+    mut out: Vec<core.Event>,
+) fails { wire.Error } {
+    if delta.get("content") is .Some(content) {
+        if content.as_str() is .Some(text) {
+            if !text.is_empty() {
+                if !d.text_seen {
+                    d.seq.push(Tag.Text)
+                    d.text_seen = true
+                }
+                d.text.push(text)
+                out.push(core.Event.TextDelta { text })
+            }
+        } else if !content.is_null() {
+            fail wire.Error.BadEvent
+        }
+    }
+    read_reasoning(mut d, delta, mut out)?
+    if delta.get("tool_calls") is .Some(calls) {
+        if calls.is_array() {
+            let pos: u64 = 0
+            let it = calls.elems()
+            while it.next(calls) is .Some(call) {
+                process_tool_call(mut d, choice_index, pos, call, mut out)?
+                pos += 1
+            }
+        } else if !calls.is_null() {
+            fail wire.Error.BadEvent
+        }
+    }
+}
+
+priv fn read_reasoning(mut d: Decoder, delta: std.json.DocNode, mut out: Vec<core.Event>) fails { wire.Error } {
+    let part: Option<str> = if delta.get("reasoning_content") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            .Some(s)
+        } else if v.is_null() {
+            .None
+        } else {
+            fail wire.Error.BadEvent
+        }
+    } else if delta.get("reasoning") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            .Some(s)
+        } else if v.is_null() {
+            .None
+        } else {
+            fail wire.Error.BadEvent
+        }
+    } else {
+        .None
+    }
+    if part is .Some(text) {
+        if !text.is_empty() {
+            if !d.thinking_seen {
+                d.seq.push(Tag.Thinking)
+                d.thinking_seen = true
+            }
+            d.thinking.push(text)
+            out.push(core.Event.ThinkDelta { text })
+        }
+    }
+}
+
+priv fn process_tool_call(
+    mut d: Decoder,
+    choice_index: u64,
+    position: u64,
+    call: std.json.DocNode,
+    mut out: Vec<core.Event>,
+) fails { wire.Error } {
+    let tool_index = field_u64(call, "index") ?? position
+    let pos = match find_tool(d.tools, choice_index, tool_index) {
+        .Some(p) => p,
+        .None => {
+            d.tools.push(ToolState {
+                choice: choice_index,
+                index: tool_index,
+                id: "",
+                name: "",
+                args: "",
+                started: false,
+                ended: false,
+            })
+            d.seq.push(Tag.Tool { choice: choice_index, index: tool_index })
+            d.tools.len() - 1
+        },
+    }
+    if call.get("id") is .Some(id_node) {
+        if id_node.as_str() is .Some(id) {
+            if !id.is_empty() && d.tools[pos].id.is_empty() {
+                d.tools[pos].id = id
+            }
+        } else if !id_node.is_null() {
+            fail wire.Error.BadEvent
+        }
+    }
+    if call.get("function") is .Some(func) {
+        if func.is_object() {
+            if func.get("name") is .Some(name_node) {
+                if name_node.as_str() is .Some(name) {
+                    if !name.is_empty() && d.tools[pos].name.is_empty() {
+                        d.tools[pos].name = name
+                    }
+                } else if !name_node.is_null() {
+                    fail wire.Error.BadEvent
+                }
+            }
+            if !d.tools[pos].started && !d.tools[pos].name.is_empty() {
+                d.tools[pos].started = true
+                out.push(core.Event.ToolStart {
+                    id: d.tools[pos].id.clone(),
+                    name: d.tools[pos].name.clone(),
+                })
+                if !d.tools[pos].args.is_empty() {
+                    out.push(core.Event.ToolArgs {
+                        id: d.tools[pos].id.clone(),
+                        args: d.tools[pos].args.clone(),
+                    })
+                }
+            }
+            if func.get("arguments") is .Some(args_node) {
+                if args_node.as_str() is .Some(fragment) {
+                    if !fragment.is_empty() {
+                        d.tools[pos].args.push(fragment)
+                        if d.tools[pos].started {
+                            out.push(core.Event.ToolArgs {
+                                id: d.tools[pos].id.clone(),
+                                args: fragment,
+                            })
+                        }
+                    }
+                } else if !args_node.is_null() {
+                    fail wire.Error.BadEvent
+                }
+            }
+        } else if !func.is_null() {
+            fail wire.Error.BadEvent
+        }
+    }
+    if !d.tools[pos].started && !d.tools[pos].name.is_empty() {
+        d.tools[pos].started = true
+        out.push(core.Event.ToolStart {
+            id: d.tools[pos].id.clone(),
+            name: d.tools[pos].name.clone(),
+        })
+        if !d.tools[pos].args.is_empty() {
+            out.push(core.Event.ToolArgs {
+                id: d.tools[pos].id.clone(),
+                args: d.tools[pos].args.clone(),
+            })
+        }
+    }
+}
+
+priv fn find_tool(tools: [ToolState], choice: u64, index: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < tools.len() {
+        if tools[i].choice == choice && tools[i].index == index {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn close_choice_tools(mut d: Decoder, choice: u64, mut out: Vec<core.Event>) {
+    let i: u64 = 0
+    while i < d.tools.len() {
+        if d.tools[i].choice == choice && !d.tools[i].ended {
+            close_tool_at(mut d, i, mut out)
+        }
+        i += 1
+    }
+}
+
+priv fn close_all_tools(mut d: Decoder, mut out: Vec<core.Event>) {
+    let i: u64 = 0
+    while i < d.tools.len() {
+        if !d.tools[i].ended {
+            close_tool_at(mut d, i, mut out)
+        }
+        i += 1
+    }
+}
+
+priv fn close_tool_at(mut d: Decoder, pos: u64, mut out: Vec<core.Event>) {
+    d.tools[pos].ended = true
+    if !d.tools[pos].started {
+        d.tools[pos].started = true
+        out.push(core.Event.ToolStart {
+            id: d.tools[pos].id.clone(),
+            name: d.tools[pos].name.clone(),
+        })
+        if !d.tools[pos].args.is_empty() {
+            out.push(core.Event.ToolArgs {
+                id: d.tools[pos].id.clone(),
+                args: d.tools[pos].args.clone(),
+            })
+        }
+    }
+    out.push(core.Event.ToolEnd { id: d.tools[pos].id.clone() })
+}
+
+priv fn read_usage(node: std.json.DocNode) -> core.Usage {
+    let prompt = field_u64(node, "prompt_tokens") ?? 0
+    let completion = field_u64(node, "completion_tokens") ?? 0
+    let cached: u64 = if node.get("prompt_tokens_details") is .Some(details) {
+        field_u64(details, "cached_tokens") ?? 0
+    } else {
+        0
+    }
+    let reasoning: u64 = if node.get("completion_tokens_details") is .Some(details) {
+        field_u64(details, "reasoning_tokens") ?? 0
+    } else {
+        0
+    }
+    let fresh = if cached <= prompt { prompt - cached } else { 0 }
+    core.Usage {
+        fresh,
+        cache_read: cached,
+        cache_write: 0,
+        output: completion,
+        reasoning,
+    }
+}
+
+priv fn parse_doc(payload: str) -> std.json.Doc fails { wire.Error } {
+    try {
+        std.json.Doc.parse_bytes(payload)?
+    } catch {
+        std.json.Bad { .. } => fail wire.Error.BadJson,
+    }
+}
+
+priv fn field_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(value) {
+        value.as_str()
+    } else {
+        .None
+    }
+}
+
+priv fn field_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(value) {
+        value.as_u64()
+    } else {
+        .None
+    }
+}
