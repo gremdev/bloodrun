@@ -1,0 +1,528 @@
+namespace tools
+
+// Small HTML-to-readable-text converter for `web_fetch`. No dependency:
+// drops script/style/nav/header/footer/aside/form/noscript/template/svg/iframe,
+// keeps headings, links, lists, code blocks and table rows readable, decodes
+// common HTML entities, and removes control characters.
+
+priv fn html_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn html_strip_controls(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 0xC2u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] >= 0x80u8 && bytes[i + 1u64] <= 0x9Fu8 {
+            i += 2u64
+            continue
+        }
+        if b == 10u8 || b == 9u8 || (b >= 0x20u8 && b != 0x7Fu8) {
+            out.push_byte(b)
+        } else if b == 13u8 {
+            out.push_byte(10u8)
+        }
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Decode the HTML entities that appear in text: named ones plus numeric.
+pub fn html_entities(s: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 38u8 {
+            let semi = s.find_from(";", i + 1u64) catch { std.NotFound { .. } => n }
+            if semi > i + 1u64 && semi < n && semi - i <= 10u64 {
+                let name = s[i + 1u64..semi]
+                let got: Option<str> = if name.starts_with("#x") || name.starts_with("#X") {
+                    match html_parse_digits(name[2u64..name.len()], true) {
+                        .Some(code) => html_char_from_code(code),
+                        .None => .None,
+                    }
+                } else if name.starts_with("#") {
+                    match html_parse_digits(name[1u64..name.len()], false) {
+                        .Some(code) => html_char_from_code(code),
+                        .None => .None,
+                    }
+                } else {
+                    html_named_entity(name)
+                }
+                if got is .Some(ch) {
+                    out.push(ch)
+                    i = semi + 1u64
+                    continue
+                }
+            }
+        }
+        if b < 128u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(s, i)
+            out.push(std.text.from_scalar(d.c))
+            i += if d.len > 0u64 { d.len } else { 1u64 }
+        }
+    }
+    out
+}
+
+priv fn html_parse_digits(s: str, hex: bool) -> Option<u64> {
+    if s.is_empty() || s.len() > 8u64 {
+        return .None
+    }
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if hex && b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if hex && b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        v = v * (if hex { 16u64 } else { 10u64 }) + d
+    }
+    .Some(v)
+}
+
+priv fn html_char_from_code(code: u64) -> Option<str> {
+    if code == 0u64 || code > 0x10FFFFu64 {
+        return .None
+    }
+    // Surrogates are not scalar values.
+    if code >= 0xD800u64 && code <= 0xDFFFu64 {
+        return .None
+    }
+    .Some(std.text.from_scalar(code.to_u32()))
+}
+
+priv fn html_named_entity(name: str) -> Option<str> {
+    let l: str = perm.lower_ascii_str(name.clone())
+    if l == "amp" { .Some("&") }
+    else if l == "lt" { .Some("<") }
+    else if l == "gt" { .Some(">") }
+    else if l == "quot" { .Some("\"") }
+    else if l == "apos" { .Some("'") }
+    else if l == "nbsp" { .Some(" ") }
+    else if l == "mdash" { .Some("—") }
+    else if l == "ndash" { .Some("–") }
+    else if l == "hellip" { .Some("…") }
+    else if l == "copy" { .Some("©") }
+    else if l == "reg" { .Some("®") }
+    else if l == "trade" { .Some("™") }
+    else if l == "laquo" { .Some("«") }
+    else if l == "raquo" { .Some("»") }
+    else if l == "lsquo" { .Some("‘") }
+    else if l == "rsquo" { .Some("’") }
+    else if l == "ldquo" { .Some("“") }
+    else if l == "rdquo" { .Some("”") }
+    else if l == "middot" { .Some("·") }
+    else if l == "bull" { .Some("•") }
+    else { .None }
+}
+
+@derive(Copy, Eq, Show)
+enum HtmlMode {
+    Normal
+    Pre
+    Skip
+}
+
+struct HtmlState {
+    out: str
+    mode: HtmlMode
+    skip_tag: str
+    skip_depth: u64
+    link_href: str
+    link_text: str
+    in_link: bool
+    list_ol: bool
+    list_num: u64,
+}
+
+priv fn html_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn html_tag_name(tag_inner: str) -> (str, bool) {
+    // Returns (lowercase tag name, is_closing).
+    let t: str = tag_inner.trim()
+    let closing: bool = t.starts_with("/")
+    let mut_start: u64 = if closing { 1u64 } else { 0u64 }
+    if mut_start < t.len() && t.byte(mut_start) == 33u8 {
+        return ("!".clone(), false)
+    }
+    let start = mut_start
+    let end = start
+    while end < t.len() {
+        let b = t.byte(end)
+        if html_is_ws(b) || b == 47u8 || b == 62u8 {
+            break
+        }
+        end += 1u64
+    }
+    (perm.lower_ascii_str(t[start..end].clone()), closing)
+}
+
+priv fn html_attr(tag_inner: str, want: str) -> Option<str> {
+    // Find attribute value by simple scan; returns decoded unquoted value.
+    let low: str = perm.lower_ascii_str(tag_inner.clone())
+    let target = "${want}="
+    let found = low.find(target) ?? low.len()
+    if found >= low.len() {
+        return .None
+    }
+    // Must be at a boundary (space or start).
+    if found > 0u64 {
+        let prev = low.byte(found - 1u64)
+        if !html_is_ws(prev) && prev != 60u8 {
+            return .None
+        }
+    }
+    let raw_start = found + target.len()
+    if raw_start >= tag_inner.len() {
+        return .None
+    }
+    let q = tag_inner.byte(raw_start)
+    if q == 34u8 || q == 39u8 {
+        let end = tag_inner.find_from("\"", raw_start + 1u64) catch { std.NotFound { .. } => tag_inner.len() }
+        let end2 = if q == 39u8 {
+            tag_inner.find_from("'", raw_start + 1u64) catch { std.NotFound { .. } => tag_inner.len() }
+        } else {
+            end
+        }
+        if end2 > raw_start + 1u64 {
+            return .Some(html_entities(tag_inner[raw_start + 1u64..end2].clone()))
+        }
+        return .Some("")
+    }
+    let end = tag_inner.find_from(" ", raw_start) catch { std.NotFound { .. } => tag_inner.len() }
+    let end2 = tag_inner.find_from(">", raw_start) catch { std.NotFound { .. } => tag_inner.len() }
+    let stop = if end < end2 { end } else { end2 }
+    .Some(html_entities(tag_inner[raw_start..stop].clone()))
+}
+
+priv fn html_trim_end_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && (s.byte(end - 1u64) == 32u8 || s.byte(end - 1u64) == 9u8) {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+priv fn html_ensure_newline(mut st: HtmlState) {
+    if st.out.is_empty() {
+        return
+    }
+    let len = st.out.len()
+    if len >= 2u64 && st.out.byte(len - 1u64) == 10u8 && st.out.byte(len - 2u64) == 10u8 {
+        return
+    }
+    if st.out.byte(len - 1u64) == 10u8 {
+        st.out.push("\n")
+    } else {
+        st.out.push("\n\n")
+    }
+}
+
+priv fn html_ensure_line_start(mut st: HtmlState) {
+    if st.out.is_empty() {
+        return
+    }
+    if st.out.byte(st.out.len() - 1u64) != 10u8 {
+        st.out.push("\n")
+    }
+}
+
+priv fn html_push_ws(mut st: HtmlState) {
+    if st.out.is_empty() {
+        return
+    }
+    let last = st.out.byte(st.out.len() - 1u64)
+    if last != 32u8 && last != 10u8 {
+        st.out.push(" ")
+    }
+}
+
+/// Convert HTML to readable text/Markdown-ish plain text.
+pub fn html_to_text(html: str) -> str {
+    let st = HtmlState {
+        out: "",
+        mode: HtmlMode.Normal,
+        skip_tag: "",
+        skip_depth: 0u64,
+        link_href: "",
+        link_text: "",
+        in_link: false,
+        list_ol: false,
+        list_num: 0u64,
+    }
+    let hs = st
+    let n = html.len()
+    let i: u64 = 0u64
+    let text_buf = ""
+    while i < n {
+        let b = html.byte(i)
+        if b == 60u8 {
+            // Flush pending text.
+            if !text_buf.is_empty() {
+                html_emit_text(mut st, text_buf.clone())
+                text_buf = ""
+            }
+            // Comment / doctype / CDATA.
+            if i + 3u64 < n && html[i + 1u64..i + 4u64] == "!--" {
+                let end = html.find_from("-->", i + 4u64) catch { std.NotFound { .. } => n - 1u64 }
+                i = if end + 3u64 <= n { end + 3u64 } else { n }
+                continue
+            }
+            let close = html.find_from(">", i + 1u64) catch { std.NotFound { .. } => n - 1u64 }
+            let tag_inner = html[i + 1u64..close]
+            i = close + 1u64
+            html_handle_tag(mut st, tag_inner.clone())
+            continue
+        }
+        if b < 128u8 {
+            text_buf.push_byte(b)
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(html, i)
+            text_buf.push(std.text.from_scalar(d.c))
+            i += if d.len > 0u64 { d.len } else { 1u64 }
+        }
+    }
+    if !text_buf.is_empty() {
+        html_emit_text(mut st, text_buf)
+    }
+    html_finish(mut st)
+}
+
+priv fn html_emit_text(mut st: HtmlState, raw: str) {
+    if st.mode is HtmlMode.Skip {
+        return
+    }
+    let decoded_text = html_entities(raw)
+    if st.in_link {
+        st.link_text.push(decoded_text.trim())
+        return
+    }
+    if st.mode is HtmlMode.Pre {
+        st.out.push(decoded_text)
+        return
+    }
+    let text: str = decoded_text
+    let ii: u64 = 0u64
+    while ii < text.len() {
+        let b = text.byte(ii)
+        if html_is_ws(b) {
+            // Collapse runs to one space.
+            while ii < text.len() && html_is_ws(text.byte(ii)) {
+                ii += 1u64
+            }
+            html_push_ws(mut st)
+        } else {
+            let d = std.text.decode_char(text, ii)
+            st.out.push(std.text.from_scalar(d.c))
+            ii += if d.len > 0u64 { d.len } else { 1u64 }
+        }
+    }
+}
+
+priv fn html_handle_tag(mut st: HtmlState, inner: str) {
+    let (name, closing) = html_tag_name(inner.clone())
+    if name == "!" || name.is_empty() {
+        return
+    }
+    if st.mode is HtmlMode.Skip {
+        if name == st.skip_tag {
+            if closing {
+                if st.skip_depth > 0u64 {
+                    st.skip_depth -= 1u64
+                }
+                if st.skip_depth == 0u64 {
+                    st.mode = HtmlMode.Normal
+                    st.skip_tag = ""
+                }
+            } else {
+                st.skip_depth += 1u64
+            }
+        }
+        return
+    }
+    let skip_noise = name == "script" || name == "style" || name == "nav" || name == "header" || name == "footer" || name == "aside" || name == "form" || name == "noscript" || name == "template" || name == "svg" || name == "iframe" || name == "button" || name == "select" || name == "textarea" || name == "head"
+    if skip_noise && !closing {
+        st.mode = HtmlMode.Skip
+        st.skip_tag = name.clone()
+        st.skip_depth = 1u64
+        return
+    }
+    if name == "br" {
+        st.out.push("\n")
+        return
+    }
+    if name == "hr" {
+        html_ensure_newline(mut st)
+        return
+    }
+    // Headings.
+    if name.len() == 2u64 && name.byte(0u64) == 104u8 && name.byte(1u64) >= 49u8 && name.byte(1u64) <= 54u8 {
+        if closing {
+            html_ensure_newline(mut st)
+        } else {
+            html_ensure_newline(mut st)
+            let level = (name.byte(1u64) - 48u8).to_u64()
+            let marks = ""
+            for _ in 0..level {
+                marks.push("#")
+            }
+            marks.push(" ")
+            st.out.push(marks)
+        }
+        return
+    }
+    if name == "pre" {
+        if closing {
+            st.mode = HtmlMode.Normal
+            html_ensure_newline(mut st)
+        } else {
+            st.mode = HtmlMode.Pre
+            html_ensure_newline(mut st)
+        }
+        return
+    }
+    if name == "code" || name == "kbd" || name == "samp" {
+        if !closing && st.mode is HtmlMode.Normal {
+            st.out.push("`")
+        } else if closing && st.mode is HtmlMode.Normal {
+            st.out.push("`")
+        }
+        return
+    }
+    if name == "ul" || name == "ol" {
+        if closing {
+            html_ensure_newline(mut st)
+        } else {
+            st.list_ol = name == "ol"
+            st.list_num = 0u64
+            html_ensure_newline(mut st)
+        }
+        return
+    }
+    if name == "li" {
+        if closing {
+            html_ensure_newline(mut st)
+        } else {
+            html_ensure_line_start(mut st)
+            if st.list_ol {
+                st.list_num += 1u64
+                std.text.push_u64(mut st.out, st.list_num)
+                st.out.push(". ")
+            } else {
+                st.out.push("- ")
+            }
+        }
+        return
+    }
+    if name == "tr" {
+        html_ensure_line_start(mut st)
+        return
+    }
+    if name == "td" || name == "th" {
+        if closing {
+            st.out.push(" | ")
+        } else if !st.out.is_empty() {
+            let lastb = st.out.byte(st.out.len() - 1u64)
+            if lastb != 10u8 && lastb != 32u8 {
+                st.out.push(" ")
+            }
+        }
+        return
+    }
+    if name == "a" {
+        if closing {
+            if st.in_link {
+                let href = st.link_href.clone()
+                let label = st.link_text.trim().clone()
+                if !href.is_empty() && !href.starts_with("#") && !label.is_empty() {
+                    if label != href {
+                        st.out.push("[")
+                        st.out.push(label.clone())
+                        st.out.push("](")
+                        st.out.push(href.clone())
+                        st.out.push(")")
+                    } else {
+                        st.out.push(href.clone())
+                    }
+                } else if !label.is_empty() {
+                    st.out.push(label.clone())
+                }
+                st.in_link = false
+                st.link_href = ""
+                st.link_text = ""
+            }
+        } else {
+            st.in_link = true
+            st.link_href = html_attr(inner.clone(), "href") ?? ""
+            st.link_text = ""
+        }
+        return
+    }
+    if name == "img" && !closing {
+        match html_attr(inner.clone(), "alt") {
+            .Some(alt) => {
+                if !alt.trim().is_empty() {
+                    st.out.push("[image: ")
+                    st.out.push(alt.trim().clone())
+                    st.out.push("]")
+                }
+            },
+            .None => {},
+        }
+        return
+    }
+    let block = name == "p" || name == "div" || name == "section" || name == "article" || name == "main" || name == "blockquote" || name == "table" || name == "figure" || name == "figcaption" || name == "dl" || name == "dt" || name == "dd" || name == "details" || name == "summary"
+    if block {
+        html_ensure_newline(mut st)
+        return
+    }
+}
+
+priv fn html_finish(mut st: HtmlState) -> str {
+    let raw = st.out.clone()
+    // Trim trailing spaces on each line and collapse 3+ newlines to 2.
+    let out = ""
+    let nl_run: u64 = 0u64
+    let lines = raw.split("\n")
+    let first = true
+    for line in lines {
+        let trimmed = html_trim_end_spaces(line.clone())
+        if trimmed.trim().is_empty() {
+            if nl_run < 2u64 && !out.is_empty() {
+                if !first {
+                    out.push("\n")
+                }
+                out.push("\n")
+                nl_run += 1u64
+            }
+        } else {
+            if !out.is_empty() && out.byte(out.len() - 1u64) != 10u8 {
+                out.push("\n")
+            }
+            out.push(trimmed.clone())
+            out.push("\n")
+            nl_run = 0u64
+        }
+        first = false
+    }
+    while out.ends_with("\n\n") {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    html_strip_controls(out.trim().clone())
+}

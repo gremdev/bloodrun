@@ -1,0 +1,862 @@
+namespace tools
+
+// Search providers for `web_search`: keyless ones that work with no setup,
+// and keyed ones the user chooses. Every provider returns the same small list.
+// Failures are classified so the caller can fail over and rest the provider.
+
+@derive(Eq, Show)
+pub struct SearchItem {
+    pub title: str
+    pub url: str
+    pub date: str
+    pub snippet: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    Exa
+    Parallel
+    Tavily
+    Tinyfish
+    Brave
+    Firecrawl
+    Searxng
+}
+
+pub const REST_SHORT_MS: u64 = 60_000u64
+pub const REST_QUOTA_MS: u64 = 900_000u64
+pub const SEARCH_TIMEOUT_NS: u64 = 10_000_000_000u64
+pub const SEARCH_MAX_BODY: u64 = 1024u64 * 1024u64
+pub const SEARCH_DEFAULT_MAX: u64 = 8u64
+
+pub fn ProviderKind.id(k: ProviderKind) -> str {
+    match k {
+        ProviderKind.Exa => "exa",
+        ProviderKind.Parallel => "parallel",
+        ProviderKind.Tavily => "tavily",
+        ProviderKind.Tinyfish => "tinyfish",
+        ProviderKind.Brave => "brave",
+        ProviderKind.Firecrawl => "firecrawl",
+        ProviderKind.Searxng => "searxng",
+    }
+}
+
+pub fn provider_name(id: str) -> str {
+    if id == "exa" { "Exa" }
+    else if id == "parallel" { "Parallel" }
+    else if id == "tavily" { "Tavily" }
+    else if id == "tinyfish" { "TinyFish" }
+    else if id == "brave" { "Brave" }
+    else if id == "firecrawl" { "Firecrawl" }
+    else if id == "searxng" { "SearXNG" }
+    else { "Web search" }
+}
+
+pub fn provider_needs_key(k: ProviderKind) -> bool {
+    match k {
+        ProviderKind.Brave | ProviderKind.Firecrawl => true,
+        _ => false,
+    }
+}
+
+/// Error from one provider attempt.
+@derive(Eq, Show)
+pub struct AttemptError {
+    pub line: str
+    pub rest_ms: u64,
+}
+
+pub fn search_url(k: ProviderKind, cfg: config.Web, base: str) -> str {
+    let root: str = if !base.is_empty() {
+        base.clone()
+    } else {
+        match k {
+            ProviderKind.Exa => "https://mcp.exa.ai/mcp".clone(),
+            ProviderKind.Parallel => "https://search.parallel.ai/mcp".clone(),
+            ProviderKind.Tavily => "https://api.tavily.com/search".clone(),
+            ProviderKind.Tinyfish => "https://agent.tinyfish.ai/mcp".clone(),
+            ProviderKind.Brave => "https://api.search.brave.com/res/v1/web/search".clone(),
+            ProviderKind.Firecrawl => "https://mcp.firecrawl.dev/v2/mcp".clone(),
+            ProviderKind.Searxng => {
+                let u = cfg.url.trim().clone()
+                if u.is_empty() { "".clone() } else if u.ends_with("/") { "${u}search".clone() } else { "${u}/search".clone() }
+            },
+        }
+    }
+    if base.is_empty() {
+        return root
+    }
+    let leaf: str = match k {
+        ProviderKind.Exa => "exa/mcp",
+        ProviderKind.Parallel => "parallel/mcp",
+        ProviderKind.Tavily => "tavily/search",
+        ProviderKind.Tinyfish => "tinyfish/mcp",
+        ProviderKind.Brave => "brave/search",
+        ProviderKind.Firecrawl => "firecrawl/mcp",
+        ProviderKind.Searxng => "searxng/search",
+    }
+    std.path.join(root, leaf.clone())
+}
+
+pub fn url_encode(s: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if safe {
+            out.push_byte(b)
+        } else {
+            let hi = (b / 16u8).to_u64()
+            let lo = (b % 16u8).to_u64()
+            out.push("%")
+            out.push(hex[hi..hi + 1u64].clone())
+            out.push(hex[lo..lo + 1u64].clone())
+        }
+    }
+    out
+}
+
+pub fn json_str_escape(s: str) -> str {
+    std.json.encode(s)
+}
+
+// --- Response parsing ------------------------------------------------------
+
+priv fn node_str(n: std.json.DocNode, key: str) -> str {
+    match n.get(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn node_bool(n: std.json.DocNode, key: str) -> bool {
+    match n.get(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn is_error_result(n: std.json.DocNode) -> bool {
+    node_bool(n.clone(), "isError")
+}
+
+priv fn first_content_text(result: std.json.DocNode) -> str {
+    match result.get("content") {
+        .Some(content) => {
+            if content.is_array() && content.len() > 0u64 {
+                match content.at(0u64) {
+                    .Some(first) => return node_str(first, "text"),
+                    .None => {},
+                }
+            }
+            ""
+        },
+        .None => "",
+    }
+}
+
+/// Extract the JSON payload from an MCP/JSON body. Returns the message that
+/// has a `result` or `error` field, skipping SSE messages with `method`.
+pub fn extract_rpc_json(body: str) -> Option<str> {
+    let trimmed = body.trim()
+    if trimmed.starts_with("{") {
+        return .Some(trimmed.clone())
+    }
+    let out: Option<str> = .None
+    for raw_line in body.split("\n") {
+        let line = raw_line.trim()
+        if !line.starts_with("data:") {
+            continue
+        }
+        let payload = line[5u64..line.len()].trim().clone()
+        if payload.is_empty() || payload == "[DONE]" {
+            continue
+        }
+        if payload.contains("\"method\"") && !payload.contains("\"result\"") && !payload.contains("\"error\"") {
+            continue
+        }
+        if payload.contains("\"result\"") || payload.contains("\"error\"") {
+            if out.is_none() {
+                out = .Some(payload.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn quota_words(text: str) -> bool {
+    let low = perm.lower_ascii_str(text.clone())
+    low.contains("quota") || low.contains("rate limit") || low.contains("rate_limit") || low.contains("too many requests") || low.contains("usage limit") || low.contains("credits") || low.contains("exhausted") || low.contains("limit reached") || low.contains("out of credits") || low.contains("insufficient")
+}
+
+pub fn classify_failure(status: u64, body: str, retry_after: Option<str>) -> AttemptError {
+    let retry_ms: Option<u64> = match retry_after {
+        .Some(v) => parse_retry_after_ms(v.clone()),
+        .None => .None,
+    }
+    if status == 429u64 {
+        let ms = match retry_ms { .Some(v) => if v > 0u64 { v } else { REST_QUOTA_MS }, .None => REST_QUOTA_MS }
+        return AttemptError { line: "rate limited (HTTP 429)", rest_ms: ms }
+    }
+    if quota_words(body.clone()) {
+        let ms = match retry_ms { .Some(v) => if v > 0u64 { v } else { REST_QUOTA_MS }, .None => REST_QUOTA_MS }
+        return AttemptError { line: "out of quota", rest_ms: ms }
+    }
+    if status == 401u64 || status == 403u64 {
+        return AttemptError { line: "the key was refused (HTTP ${status})", rest_ms: REST_SHORT_MS }
+    }
+    if status >= 500u64 {
+        return AttemptError { line: "server error (HTTP ${status})", rest_ms: REST_SHORT_MS }
+    }
+    if status < 200u64 || status > 299u64 {
+        return AttemptError { line: "HTTP ${status}", rest_ms: REST_SHORT_MS }
+    }
+    AttemptError { line: "unreadable answer", rest_ms: REST_SHORT_MS }
+}
+
+pub fn parse_retry_after_ms(v: str) -> Option<u64> {
+    let t = v.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let secs = std.num.parse_u64(t) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if secs > 86_400u64 {
+        .Some(86_400_000u64)
+    } else {
+        .Some(secs * 1000u64)
+    }
+}
+
+priv fn parse_exa_text(text: str, max: u64) -> Vec<SearchItem> {
+    let items: Vec<SearchItem> = []
+    let blocks = text.split("\n\n---\n\n")
+    for block in blocks {
+        let title = ""
+        let url = ""
+        let date = ""
+        let snippet = ""
+        let mut_mode = ""
+        for line in block.split("\n") {
+            let l = line.trim()
+            if l.starts_with("Title:") {
+                title = l[6u64..l.len()].trim().clone()
+            } else if l.starts_with("URL:") {
+                url = l[4u64..l.len()].trim().clone()
+            } else if l.starts_with("Published:") {
+                date = l[10u64..l.len()].trim().clone()
+            } else if l.starts_with("Highlights:") {
+                mut_mode = "h"
+                snippet.push(l[11u64..l.len()].trim())
+            } else if l.starts_with("Text:") {
+                mut_mode = "h"
+                snippet.push(l[5u64..l.len()].trim())
+            } else if mut_mode == "h" && !l.is_empty() {
+                if !snippet.is_empty() {
+                    snippet.push(" ")
+                }
+                snippet.push(l)
+            }
+        }
+        if !url.is_empty() {
+            items.push(SearchItem { title, url, date, snippet: clip_snippet(snippet) })
+        }
+        if items.len() >= max {
+            break
+        }
+    }
+    items
+}
+
+priv fn parallel_items(root: std.json.DocNode, max: u64) -> Vec<SearchItem> {
+    let items: Vec<SearchItem> = []
+    match root.get("results") {
+        .Some(arr) => {
+            if !arr.is_array() {
+                return items
+            }
+            let it = arr.elems()
+            let more = true
+            while more {
+                match it.next(arr) {
+                    .Some(r) => {
+                        let title = node_str(r.clone(), "title")
+                        let url = node_str(r.clone(), "url")
+                        let date = node_str(r.clone(), "publish_date")
+                        let mut_excerpts = ""
+                        match r.get("excerpts") {
+                            .Some(ex) => {
+                                if ex.is_array() {
+                                    let eit = ex.elems()
+                                    let emore = true
+                                    while emore {
+                                        match eit.next(ex) {
+                                            .Some(e) => {
+                                                let s = e.as_str() ?? ""
+                                                if !s.is_empty() {
+                                                    if !mut_excerpts.is_empty() {
+                                                        mut_excerpts.push(" ")
+                                                    }
+                                                    mut_excerpts.push(s)
+                                                }
+                                            },
+                                            .None => emore = false,
+                                        }
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                        if mut_excerpts.is_empty() {
+                            mut_excerpts = node_str(r.clone(), "snippet")
+                            if mut_excerpts.is_empty() {
+                                mut_excerpts = node_str(r.clone(), "excerpt")
+                            }
+                        }
+                        if !url.is_empty() {
+                            items.push(SearchItem { title, url, date, snippet: clip_snippet(mut_excerpts) })
+                        }
+                        if items.len() >= max {
+                            break
+                        }
+                    },
+                    .None => more = false,
+                }
+            }
+        },
+        .None => {},
+    }
+    items
+}
+
+pub fn clip_snippet(s: str) -> str {
+    let clean = html_strip_controls(s.trim().clone())
+    let flat = clean.replace("\n", " ").replace("\r", " ")
+    if flat.len() <= 320u64 {
+        return flat
+    }
+    let cut = flat.floor_char_boundary(317u64)
+    let out = flat[0..cut].trim().clone()
+    out.push("...")
+    out
+}
+
+/// Parse an Exa answer body (SSE or plain JSON) into items.
+pub fn parse_exa(body: str, max: u64) -> Option<Vec<SearchItem>> {
+    let payload = extract_rpc_json(body) ?? return .None
+    let doc = std.json.Doc.parse(payload) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if root.get("error").is_some() {
+        return .None
+    }
+    let result = match root.get("result") { .Some(v) => v, .None => return .None }
+    if is_error_result(result.clone()) {
+        return .None
+    }
+    let text = first_content_text(result.clone())
+    if text.trim().is_empty() {
+        return .None
+    }
+    .Some(parse_exa_text(text, max))
+}
+
+pub fn parse_parallel(body: str, max: u64) -> Option<Vec<SearchItem>> {
+    let payload = extract_rpc_json(body) ?? return .None
+    let doc = std.json.Doc.parse(payload) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let result = match root.get("result") { .Some(v) => v, .None => return .None }
+    if is_error_result(result.clone()) {
+        return .None
+    }
+    match result.get("structuredContent") {
+        .Some(sc) => {
+            let items = parallel_items(sc, max)
+            if !items.is_empty() {
+                return .Some(items)
+            }
+        },
+        .None => {},
+    }
+    let text = first_content_text(result.clone())
+    if !text.trim().is_empty() {
+        let inner = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .Some([]) }
+        return .Some(parallel_items(inner.root(), max))
+    }
+    .Some([])
+}
+
+pub fn parse_tavily(body: str, max: u64) -> Option<Vec<SearchItem>> {
+    let doc = std.json.Doc.parse(body.trim()) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() {
+        return .None
+    }
+    let items: Vec<SearchItem> = []
+    match root.get("results") {
+        .Some(results) => {
+            if results.is_array() {
+                let it = results.elems()
+                let more = true
+                while more {
+                    match it.next(results) {
+                        .Some(r) => {
+                            let title = node_str(r.clone(), "title")
+                            let url = node_str(r.clone(), "url")
+                            let date = node_str(r.clone(), "published_date")
+                            let snip = node_str(r.clone(), "content")
+                            if !url.is_empty() {
+                                items.push(SearchItem { title, url, date, snippet: clip_snippet(snip) })
+                            }
+                            if items.len() >= max {
+                                break
+                            }
+                        },
+                        .None => more = false,
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    .Some(items)
+}
+
+pub fn parse_tinyfish(body: str, max: u64) -> Option<Vec<SearchItem>> {
+    let payload = extract_rpc_json(body) ?? return .None
+    let doc = std.json.Doc.parse(payload) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let result = match root.get("result") { .Some(v) => v, .None => return .None }
+    if is_error_result(result.clone()) {
+        return .None
+    }
+    let text = first_content_text(result.clone())
+    if text.trim().is_empty() {
+        return .None
+    }
+    let inner = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let iroot = inner.root()
+    let items: Vec<SearchItem> = []
+    match iroot.get("results") {
+        .Some(results) => {
+            if results.is_array() {
+                let it = results.elems()
+                let more = true
+                while more {
+                    match it.next(results) {
+                        .Some(r) => {
+                            let title = node_str(r.clone(), "title")
+                            let url = node_str(r.clone(), "url")
+                            let snip = node_str(r.clone(), "snippet")
+                            if !url.is_empty() {
+                                items.push(SearchItem { title, url, date: "", snippet: clip_snippet(snip) })
+                            }
+                            if items.len() >= max {
+                                break
+                            }
+                        },
+                        .None => more = false,
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    .Some(items)
+}
+
+pub fn parse_brave(body: str, max: u64) -> Option<Vec<SearchItem>> {
+    let doc = std.json.Doc.parse(body.trim()) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let web = match root.get("web") { .Some(v) => v, .None => return .None }
+    let items: Vec<SearchItem> = []
+    match web.get("results") {
+        .Some(results) => {
+            if results.is_array() {
+                let it = results.elems()
+                let more = true
+                while more {
+                    match it.next(results) {
+                        .Some(r) => {
+                            let title = node_str(r.clone(), "title")
+                            let url = node_str(r.clone(), "url")
+                            let date = node_str(r.clone(), "age")
+                            let snip = node_str(r.clone(), "description")
+                            if !url.is_empty() {
+                                items.push(SearchItem { title, url, date, snippet: clip_snippet(snip) })
+                            }
+                            if items.len() >= max {
+                                break
+                            }
+                        },
+                        .None => more = false,
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    .Some(items)
+}
+
+pub fn parse_firecrawl(body: str, max: u64) -> Option<Vec<SearchItem>> {
+    let payload = extract_rpc_json(body) ?? return .None
+    let doc = std.json.Doc.parse(payload) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let result = match root.get("result") { .Some(v) => v, .None => return .None }
+    if is_error_result(result.clone()) {
+        return .None
+    }
+    let text = first_content_text(result.clone())
+    if text.trim().is_empty() {
+        return .None
+    }
+    let inner = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .None }
+    let iroot = inner.root()
+    let items: Vec<SearchItem> = []
+    match iroot.get("web") {
+        .Some(results) => {
+            if results.is_array() {
+                let it = results.elems()
+                let more = true
+                while more {
+                    match it.next(results) {
+                        .Some(r) => {
+                            let url = node_str(r.clone(), "url")
+                            if !url.is_empty() {
+                                items.push(SearchItem { title: node_str(r.clone(), "title"), url, date: "", snippet: clip_snippet(node_str(r.clone(), "description")) })
+                            }
+                            if items.len() >= max {
+                                break
+                            }
+                        },
+                        .None => more = false,
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    if items.is_empty() {
+        match iroot.get("results") {
+            .Some(results) => {
+                if results.is_array() {
+                    let it = results.elems()
+                    let more = true
+                    while more {
+                        match it.next(results) {
+                            .Some(r) => {
+                                let url = node_str(r.clone(), "url")
+                                if !url.is_empty() {
+                                    items.push(SearchItem { title: node_str(r.clone(), "title"), url, date: "", snippet: clip_snippet(node_str(r.clone(), "description")) })
+                                }
+                                if items.len() >= max {
+                                    break
+                                }
+                            },
+                            .None => more = false,
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    .Some(items)
+}
+
+pub fn parse_searxng(body: str, max: u64) -> Option<Vec<SearchItem>> {
+    let doc = std.json.Doc.parse(body.trim()) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    let items: Vec<SearchItem> = []
+    match root.get("results") {
+        .Some(results) => {
+            if results.is_array() {
+                let it = results.elems()
+                let more = true
+                while more {
+                    match it.next(results) {
+                        .Some(r) => {
+                            let title = node_str(r.clone(), "title")
+                            let url = node_str(r.clone(), "url")
+                            let date = node_str(r.clone(), "publishedDate")
+                            let snip = node_str(r.clone(), "content")
+                            if !url.is_empty() {
+                                items.push(SearchItem { title, url, date, snippet: clip_snippet(snip) })
+                            }
+                            if items.len() >= max {
+                                break
+                            }
+                        },
+                        .None => more = false,
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    .Some(items)
+}
+
+// --- Request building and running ------------------------------------------
+
+@derive(Eq, Show)
+pub struct WebKey {
+    pub value: str
+    pub source: str,
+}
+
+priv fn split_command(text: str) -> Option<Vec<str>> {
+    let args: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let active = false
+    let quote: u8 = 0
+    let data: Vec<u8> = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if quote != 0 {
+            if b == quote {
+                quote = 0
+                active = true
+            } else if b == 92u8 && quote == 34u8 && i + 1 < data.len() {
+                i += 1
+                cur.push_byte(data[i])
+                active = true
+            } else {
+                cur.push_byte(b)
+                active = true
+            }
+        } else if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if active {
+                let token = match try std.text.from_utf8_slice(cur.view_of()) { .Ok(t) => t, .Err(_) => return .None }
+                args.push(token)
+                cur.clear()
+                active = false
+            }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 92u8 && i + 1 < data.len() {
+            i += 1
+            cur.push_byte(data[i])
+            active = true
+        } else {
+            cur.push_byte(b)
+            active = true
+        }
+        i += 1
+    }
+    if quote != 0 {
+        return .None
+    }
+    if active {
+        let token = match try std.text.from_utf8_slice(cur.view_of()) { .Ok(t) => t, .Err(_) => return .None }
+        args.push(token)
+    }
+    .Some(args)
+}
+
+/// Resolve a web key spec (`env:NAME`, `cmd:...`, or a legacy plain value).
+pub fn resolve_web_key(spec: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let s = spec.trim()
+    if s.is_empty() {
+        return .None
+    }
+    if s.starts_with("env:") {
+        let name = s[4u64..s.len()].trim()
+        if name.is_empty() {
+            return .None
+        }
+        match std.sys.Env.var(name) {
+            .Some(v) => if v.is_empty() { .None } else { .Some(v) },
+            .None => .None,
+        }
+    } else if s.starts_with("cmd:") {
+        let argv = split_command(s[4u64..s.len()].trim().clone()) ?? return .None
+        if argv.is_empty() {
+            return .None
+        }
+        let cmd = std.sys.command(argv[0].clone())
+        let j: u64 = 1u64
+        while j < argv.len() {
+            cmd.args.push(argv[j].clone())
+            j += 1u64
+        }
+        cmd.timeout_ns = 10_000_000_000u64
+        let out = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => return .None,
+            std.sys.Nonzero { .. } => return .None,
+        }
+        let key = out.stdout.trim()
+        if key.is_empty() { .None } else { .Some(key.clone()) }
+    } else {
+        .Some(s.clone())
+    }
+}
+
+/// Services to try, in order. "auto" uses the ones that need no key; a service
+/// the user chose is used alone, so searches never go elsewhere.
+pub fn provider_order(search: str) -> Vec<ProviderKind> {
+    match search {
+        "exa" => [ProviderKind.Exa],
+        "parallel" => [ProviderKind.Parallel],
+        "tavily" => [ProviderKind.Tavily],
+        "tinyfish" => [ProviderKind.Tinyfish],
+        "brave" => [ProviderKind.Brave],
+        "firecrawl" => [ProviderKind.Firecrawl],
+        "searxng" => [ProviderKind.Searxng],
+        _ => [ProviderKind.Exa, ProviderKind.Parallel, ProviderKind.Tavily, ProviderKind.Tinyfish],
+    }
+}
+
+pub fn request_for(k: ProviderKind, cfg: config.Web, base: str, query: str, max: u64, key: Option<str>) -> transport.Request {
+    let url = search_url(k, cfg.clone(), base)
+    let mut_req = transport.Request.new(url.clone())
+    match k {
+        ProviderKind.Exa => {
+            mut_req.method = "POST"
+            mut_req.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+            mut_req.headers.push(transport.Header { name: "Accept", value: "application/json, text/event-stream" })
+            if key is .Some(kv) {
+                mut_req.headers.push(transport.Header { name: "x-api-key", value: kv.clone() })
+            }
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search_exa\",\"arguments\":{\"query\":${json_str_escape(query)},\"numResults\":${max}}}}"
+            mut_req.body.push_str(body)
+        },
+        ProviderKind.Parallel => {
+            mut_req.method = "POST"
+            mut_req.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+            mut_req.headers.push(transport.Header { name: "Accept", value: "application/json, text/event-stream" })
+            if key is .Some(kv) {
+                mut_req.headers.push(transport.Header { name: "Authorization", value: "Bearer ${kv}" })
+            }
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"web_search\",\"arguments\":{\"objective\":${json_str_escape(query)},\"search_queries\":[${json_str_escape(query)}]}}}"
+            mut_req.body.push_str(body)
+        },
+        ProviderKind.Tavily => {
+            mut_req.method = "POST"
+            mut_req.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+            if key is .Some(kv) {
+                mut_req.headers.push(transport.Header { name: "Authorization", value: "Bearer ${kv}" })
+            } else {
+                mut_req.headers.push(transport.Header { name: "X-Tavily-Access-Mode", value: "keyless" })
+            }
+            let body = "{\"query\":${json_str_escape(query)},\"max_results\":${max},\"search_depth\":\"basic\"}"
+            mut_req.body.push_str(body)
+        },
+        ProviderKind.Tinyfish => {
+            mut_req.method = "POST"
+            mut_req.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+            mut_req.headers.push(transport.Header { name: "Accept", value: "application/json, text/event-stream" })
+            if key is .Some(kv) {
+                mut_req.headers.push(transport.Header { name: "X-API-Key", value: kv.clone() })
+            } else {
+                mut_req.headers.push(transport.Header { name: "X-TinyFish-Access-Mode", value: "keyless" })
+            }
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":${json_str_escape(query)}}}}"
+            mut_req.body.push_str(body)
+        },
+        ProviderKind.Brave => {
+            mut_req.method = "GET"
+            mut_req.headers.push(transport.Header { name: "Accept", value: "application/json" })
+            if key is .Some(kv) {
+                mut_req.headers.push(transport.Header { name: "X-Subscription-Token", value: kv.clone() })
+            }
+            mut_req.url = "${url}?q=${url_encode(query)}&count=${max}"
+        },
+        ProviderKind.Firecrawl => {
+            mut_req.method = "POST"
+            mut_req.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+            mut_req.headers.push(transport.Header { name: "Accept", value: "application/json, text/event-stream" })
+            if key is .Some(kv) {
+                mut_req.headers.push(transport.Header { name: "Authorization", value: "Bearer ${kv}" })
+            }
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"firecrawl_search\",\"arguments\":{\"query\":${json_str_escape(query)},\"limit\":${max}}}}"
+            mut_req.body.push_str(body)
+        },
+        ProviderKind.Searxng => {
+            mut_req.method = "GET"
+            mut_req.headers.push(transport.Header { name: "Accept", value: "application/json" })
+            mut_req.url = "${url}?q=${url_encode(query)}&format=json"
+        },
+    }
+    mut_req
+}
+
+fn tinyfish_initialize(base: str, key: Option<str>) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    // TinyFish with a key needs an MCP initialize and session id first.
+    let url = search_url(ProviderKind.Tinyfish, config.Web.defaults(), base)
+    let req = transport.Request.new(url)
+    req.method = "POST"
+    req.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+    req.headers.push(transport.Header { name: "Accept", value: "application/json, text/event-stream" })
+    match key {
+        .Some(kv) => req.headers.push(transport.Header { name: "X-API-Key", value: kv.clone() }),
+        .None => req.headers.push(transport.Header { name: "X-TinyFish-Access-Mode", value: "keyless" }),
+    }
+    req.body.push_str("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodrun\",\"version\":\"0.1.0\"}}}")
+    match transport.complete(req, SEARCH_TIMEOUT_NS, SEARCH_MAX_BODY) {
+        .Ok(resp) => match transport.CompleteResponse.header(resp, "mcp-session-id") {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn looks_like_quota(text: str) -> bool {
+    quota_words(text.clone())
+}
+
+/// Run one provider once. Returns the items or a classified error.
+pub fn attempt(k: ProviderKind, cfg: config.Web, base: str, query: str, max: u64, key: Option<str>) -> Result<Vec<SearchItem>, AttemptError> needs { std.sys.Process, std.sys.Fs } {
+    if std.tasks.scope_cancelled() {
+        return .Err(AttemptError { line: "cancelled", rest_ms: 0u64 })
+    }
+    let mut_session: Option<str> = .None
+    if k is ProviderKind.Tinyfish && key is .Some(_) {
+        mut_session = tinyfish_initialize(base.clone(), key.clone())
+    }
+    let mut_req = request_for(k, cfg.clone(), base.clone(), query, max, key.clone())
+    if k is ProviderKind.Tinyfish && mut_session is .Some(sid) {
+        mut_req.headers.push(transport.Header { name: "Mcp-Session-Id", value: sid.clone() })
+    }
+    let resp = match transport.complete(mut_req, SEARCH_TIMEOUT_NS, SEARCH_MAX_BODY) {
+        .Ok(r) => r,
+        .Err(e) => {
+            match e {
+                transport.CompleteError.Cancelled => return .Err(AttemptError { line: "cancelled", rest_ms: 0u64 }),
+                transport.CompleteError.Timeout => return .Err(AttemptError { line: "timed out", rest_ms: REST_SHORT_MS }),
+                transport.CompleteError.TooLarge => return .Err(AttemptError { line: "answer too large", rest_ms: REST_SHORT_MS }),
+                other => return .Err(AttemptError { line: transport.CompleteError.message(other.clone()), rest_ms: REST_SHORT_MS }),
+            }
+        },
+    }
+    let retry_after = transport.CompleteResponse.header(resp, "retry-after")
+    let body = std.text.from_utf8_lossy(resp.body.view_of())
+    if resp.status < 200u64 || resp.status > 299u64 {
+        return .Err(classify_failure(resp.status, body, retry_after))
+    }
+    // MCP isError reported inside a 200 answer.
+    if body.contains("\"isError\":true") || body.contains("\"isError\": true") {
+        if quota_words(body.clone()) {
+            return .Err(AttemptError { line: "rate limited or out of quota", rest_ms: REST_QUOTA_MS })
+        }
+        return .Err(AttemptError { line: "the service refused the search", rest_ms: REST_SHORT_MS })
+    }
+    if quota_words(body.clone()) && body.len() < 2048u64 && !body.contains("\"result\"") {
+        return .Err(AttemptError { line: "rate limited or out of quota", rest_ms: REST_QUOTA_MS })
+    }
+    let parsed: Option<Vec<SearchItem>> = match k {
+        ProviderKind.Exa => parse_exa(body.clone(), max),
+        ProviderKind.Parallel => parse_parallel(body.clone(), max),
+        ProviderKind.Tavily => parse_tavily(body.clone(), max),
+        ProviderKind.Tinyfish => parse_tinyfish(body.clone(), max),
+        ProviderKind.Brave => parse_brave(body.clone(), max),
+        ProviderKind.Firecrawl => parse_firecrawl(body.clone(), max),
+        ProviderKind.Searxng => parse_searxng(body.clone(), max),
+    }
+    match parsed {
+        .Some(items) => .Ok(items),
+        .None => .Err(AttemptError { line: "unreadable answer", rest_ms: REST_SHORT_MS }),
+    }
+}

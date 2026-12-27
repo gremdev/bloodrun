@@ -5091,6 +5091,111 @@ def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
     print("PASS plugins-empty-broken-mouse-untrusted")
 
 
+def start_web_fixture():
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "web_server.py")
+    proc = subprocess.Popen(
+        ["python3", script, "--port", "0", "--parent-pid", str(os.getpid())],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    line = proc.stdout.readline().strip()
+    assert line.startswith("PORT="), f"web fixture failed: {line!r}"
+    return proc, int(line[5:])
+
+
+def test_web_search_and_fetch_rows(srv):
+    """Web search asks once before the first search and shows a foldable result row."""
+    fixture, wport = start_web_fixture()
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+            cfg_path = os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")
+            cfg = open(cfg_path).read() + f'\n[web]\nsearch = "searxng"\nurl = "http://127.0.0.1:{wport}"\n'
+            open(cfg_path, "w").write(cfg)
+            srv.set_script([
+                ("fast", reply(calls=[("w1", "web_search", {"query": "harmless"})])),
+                ("fast", reply(calls=[("w2", "web_search", {"query": "again"})])),
+                ("fast", reply("WEB_SEARCH_DONE")),
+            ])
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+            assert p.read_until("m1", 5.0), p.screen_text()
+            p.send("search something\r")
+            assert p.wait_screen("Search the web?", 8.0), p.screen_text()
+            scr = p.screen_text()
+            assert "Always allow" in scr, scr
+            assert "harmless" in scr, scr
+            time.sleep(0.4)
+            p.send("a")
+            time.sleep(0.1)
+            p.send("\r")
+            # The second search does not ask, and the answer is remembered.
+            assert p.wait_screen("WEB_SEARCH_DONE", 10.0), p.screen_text()
+            assert '"web_search"' in open(cfg_path).read(), open(cfg_path).read()
+            scr = p.screen_text()
+            assert "web search harmless" in scr, scr
+            assert "1 result" in scr, scr
+            # The results are wrapped as outside content.
+            body = srv.seen[-2][1]
+            assert "outside content from web search" in body and body.count("Web results for") == 1, body[-1500:]
+            p.send("/quit\r")
+            rc = p.wait_exit(5.0)
+            p.close()
+            assert rc == 0
+
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+            cfg_path = os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")
+            cfg = open(cfg_path).read().replace('mode = "ask"', 'mode = "full-auto"')
+            open(cfg_path, "w").write(cfg)
+            srv.set_script([
+                ("fast", reply(calls=[("f1", "web_fetch", {"url": f"http://127.0.0.1:{wport}/page"})])),
+                ("fast", reply("WEB_FETCH_DONE")),
+            ])
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+            assert p.read_until("m1", 5.0), p.screen_text()
+            p.send("read a page\r")
+            assert p.wait_screen("WEB_FETCH_DONE", 10.0), p.screen_text()
+            scr = p.screen_text()
+            assert f"web page 127.0.0.1:{wport}/page" in scr, scr
+            p.send("/quit\r")
+            rc = p.wait_exit(5.0)
+            p.close()
+            assert rc == 0
+
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+            assert p.read_until("m1", 5.0), p.screen_text()
+            p.send("/websearch\r")
+            assert p.wait_screen("Pick a search service", 5.0), p.screen_text()
+            scr = p.screen_text()
+            assert "Auto" in scr and "SearXNG" in scr, scr
+            assert "no key needed" in scr, scr
+            for _ in range(5):
+                p.send("\x1b[B")
+            p.send("\r")
+            assert p.wait_screen("Enter API key for Brave", 4.0), p.screen_text()
+            p.send("\r")
+            assert p.wait_screen("needs a key", 4.0), p.screen_text()
+            p.send("brave-secret-123")
+            assert p.wait_screen("••••", 4.0), p.screen_text()
+            assert "brave-secret" not in p.screen_text(), p.screen_text()
+            p.send("\r")
+            assert p.wait_screen("Web search uses Brave", 4.0), p.screen_text()
+            cfg = open(os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")).read()
+            assert 'search = "brave"' in cfg and "env:BRAVE_API_KEY" in cfg and "brave-secret" not in cfg, cfg
+            p.send("/quit\r")
+            rc = p.wait_exit(5.0)
+            p.close()
+            assert rc == 0
+    finally:
+        fixture.terminate()
+        try:
+            fixture.wait(timeout=3)
+        except Exception:
+            fixture.kill()
+    print("PASS 42-web-search-and-fetch-rows")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -5149,6 +5254,7 @@ def main():
         ("test_plugin_hostile_hook_does_not_freeze", test_plugin_hostile_hook_does_not_freeze),
         ("test_own_commands_arguments_and_palette", test_own_commands_arguments_and_palette),
         ("test_plugins_screen_empty_broken_mouse_and_untrusted", test_plugins_screen_empty_broken_mouse_and_untrusted),
+        ("test_web_search_and_fetch_rows", test_web_search_and_fetch_rows),
     ]
     try:
         failed = []

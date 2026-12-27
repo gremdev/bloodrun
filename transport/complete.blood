@@ -1,0 +1,156 @@
+namespace transport
+
+// Complete HTTP exchanges for the web tools: one request, one bounded body,
+// cancellable while it waits. Reuses the same curl process, config and header
+// parser as `Transport.Curl`, without needing a Transport service layer.
+
+@derive(Eq, Show)
+pub enum CompleteError {
+    BadUrl
+    BadHeader
+    TooLarge
+    Timeout
+    Cancelled
+    Transport { cause: Error }
+}
+
+pub struct CompleteResponse {
+    pub status: u64
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+}
+
+pub fn CompleteError.message(e: CompleteError) -> str {
+    match e {
+        CompleteError.BadUrl => "the address is not a valid http:// or https:// URL",
+        CompleteError.BadHeader => "a request header is not valid",
+        CompleteError.TooLarge => "the answer is larger than the limit",
+        CompleteError.Timeout => "the request timed out",
+        CompleteError.Cancelled => "cancelled",
+        CompleteError.Transport { cause } => Error.message(cause),
+    }
+}
+
+pub fn CompleteResponse.header(r: CompleteResponse, name: str) -> Option<str> {
+    for item in r.headers {
+        if std.text.eq_ignore_ascii_case(item.name, name) {
+            return .Some(item.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn complete_map(e: Error) -> CompleteError {
+    match e {
+        Error.Cancelled => CompleteError.Cancelled,
+        Error.Timeout => CompleteError.Timeout,
+        Error.BadUrl => CompleteError.BadUrl,
+        Error.BadHeader => CompleteError.BadHeader,
+        other => CompleteError.Transport { cause: other.clone() },
+    }
+}
+
+/// Run one HTTP request to completion. `timeout_ns` bounds the whole exchange;
+/// `max_body` bounds the response body bytes. Task cancellation stops the curl
+/// child within about 50 ms.
+pub fn complete(req: Request, timeout_ns: u64, max_body: u64) -> Result<CompleteResponse, CompleteError> needs { std.sys.Process, std.sys.Fs } {
+    provide { CompleteClock } {
+        complete_inner(req, timeout_ns, max_body)
+    }
+}
+
+layer CompleteClock: std.sys.Clock {
+    fn now() -> u64 { std.perf.now_ns() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.perf.now_ns().to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn complete_inner(req: Request, timeout_ns: u64, max_body: u64) -> Result<CompleteResponse, CompleteError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if std.tasks.scope_cancelled() {
+        return .Err(CompleteError.Cancelled)
+    }
+    let limit_ns: u64 = if timeout_ns == 0u64 { 10_000_000_000u64 } else { timeout_ns }
+    let opts = Options { timeout_ns: 50_000_000u64 }
+    let ex: Exchange = match try start_curl("curl", DEFAULT_TEMP_DIR, req, opts) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(complete_map(e)),
+    }
+    let deadline = std.u64.saturating_add(std.perf.now_ns(), limit_ns)
+    let head: ResponseHead = match read_head_cancel(mut ex, deadline) {
+        .Ok(h) => h,
+        .Err(e) => {
+            Exchange.cancel(move ex)
+            return .Err(e)
+        },
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    match read_body_cancel(mut ex, mut body, deadline, max_body) {
+        .Ok(_) => {},
+        .Err(e) => {
+            Exchange.cancel(move ex)
+            return .Err(e)
+        },
+    }
+    let now = std.perf.now_ns()
+    ex.timeout_ns = if deadline > now { deadline - now } else { 1u64 }
+    match finish_cancel(move ex) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    .Ok(CompleteResponse { status: head.status, headers: head.headers.clone(), body: std.bytes.Bytes.into_vec(move body) })
+}
+
+priv fn read_head_cancel(mut ex: Exchange, deadline: u64) -> Result<ResponseHead, CompleteError> needs { std.sys.Process } {
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Err(CompleteError.Cancelled)
+        }
+        if std.perf.now_ns() >= deadline {
+            return .Err(CompleteError.Timeout)
+        }
+        match try Exchange.read_head(mut ex) {
+            .Ok(h) => return .Ok(ResponseHead { status: h.status, headers: h.headers.clone() }),
+            .Err(Error.Timeout) => {},
+            .Err(e) => return .Err(complete_map(e)),
+        }
+    }
+}
+
+priv fn read_body_cancel(mut ex: Exchange, mut body: std.bytes.Bytes, deadline: u64, max_body: u64) -> Result<(), CompleteError> needs { std.sys.Process } {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Err(CompleteError.Cancelled)
+        }
+        if std.perf.now_ns() >= deadline {
+            return .Err(CompleteError.Timeout)
+        }
+        let got: Result<u64, Error> = try Exchange.read_body_within(mut ex, mut chunk, 50_000_000u64)
+        match move got {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Ok(())
+                }
+                if body.len() + n > max_body {
+                    return .Err(CompleteError.TooLarge)
+                }
+                body.push_bytes(chunk.view_of()[0..n])
+                chunk.clear()
+            },
+            .Err(Error.Timeout) => {},
+            .Err(e) => return .Err(complete_map(e)),
+        }
+    }
+}
+
+priv fn finish_cancel(move ex: Exchange) -> Result<Finished, CompleteError> needs { std.sys.Process, std.sys.Fs } {
+    if std.tasks.scope_cancelled() {
+        Exchange.cancel(move ex)
+        return .Err(CompleteError.Cancelled)
+    }
+    match try Exchange.finish(move ex) {
+        .Ok(f) => .Ok(f),
+        .Err(e) => .Err(complete_map(e)),
+    }
+}
