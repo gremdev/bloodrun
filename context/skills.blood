@@ -1,0 +1,911 @@
+namespace context
+
+// Agent Skills discovery, frozen prompt listing, `skill:` resolution and
+// `/skill-name` forcing. Pure discovery over `std.sys.Fs`; the caller freezes
+// the listing into the session prefix (see `frozen_system`) and never changes
+// it mid-session. A later call to `changes` reports drift so the caller can
+// append a note instead of rewriting the prefix.
+//
+// Roots, lowest priority first (a later root wins on a name clash):
+//   ~/.config/bloodrun/skills                       (user)
+//   <project>/.claude/skills                        (project, trusted only)
+//   <project>/.agents/skills                        (project, trusted only)
+//   <project>/.bloodrun/skills                      (project, trusted only)
+// Project folders are read only when `SkillOptions.trusted` is true. Inside one
+// root the first folder with a given name wins; clashes are reported as
+// warnings, never silently hidden.
+
+pub const DEFAULT_MAX_LISTING_BYTES: u64 = 8192
+pub const DEFAULT_MAX_DESCRIPTION: u64 = 512
+pub const DEFAULT_MAX_SKILL_FILE_BYTES: u64 = 262144
+pub const MAX_NAME_LEN: u64 = 64
+pub const MAX_SUGGESTIONS: u64 = 5
+const MAX_ROOT_ENTRIES: u64 = 1000
+const MAX_WARNINGS: u64 = 100
+
+/// One discovered skill. `root` is the skill folder; `path` is its SKILL.md.
+/// `digest` is a hex Xxh64 of the whole SKILL.md text, for change reports.
+@derive(Eq, Show)
+pub struct Skill {
+    pub name: str
+    pub description: str
+    pub root: str
+    pub path: str
+    pub digest: str,
+}
+
+/// Name and (sanitized) description parsed from one SKILL.md front block.
+@derive(Eq, Show)
+pub struct SkillMeta {
+    pub name: str
+    pub description: str,
+}
+
+@derive(Eq, Show)
+pub enum SkillError {
+    NotFound { spec: str, suggestions: Vec<str> }
+    BadPath { detail: str }
+    Escapes { detail: str }
+    TooLarge { detail: str }
+    BadSkill { detail: str },
+}
+
+pub fn SkillError.message(e: SkillError) -> str {
+    match e {
+        SkillError.NotFound { spec, suggestions } => {
+            let out = "skill not found: \"${spec}\""
+            if !suggestions.is_empty() {
+                let names: Vec<str> = []
+                for s in suggestions {
+                    names.push(s.clone())
+                }
+                out.push(" (did you mean: ${std.text.join(names, ", ")}?)")
+            }
+            out
+        },
+        SkillError.BadPath { detail } => "bad skill path: ${detail}",
+        SkillError.Escapes { detail } => "skill path escapes the skill folder: ${detail}",
+        SkillError.TooLarge { detail } => "skill file too large: ${detail}",
+        SkillError.BadSkill { detail } => "bad skill file: ${detail}",
+    }
+}
+
+/// What changed on disk compared with a frozen catalog.
+@derive(Eq, Show)
+pub enum SkillChange {
+    Added { name: str }
+    Removed { name: str }
+    Changed { name: str },
+}
+
+pub fn SkillChange.name(c: SkillChange) -> str {
+    match c {
+        SkillChange.Added { name } => name.clone(),
+        SkillChange.Removed { name } => name.clone(),
+        SkillChange.Changed { name } => name.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct SkillOptions {
+    pub home: str
+    pub project: str = ""
+    pub trusted: bool = false
+    pub max_listing_bytes: u64 = DEFAULT_MAX_LISTING_BYTES
+    pub max_description: u64 = DEFAULT_MAX_DESCRIPTION
+    pub max_skill_bytes: u64 = DEFAULT_MAX_SKILL_FILE_BYTES,
+}
+
+pub fn SkillOptions.new(home: str, project: str, trusted: bool) -> SkillOptions {
+    SkillOptions { home: home.clone(), project: project.clone(), trusted }
+}
+
+/// A frozen snapshot of every discovered skill, sorted by name. `listing` is
+/// the stable prompt text; `shown` skills appear in it (the rest are counted
+/// in `omitted` but stay resolvable). `warnings` names every skipped file.
+@derive(Eq, Show)
+pub struct Catalog {
+    pub skills: Vec<Skill>
+    pub listing: str
+    pub shown: u64
+    pub omitted: u64
+    pub warnings: Vec<str>,
+}
+
+/// Skill roots in `{home}`, `{project}`, `trusted` order, lowest priority
+/// first. Project roots appear only when trusted and project is non-empty.
+pub fn roots(opts: SkillOptions) -> Vec<str> {
+    let out: Vec<str> = []
+    if !opts.home.is_empty() {
+        out.push(std.path.join(opts.home.clone(), ".config/bloodrun/skills"))
+    }
+    if opts.trusted && !opts.project.is_empty() {
+        out.push(std.path.join(opts.project.clone(), ".claude/skills"))
+        out.push(std.path.join(opts.project.clone(), ".agents/skills"))
+        out.push(std.path.join(opts.project.clone(), ".bloodrun/skills"))
+    }
+    out
+}
+
+fn push_warning(mut warnings: Vec<str>, text: str) {
+    if warnings.len() < MAX_WARNINGS {
+        warnings.push(text.clone())
+    }
+}
+
+fn digest_of(text: str) -> str {
+    let h = std.hash.Xxh64.new(0)
+    std.hash.Xxh64.update(mut h, std.bytes.of_str(text).view_of())
+    std.text.fmt_hex_u64(std.hash.Xxh64.finish(h), 16)
+}
+
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for c: u32 in s.chars() {
+        n += 1
+    }
+    n
+}
+
+/// Collapse whitespace runs to one space, drop control characters (including
+/// C1 controls), trim, and cap at `cap` scalars with a trailing "...".
+/// A description can therefore never fake a new prompt section.
+pub fn sanitize_description(raw: str, cap: u64) -> str {
+    let cap = if cap == 0 { DEFAULT_MAX_DESCRIPTION } else { cap }
+    let out: str = ""
+    let pending_space = false
+    let count: u64 = 0
+    for c: u32 in raw.chars() {
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if !out.is_empty() {
+                pending_space = true
+            }
+            continue
+        }
+        if c < 32 || c == 127 || (c >= 128 && c <= 159) {
+            continue
+        }
+        if pending_space {
+            out.push(" ")
+            pending_space = false
+        }
+        out.push(std.text.from_scalar(c))
+        count += 1
+        if count > cap {
+            break
+        }
+    }
+    let chars: Vec<u32> = []
+    for c: u32 in out.chars() {
+        chars.push(c)
+    }
+    if chars.len() > cap {
+        let kept: str = ""
+        let i: u64 = 0
+        while i < cap && i < chars.len() {
+            kept.push(std.text.from_scalar(chars[i]))
+            i += 1
+        }
+        kept.push("...")
+        return kept
+    }
+    out
+}
+
+/// A skill name: 1..=64 chars of letters, digits, `.`, `_` or `-`, starting
+/// with a letter or digit, never "." or "..".
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || char_count(name.clone()) > MAX_NAME_LEN {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    let first = true
+    for c: u32 in name.chars() {
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46
+        if !ok {
+            return false
+        }
+        if first {
+            let alnum = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+            if !alnum {
+                return false
+            }
+            first = false
+        }
+    }
+    true
+}
+
+fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = text.clone()
+    let first_line = true
+    while true {
+        match try std.text.split_once(rest.clone(), "\n") {
+            .Ok(p) => {
+                let line = p.before.clone()
+                if line.ends_with("\r") {
+                    line = line[0..line.len() - 1].clone()
+                }
+                if first_line {
+                    if line.starts_with("\u{FEFF}") {
+                        line = line[3..line.len()].clone()
+                    }
+                    first_line = false
+                }
+                out.push(line)
+                rest = p.after.clone()
+            },
+            .Err(_) => {
+                let line = rest.clone()
+                if line.ends_with("\r") {
+                    line = line[0..line.len() - 1].clone()
+                }
+                if first_line && line.starts_with("\u{FEFF}") {
+                    line = line[3..line.len()].clone()
+                }
+                out.push(line)
+                break
+            },
+        }
+    }
+    out
+}
+
+fn trim_ws(s: str) -> str {
+    s.trim().clone()
+}
+
+fn is_blank_or_comment(line: str) -> bool {
+    let t = trim_ws(line)
+    t.is_empty() || t.starts_with("#")
+}
+
+fn indent_of(line: str) -> u64 {
+    let n: u64 = 0
+    for c: u32 in line.chars() {
+        if c == 32 {
+            n += 1
+        } else {
+            break
+        }
+    }
+    n
+}
+
+/// Parse a YAML scalar value starting at `raw` (already left-trimmed).
+/// Returns `.None` for values this reader cannot take safely (flow
+/// collections, anchors, tags, malformed quotes). Block scalars (`>`/`|`)
+/// are handled by the caller, never here.
+fn parse_plain_scalar(raw: str) -> Option<str> {
+    if raw.is_empty() {
+        return .Some("")
+    }
+    let first = raw.byte(0)
+    if first == 34 {
+        return parse_double_quoted(raw)
+    }
+    if first == 39 {
+        return parse_single_quoted(raw)
+    }
+    if first == 91 || first == 123 || first == 38 || first == 42 || first == 33 || first == 37 || first == 64 || first == 96 {
+        return .None
+    }
+    // Plain scalar: a " #" starts a comment.
+    let end = raw.len()
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        if raw.byte(i) == 32 && raw.byte(i + 1) == 35 {
+            end = i
+            break
+        }
+        i += 1
+    }
+    .Some(trim_ws(raw[0..end].clone()))
+}
+
+fn parse_double_quoted(raw: str) -> Option<str> {
+    let out: str = ""
+    let i: u64 = 1
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 34 {
+            return .Some(out)
+        }
+        if b == 92 {
+            if i + 1 >= raw.len() {
+                return .None
+            }
+            let e = raw.byte(i + 1)
+            if e == 110 {
+                out.push("\n")
+                i += 2
+                continue
+            }
+            if e == 116 {
+                out.push("\t")
+                i += 2
+                continue
+            }
+            if e == 114 {
+                out.push("\r")
+                i += 2
+                continue
+            }
+            if e == 34 {
+                out.push("\"")
+                i += 2
+                continue
+            }
+            if e == 92 {
+                out.push("\\")
+                i += 2
+                continue
+            }
+            if e == 47 {
+                out.push("/")
+                i += 2
+                continue
+            }
+            if e == 117 {
+                if i + 5 >= raw.len() {
+                    return .None
+                }
+                let hex = raw[i + 2..i + 6].clone()
+                let cp = match parse_hex4(hex.clone()) { .Some(v) => v, .None => return .None }
+                if cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+                    return .None
+                }
+                out.push(std.text.from_scalar(cp.to_u32()))
+                i += 6
+                continue
+            }
+            return .None
+        }
+        // Copy one UTF-8 scalar.
+        let step = std.bytes.utf8_step(std.bytes.of_str(raw).view_of(), i) ?? 0
+        if step == 0 {
+            return .None
+        }
+        out.push(raw[i..i + step].clone())
+        i += step
+    }
+    .None
+}
+
+fn parse_single_quoted(raw: str) -> Option<str> {
+    let out: str = ""
+    let i: u64 = 1
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 39 {
+            if i + 1 < raw.len() && raw.byte(i + 1) == 39 {
+                out.push("'")
+                i += 2
+                continue
+            }
+            return .Some(out)
+        }
+        let step = std.bytes.utf8_step(std.bytes.of_str(raw).view_of(), i) ?? 0
+        if step == 0 {
+            return .None
+        }
+        out.push(raw[i..i + step].clone())
+        i += step
+    }
+    .None
+}
+
+fn fold_lines(lines: [str], literal: bool) -> str {
+    let out: str = ""
+    let prev_blank = true
+    let first = true
+    for line in lines {
+        if first {
+            out.push(line.clone())
+            prev_blank = line.is_empty()
+            first = false
+            continue
+        }
+        if literal {
+            out.push("\n")
+            out.push(line.clone())
+        } else if line.is_empty() {
+            out.push("\n")
+        } else if prev_blank {
+            out.push(line.clone())
+        } else {
+            out.push(" ")
+            out.push(line.clone())
+        }
+        prev_blank = line.is_empty()
+    }
+    out
+}
+
+/// Split `key: value` at the first colon followed by a space or end of line.
+/// Returns (key, rest) with the key trimmed, or `.None` when there is none.
+fn split_key(line: str) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == 58 {
+            if i + 1 >= line.len() {
+                return .Some((trim_ws(line[0..i].clone()), ""))
+            }
+            let next = line.byte(i + 1)
+            if next == 32 || next == 9 {
+                return .Some((trim_ws(line[0..i].clone()), trim_ws(line[i + 1..line.len()].clone())))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn key_ok(key: str) -> bool {
+    if key.is_empty() {
+        return false
+    }
+    for c: u32 in key.chars() {
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse the YAML front block of a SKILL.md text. Returns `.None` when there
+/// is no leading `---` block. Only unindented `name:`/`description:` keys at
+/// the top level are read; the first occurrence of each wins and all other
+/// fields are ignored. Values may be plain, single- or double-quoted, or
+/// block scalars (`>` folded, `|` literal). The returned description is
+/// already sanitized and capped. Pure; never fails.
+pub fn parse_front_block(text: str) -> Option<SkillMeta> {
+    let lines = split_lines(text)
+    if lines.is_empty() || trim_ws(lines[0].clone()) != "---" {
+        return .None
+    }
+    let end: u64 = 0
+    let closed = false
+    let i: u64 = 1
+    while i < lines.len() {
+        let t = trim_ws(lines[i].clone())
+        if t == "---" || t == "..." {
+            end = i
+            closed = true
+            break
+        }
+        i += 1
+    }
+    if !closed {
+        return .None
+    }
+    let name: Option<str> = .None
+    let desc: Option<str> = .None
+    let j: u64 = 1
+    while j < end {
+        let line = lines[j].clone()
+        j += 1
+        if is_blank_or_comment(line.clone()) || indent_of(line.clone()) > 0 {
+            continue
+        }
+        let (key, rest) = match split_key(line.clone()) {
+            .Some(pair) => pair,
+            .None => continue,
+        }
+        if !key_ok(key.clone()) {
+            continue
+        }
+        let want_name = key == "name" && name is .None
+        let want_desc = key == "description" && desc is .None
+        if !want_name && !want_desc {
+            continue
+        }
+        let first = if rest.is_empty() { 0 } else { rest.byte(0) }
+        if first == 62 || first == 124 {
+            // Block scalar: gather following indented or blank lines.
+            let literal = first == 124
+            let block: Vec<str> = []
+            let base_indent: u64 = 0
+            let k = j
+            while k < end {
+                let bl = lines[k].clone()
+                if trim_ws(bl.clone()).is_empty() {
+                    block.push("")
+                    k += 1
+                    continue
+                }
+                let ind = indent_of(bl.clone())
+                if ind == 0 {
+                    break
+                }
+                if base_indent == 0 {
+                    base_indent = ind
+                }
+                let start = if ind >= base_indent { base_indent } else { ind }
+                block.push(bl[start..bl.len()].clone())
+                k += 1
+            }
+            j = k
+            let value = fold_lines(block.view_of(), literal)
+            if want_name {
+                name = .Some(trim_ws(value))
+            } else {
+                desc = .Some(value)
+            }
+            continue
+        }
+        match parse_plain_scalar(rest.clone()) {
+            .Some(value) => {
+                if want_name {
+                    name = .Some(trim_ws(value))
+                } else {
+                    desc = .Some(value)
+                }
+            },
+            .None => {
+                // Unreadable value: leave unset so the skill is skipped
+                // with a warning by the caller rather than half-parsed.
+            },
+        }
+    }
+    let n = name ?? ""
+    let d = sanitize_description(desc ?? "", DEFAULT_MAX_DESCRIPTION)
+    if !valid_name(n.clone()) || d.is_empty() {
+        return .None
+    }
+    .Some(SkillMeta { name: n, description: d })
+}
+
+fn parse_hex4(hex: str) -> Option<u64> {
+    if hex.len() != 4 {
+        return .None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let b = hex.byte(i)
+        let d: u64 = if b >= 48 && b <= 57 { b.to_u64() - 48 } else if b >= 97 && b <= 102 { b.to_u64() - 87 } else if b >= 65 && b <= 70 { b.to_u64() - 55 } else { return .None }
+        value = value * 16 + d
+        i += 1
+    }
+    .Some(value)
+}
+
+fn read_skill_file(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    // Stat first so a huge file is refused before it is read.
+    let st: std.sys.Stat = match try std.sys.Fs.stat(path) { .Ok(v) => v, .Err(_) => return .None }
+    if st.kind != std.sys.FileKind.File {
+        return .None
+    }
+    if st.len > max_bytes {
+        return .None
+    }
+    let raw: Vec<u8> = match try std.sys.Fs.read(path) { .Ok(v) => v, .Err(_) => return .None }
+    match try std.text.from_utf8_slice(raw.view_of()) { .Ok(t) => .Some(t), .Err(_) => .None }
+}
+
+/// Render the frozen listing for already-sorted skills: one `name: desc`
+/// line each under a fixed heading, truncated to `max_bytes` with a plain
+/// omission note. Same input always gives the same bytes. Returns the text
+/// and how many skills were left out.
+pub fn render_listing(skills: [Skill], max_bytes: u64) -> (str, u64) {
+    let limit = if max_bytes == 0 { DEFAULT_MAX_LISTING_BYTES } else { max_bytes }
+    if skills.is_empty() {
+        return ("", 0)
+    }
+    let heading = "Skills\n"
+    let lines: Vec<str> = []
+    for s in skills {
+        lines.push("${s.name}: ${s.description}")
+    }
+    let total = skills.len()
+    let shown: u64 = 0
+    let used = heading.len()
+    while shown < total {
+        let line_len = lines[shown].len() + 1
+        let left_after = total - shown - 1
+        let note_len = if left_after > 0 { "... and ${left_after} more (not shown; size limit)".len() + 1 } else { 0 }
+        let need = used + line_len + note_len
+        if need > limit {
+            break
+        }
+        used += line_len
+        shown += 1
+    }
+    let out = heading.clone()
+    let i: u64 = 0
+    while i < shown {
+        out.push(lines[i].clone())
+        out.push("\n")
+        i += 1
+    }
+    let omitted = total - shown
+    if omitted > 0 {
+        out.push("... and ${omitted} more (not shown; size limit)")
+        out.push("\n")
+    }
+    (out, omitted)
+}
+
+/// Names within edit distance 2 of `want` (or containing it), sorted, capped.
+pub fn close_names(names: [str], want: str) -> Vec<str> {
+    let scored: Vec<(u64, str)> = []
+    for n in names {
+        if n == want {
+            continue
+        }
+        let d = std.text.damerau_levenshtein(want, n, 2) ?? 99
+        let near = d <= 2 || n.contains(want)
+        if near {
+            scored.push((d, n.clone()))
+        }
+    }
+    scored.sort_by { a, b =>
+        if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.text.cmp(a.1, b.1) }
+    }
+    let out: Vec<str> = []
+    for p in scored {
+        if out.len() >= MAX_SUGGESTIONS {
+            break
+        }
+        out.push(p.1.clone())
+    }
+    out
+}
+
+fn find_skill(skills: [Skill], name: str) -> Option<Skill> {
+    for s in skills {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+fn all_names(skills: [Skill]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in skills {
+        out.push(s.name.clone())
+    }
+    out
+}
+
+/// Discover skills under every root in `opts`. Missing roots are fine.
+/// A broken, oversized or unparseable SKILL.md is skipped with a warning.
+/// The catalog is sorted by name and its listing is frozen at this moment.
+pub fn discover(opts: SkillOptions) -> Catalog needs { std.sys.Fs } {
+    let max_bytes = if opts.max_skill_bytes == 0 { DEFAULT_MAX_SKILL_FILE_BYTES } else { opts.max_skill_bytes }
+    let by_name: Vec<Skill> = []
+    let warnings: Vec<str> = []
+    for root in roots(opts.clone()) {
+        let listed: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(root.clone()) { .Ok(v) => v, .Err(_) => continue }
+        let dir_names: Vec<str> = []
+        for e in listed {
+            if e.kind == std.sys.FileKind.Dir || e.kind == std.sys.FileKind.Symlink {
+                dir_names.push(e.name.clone())
+            }
+        }
+        dir_names.sort()
+        let count: u64 = 0
+        for dir_name in dir_names {
+            if count >= MAX_ROOT_ENTRIES {
+                push_warning(mut warnings, "skills: too many entries in ${root}; the rest are ignored")
+                break
+            }
+            count += 1
+            let skill_root = std.path.join(root, dir_name.clone())
+            let path = std.path.join(skill_root.clone(), "SKILL.md")
+            let text = match read_skill_file(path.clone(), max_bytes) {
+                .Some(t) => t,
+                .None => {
+                    push_warning(mut warnings, "skills: skipped ${path} (missing, unreadable or over ${max_bytes} bytes)")
+                    continue
+                },
+            }
+            let meta = match parse_front_block(text.clone()) {
+                .Some(m) => m,
+                .None => {
+                    push_warning(mut warnings, "skills: skipped ${path} (no usable name/description front block)")
+                    continue
+                },
+            }
+            let skill = Skill {
+                name: meta.name.clone(),
+                description: meta.description.clone(),
+                root: skill_root.clone(),
+                path: path.clone(),
+                digest: digest_of(text.clone()),
+            }
+            // Later roots win: replace any same-named skill already found.
+            let replaced: Option<str> = .None
+            let idx: u64 = 0
+            let found = false
+            while idx < by_name.len() {
+                if by_name[idx].name == skill.name {
+                    replaced = .Some(by_name[idx].path.clone())
+                    by_name[idx] = skill.clone()
+                    found = true
+                    break
+                }
+                idx += 1
+            }
+            if !found {
+                by_name.push(skill.clone())
+            }
+            if replaced is .Some(old) {
+                push_warning(mut warnings, "skills: \"${skill.name}\" from ${skill.path} replaces ${old} (name already used)")
+            }
+        }
+    }
+    by_name.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let (listing, omitted) = render_listing(by_name.view_of(), opts.max_listing_bytes)
+    let shown = by_name.len() - omitted
+    Catalog { skills: by_name, listing, shown, omitted, warnings }
+}
+
+/// The shown skills as `SkillRef`s, ready for `frozen_system`/`Prefix.new`.
+pub fn refs(cat: Catalog) -> Vec<SkillRef> {
+    let out: Vec<SkillRef> = []
+    let i: u64 = 0
+    while i < cat.shown && i < cat.skills.len() {
+        out.push(SkillRef { name: cat.skills[i].name.clone(), description: cat.skills[i].description.clone() })
+        i += 1
+    }
+    out
+}
+
+/// Split a `skill:NAME` or `skill:NAME/relative/file` spec into name and
+/// relative path ("" for the SKILL.md itself). Pure validation only; link
+/// containment is checked in `resolve`.
+pub fn parse_skill_spec(spec: str) -> (str, str) fails { SkillError } {
+    if !spec.starts_with("skill:") {
+        fail SkillError.BadPath { detail: "\"${spec}\" does not start with skill:" }
+    }
+    let rest = spec[6..spec.len()].clone()
+    if rest.is_empty() {
+        fail SkillError.BadPath { detail: "empty skill name in \"${spec}\"" }
+    }
+    let slash = std.text.find_sub_in(rest.clone(), 0, rest.len(), "/")
+    let (name, rel) = match slash {
+        .Some(at) => (rest[0..at].clone(), rest[at + 1..rest.len()].clone()),
+        .None => (rest.clone(), ""),
+    }
+    if name.is_empty() {
+        fail SkillError.BadPath { detail: "empty skill name in \"${spec}\"" }
+    }
+    if !valid_name(name.clone()) {
+        fail SkillError.BadPath { detail: "invalid skill name \"${name}\" in \"${spec}\"" }
+    }
+    if !rel.is_empty() {
+        if rel.starts_with("/") {
+            fail SkillError.BadPath { detail: "absolute paths are not allowed in \"${spec}\"" }
+        }
+        if rel.contains("\\") || rel.contains("\0") {
+            fail SkillError.BadPath { detail: "backslashes and NUL are not allowed in \"${spec}\"" }
+        }
+        for seg in rel.split("/") {
+            if seg == ".." {
+                fail SkillError.Escapes { detail: "\"..\" is not allowed in \"${spec}\"" }
+            }
+            if seg.is_empty() {
+                fail SkillError.BadPath { detail: "empty path segment in \"${spec}\"" }
+            }
+            if seg == "." {
+                fail SkillError.BadPath { detail: "\".\" segments are not allowed in \"${spec}\"" }
+            }
+        }
+    }
+    (name, rel)
+}
+
+/// Whether `spec` is a `skill:` path for the `read` tool.
+pub fn is_skill_spec(spec: str) -> bool {
+    spec.starts_with("skill:")
+}
+
+fn is_under(path: str, root: str) -> bool {
+    if path == root {
+        return true
+    }
+    if !path.starts_with(root) {
+        return false
+    }
+    if root.ends_with("/") {
+        return true
+    }
+    path.byte(root.len()) == 47
+}
+
+/// Resolve `skill:NAME` / `skill:NAME/relative/file` against a catalog to a
+/// filesystem path for the `read` tool. Refuses `..`, absolute paths, and
+/// links whose resolved target leaves the skill folder.
+pub fn resolve(cat: Catalog, spec: str) -> str needs { std.sys.Fs } fails { SkillError } {
+    let (name, rel) = parse_skill_spec(spec)?
+    let skill = match find_skill(cat.skills.view_of(), name.clone()) {
+        .Some(s) => s,
+        .None => fail SkillError.NotFound { spec: spec.clone(), suggestions: close_names(all_names(cat.skills.view_of()), name.clone()) },
+    }
+    if rel.is_empty() {
+        return skill.path.clone()
+    }
+    let candidate = std.path.join(skill.root.clone(), rel.clone())
+    // Lexical containment first (candidate is built from validated segments,
+    // so this can only fail if the root itself is odd).
+    if !is_under(std.path.normalize(candidate.clone()), std.path.normalize(skill.root.clone())) {
+        fail SkillError.Escapes { detail: "\"${spec}\" leaves \"${skill.root}\"" }
+    }
+    // Then real containment through links, when resolution is available.
+    let real_root: str = match try std.sys.Fs.resolve(skill.root.clone()) { .Ok(v) => v, .Err(_) => "" }
+    let real_candidate: str = match try std.sys.Fs.resolve(candidate.clone()) { .Ok(v) => v, .Err(_) => "" }
+    if !real_root.is_empty() && !real_candidate.is_empty() {
+        if !is_under(real_candidate.clone(), real_root.clone()) {
+            fail SkillError.Escapes { detail: "\"${spec}\" resolves outside \"${skill.root}\" (to ${real_candidate})" }
+        }
+    }
+    let exists: bool = match try std.sys.Fs.exists(candidate.clone()) { .Ok(v) => v, .Err(_) => false }
+    if !exists {
+        fail SkillError.NotFound { spec: spec.clone(), suggestions: [] }
+    }
+    candidate
+}
+
+/// Full text to insert into the user's message for `/NAME` forcing: a header
+/// line naming the skill and its SKILL.md path, then the file text. Files
+/// over `max_bytes` are passed to `resolve`-time checks by the caller; here
+/// an oversized file is truncated at a character boundary with a note.
+/// `max_bytes` 0 means `DEFAULT_MAX_SKILL_FILE_BYTES`.
+pub fn forced_text(cat: Catalog, name: str) -> str needs { std.sys.Fs } fails { SkillError } {
+    forced_text_with_limit(cat, name, 0)?
+}
+
+/// `forced_text` with an explicit byte limit (0 = default).
+pub fn forced_text_with_limit(cat: Catalog, name: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { SkillError } {
+    let limit = if max_bytes == 0 { DEFAULT_MAX_SKILL_FILE_BYTES } else { max_bytes }
+    let clean = if name.starts_with("/") { name[1..name.len()].clone() } else { name.clone() }
+    let skill = match find_skill(cat.skills.view_of(), clean.clone()) {
+        .Some(s) => s,
+        .None => fail SkillError.NotFound { spec: clean.clone(), suggestions: close_names(all_names(cat.skills.view_of()), clean.clone()) },
+    }
+    let st: std.sys.Stat = match try std.sys.Fs.stat(skill.path.clone()) { .Ok(v) => v, .Err(_) => fail SkillError.BadSkill { detail: "cannot read ${skill.path}" } }
+    if st.kind != std.sys.FileKind.File {
+        fail SkillError.BadSkill { detail: "${skill.path} is not a regular file" }
+    }
+    let raw: Vec<u8> = match try std.sys.Fs.read(skill.path.clone()) { .Ok(v) => v, .Err(_) => fail SkillError.BadSkill { detail: "cannot read ${skill.path}" } }
+    let text: str = match try std.text.from_utf8_slice(raw.view_of()) { .Ok(v) => v, .Err(_) => fail SkillError.BadSkill { detail: "${skill.path} is not valid UTF-8 text" } }
+    let body = if text.len() > limit {
+        let cut = std.text.floor_char_boundary(text.clone(), limit)
+        "${text[0..cut]}\n[truncated: skill file was over the ${limit} byte limit]"
+    } else {
+        text.clone()
+    }
+    "Skill \"${skill.name}\" (${skill.path}):\n${body}"
+}
+
+/// Compare a frozen catalog with what is on disk now under the same options.
+/// Reports added, removed and content-changed skills, sorted by name. The
+/// frozen catalog and its listing are untouched; the caller appends a note.
+pub fn changes(cat: Catalog, opts: SkillOptions) -> Vec<SkillChange> needs { std.sys.Fs } {
+    let now = discover(opts.clone())
+    let out: Vec<SkillChange> = []
+    for s in cat.skills {
+        match find_skill(now.skills.view_of(), s.name.clone()) {
+            .Some(cur) => {
+                if cur.digest != s.digest || cur.path != s.path || cur.description != s.description {
+                    out.push(SkillChange.Changed { name: s.name.clone() })
+                }
+            },
+            .None => out.push(SkillChange.Removed { name: s.name.clone() }),
+        }
+    }
+    for s in now.skills {
+        if find_skill(cat.skills.view_of(), s.name.clone()) is .None {
+            out.push(SkillChange.Added { name: s.name.clone() })
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.name(), b.name()) }
+    out
+}
