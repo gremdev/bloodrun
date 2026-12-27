@@ -1,0 +1,339 @@
+namespace app
+
+// Local fake MCP server (python3), no network, no paid model.
+
+priv fn mcp_test_script() -> str {
+    r#"#!/usr/bin/env python3
+import sys, json
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fake-py","version":"1.0"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc":"2.0","id":mid,"result":{"tools":[
+            {"name":"echo","title":"Echo","description":"Echo the text back","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]},"annotations":{"readOnlyHint":True}},
+            {"name":"failer","description":"Always reports bad arguments","inputSchema":{"type":"object","properties":{"x":{"type":"integer"}},"additionalProperties":False}}
+        ]}})
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "echo":
+            send({"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":"echo:" + str(args.get("text",""))}],"isError":False}})
+        elif name == "failer":
+            send({"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":"invalid arguments: missing required property 'x'"}],"isError":True}})
+        else:
+            send({"jsonrpc":"2.0","id":mid,"error":{"code":-32602,"message":"Invalid params: unknown tool"}})
+    elif mid is not None:
+        send({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"method not found"}})
+"#
+}
+
+priv fn mcp_fail_script() -> str {
+    r#"#!/usr/bin/env python3
+import sys, os
+tok = os.environ.get("SECRET_TOKEN", "none")
+sys.stderr.write("fatal: cannot load config\n")
+sys.stderr.write("token=" + tok + " API_KEY=leakme-777\n")
+sys.stderr.flush()
+sys.exit(3)
+"#
+}
+
+priv fn mcp_write_script(path: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path.clone(), body)?
+}
+
+priv fn mcp_spec(name: str, args: Vec<str>) -> mcpc.Server {
+    mcpc.Server {
+        name: name.clone(),
+        program: "python3".clone(),
+        args: args.clone(),
+        cwd: "".clone(),
+        env: [],
+        origin: mcpc.Origin.User,
+        project_file: "",
+        start_timeout_ms: 5000u64,
+        call_timeout_ms: 5000u64,
+        idle_stop_ms: 300000u64,
+        url: "",
+    }
+}
+
+priv fn mcp_settings(mode: config.Mode, allow: Vec<str>) -> config.Settings {
+    let s: config.Settings = config.Settings.defaults()
+    s.mode = mode
+    s.allow = allow.clone()
+    s
+}
+
+layer Approver.McpTestAllow: Approver {
+    fn decide(req: ApprovalRequest) -> bool {
+        let _ = req
+        true
+    }
+}
+
+test "load mcp servers keeps untrusted project servers off" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "app-mcp-load")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let user: str = std.path.join(tmp.path(), "user.toml")
+        let proj: str = std.path.join(tmp.path(), "project.toml")
+        std.sys.write_text(user.clone(), "[mcp_servers.userone]\ncommand = \"python3\"\nargs = []\n")?
+        std.sys.write_text(proj.clone(), "[mcp_servers.projone]\ncommand = \"python3\"\nargs = []\n")?
+        let (off, p1) = load_servers(user.clone(), proj.clone(), false)
+        assert p1.is_empty()
+        assert off.len() == 1u64
+        assert off[0].name == "userone"
+        assert off[0].origin == mcpc.Origin.User
+        let (on, p2) = load_servers(user, proj, true)
+        assert p2.is_empty()
+        assert on.len() == 2u64
+        assert on[0].name == "projone"
+        assert on[0].origin == mcpc.Origin.Project
+        assert on[1].name == "userone"
+    }
+}
+
+test "mcp host starts lazily, lists, describes, calls, suggests names and shows schema on bad args" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            provide { Approver.McpTestAllow } {
+                std.sys.Env.Test.set("PATH", "/opt/homebrew/bin:/usr/bin:/bin")
+                std.sys.Env.Test.set("HOME", "/tmp")
+                let tmp = std.r#test.TempDir.new_in("/tmp", "app-mcp-run")?
+                defer std.r#test.TempDir.close_quiet(move tmp)
+                let script: str = std.path.join(tmp.path(), "fake_mcp.py")
+                mcp_write_script(script.clone(), mcp_test_script())?
+                let spec: mcpc.Server = mcp_spec("fake", [script.clone()])
+                let host: McpHost = McpHost.new([spec.clone()], std.path.join(tmp.path(), "spill"))
+                defer McpHost.close(move host)
+                // Nothing starts at launch.
+                assert host.ui_rows()[0].state == "not started"
+                assert host.ui_rows()[0].tool_count == 0u64
+                let ctx: perm.Context = perm.Context { mode: config.Mode.Ask, project: tmp.path() }
+                // list all starts the server lazily and lists both tools.
+                let r_list: tools.ToolResult = run_mcp_tool(mut host, "c1".clone(), "{\"action\":\"list\"}", mcp_settings(config.Mode.Ask, []), ctx.clone(), { move _ => () })
+                assert r_list.ok
+                assert r_list.text.contains("echo")
+                assert r_list.text.contains("failer")
+                assert host.ui_rows()[0].state == "running"
+                assert host.ui_rows()[0].tool_count == 2u64
+                // describe accepts server.tool with no separate server.
+                let r_desc: tools.ToolResult = run_mcp_tool(mut host, "c2".clone(), "{\"action\":\"describe\",\"tool\":\"fake.echo\"}", mcp_settings(config.Mode.Ask, []), ctx.clone(), { move _ => () })
+                assert r_desc.ok
+                assert r_desc.text.contains("input schema")
+                assert r_desc.text.contains("\"text\"")
+                assert r_desc.text.contains("read-only")
+                // call with arguments as a JSON string and a rule allowing it.
+                let r_call: tools.ToolResult = run_mcp_tool(mut host, "c3".clone(), "{\"action\":\"call\",\"server\":\"fake\",\"tool\":\"echo\",\"arguments\":\"{\\\"text\\\":\\\"hi\\\"}\"}", mcp_settings(config.Mode.Ask, ["mcp(fake.echo)"]), ctx.clone(), { move _ => () })
+                assert r_call.ok
+                assert r_call.text.contains("echo:hi")
+                // tool written server/tool.
+                let r_call2: tools.ToolResult = run_mcp_tool(mut host, "c4".clone(), "{\"action\":\"call\",\"tool\":\"fake/echo\",\"arguments\":{\"text\":\"yo\"}}", mcp_settings(config.Mode.Ask, ["mcp(fake.*)"]), ctx.clone(), { move _ => () })
+                assert r_call2.ok
+                assert r_call2.text.contains("echo:yo")
+                // Ask mode with no rule asks; with the allow approver it runs.
+                let r_ask: tools.ToolResult = run_mcp_tool(mut host, "c5".clone(), "{\"action\":\"call\",\"server\":\"fake\",\"tool\":\"echo\",\"arguments\":{\"text\":\"ask\"}}", mcp_settings(config.Mode.Ask, []), ctx.clone(), { move _ => () })
+                assert r_ask.ok
+                // Unknown tool and server answer with the closest names.
+                let r_bad_tool: tools.ToolResult = run_mcp_tool(mut host, "c6".clone(), "{\"action\":\"describe\",\"server\":\"fake\",\"tool\":\"echoo\"}", mcp_settings(config.Mode.Ask, []), ctx.clone(), { move _ => () })
+                assert !r_bad_tool.ok
+                assert r_bad_tool.text.contains("Closest") && r_bad_tool.text.contains("echo")
+                let r_bad_srv: tools.ToolResult = run_mcp_tool(mut host, "c7".clone(), "{\"action\":\"list\",\"server\":\"fak\"}", mcp_settings(config.Mode.Ask, []), ctx.clone(), { move _ => () })
+                assert !r_bad_srv.ok
+                assert r_bad_srv.text.contains("Closest") && r_bad_srv.text.contains("fake")
+                // Bad arguments from the server include the tool schema in the result.
+                let r_fail: tools.ToolResult = run_mcp_tool(mut host, "c8".clone(), "{\"action\":\"call\",\"server\":\"fake\",\"tool\":\"failer\",\"arguments\":{}}", mcp_settings(config.Mode.Ask, ["mcp(fake.*)"]), ctx.clone(), { move _ => () })
+                assert !r_fail.ok
+                assert r_fail.text.contains("invalid arguments")
+                assert r_fail.text.contains("Input schema")
+                assert r_fail.text.contains("\"x\"")
+                // Read-only plan mode refuses a tool the server does not mark read-only.
+                let plan_ctx: perm.Context = perm.Context { mode: config.Mode.PlanOnly, project: tmp.path() }
+                let r_plan: tools.ToolResult = run_mcp_tool(mut host, "c9".clone(), "{\"action\":\"call\",\"server\":\"fake\",\"tool\":\"echo\",\"arguments\":{\"text\":\"x\"}}", mcp_settings(config.Mode.PlanOnly, ["mcp(fake.echo)"]), plan_ctx.clone(), { move _ => () })
+                assert r_plan.ok
+                let r_plan_bad: tools.ToolResult = run_mcp_tool(mut host, "c10".clone(), "{\"action\":\"call\",\"server\":\"fake\",\"tool\":\"failer\",\"arguments\":{}}", mcp_settings(config.Mode.PlanOnly, ["mcp(fake.*)"]), plan_ctx.clone(), { move _ => () })
+                assert r_plan_bad.status == tools.Status.Deny
+                // Toggle off for the session, then on again.
+                let on: bool = host.toggle("fake".clone())
+                assert !on
+                assert host.ui_rows()[0].state == "off"
+                let r_off: tools.ToolResult = run_mcp_tool(mut host, "c11".clone(), "{\"action\":\"list\",\"server\":\"fake\"}", mcp_settings(config.Mode.Ask, []), ctx.clone(), { move _ => () })
+                assert !r_off.ok && r_off.text.contains("switched off")
+                let on2: bool = host.toggle("fake".clone())
+                assert on2
+                // Restart starts it again with its tools.
+                match host.restart("fake".clone()) {
+                    .Ok(n) => assert n == 2u64,
+                    .Err(_) => assert false,
+                }
+                assert host.ui_rows()[0].state == "running"
+            }
+        }
+    }
+}
+
+priv fn mcp_build_model() -> core.Model {
+    core.Model {
+        id: "fake-1",
+        provider: "fake",
+        wire: core.Wire.AnthropicMessages,
+        limits: core.Limits { window: .Some(200000), input: .Some(180000), output: .Some(8192), source: core.LimitSource.Setting, checked_at: 0 },
+        r#in: [core.Modality.Text],
+        tools: true,
+        price: core.Price { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 },
+        cache: core.Cache { mode: core.CacheMode.Explicit, min_tokens: 1, ttls: [300] },
+    }
+}
+
+test "mcp tool is listed only when servers are set up, and an old session keeps its own list" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("app-mcp-tools-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let root = std.path.join(dir.clone(), "data")
+        let settings = config.Settings.defaults()
+        let prov = provider.Provider.from_config("fake", config.Provider { wire: core.Wire.AnthropicMessages, url: "http://127.0.0.1:11434/v1", key: "" })
+        let model = mcp_build_model()
+        let cache = provider.LimitCache.open(std.path.join(root.clone(), "limits.json"))
+        let store = session.Store.new(root.clone())
+        let mem_opts = context.MemoryOptions { home: std.path.join(dir.clone(), "home"), xdg_config_home: "", project: dir.clone(), trusted: false, max_bytes: 1024u64 }
+        let sk_opts = context.SkillOptions { home: std.path.join(dir.clone(), "home"), project: dir.clone(), trusted: false, max_listing_bytes: 1024u64, max_description: 100u64, max_skill_bytes: 1024u64 }
+        let cat = context.discover(sk_opts.clone())
+        let res = SessionResources { catalog: cat.clone(), memory: context.load(mem_opts.clone()), memory_opts: mem_opts.clone(), skill_opts: sk_opts.clone(), frozen_system: "sys".clone(), warnings: [] }
+        // A new session with no servers has no mcp tool.
+        let sess0 = session.Store.create(store, "a", dir.clone())?
+        let sid0 = sess0.meta.id.clone()
+        let lp0 = build_loop(settings.clone(), dir.clone(), root.clone(), prov.clone(), model.clone(), .None, cache.clone(), move sess0, 5u64, false, 4u64, res.clone())
+        close_loop_session(move lp0)
+        match load_saved_prefix(root.clone(), sid0.clone()) {
+            .Some((_, _, tools_opt)) => {
+                match tools_opt {
+                    .Some(ts) => {
+                        for t in ts { assert t.name != "mcp" }
+                    },
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+        // A new session with a server lists the one mcp tool naming it.
+        let specs: Vec<mcpc.Server> = [mcp_spec("fake", [])]
+        let sess1 = session.Store.create(store, "b", dir.clone())?
+        let sid1 = sess1.meta.id.clone()
+        let lp1 = build_loop(settings.clone(), dir.clone(), root.clone(), prov.clone(), model.clone(), .None, cache.clone(), move sess1, 5u64, false, 4u64, res.clone(), .None, specs.clone())
+        close_loop_session(move lp1)
+        match load_saved_prefix(root.clone(), sid1.clone()) {
+            .Some((_, _, tools_opt)) => {
+                match tools_opt {
+                    .Some(ts) => {
+                        let found = false
+                        for t in ts {
+                            if t.name == "mcp" {
+                                found = true
+                                assert t.description.contains("fake")
+                            }
+                        }
+                        assert found
+                    },
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+        // Reopening the old session keeps its saved tool list.
+        let sess2 = session.Store.open(store, sid0.clone())?
+        let lp2 = build_loop(settings.clone(), dir.clone(), root.clone(), prov.clone(), model.clone(), .None, cache.clone(), move sess2, 5u64, false, 4u64, res.clone(), .None, specs.clone())
+        close_loop_session(move lp2)
+        match load_saved_prefix(root.clone(), sid0.clone()) {
+            .Some((_, _, tools_opt)) => {
+                match tools_opt {
+                    .Some(ts) => {
+                        for t in ts { assert t.name != "mcp" }
+                    },
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "mcp host stops a server after its idle timeout and starts it again on use" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/opt/homebrew/bin:/usr/bin:/bin")
+            std.sys.Env.Test.set("HOME", "/tmp")
+            let tmp = std.r#test.TempDir.new_in("/tmp", "app-mcp-idle")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let script: str = std.path.join(tmp.path(), "fake_mcp.py")
+            mcp_write_script(script.clone(), mcp_test_script())?
+            let spec: mcpc.Server = mcp_spec("fake", [script.clone()])
+            spec.idle_stop_ms = 5u64
+            let host: McpHost = McpHost.new([spec.clone()], std.path.join(tmp.path(), "spill"))
+            defer McpHost.close(move host)
+            match host.ensure_tools("fake".clone()) {
+                .Ok(n) => assert n == 2u64,
+                .Err(_) => assert false,
+            }
+            assert host.ui_rows()[0].state == "running"
+            let start_ns: u64 = std.perf.now_ns()
+            while std.perf.now_ns() - start_ns < 8_000_000u64 {
+            }
+            let stopped: Vec<str> = host.sweep()
+            assert stopped.len() == 1u64 && stopped[0] == "fake"
+            assert host.ui_rows()[0].state == "not started"
+            match host.ensure_tools("fake".clone()) {
+                .Ok(n) => assert n == 2u64,
+                .Err(_) => assert false,
+            }
+            assert host.ui_rows()[0].state == "running"
+        }
+    }
+}
+
+test "failed mcp server shows command and redacts stderr secrets" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            provide { Approver.McpTestAllow } {
+            std.sys.Env.Test.set("PATH", "/opt/homebrew/bin:/usr/bin:/bin")
+            std.sys.Env.Test.set("HOME", "/tmp")
+            let tmp = std.r#test.TempDir.new_in("/tmp", "app-mcp-fail")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let script: str = std.path.join(tmp.path(), "fail_mcp.py")
+            mcp_write_script(script.clone(), mcp_fail_script())?
+            let spec: mcpc.Server = mcp_spec("broken", [script.clone()])
+            spec.env = [("SECRET_TOKEN", "supersecret99")]
+            let host: McpHost = McpHost.new([spec.clone()], std.path.join(tmp.path(), "spill"))
+            defer McpHost.close(move host)
+            let ctx: perm.Context = perm.Context { mode: config.Mode.Ask, project: tmp.path() }
+            let r: tools.ToolResult = run_mcp_tool(mut host, "f1".clone(), "{\"action\":\"list\",\"server\":\"broken\"}", mcp_settings(config.Mode.Ask, []), ctx.clone(), { move _ => () })
+            assert !r.ok
+            assert r.text.contains("command:")
+            assert r.text.contains("python3")
+            assert r.text.contains("broken")
+            assert !r.text.contains("supersecret99")
+            assert !r.text.contains("leakme-777")
+            let rows = host.ui_rows()
+            assert rows[0].state == "failed"
+            assert rows[0].error_text.contains("command:")
+            assert !rows[0].error_text.contains("supersecret99")
+            }
+        }
+    }
+}

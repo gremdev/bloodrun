@@ -4320,6 +4320,263 @@ def test_clipboard_image_paste(srv):
         print("PASS 59-clipboard-image-paste")
 
 
+MCP_FAKE_PY = r"""
+import sys, json
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        msg = json.loads(line)
+    except Exception:
+        continue
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fake-py","version":"1.0"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc":"2.0","id":mid,"result":{"tools":[
+            {"name":"echo","title":"Echo","description":"Echo the text back","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]},"annotations":{"readOnlyHint":True}},
+            {"name":"failer","description":"Always reports bad arguments","inputSchema":{"type":"object","properties":{"x":{"type":"integer"}},"additionalProperties":False}}
+        ]}})
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "echo":
+            send({"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":"echo:" + str(args.get("text",""))}],"isError":False}})
+        elif name == "failer":
+            send({"jsonrpc":"2.0","id":mid,"result":{"content":[{"type":"text","text":"invalid arguments: missing required property 'x'"}],"isError":True}})
+        else:
+            send({"jsonrpc":"2.0","id":mid,"error":{"code":-32602,"message":"Invalid params: unknown tool"}})
+    elif mid is not None:
+        send({"jsonrpc":"2.0","id":mid,"error":{"code":-32601,"message":"method not found"}})
+"""
+
+MCP_FAIL_PY = r"""
+import sys, os
+tok = os.environ.get("SECRET_TOKEN", "none")
+sys.stderr.write("fatal: cannot load config\n")
+sys.stderr.write("token=" + tok + " API_KEY=leakme-777\n")
+sys.stderr.flush()
+sys.exit(3)
+"""
+
+
+def test_mcp_screen_tool_and_always_allow(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        script = os.path.join(td, "fake_mcp.py")
+        _write(script, MCP_FAKE_PY)
+        cfg = _cfg_path(env)
+        with open(cfg, "a") as f:
+            f.write("\n[mcp_servers.fake]\ncommand = \"python3\"\nargs = [%s]\nidle_timeout_ms = 60000\n" % json.dumps(script))
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        # /mcp opens from the palette and lists the server as not started.
+        p.send("\x0b")
+        assert p.wait_screen("Type a command", 4.0), p.screen_text()
+        p.send("mcp")
+        p.drain(0.15)
+        p.send("\r")
+        assert p.wait_screen("MCP servers", 4.0), p.screen_text()
+        assert p.wait_screen("not started", 3.0), f"MCP screen missing server state:\n{p.screen_text()}"
+        scr80 = p.screen_text()
+        print("MCP SCREEN 80x24:\n" + scr80)
+        assert "fake" in scr80 and "not started" in scr80, scr80
+        assert "Tools" in scr80 and "Restart" in scr80 and "On/off" in scr80, scr80
+        # Enter lists the server's tools (starts it lazily).
+        p.send("\r")
+        assert p.wait_screen("echo", 8.0), f"Tools not shown:\n{p.screen_text()}"
+        assert p.wait_screen("running", 5.0), f"Server not running after Enter:\n{p.screen_text()}"
+        scr = p.screen_text()
+        assert "2 tools" in scr and "failer" in scr, scr
+        assert "server claims read-only" in scr, scr
+        print("MCP SCREEN TOOLS 80x24:\n" + scr)
+        # Mouse click on Restart.
+        pos = p.screen.find("Restart")
+        assert pos is not None, p.screen_text()
+        p.mouse_click(pos[1] + 1, pos[0])
+        assert p.wait_screen("restarted fake", 8.0), f"Restart click failed:\n{p.screen_text()}"
+        # t switches off and on for this session.
+        p.send("t")
+        assert p.wait_screen("switched off", 4.0), p.screen_text()
+        scr = p.screen_text()
+        assert "[off]" in scr, scr
+        p.send("t")
+        assert p.wait_screen("not started", 4.0), f"Toggling on failed:\n{p.screen_text()}"
+        # Esc returns to the session.
+        p.send("\x1b")
+        assert p.wait_gone_screen("MCP servers", 4.0), p.screen_text()
+        # Check 120x40 layout in a second process on the same config.
+        p.send("\x15")
+        p.drain(0.1)
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        p2.send("\x0b")
+        assert p2.wait_screen("Type a command", 4.0), p2.screen_text()
+        p2.send("mcp\r")
+        assert p2.wait_screen("MCP servers", 4.0), p2.screen_text()
+        assert p2.wait_screen("not started", 3.0), p2.screen_text()
+        scr120 = p2.screen_text()
+        print("MCP SCREEN 120x40:\n" + scr120)
+        assert "fake" in scr120 and "not started" in scr120, scr120
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("MCP servers", 3.0), p2.screen_text()
+
+        # A tool call from the model asks first, shows server/tool/arguments,
+        # offers Always allow, and saves the rule.
+        before = len(srv.seen)
+        srv.set_script([
+            ("fast", reply(calls=[("mc1", "mcp", {"action": "call", "server": "fake", "tool": "echo", "arguments": "{\"text\":\"hi\"}"})])),
+            ("fast", reply("MCP_DONE")),
+        ])
+        m = p2.mark()
+        p2.send("call it\r")
+        assert p2.wait_screen("Use echo from fake?", 10.0), f"MCP call did not ask:\n{p2.screen_text()}"
+        ask_scr = p2.screen_text()
+        assert "server: fake" in ask_scr and "tool: echo" in ask_scr and '"hi"' in ask_scr, f"Question missing call details:\n{ask_scr}"
+        assert "Always allow mcp(fake.echo)" in ask_scr, f"Always allow missing:\n{ask_scr}"
+        print("MCP APPROVAL 120x40:\n" + ask_scr)
+        assert wait_seen(srv, before + 1, 6.0, p2), "model request did not arrive"
+        body = json.loads(srv.seen[before][1])
+        names = [t.get("name") for t in body.get("tools", [])]
+        assert "mcp" in names, f"mcp tool missing from request: {names}"
+        mcp_def = [t for t in body.get("tools", []) if t.get("name") == "mcp"][0]
+        assert "fake" in mcp_def.get("description", ""), mcp_def
+        time.sleep(0.35)
+        p2.send("a\r")
+        assert p2.read_until("MCP_DONE", 10.0, start_pos=m), f"Always allow did not finish turn:\n{p2.screen_text()}"
+        assert "Always allowed mcp(fake.echo)" in p2.screen_text(), p2.screen_text()
+        cfg_text = open(cfg).read()
+        assert "mcp(fake.echo)" in cfg_text and "permissions" in cfg_text, cfg_text
+        # The tool result reached the model.
+        assert wait_seen(srv, before + 2, 6.0, p2), "second model request did not arrive"
+        body2 = json.loads(srv.seen[before + 1][1])
+        assert "echo:hi" in json.dumps(body2), "tool result not sent to the model"
+        assert body2.get("tools") == body.get("tools"), "tool list changed during the session"
+        # The saved rule allows the next call without a question.
+        srv.set_script([
+            ("fast", reply(calls=[("mc2", "mcp", {"action": "call", "server": "fake", "tool": "echo", "arguments": {"text": "again"}})])),
+            ("fast", reply("MCP_DONE2")),
+        ])
+        m2 = p2.mark()
+        p2.send("again\r")
+        assert p2.read_until("MCP_DONE2", 10.0, start_pos=m2), f"Allowed call failed:\n{p2.screen_text()}"
+        assert "Allow this action?" not in p2.screen_text(), "Saved rule still asked"
+        p2.send("\x15")
+        p2.drain(0.1)
+        p2.send("/quit\r")
+        assert p2.wait_exit(4.0) == 0
+        p2.close()
+        time.sleep(0.3)
+        r = subprocess.run(["pgrep", "-f", script], capture_output=True)
+        assert r.returncode != 0, f"MCP server process left behind after quit: {r.stdout!r}"
+        print("PASS mcp screen, lazy start, tools, restart, toggle, approval, always allow")
+
+
+def test_mcp_empty_and_failed_screen(srv):
+    # No servers: short example and the settings file path.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("\x0b")
+        assert p.wait_screen("Type a command", 4.0), p.screen_text()
+        p.send("mcp\r")
+        assert p.wait_screen("No MCP servers are set up.", 4.0), p.screen_text()
+        scr = p.screen_text()
+        print("MCP EMPTY 80x24:\n" + scr)
+        assert "[mcp_servers.files]" in scr and "some-mcp-server" in scr, scr
+        assert "config.toml" in scr, scr
+        p.send("\x1b")
+        assert p.wait_gone_screen("MCP servers", 3.0), p.screen_text()
+        p.send("\x15")
+        p.drain(0.1)
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+
+    # A failing server shows the command and redacted stderr; an untrusted
+    # project server does not appear at all.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        script = os.path.join(td, "fail_mcp.py")
+        _write(script, MCP_FAIL_PY)
+        cfg = _cfg_path(env)
+        with open(cfg, "a") as f:
+            f.write("\n[mcp_servers.broken]\ncommand = \"python3\"\nargs = [%s]\n\n[mcp_servers.broken.env]\nSECRET_TOKEN = \"supersecret99\"\n" % json.dumps(script))
+        os.makedirs(os.path.join(proj, ".bloodrun"), exist_ok=True)
+        _write(os.path.join(proj, ".bloodrun", "config.toml"), "[mcp_servers.projonly]\ncommand = \"python3\"\nargs = [\"-c\", \"import sys; sys.exit(0)\"]\n")
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("\x0b")
+        assert p.wait_screen("Type a command", 4.0), p.screen_text()
+        p.send("mcp\r")
+        assert p.wait_screen("MCP servers", 4.0), p.screen_text()
+        assert p.wait_screen("broken", 3.0), p.screen_text()
+        scr = p.screen_text()
+        assert "projonly" not in scr, f"Untrusted project server shown:\n{scr}"
+        p.send("\r")
+        assert p.wait_screen("failed", 8.0), f"Failure state missing:\n{p.screen_text()}"
+        assert p.wait_screen("last error output", 4.0), f"stderr tail missing:\n{p.screen_text()}"
+        scr2 = p.screen_text()
+        print("MCP FAILED 80x24:\n" + scr2)
+        assert "python3" in scr2 and "fatal: cannot load config" in scr2, scr2
+        assert "supersecret99" not in scr2 and "leakme-777" not in scr2, scr2
+        p.send("\x1b")
+        assert p.wait_gone_screen("MCP servers", 3.0), p.screen_text()
+        p.send("\x15")
+        p.drain(0.1)
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+        print("PASS mcp empty and failed screens")
+
+
+def test_mcp_idle_stop(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        script = os.path.join(td, "fake_mcp.py")
+        _write(script, MCP_FAKE_PY)
+        cfg = _cfg_path(env)
+        with open(cfg, "a") as f:
+            f.write("\n[mcp_servers.fake]\ncommand = \"python3\"\nargs = [%s]\nidle_timeout_ms = 300\n\n[permissions]\nallow = [\"mcp(fake.echo)\"]\n" % json.dumps(script))
+        srv.set_script([
+            ("fast", reply(calls=[("mc1", "mcp", {"action": "call", "server": "fake", "tool": "echo", "arguments": {"text": "idle"}})])),
+            ("fast", reply("IDLE_DONE")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("go\r")
+        assert p.wait_screen("IDLE_DONE", 10.0), p.screen_text()
+        alive = subprocess.run(["pgrep", "-f", script], capture_output=True)
+        assert alive.returncode == 0, "MCP server did not start for the call"
+        end = time.monotonic() + 3.0
+        gone = False
+        while time.monotonic() < end:
+            p.drain(0.1)
+            if subprocess.run(["pgrep", "-f", script], capture_output=True).returncode != 0:
+                gone = True
+                break
+        assert gone, "MCP server still running after its idle timeout"
+        p.send("\x15")
+        p.drain(0.1)
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+        print("PASS mcp idle stop")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -4370,6 +4627,9 @@ def main():
         ("test_chat_history_edges", test_chat_history_edges),
         ("test_at_bang_paste_and_attachments", test_at_bang_paste_and_attachments),
         ("test_clipboard_image_paste", test_clipboard_image_paste),
+        ("test_mcp_screen_tool_and_always_allow", test_mcp_screen_tool_and_always_allow),
+        ("test_mcp_empty_and_failed_screen", test_mcp_empty_and_failed_screen),
+        ("test_mcp_idle_stop", test_mcp_idle_stop),
     ]
     try:
         for name, fn in tests:
