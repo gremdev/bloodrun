@@ -5518,6 +5518,35 @@ def test_one_shot_reads_piped_text(srv):
     print("PASS one-shot-reads-piped-text")
 
 
+def test_command_line_options(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port, with_provider=True)
+        run = lambda *a: subprocess.run([BIN, *a], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        for args, want in ((["--modell", "x"], "unknown option --modell"), (["--mode", "yolo"], "--mode is ask"), (["--model"], "--model needs a value")):
+            r = run(*args)
+            assert r.returncode == 2 and want in r.stderr and "bloodrun --help" in r.stderr, (args, r)
+        assert run("-v").stdout.startswith("bloodrun 0.")
+        srv.set_script([("fast", reply("FIRST_OK")), ("fast", reply("SECOND_OK")), ("fast", reply("THIRD_OK"))])
+        base = len(srv.seen)
+        p = PtyProc(["-m", "local/m1", "say the", "first thing"], env, cwd=proj)
+        try:
+            assert p.wait_screen("FIRST_OK", 8.0), p.screen_text()
+            assert "say the first thing" in srv.seen[base][1], srv.seen[base][1][-400:]
+        finally:
+            p.close()
+            p.proc.wait(5)
+        r = run("-c", "-m", "local/m1", "-p", "and the second")
+        assert r.returncode == 0 and "SECOND_OK" in r.stdout, r
+        assert "say the first thing" in srv.seen[base + 1][1], "-p -c did not go on with the last chat"
+        p = PtyProc(["-c", "-m", "local/m1", "third"], env, cwd=proj)
+        try:
+            assert p.wait_screen("THIRD_OK", 8.0), p.screen_text()
+            assert "FIRST_OK" in p.screen_text() and "and the second" in p.screen_text(), p.screen_text()
+        finally:
+            p.close()
+    print("PASS command-line-options")
+
+
 def test_trust_only_what_was_shown(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
@@ -5968,6 +5997,7 @@ def main():
         ("test_env_key_fallback_typed_ref_and_damaged_keys", test_env_key_fallback_typed_ref_and_damaged_keys),
         ("test_question_tool_flow_and_copy", test_question_tool_flow_and_copy),
         ("test_one_shot_reads_piped_text", test_one_shot_reads_piped_text),
+        ("test_command_line_options", test_command_line_options),
         ("test_trust_only_what_was_shown", test_trust_only_what_was_shown),
         ("test_colors_follow_the_terminal", test_colors_follow_the_terminal),
         ("test_question_wide_headless_and_old_session", test_question_wide_headless_and_old_session),
