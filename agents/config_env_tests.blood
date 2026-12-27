@@ -1,0 +1,170 @@
+namespace agents
+
+priv fn ce_toml(env_block: str) -> str {
+    """
+[connector]
+id = "ce-example"
+program = "example-cli"
+speaks = "jsonl"
+start = []
+unasked = ["edit"]
+
+[account]
+folder = "EXAMPLE_HOME"
+
+[env]
+${env_block}
+"""
+}
+
+fn ce_lookup(pairs: Vec<str>, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let prefix = "${key}="
+    for p in pairs {
+        if p.starts_with(prefix) {
+            out.push(p[prefix.len()..p.len()].clone())
+        }
+    }
+    out
+}
+
+test "connector env parses reaches the child and keeps values through extra_env" {
+    provide { std.sys.Host } {
+        let c = parse(ce_toml("CE_VALUE = \"from-connector\"\nOPENCODE_CONFIG_CONTENT = '{\"permissions\":[{\"action\":\"shell\",\"resource\":\"*\",\"effect\":\"ask\"}]}'\n"), false)?
+        assert c.env.len() == 2u64
+        assert c.unasked == ["edit"]
+        let base: Vec<(str, str)> = [("HOME", "/home/person"), ("USER", "person"), ("PATH", "/usr/bin:/bin"), ("CE_VALUE", "from-parent"), ("KEEP", "yes")]
+        let built = build_env_checked(c, base, .None, [("EXTRA", "added")], false)?
+        assert ce_lookup(built, "CE_VALUE") == ["from-connector"]
+        assert ce_lookup(built, "EXTRA") == ["added"]
+        assert ce_lookup(built, "KEEP") == ["yes"]
+        let merged = ce_lookup(built, "OPENCODE_CONFIG_CONTENT")
+        assert merged.len() == 1u64
+        assert merged[0].contains("\"effect\":\"ask\"")
+        assert merged[0].contains("\"action\":\"shell\"")
+
+        // Caller JSON merges the skills key into connector JSON while keeping
+        // the connector's permission rules.
+        let with_skills = build_env_checked(c, base, .None, [("OPENCODE_CONFIG_CONTENT", "{\"skills\":{\"paths\":[\"/skills/a\"]}}")], false)?
+        let m2 = ce_lookup(with_skills, "OPENCODE_CONFIG_CONTENT")
+        assert m2.len() == 1u64
+        assert m2[0].contains("\"effect\":\"ask\"")
+        assert m2[0].contains("/skills/a")
+        assert m2[0].contains("\"skills\"")
+        // Caller cannot replace/remove ask rules or inject any other key: it
+        // is refused with a clear error, not silently dropped.
+        match try build_env_checked(c, base, .None, [("OPENCODE_CONFIG_CONTENT", "{\"permissions\":[]}")], false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.detail.contains("permissions") && e.detail.contains("skills"),
+        }
+        // The compatibility wrapper never lets a caller inject agents or
+        // replace connector env values either (it skips the refused entry).
+        let legacy = build_env(c, base, .None, [("OPENCODE_CONFIG_CONTENT", "{\"agents\":{\"injected\":{\"permissions\":[]}}}")], false)
+        let legacy_val = ce_lookup(legacy, "OPENCODE_CONFIG_CONTENT")
+        assert legacy_val.len() == 1u64
+        assert legacy_val[0].contains("\"effect\":\"ask\"")
+        assert !legacy_val[0].contains("injected")
+        match try build_env_checked(c, base, .None, [("OPENCODE_CONFIG_CONTENT", "{\"skills\":{\"paths\":[\"/s\"]},\"agents\":{\"build\":{\"permissions\":[]}}}")], false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.detail.contains("agents"),
+        }
+        match try build_env_checked(c, base, .None, [("OPENCODE_CONFIG_CONTENT", "not json")], false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.detail.contains("JSON object"),
+        }
+        // A simple non-JSON connector value cannot be replaced by caller extra.
+        match try build_env_checked(c, base, .None, [("CE_VALUE", "from-caller")], false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.detail.contains("not an object"),
+        }
+        // Case-insensitive collision is refused the same way.
+        match try build_env_checked(c, base, .None, [("ce_value", "caller")], false) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+
+        // The value actually reaches a spawned child.
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brcechild")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = std.path.join(tmp.path(), "show-env")
+        let dollar = "\u{24}"
+        let body = std.bytes.Bytes.new()
+        body.push_str("#!/bin/sh\nprintf 'CHILD:%s\\n' \"")
+        body.push_str(dollar)
+        body.push_str("CE_VALUE\"\n")
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(script), .CreateNew, 0x1ED)?
+        let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, body.view_of())
+        std.sys.Fs.close_quiet(move fd)
+        wr?
+        let c2 = parse(ce_toml("CE_VALUE = \"child-value\"\n").replace("program = \"example-cli\"", "program = \"${script}\"").replace("speaks = \"jsonl\"", "speaks = \"screen\""), false)?
+        let spec = ProcessSpec { connector: c2, cwd: tmp.path() }
+        let m = Managed.spawn(spec, SpawnArgs {})?
+        defer { let _ = Managed.close(move m, 300u64) }
+        let lines = m.read_lines(3_000u64)?
+        let saw = false
+        for line in lines {
+            if line.contains("CHILD:child-value") {
+                saw = true
+            }
+        }
+        assert saw
+    }
+}
+
+test "connector env refuses forbidden names and bad values" {
+    let bad_envs: Vec<str> = [
+        "OPENAI_API_KEY = \"x\"\n",
+        "MY_TOKEN = \"x\"\n",
+        "PATH = \"/tmp\"\n",
+        "HOME = \"/tmp\"\n",
+        "LD_PRELOAD = \"/tmp/x.dylib\"\n",
+        "DYLD_INSERT_LIBRARIES = \"/tmp/x.dylib\"\n",
+        "NODE_OPTIONS = \"--require /tmp/x.js\"\n",
+        "PYTHONPATH = \"/tmp\"\n",
+        "EXAMPLE_HOME = \"/tmp\"\n",
+        "ce_value = \"a\"\nCE_VALUE = \"b\"\n",
+        "OK = 12\n",
+        "\"BAD-NAME\" = \"x\"\n",
+        "XDG_CONFIG_HOME = \"/tmp\"\n",
+        "XDG_DATA_HOME = \"/tmp\"\n",
+        "XDG_STATE_HOME = \"/tmp\"\n",
+        "XDG_CACHE_HOME = \"/tmp\"\n",
+    ]
+    for block in bad_envs {
+        match try parse(ce_toml(block), false) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+    }
+    // Secret-looking names get the secret error category.
+    match try parse(ce_toml("OPENAI_API_KEY = \"x\"\n"), false) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == Error.Kind.SecretVariable,
+    }
+    // Invalid unasked entries are refused.
+    let bad_unasked = ce_toml("OK = \"v\"\n").replace("unasked = [\"edit\"]", "unasked = [\"\"]")
+    assert (try parse(bad_unasked, false)) is .Err(Error { kind: .BadValue, .. })
+}
+
+test "connector env is part of the bundle hash and unasked loads from a connector" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brcehash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "a")
+        std.sys.Fs.make_dir_all(dir)?
+        let t1 = ce_toml("CE_VALUE = \"one\"\n").replace("speaks = \"jsonl\"", "speaks = \"screen\"").replace("start = []", "start = []\nenabled = true")
+        std.sys.write_text(std.path.join(dir, "connector.toml"), t1)?
+        let l1 = load(dir, false)?
+        assert l1.connector.unasked == ["edit"]
+        assert l1.connector.env == [("CE_VALUE", "one")]
+        let t2 = t1.replace("CE_VALUE = \"one\"", "CE_VALUE = \"two\"")
+        std.sys.write_text(std.path.join(dir, "connector.toml"), t2)?
+        let l2 = load(dir, false)?
+        assert l1.hash != l2.hash
+        assert l2.connector.env == [("CE_VALUE", "two")]
+        let rep = connector_test(l1, TestOptions { live: false })
+        assert rep.ok
+        assert rep.summary().contains("unasked")
+        assert rep.summary().contains("edit")
+    }
+}

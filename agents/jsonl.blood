@@ -344,12 +344,14 @@ pub fn default_cancel_timeout_ms() -> u64 {
     5_000u64
 }
 
-/// Runs a connector's `map.lua` inside the sandboxed `plugin.Host` (Lua code
-/// gets no files, network or processes) and converts its return values into
-/// `DriverEvent`s. The Lua VM persists across lines so `map.lua` can track
-/// open tool blocks and avoid re-emitting streamed blocks.
+/// Translates one agent protocol into `DriverEvent`s and outbound protocol
+/// lines. A `map.lua` connector runs its Lua script inside the sandboxed
+/// `plugin.Host`; an ACP connector uses the generic protocol state machine in
+/// `acp.blood`. The state persists across lines so both can track open tool
+/// calls, streamed blocks and request ids.
 pub struct Mapper {
-    priv host: plugin.Host
+    priv host: Option<plugin.Host>
+    priv acp: Option<AcpMapper>
     pub has_prompt: bool
     pub has_cancel: bool
     pub has_approval: bool
@@ -393,7 +395,77 @@ pub fn Mapper.new(map_source: str) -> Mapper fails { Error } {
     let hp = lua_global_is_fn(mut host, "prompt")
     let hc = lua_global_is_fn(mut host, "cancel")
     let ha = lua_global_is_fn(mut host, "approval")
-    Mapper { host: move host, has_prompt: hp, has_cancel: hc, has_approval: ha }
+    Mapper { host: .Some(host), acp: .None, has_prompt: hp, has_cancel: hc, has_approval: ha }
+}
+
+/// Build the native ACP mapper (no `map.lua` required). `protocol_model` is
+/// true when the model must be chosen over ACP instead of through the
+/// connector's `[model]` arguments.
+pub fn Mapper.new_acp(cwd: str, session: Option<str>, model: Option<str>, setup: AcpMapperSetup) -> Mapper {
+    Mapper {
+        host: .None,
+        acp: .Some(acp_mapper_new(cwd, session, model, setup)),
+        has_prompt: true,
+        has_cancel: true,
+        has_approval: true,
+    }
+}
+
+pub fn Mapper.is_acp(m: Mapper) -> bool {
+    m.acp is .Some(_)
+}
+
+/// Outbound protocol lines queued while mapping incoming messages (for
+/// example ACP responses to requests we do not offer, or the next handshake
+/// step).
+pub fn Mapper.take_outbound(mut m: Mapper) -> Vec<str> {
+    let taken = std.Option.take(mut m.acp)
+    match move taken {
+        .Some(state) => {
+            let mut_st = state
+            let out = acp_take_outbox(mut mut_st)
+            m.acp = .Some(mut_st)
+            out
+        },
+        .None => [],
+    }
+}
+
+pub fn Mapper.acp_handshake_done(mut m: Mapper) -> bool {
+    let taken = std.Option.take(mut m.acp)
+    match move taken {
+        .Some(state) => {
+            let done = acp_handshake_is_done(state)
+            m.acp = .Some(state)
+            done
+        },
+        .None => true,
+    }
+}
+
+pub fn Mapper.acp_handshake_error(mut m: Mapper) -> Option<str> {
+    let taken = std.Option.take(mut m.acp)
+    match move taken {
+        .Some(state) => {
+            let err = acp_handshake_error_of(state)
+            m.acp = .Some(state)
+            err
+        },
+        .None => .None,
+    }
+}
+
+/// Reset the native ACP protocol state for a freshly spawned process.
+pub fn Mapper.acp_start_process(mut m: Mapper, session: Option<str>, model: Option<str>) -> () fails { Error } {
+    let taken = std.Option.take(mut m.acp)
+    match move taken {
+        .Some(state) => {
+            let mut_st = state
+            acp_reset_state(mut mut_st, session, model)
+            m.acp = .Some(mut_st)
+        },
+        .None => fail jerr(.BadValue, "mapper is not an ACP mapper"),
+    }
 }
 
 priv fn mapper_items(v: plugin.Value) -> Vec<plugin.Value> {
@@ -494,19 +566,35 @@ pub fn Mapper.map_value(mut m: Mapper, line: plugin.Value) -> Vec<DriverEvent> f
 
 /// Map with the driver's cancel context passed as `ctx.cancel_requested`.
 pub fn Mapper.map_value_ctx(mut m: Mapper, line: plugin.Value, cancel_requested: bool) -> Vec<DriverEvent> fails { Error } {
-    let ctx = plugin.Value.map([("cancel_requested", plugin.Value.Bool(cancel_requested))])
-    let ret = match try m.host.call("map", [line.clone(), ctx]) {
-        .Ok(v) => v,
-        .Err(e) => fail lua_error(e),
-    }
-    let out: Vec<DriverEvent> = Vec.new<DriverEvent>()
-    for item in mapper_items(ret) {
-        let evs = output_from_lua(item)?
-        for ev in move evs {
-            out.push(move ev)
+    let taken_h = std.Option.take(mut m.host)
+    if move taken_h is .Some(host) {
+        let mut_host = host
+        let ctx = plugin.Value.map([("cancel_requested", plugin.Value.Bool(cancel_requested))])
+        let call_res: Result<plugin.Value, plugin.Error> = try mut_host.call("map", [line.clone(), ctx])
+        m.host = .Some(mut_host)
+        let ret = match move call_res {
+            .Ok(v) => v,
+            .Err(e) => fail lua_error(e),
         }
+        let out: Vec<DriverEvent> = Vec.new<DriverEvent>()
+        for item in mapper_items(ret) {
+            let evs = output_from_lua(item)?
+            for ev in move evs {
+                out.push(move ev)
+            }
+        }
+        return out
     }
-    out
+    let taken = std.Option.take(mut m.acp)
+    match move taken {
+        .Some(state) => {
+            let mut_st = state
+            let out = acp_map_value(mut mut_st, line, cancel_requested)
+            m.acp = .Some(mut_st)
+            out
+        },
+        .None => fail jerr(.Map, "mapper has no backend"),
+    }
 }
 
 /// Map one raw JSON text line. Non-object/non-JSON values still go to `map`
@@ -550,15 +638,35 @@ pub fn Mapper.encode_prompt(mut m: Mapper, text: str) -> Vec<str> fails { Error 
     if !m.has_prompt {
         fail jerr(.MissingField, "map.lua does not define prompt(text)")
     }
-    let ret = match try m.host.call("prompt", [plugin.Value.Str(text.clone())]) {
-        .Ok(v) => v,
-        .Err(e) => fail lua_error(e),
+    let taken_h = std.Option.take(mut m.host)
+    if move taken_h is .Some(host) {
+        let mut_host = host
+        let call_res: Result<plugin.Value, plugin.Error> = try mut_host.call("prompt", [plugin.Value.Str(text.clone())])
+        m.host = .Some(mut_host)
+        let ret = match move call_res {
+            .Ok(v) => v,
+            .Err(e) => fail lua_error(e),
+        }
+        let lines = lines_from_lua(ret)
+        if lines.is_empty() {
+            fail jerr(.Map, "prompt(text) produced no stdin lines")
+        }
+        return lines
     }
-    let lines = lines_from_lua(ret)
-    if lines.is_empty() {
-        fail jerr(.Map, "prompt(text) produced no stdin lines")
+    let taken = std.Option.take(mut m.acp)
+    match move taken {
+        .Some(state) => {
+            let mut_st = state
+            let res: Result<Vec<str>, Error> = try acp_encode_prompt(mut mut_st, text)
+            m.acp = .Some(mut_st)
+            let lines = match move res {
+                .Ok(ls) => ls,
+                .Err(e) => fail e,
+            }
+            lines
+        },
+        .None => fail jerr(.Map, "mapper has no backend"),
     }
-    lines
 }
 
 /// Build protocol cancel line(s) via Lua `cancel()`. When `has_cancel` is
@@ -567,11 +675,30 @@ pub fn Mapper.encode_cancel(mut m: Mapper) -> Vec<str> fails { Error } {
     if !m.has_cancel {
         fail jerr(.MissingField, "map.lua does not define cancel()")
     }
-    let ret = match try m.host.call("cancel", []) {
-        .Ok(v) => v,
-        .Err(e) => fail lua_error(e),
+    let taken_h = std.Option.take(mut m.host)
+    if move taken_h is .Some(host) {
+        let mut_host = host
+        let call_res: Result<plugin.Value, plugin.Error> = try mut_host.call("cancel", [])
+        m.host = .Some(mut_host)
+        let ret = match move call_res {
+            .Ok(v) => v,
+            .Err(e) => fail lua_error(e),
+        }
+        return lines_from_lua(ret)
     }
-    lines_from_lua(ret)
+    let taken = std.Option.take(mut m.acp)
+    match move taken {
+        .Some(state) => {
+            let res: Result<Vec<str>, Error> = try acp_encode_cancel(state)
+            m.acp = .Some(state)
+            let lines = match move res {
+                .Ok(ls) => ls,
+                .Err(e) => fail e,
+            }
+            lines
+        },
+        .None => fail jerr(.Map, "mapper has no backend"),
+    }
 }
 
 /// Build approval answer line(s) via Lua `approval(request_id, allow, message)`.
@@ -579,19 +706,78 @@ pub fn Mapper.encode_approval(mut m: Mapper, request_id: str, allow: bool, messa
     if !m.has_approval {
         fail jerr(.MissingField, "map.lua does not define approval(request_id, allow, message)")
     }
-    let ret = match try m.host.call("approval", [
-        plugin.Value.Str(request_id.clone()),
-        plugin.Value.Bool(allow),
-        plugin.Value.Str(message.clone()),
-    ]) {
-        .Ok(v) => v,
-        .Err(e) => fail lua_error(e),
+    let taken_h = std.Option.take(mut m.host)
+    if move taken_h is .Some(host) {
+        let mut_host = host
+        let call_res: Result<plugin.Value, plugin.Error> = try mut_host.call("approval", [
+            plugin.Value.Str(request_id.clone()),
+            plugin.Value.Bool(allow),
+            plugin.Value.Str(message.clone()),
+        ])
+        m.host = .Some(mut_host)
+        let ret = match move call_res {
+            .Ok(v) => v,
+            .Err(e) => fail lua_error(e),
+        }
+        let lines = lines_from_lua(ret)
+        if lines.is_empty() {
+            fail jerr(.Map, "approval(...) produced no stdin lines")
+        }
+        return lines
     }
-    let lines = lines_from_lua(ret)
-    if lines.is_empty() {
-        fail jerr(.Map, "approval(...) produced no stdin lines")
+    let taken = std.Option.take(mut m.acp)
+    match move taken {
+        .Some(state) => {
+            let lines = acp_encode_approval(state, request_id, allow, message)
+            m.acp = .Some(state)
+            lines
+        },
+        .None => fail jerr(.Map, "mapper has no backend"),
     }
-    lines
+}
+
+/// Protocol line(s) that cancel an unanswered approval when the turn ends or
+/// the turn is cancelled. Empty for Lua connectors (the agent cancels its own
+/// pending requests); ACP answers the JSON-RPC request with outcome cancelled
+/// so every agent request receives a response.
+pub fn Mapper.encode_approval_cancel(mut m: Mapper, request_id: str) -> Vec<str> {
+    let taken = std.Option.take(mut m.acp)
+    match move taken {
+        .Some(state) => {
+            let lines = acp_encode_approval_cancel(state, request_id)
+            m.acp = .Some(state)
+            lines
+        },
+        .None => [],
+    }
+}
+
+/// Remove a waiting ACP permission entry after it was answered, cancelled, or
+/// the turn ended. No-op for Lua connectors.
+pub fn Mapper.forget_approval(mut m: Mapper, request_id: str) {
+    let taken = std.Option.take(mut m.acp)
+    match move taken {
+        .Some(state) => {
+            let mut_st = state
+            acp_forget_permission_state(mut mut_st, request_id)
+            m.acp = .Some(mut_st)
+        },
+        .None => {},
+    }
+}
+
+/// Why an approve-once answer cannot be sent (no exact allow_once option), or
+/// `.None` when it can be sent or the connector is Lua.
+pub fn Mapper.approval_allow_note(mut m: Mapper, request_id: str) -> Option<str> {
+    let taken = std.Option.take(mut m.acp)
+    match move taken {
+        .Some(state) => {
+            let note = acp_allow_refusal_note(state, request_id)
+            m.acp = .Some(state)
+            note
+        },
+        .None => .None,
+    }
 }
 
 fn expected_core_events(row: plugin.Value) -> Vec<core.Event> fails { Error } {
@@ -756,6 +942,19 @@ pub fn run_samples(map_source: str, sample_text: str) -> SampleReport {
             return SampleReport { total: 0u64, passed: 0u64, failures: failures }
         },
     }
+    run_sample_rows(mut mp, sample_text)
+}
+
+/// Replay `test.jsonl` rows against the native ACP protocol mapper in sample
+/// mode (replayed responses need not echo the request ids the driver would
+/// generate).
+pub fn run_acp_samples(sample_text: str) -> SampleReport {
+    let mp = Mapper.new_acp("", .None, .None, AcpMapperSetup { protocol_model: false, loose: true })
+    run_sample_rows(mut mp, sample_text)
+}
+
+priv fn run_sample_rows(mut mp: Mapper, sample_text: str) -> SampleReport {
+    let failures: Vec<SampleFailure> = Vec.new<SampleFailure>()
     let total: u64 = 0u64
     let line_no: u64 = 0u64
     for raw_line in sample_text.lines() {
@@ -786,10 +985,14 @@ pub fn run_samples(map_source: str, sample_text: str) -> SampleReport {
     }
 }
 
-/// Run `test.jsonl` samples bundled with `loaded` through its `map.lua`.
+/// Run `test.jsonl` samples bundled with `loaded` through its `map.lua` or
+/// native ACP mapper.
 pub fn check_samples(loaded: LoadedConnector) -> SampleReport {
-    let map_src = loaded.map_source ?? ""
     let sample_text = loaded.sample_text ?? ""
+    if loaded.connector.speaks == .Acp {
+        return run_acp_samples(sample_text)
+    }
+    let map_src = loaded.map_source ?? ""
     run_samples(map_src, sample_text)
 }
 
@@ -874,6 +1077,7 @@ pub linear struct JsonlDriver {
     priv mapper: Mapper
     priv allow_risky: bool
     priv pending: Vec<ApprovalRequest>
+    priv pending_events: Vec<DriverEvent>
 }
 
 /// Open `loaded` (pinned to `approved_hash`) and spawn its process.
@@ -881,14 +1085,33 @@ pub linear struct JsonlDriver {
 /// starting any process; `Manager` then enforces consent, risky-flag and
 /// environment rules. Never passes permission-skipping flags itself.
 pub fn JsonlDriver.open(loaded: LoadedConnector, approved_hash: str, opts: JsonlStartOptions) -> JsonlDriver needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
-    if loaded.connector.speaks != .Jsonl {
+    open_driver(loaded, approved_hash, opts, false)?
+}
+
+priv fn open_driver(loaded: LoadedConnector, approved_hash: str, opts: JsonlStartOptions, accept_acp: bool) -> JsonlDriver needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    if accept_acp {
+        if loaded.connector.speaks != .Acp {
+            fail jerr(.BadValue, "AcpDriver requires an acp connector")
+        }
+    } else if loaded.connector.speaks != .Jsonl {
         fail jerr(.BadValue, "JsonlDriver requires a jsonl connector")
     }
     if !loaded.hash_matches(approved_hash) {
         fail jerr(.HashMismatch, "connector bundle hash does not match the approved hash")
     }
-    let map_src = loaded.map_source ?? ""
-    let mapper = Mapper.new(map_src)?
+    let mapper = if loaded.connector.speaks == .Acp {
+        let acp_cwd = if opts.cwd.is_empty() { std.path.resolve(".") ?? "." } else { opts.cwd.clone() }
+        let proto_model = loaded.connector.model.option.is_empty()
+        let want_sid: Option<str> = match opts.session_id {
+            .Some(sid) => if sid.is_empty() { .None } else { .Some(sid.clone()) },
+            .None => .None,
+        }
+        let req_model: Option<str> = if proto_model { opts.model.clone() } else { .None }
+        Mapper.new_acp(acp_cwd, want_sid, req_model, AcpMapperSetup { protocol_model: proto_model, loose: false })
+    } else {
+        let map_src = loaded.map_source ?? ""
+        Mapper.new(map_src)?
+    }
     let spec = ProcessSpec {
         connector: loaded.connector.clone(),
         cwd: opts.cwd.clone(),
@@ -932,10 +1155,11 @@ pub fn JsonlDriver.open(loaded: LoadedConnector, approved_hash: str, opts: Jsonl
         mapper: mapper,
         allow_risky: opts.allow_risky,
         pending: Vec.new<ApprovalRequest>(),
+        pending_events: Vec.new<DriverEvent>(),
     }
 }
 
-pub fn JsonlDriver.is_live(mut d: JsonlDriver) -> bool needs { std.sys.Process, std.sys.Clock } {
+pub fn JsonlDriver.is_live(mut d: JsonlDriver) -> bool needs { std.sys.Process } {
     d.mgr.is_live(d.key)
 }
 
@@ -982,15 +1206,29 @@ priv fn JsonlDriver.mark_answered(mut d: JsonlDriver, id: str) {
 }
 
 priv fn JsonlDriver.close_pending(mut d: JsonlDriver) {
+    let is_acp = d.mapper.is_acp()
     while d.pending.len() > 0u64 {
         let taken = d.pending.try_remove(0u64)
         match move taken {
             .Some(p) => {
-                d.mark_answered(p.id)
+                d.mapper.forget_approval(p.id)
+                if !is_acp {
+                    d.mark_answered(p.id)
+                }
             },
             .None => {},
         }
     }
+}
+
+priv fn JsonlDriver.remove_pending(mut d: JsonlDriver, id: str) {
+    let kept = Vec.new<ApprovalRequest>()
+    for p in d.pending {
+        if p.id != id {
+            kept.push(p.clone())
+        }
+    }
+    d.pending = kept
 }
 
 // Answer `deny` to the agent for an approval that cannot be shown to the user.
@@ -1029,26 +1267,65 @@ priv fn JsonlDriver.commit_staged_model(mut d: JsonlDriver) {
     }
 }
 
+// Tell an ACP agent that each still-pending permission request is no longer
+// being decided (outcome cancelled) so every agent request gets an answer.
+// Lua connectors answer nothing here: their agent cancels its own requests.
+priv fn JsonlDriver.notify_pending_cancelled(mut d: JsonlDriver) needs { std.sys.Process, std.sys.Clock } {
+    if !d.mapper.is_acp() {
+        return
+    }
+    let k = d.key.clone()
+    for p in d.pending {
+        let lines = d.mapper.encode_approval_cancel(p.id.clone())
+        for line in lines {
+            let sent: Result<(), Error> = try d.mgr.send(k, line)
+            match move sent {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+    }
+}
+
 // The one place a turn ends: later approvals and late results no longer belong to it, and the
 // manager may park the process once it has been idle long enough.
-priv fn JsonlDriver.end_turn(mut d: JsonlDriver) needs { std.sys.Clock } {
+priv fn JsonlDriver.end_turn(mut d: JsonlDriver) needs { std.sys.Process, std.sys.Clock } {
     d.busy = false
     d.turn_active = false
     d.cancel_sent = false
     d.cancel_deadline_ms = 0u64
+    d.notify_pending_cancelled()
     d.close_pending()
     d.mgr.set_busy(d.key.clone(), false)
 }
 
-priv fn JsonlDriver.reset_process_state(mut d: JsonlDriver) {
+pub fn JsonlDriver.reset_process_state(mut d: JsonlDriver) {
     d.busy = false
     d.turn_active = false
     d.cancel_sent = false
     d.cancel_deadline_ms = 0u64
     d.last_turn_cancelled = false
     d.pending = []
+    d.pending_events = []
     d.answered_ids = []
     d.staged_model = .None
+}
+
+// Send protocol lines queued by the mapper while processing incoming messages.
+// Send failures are reported as LineError instead of dropping the rest.
+priv fn JsonlDriver.flush_outbound(mut d: JsonlDriver, mut out: Vec<DriverEvent>) needs { std.sys.Process, std.sys.Clock } {
+    let lines = d.mapper.take_outbound()
+    let k = d.key.clone()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let sent: Result<(), Error> = try d.mgr.send(k, line)
+        match move sent {
+            .Ok(_) => {},
+            .Err(e) => out.push(DriverEvent.LineError { line: line.clone(), message: "cannot send protocol response: ${e.detail}" }),
+        }
+        i += 1u64
+    }
 }
 
 /// Send a user prompt as JSONL line(s) built by `map.lua`'s `prompt(text)`.
@@ -1107,24 +1384,27 @@ priv fn JsonlDriver.send_cancel(mut d: JsonlDriver) -> bool needs { std.sys.Proc
 /// until `poll` sees the deadline (`cancel_timeout_ms` from now) pass. Then
 /// the process is stopped and parked, the turn is reported cancelled, and
 /// `resume` works as usual.
-pub fn JsonlDriver.cancel(mut d: JsonlDriver) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+pub fn JsonlDriver.cancel(mut d: JsonlDriver) needs { std.sys.Process, std.sys.Clock } {
     let now = clock_ms()
-    d.cancel_at(now)?
+    d.cancel_at(now)
 }
 
 /// Like `cancel`, with the current clock time in milliseconds passed in so
 /// tests can drive the cancel deadline without sleeping.
-pub fn JsonlDriver.cancel_at(mut d: JsonlDriver, now_ms: u64) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+pub fn JsonlDriver.cancel_at(mut d: JsonlDriver, now_ms: u64) needs { std.sys.Process, std.sys.Clock } {
     if !d.turn_active {
         return
     }
     let k = d.key.clone()
-    d.close_pending()
     if d.mapper.has_cancel && d.send_cancel() {
         d.cancel_sent = true
         d.cancel_deadline_ms = now_ms + d.cancel_timeout_ms
+        d.notify_pending_cancelled()
+        d.close_pending()
         return
     }
+    d.notify_pending_cancelled()
+    d.close_pending()
     d.mgr.kill(k, "cancelled")
     d.end_turn()
     d.last_turn_cancelled = true
@@ -1142,12 +1422,111 @@ pub fn JsonlDriver.poll(mut d: JsonlDriver, wait_ms: u64) -> Vec<DriverEvent> ne
     d.poll_at(wait_ms, now)?
 }
 
+pub fn JsonlDriver.apply_event(mut d: JsonlDriver, move item: DriverEvent, mut out: Vec<DriverEvent>, allow_paired_done_in: bool) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let k = d.key.clone()
+    let allow_paired_done = allow_paired_done_in
+    match move item {
+        DriverEvent.Session { id } => {
+            if !id.is_empty() {
+                d.session_id = .Some(id.clone())
+                d.mgr.set_session_id(k, id)
+                out.push(DriverEvent.Session { id: id.clone() })
+            }
+        },
+        DriverEvent.Approval(a) => {
+            if d.has_pending_id(a.id) {
+                // Plain duplicate of one still pending: ignore.
+                return allow_paired_done
+            }
+            let is_acp = d.mapper.is_acp()
+            let reason: Option<str> = .None
+            if !d.turn_active {
+                reason = .Some("no turn is running")
+            } else if d.cancel_sent {
+                reason = .Some("the turn is being cancelled")
+            } else if !is_acp && d.has_answered_id(a.id) {
+                reason = .Some("approval id was already answered or closed")
+            } else if d.pending.len() >= max_pending_approvals() {
+                reason = .Some("too many pending approvals")
+            } else if !is_acp && d.answered_ids.len() + d.pending.len() >= max_answered_ids() {
+                reason = .Some("answered-approval limit reached")
+            }
+            match move reason {
+                .Some(why) => {
+                    let failed_detail = d.send_auto_deny(a.id, why)
+                    d.mapper.forget_approval(a.id)
+                    if !is_acp {
+                        d.mark_answered(a.id)
+                    }
+                    out.push(DriverEvent.ApprovalDenied { id: a.id.clone(), why: why })
+                    match move failed_detail {
+                        .Some(detail) => {
+                            out.push(DriverEvent.LineError { line: "", message: "cannot send deny for approval '${a.id}': ${detail}" })
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {
+                    d.pending.push(a.clone())
+                    out.push(DriverEvent.Approval(a))
+                },
+            }
+        },
+        DriverEvent.ApprovalCancelled { id } => {
+            if !id.is_empty() {
+                if !d.mapper.is_acp() {
+                    d.mark_answered(id)
+                }
+                d.remove_pending(id)
+                d.mapper.forget_approval(id)
+                out.push(DriverEvent.ApprovalCancelled { id: id })
+            }
+        },
+        DriverEvent.ApprovalDenied { id, why } => {
+            d.remove_pending(id)
+            d.mapper.forget_approval(id)
+            out.push(DriverEvent.ApprovalDenied { id: id, why: why })
+        },
+        DriverEvent.Cancelled => {
+            if !d.turn_active {
+                // A late abort from a turn that has already ended.
+                return allow_paired_done
+            }
+            d.end_turn()
+            d.last_turn_cancelled = true
+            allow_paired_done = true
+            out.push(DriverEvent.Cancelled)
+        },
+        DriverEvent.LineError { line, message } => {
+            out.push(DriverEvent.LineError { line: line, message: message })
+        },
+        DriverEvent.Event(ev) => {
+            if ev is core.Event.Done || ev is core.Event.Failed {
+                if d.turn_active {
+                    d.end_turn()
+                    out.push(DriverEvent.Event(ev))
+                } else if allow_paired_done {
+                    allow_paired_done = false
+                    out.push(DriverEvent.Event(ev))
+                }
+            } else {
+                out.push(DriverEvent.Event(ev))
+            }
+        },
+    }
+    allow_paired_done
+}
+
 /// Like `poll`, with the current clock time in milliseconds passed in so a
 /// cancel deadline can expire in tests without sleeping.
 pub fn JsonlDriver.poll_at(mut d: JsonlDriver, wait_ms: u64, now_ms: u64) -> Vec<DriverEvent> needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let k = d.key.clone()
     let lines = d.mgr.read_lines(k, wait_ms)?
     let out: Vec<DriverEvent> = Vec.new<DriverEvent>()
+    let queued = std.mem.take(mut d.pending_events)
+    for q in move queued {
+        out.push(move q)
+    }
     for line in lines {
         let trimmed = line.trim()
         if trimmed.is_empty() {
@@ -1172,93 +1551,9 @@ pub fn JsonlDriver.poll_at(mut d: JsonlDriver, wait_ms: u64, now_ms: u64) -> Vec
         }
         let allow_paired_done = false
         for item in move mapped {
-            match move item {
-                DriverEvent.Session { id } => {
-                    if !id.is_empty() {
-                        d.session_id = .Some(id.clone())
-                        d.mgr.set_session_id(k, id)
-                        out.push(DriverEvent.Session { id: id.clone() })
-                    }
-                },
-                DriverEvent.Approval(a) => {
-                    if d.has_pending_id(a.id) {
-                        // Plain duplicate of one still pending: ignore.
-                        continue
-                    }
-                    let reason: Option<str> = .None
-                    if !d.turn_active {
-                        reason = .Some("no turn is running")
-                    } else if d.cancel_sent {
-                        reason = .Some("the turn is being cancelled")
-                    } else if d.has_answered_id(a.id) {
-                        reason = .Some("approval id was already answered or closed")
-                    } else if d.pending.len() >= max_pending_approvals() {
-                        reason = .Some("too many pending approvals")
-                    } else if d.answered_ids.len() + d.pending.len() >= max_answered_ids() {
-                        reason = .Some("answered-approval limit reached")
-                    }
-                    match move reason {
-                        .Some(why) => {
-                            let failed_detail = d.send_auto_deny(a.id, why)
-                            d.mark_answered(a.id)
-                            out.push(DriverEvent.ApprovalDenied { id: a.id.clone(), why: why })
-                            match move failed_detail {
-                                .Some(detail) => {
-                                    out.push(DriverEvent.LineError { line: "", message: "cannot send deny for approval '${a.id}': ${detail}" })
-                                },
-                                .None => {},
-                            }
-                        },
-                        .None => {
-                            d.pending.push(a.clone())
-                            out.push(DriverEvent.Approval(a))
-                        },
-                    }
-                },
-                DriverEvent.ApprovalCancelled { id } => {
-                    if !id.is_empty() {
-                        d.mark_answered(id.clone())
-                        let kept: Vec<ApprovalRequest> = Vec.new<ApprovalRequest>()
-                        for p in d.pending {
-                            if p.id != id {
-                                kept.push(p.clone())
-                            }
-                        }
-                        d.pending = kept
-                        out.push(DriverEvent.ApprovalCancelled { id: id })
-                    }
-                },
-                DriverEvent.ApprovalDenied { id, why } => {
-                    out.push(DriverEvent.ApprovalDenied { id: id, why: why })
-                },
-                DriverEvent.Cancelled => {
-                    if !d.turn_active {
-                        // A late abort from a turn that has already ended.
-                        continue
-                    }
-                    d.end_turn()
-                    d.last_turn_cancelled = true
-                    allow_paired_done = true
-                    out.push(DriverEvent.Cancelled)
-                },
-                DriverEvent.LineError { line, message } => {
-                    out.push(DriverEvent.LineError { line: line, message: message })
-                },
-                DriverEvent.Event(ev) => {
-                    if ev is core.Event.Done || ev is core.Event.Failed {
-                        if d.turn_active {
-                            d.end_turn()
-                            out.push(DriverEvent.Event(ev))
-                        } else if allow_paired_done {
-                            allow_paired_done = false
-                            out.push(DriverEvent.Event(ev))
-                        }
-                    } else {
-                        out.push(DriverEvent.Event(ev))
-                    }
-                },
-            }
+            allow_paired_done = d.apply_event(move item, mut out, allow_paired_done)
         }
+        d.flush_outbound(mut out)
     }
     if d.cancel_sent && now_ms >= d.cancel_deadline_ms {
         d.mgr.stop(k, "cancel deadline")
@@ -1301,12 +1596,20 @@ pub fn JsonlDriver.answer_approval(mut d: JsonlDriver, request_id: str, allow: b
         .Some(i) => i,
         .None => fail jerr(.NotFound, "no pending approval '${request_id}' (only requested approvals of the running turn can be answered)"),
     }
+    let allow_note: Option<str> = if allow { d.mapper.approval_allow_note(request_id) } else { .None }
     let lines = d.mapper.encode_approval(request_id, allow, why)?
-    d.mark_answered(request_id)
+    if !d.mapper.is_acp() {
+        d.mark_answered(request_id)
+    }
     let _removed = d.pending.try_remove(idx)
+    d.mapper.forget_approval(request_id)
     let k = d.key.clone()
     for line in lines {
         d.mgr.send(k, line)?
+    }
+    match move allow_note {
+        .Some(why_note) => d.pending_events.push(DriverEvent.ApprovalDenied { id: request_id.clone(), why: why_note }),
+        .None => {},
     }
     d.busy = true
     d.mgr.set_busy(k, true)
