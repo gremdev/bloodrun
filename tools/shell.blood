@@ -174,7 +174,9 @@ priv fn make_private_file(path: str) -> Result<(), str> needs { std.sys.Fs } {
     }
 }
 
-priv fn job_status_code(job: ShellJob) -> Option<i32> needs { std.sys.Fs } {
+/// The exit code a job recorded. While it may still run (`ended` false) the code
+/// counts only with its line end, which is written after the last output.
+priv fn job_status_code(job: ShellJob, ended: bool) -> Option<i32> needs { std.sys.Fs } {
     if job.stopped {
         return .None
     }
@@ -188,7 +190,7 @@ priv fn job_status_code(job: ShellJob) -> Option<i32> needs { std.sys.Fs } {
     }
     let text: str = std.sys.Fs.read_text(job.status_path) ?? ""
     let trimmed: str = text.trim().clone()
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || (!ended && !text.ends_with("\n")) {
         return .None
     }
     let parsed: i64 = std.num.parse_i64(trimmed) ?? 999999999999i64
@@ -231,22 +233,22 @@ fn is_ended_state(stat: str) -> bool {
 
 /// True while a job that is marked running has not written its exit status and its process exists.
 fn job_still_running(job: ShellJob) -> bool needs { std.sys.Fs, std.sys.Process } {
-    job.running && job_status_code(job).is_none() && pid_alive(job.pid)
+    job.running && job_status_code(job, false).is_none() && pid_alive(job.pid)
 }
 
 fn refresh_job(mut tb: Toolbox, id: u64) needs { std.sys.Fs, std.sys.Process } {
     for i in 0..tb.jobs.len() {
         if tb.jobs[i].id == id && tb.jobs[i].running {
-            let code: Option<i32> = job_status_code(tb.jobs[i].clone())
+            let code: Option<i32> = job_status_code(tb.jobs[i].clone(), false)
             let finished_now: bool = false
             if code is .Some(c) {
                 tb.jobs[i].exit_code = .Some(c)
                 tb.jobs[i].running = false
                 finished_now = true
             } else if !pid_alive(tb.jobs[i].pid) {
-                // Died without writing a status (for example killed by the
-                // background timeout watchdog).
-                tb.jobs[i].exit_code = .Some(137)
+                // It ended since the look above, or was killed (for example by
+                // the timeout watchdog) with or without an exit code.
+                tb.jobs[i].exit_code = .Some(job_status_code(tb.jobs[i].clone(), true) ?? 137)
                 tb.jobs[i].running = false
                 finished_now = true
             }
@@ -483,9 +485,12 @@ fn action_stop(mut tb: Toolbox, id: u64) -> ToolResult needs { std.sys.Fs, std.s
 // Wrapper for background jobs. Paths and command arrive ONLY as positional
 // arguments ($1 out, $2 status, $3 pid file, $4 byte cap, $5 timeout in seconds,
 // $6 command), never interpolated into shell text.
-// Output flows through `head -c LIMIT` and then `cat >/dev/null` so the command
-// is never cut off by SIGPIPE and keeps running to its own exit status, which
-// the subshell records in $2. A watchdog kills the job's process group after
+// Output is copied as it arrives (`head` would hold it back until the end), one
+// `dd` read at a time up to the cap, with a short pause after small pieces so a
+// chatty command does not start a program per line. The rest goes to
+// `cat >/dev/null`, so the command is never cut off by SIGPIPE and keeps running
+// to its own exit status, which the subshell records in $2. The line end is added
+// once all output is saved: only then is the job finished. A watchdog kills the job's process group after
 // the timeout even when nobody polls. Once the job finishes it is told to stop,
 // and takes its own `sleep` with it, so nothing is left waiting for the timeout.
 priv const BACKGROUND_SCRIPT: str = r#"(
@@ -501,13 +506,20 @@ priv const BACKGROUND_SCRIPT: str = r#"(
     rc=$?
     printf '%s' "$rc" > "$2"
   ) | {
-    if [ "$4" -gt 0 ] 2>/dev/null; then
-      head -c "$4" > "$1"
-    else
-      : > "$1"
-    fi
+    size=0
+    while [ "$size" -lt "$4" ] 2>/dev/null; do
+      room=$(($4 - size))
+      [ "$room" -le 65536 ] || room=65536
+      dd bs="$room" count=1 >> "$1" 2>/dev/null || break
+      now=$(wc -c < "$1")
+      now=$((now + 0))
+      [ "$now" -gt "$size" ] || break
+      [ $((now - size)) -ge 4096 ] || sleep 0.1
+      size=$now
+    done
     cat >/dev/null
   }
+  echo >> "$2"
   kill "$wd" 2>/dev/null
   wait "$wd" 2>/dev/null
 ) &
