@@ -649,6 +649,30 @@ def test_main_flows(srv):
         assert "Allow this action" not in strip_ansi(p.buf[m:])
         print("PASS 3-mode-applies-at-the-next-call")
 
+        # a no that was given stays a no, however soon the mode changes after it
+        p.send("\t\t\t")
+        assert p.wait_screen("ask first", 5.0), p.screen_text()
+        for i, wait in enumerate((0, 0.005, 0.02)):
+            srv.set_script([
+                ("fast", reply(calls=[("call_0", "write", {"path": f"raced{i}.txt", "content": "no"})])),
+                ("fast", reply(f"RACE{i}_DONE")),
+            ])
+            m = p.mark()
+            p.send("race\r")
+            assert p.wait_screen(f"raced{i}.txt", 8.0), p.screen_text()
+            assert p.wait_screen("Allow  y", 8.0), p.screen_text()
+            time.sleep(0.4)
+            p.send("n\r")
+            time.sleep(wait)
+            p.send("\t")
+            assert p.read_until(f"RACE{i}_DONE", 10.0, start_pos=m), p.screen_text()
+            assert not os.path.exists(os.path.join(proj, f"raced{i}.txt"))
+            p.send("\t\t\t")
+            assert p.wait_screen("ask first", 5.0), p.screen_text()
+        p.send("\t")
+        assert p.wait_screen("auto edit", 5.0), p.screen_text()
+        print("PASS 3-a-no-stays-a-no")
+
         # full auto: one Enter, then a waiting question is answered by the change
         srv.set_script([
             ("fast", reply(calls=[("call_0", "shell", {"command": "echo $(echo ONE) > one.txt"})])),
