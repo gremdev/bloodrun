@@ -5512,7 +5512,34 @@ def test_one_shot_reads_piped_text(srv):
         assert "Text piped in" in srv.seen[base][1] and "piped words" in srv.seen[base][1], srv.seen[base][1][-600:]
         r = subprocess.run([BIN, "-p", "", "--model", "local/m1"], env=env, cwd=proj, input="just this", capture_output=True, text=True, timeout=15)
         assert r.returncode == 0 and "ONLY_PIPED_OK" in r.stdout, (r.returncode, r.stdout, r.stderr)
+        titles = [json.load(open(os.path.join(d, f)))["title"] for d, _, fs in os.walk(td) if os.path.basename(d) == "sessions"
+                  for f in fs if f.endswith(".json") and not f.endswith(".prefix.json")]
+        assert "sum it up" in titles, titles
     print("PASS one-shot-reads-piped-text")
+
+
+def test_colors_follow_the_terminal(srv):
+    light, dark = b"250;250;251", b"15;17;20"
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port, with_provider=True)
+        env["COLORTERM"] = "truecolor"
+        env.pop("NO_COLOR", None)
+        for extra, want in (([], light), (["--theme", "dark"], dark)):
+            p = PtyProc([*extra], env, cwd=proj)
+            try:
+                assert p.wait_screen("Ask, or type", 8.0), p.screen_text()
+                assert dark in bytes(p.buf), "did not start dark"
+                n = len(p.buf)
+                p.send("\x1b]11;rgb:ffff/ffff/ffff\x1b\\")
+                time.sleep(0.4)
+                p.send("hey")
+                assert p.wait_screen("hey", 5.0), p.screen_text()
+                p.drain(0.3)
+                tail = bytes(p.buf[n:])
+                assert (light in tail) == (want == light), (extra, tail[-400:])
+            finally:
+                p.close()
+    print("PASS colors-follow-the-terminal")
 
 
 def test_question_wide_headless_and_old_session(srv):
@@ -5914,6 +5941,7 @@ def main():
         ("test_env_key_fallback_typed_ref_and_damaged_keys", test_env_key_fallback_typed_ref_and_damaged_keys),
         ("test_question_tool_flow_and_copy", test_question_tool_flow_and_copy),
         ("test_one_shot_reads_piped_text", test_one_shot_reads_piped_text),
+        ("test_colors_follow_the_terminal", test_colors_follow_the_terminal),
         ("test_question_wide_headless_and_old_session", test_question_wide_headless_and_old_session),
         ("test_question_cancel_quit_new", test_question_cancel_quit_new),
         ("test_help_manual_and_model_reads_docs", test_help_manual_and_model_reads_docs),
