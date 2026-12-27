@@ -143,6 +143,232 @@ pub fn load_agents_md(cwd: str, allowed: bool) -> (str, bool) needs { std.sys.Fs
     }
 }
 
+/// Everything discovered once for a session prefix: skills, memory and the
+/// exact frozen system bytes built from them at session start.
+@derive(Eq, Show)
+pub struct SessionResources {
+    pub catalog: context.Catalog
+    pub memory: context.Memory
+    pub memory_opts: context.MemoryOptions
+    pub skill_opts: context.SkillOptions
+    pub frozen_system: str
+    pub warnings: Vec<str>
+}
+
+@derive(std.Json)
+pub struct SavedSkill {
+    pub name: str
+    pub description: str
+    pub root: str
+    pub path: str
+    pub digest: str
+}
+
+@derive(std.Json)
+pub struct SavedPrefix {
+    pub version: u64
+    pub system: str
+    pub skills: Vec<SavedSkill>
+    pub shown: u64
+    pub omitted: u64
+}
+
+/// Load skills and memory once, read-only, and freeze the system prefix bytes.
+/// Project roots and project memory are included only when `allowed` is true
+/// (a trusted folder in screen mode). A skill listing is budgeted so the full
+/// `Skills` section in the prompt stays under `DEFAULT_MAX_LISTING_BYTES`.
+pub fn load_session_resources(cwd: str, allowed: bool, agents_md: str) -> SessionResources needs { std.sys.Fs, std.sys.Env } {
+    let home = env_or("HOME")
+    let xdg = env_or("XDG_CONFIG_HOME")
+    let mem_opts = context.MemoryOptions {
+        home: home.clone(),
+        xdg_config_home: xdg,
+        project: cwd.clone(),
+        trusted: allowed,
+        max_bytes: context.MEMORY_MAX_BYTES,
+    }
+    let memory = context.load(mem_opts.clone())
+    let limit: u64 = if context.DEFAULT_MAX_LISTING_BYTES > 2u64 { context.DEFAULT_MAX_LISTING_BYTES - 2u64 } else { context.DEFAULT_MAX_LISTING_BYTES }
+    let skill_opts = context.SkillOptions {
+        home: home.clone(),
+        project: cwd.clone(),
+        trusted: allowed,
+        max_listing_bytes: limit,
+        max_description: context.DEFAULT_MAX_DESCRIPTION,
+        max_skill_bytes: context.DEFAULT_MAX_SKILL_FILE_BYTES,
+    }
+    let catalog = context.discover(skill_opts.clone())
+    let skill_refs = context.refs(catalog.clone())
+    let frozen = context.frozen_system(SYSTEM_PROMPT.clone(), agents_md, skill_refs, memory.frozen.clone())
+    let warnings: Vec<str> = []
+    for w in catalog.warnings {
+        warnings.push(w.clone())
+    }
+    for w in memory.warnings {
+        warnings.push(w.clone())
+    }
+    SessionResources {
+        catalog,
+        memory,
+        memory_opts: mem_opts,
+        skill_opts,
+        frozen_system: frozen,
+        warnings,
+    }
+}
+
+/// The prefix sidecar beside a session file; resume reads this instead of
+/// today's AGENTS.md, skills or memory files.
+pub fn prefix_sidecar_path(root: str, session_id: str) -> str {
+    std.path.join(std.path.join(root.clone(), "sessions"), "${session_id}.prefix.json")
+}
+
+/// Read the frozen prefix for a session, if it was saved.
+pub fn load_saved_prefix(root: str, session_id: str) -> Option<(str, context.Catalog)> needs { std.sys.Fs } {
+    let path = prefix_sidecar_path(root.clone(), session_id.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return .None
+    }
+    let raw = match try std.sys.Fs.read(path) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let text = match try std.text.from_utf8_slice(raw.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let saved = match try std.json.decode<SavedPrefix>(text) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if saved.version != 1u64 {
+        return .None
+    }
+    let skills: Vec<context.Skill> = []
+    for sk in saved.skills {
+        skills.push(context.Skill {
+            name: sk.name.clone(),
+            description: sk.description.clone(),
+            root: sk.root.clone(),
+            path: sk.path.clone(),
+            digest: sk.digest.clone(),
+        })
+    }
+    let catalog = context.Catalog {
+        skills,
+        listing: "",
+        shown: saved.shown,
+        omitted: saved.omitted,
+        warnings: [],
+    }
+    .Some((saved.system, catalog))
+}
+
+/// Save the exact frozen prefix and skill catalog for resume.
+pub fn save_saved_prefix(root: str, session_id: str, system: str, catalog: context.Catalog) needs { std.sys.Fs } {
+    let skills: Vec<SavedSkill> = []
+    for sk in catalog.skills {
+        skills.push(SavedSkill {
+            name: sk.name.clone(),
+            description: sk.description.clone(),
+            root: sk.root.clone(),
+            path: sk.path.clone(),
+            digest: sk.digest.clone(),
+        })
+    }
+    let saved = SavedPrefix {
+        version: 1u64,
+        system: system.clone(),
+        skills,
+        shown: catalog.shown,
+        omitted: catalog.omitted,
+    }
+    let encoded = std.json.encode(saved)
+    let path = prefix_sidecar_path(root.clone(), session_id.clone())
+    let parent = std.path.join(root, "sessions")
+    match try std.sys.Fs.make_dir_all(parent) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    match try std.sys.Fs.write(path, std.bytes.of_str(encoded)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+/// Virtual files for the read tool: `skill:NAME` is its SKILL.md and
+/// `skill:NAME/relative/file` is a file beside it inside that skill folder.
+pub layer SkillFiles(cat: context.Catalog): tools.VirtualFiles needs { std.sys.Fs } {
+    fn read(path: str) -> Option<tools.VirtualFile> {
+        if !context.is_skill_spec(path.clone()) {
+            return .None
+        }
+        let real: str = match try context.resolve(cat.clone(), path.clone()) {
+            .Ok(p) => p,
+            .Err(_) => return .None,
+        }
+        let st = match try std.sys.Fs.stat(real.clone()) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        if st.kind != std.sys.FileKind.File || st.len > 1048576u64 {
+            return .None
+        }
+        let raw = match try std.sys.Fs.read(real.clone()) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        .Some(tools.VirtualFile { text: std.text.from_utf8_lossy(raw.view_of()) })
+    }
+}
+
+/// If the message begins with `/skill-name`, replace that word with the
+/// forced skill text (the skill file with its header). Unknown slash commands
+/// and ordinary messages are left unchanged.
+pub fn expand_skill_slash(text: str, cat: context.Catalog) -> str needs { std.sys.Fs } {
+    if !text.starts_with("/") {
+        return text.clone()
+    }
+    let rest = text[1u64..text.len()].clone()
+    let end = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end = i
+            break
+        }
+        i += 1
+    }
+    let name = rest[0..end].clone()
+    if name.is_empty() {
+        return text.clone()
+    }
+    let tail = if end < rest.len() { rest[end..rest.len()].trim().clone() } else { "" }
+    let known = false
+    for sk in cat.skills {
+        if sk.name == name {
+            known = true
+            break
+        }
+    }
+    if !known {
+        return text.clone()
+    }
+    match try context.forced_text(cat, name) {
+        .Ok(forced) => {
+            if tail.is_empty() {
+                return forced
+            }
+            let out = forced.clone()
+            out.push("\n\n")
+            out.push(tail)
+            out
+        },
+        .Err(_) => text.clone(),
+    }
+}
+
 pub struct ExtraFlags {
     pub session_id: str = ""
     pub max_steps: u64 = 0
@@ -195,7 +421,7 @@ pub fn open_or_create(store: session.Store, id: str, cwd: str, model_id: str) ->
 }
 
 pub fn close_loop_session(move lp: Loop) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let Loop { prov: _, model: _, ctx: _, store_session: sess, toolbox: tb, cfg: _, queued: q, sink: sk, evt_ch: ch_opt, summary_provider: _, summary_model: _, summary_price: _, model_price: _, limit_cache: _, history_path: _, session_usage: _, session_cost: _, last_reason: _, last_usage: _, answer_text: _, step_count: _, unsent: _, compact_blocked: _ } = move lp
+    let Loop { prov: _, model: _, ctx: _, store_session: sess, toolbox: tb, cfg: _, queued: q, sink: sk, evt_ch: ch_opt, summary_provider: _, summary_model: _, summary_price: _, model_price: _, limit_cache: _, history_path: _, session_usage: _, session_cost: _, skill_catalog: _, skill_opts: _, skill_snapshot: _, memory_opts: _, memory_snapshot: _, resource_warnings: _, last_reason: _, last_usage: _, answer_text: _, step_count: _, unsent: _, compact_blocked: _ } = move lp
     tb.shutdown()
     session.Session.close(move sess)
     std.sync.Sink.release(move sk)
@@ -220,6 +446,7 @@ pub struct AppSetup {
     pub project_trusted: bool
     pub allow_agents_md: bool
     pub agents_md_skipped: bool
+    pub resources: SessionResources
     pub warnings: Vec<str>
     pub prov: Option<provider.Provider>
     pub provider_name: str
@@ -405,10 +632,15 @@ pub fn load_app_setup(args: Vec<str>, allow_missing_provider: bool) -> Result<Ap
         .Ok(v) => v,
         .Err(bad) => return .Err(bad.message),
     }
-    let (_agents_probe, agents_md_skipped) = load_agents_md(cwd.clone(), allow_project_content)
+    let (agents_md, agents_md_skipped) = load_agents_md(cwd.clone(), allow_project_content)
+    let resources = load_session_resources(cwd.clone(), allow_project_content, agents_md)
     let settings = loaded.settings.clone()
     let refused = loaded.refused.clone()
-    let (prov_opt, provider_name, model_id, warnings) = resolve_provider_entry(settings.clone(), flags.clone(), allow_missing_provider)?
+    let (prov_opt, provider_name, model_id, warnings_init) = resolve_provider_entry(settings.clone(), flags.clone(), allow_missing_provider)?
+    let warnings = warnings_init
+    for w in resources.warnings.clone() {
+        warnings.push(w.clone())
+    }
 
     let root = data_root()
     let cache = provider.LimitCache.open(std.path.join(root, "limits.json"))
@@ -438,6 +670,7 @@ pub fn load_app_setup(args: Vec<str>, allow_missing_provider: bool) -> Result<Ap
         project_trusted,
         allow_agents_md: allow_project_content,
         agents_md_skipped,
+        resources,
         warnings,
         prov: prov_opt,
         provider_name,
@@ -512,15 +745,26 @@ pub fn build_loop(
     max_steps: u64,
     json_mode: bool,
     chan_cap: u64,
-    allow_agents_md: bool,
-) -> Loop needs { std.sys.Fs, std.sys.Clock } {
-    let (agents_md, _skipped) = load_agents_md(cwd.clone(), allow_agents_md)
+    resources: SessionResources,
+) -> Loop needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let stored_sid = sess.meta.id.clone()
     let wire_tools: Vec<wire.Tool> = []
     for d in tools.definitions() {
         wire_tools.push(wire.Tool.new(d.name.clone(), d.description.clone(), d.parameters.clone()))
     }
-    let prefix = context.Prefix.new(SYSTEM_PROMPT.clone(), agents_md, Vec.new<context.SkillRef>(), "", wire_tools)
-    let opts = context.Options.new(sess.meta.id.clone())
+    let system_used = resources.frozen_system.clone()
+    let catalog_used = resources.catalog.clone()
+    match load_saved_prefix(root.clone(), stored_sid.clone()) {
+        .Some(pair) => {
+            system_used = pair.0
+            catalog_used = pair.1
+        },
+        .None => {
+            save_saved_prefix(root.clone(), stored_sid.clone(), system_used.clone(), resources.catalog.clone())
+        },
+    }
+    let prefix = context.Prefix { system: system_used, tools: wire_tools }
+    let opts = context.Options.new(stored_sid.clone())
     opts.cwd = cwd.clone()
     opts.date = today()
     opts.compact_at = settings.compact.at.clone()
@@ -532,7 +776,6 @@ pub fn build_loop(
 
     let ch = std.sync.Channel.new<LoopEvent>(chan_cap)
     let sink = ch.sink()
-    let stored_sid = sess.meta.id.clone()
     let lp = Loop.new(
         prov.clone(),
         model.clone(),
@@ -547,6 +790,12 @@ pub fn build_loop(
     lp.limit_cache = .Some(cache.clone())
     lp.model_price = model_price
     lp.history_path = std.path.join(std.path.join(root.clone(), "sessions"), "${stored_sid}.jsonl")
+    lp.skill_catalog = catalog_used.clone()
+    lp.skill_opts = .Some(resources.skill_opts.clone())
+    lp.skill_snapshot = .Some(catalog_used)
+    lp.memory_opts = .Some(resources.memory_opts.clone())
+    lp.memory_snapshot = .Some(resources.memory.clone())
+    lp.resource_warnings = resources.warnings.clone()
     configure_summary_model(mut lp, settings, cache, prov, model.provider.clone())
     lp
 }

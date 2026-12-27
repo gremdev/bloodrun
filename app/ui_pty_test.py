@@ -606,7 +606,7 @@ def test_main_flows(srv):
         assert "approximate" in rctx and "System  ~" in rctx, f"Resume context not approximate:\n{rctx}"
         assert "history" in rctx.lower() or "Prompt cache" in rctx
         p2.send("\x1b")
-        p2.drain(0.1)
+        assert p2.wait_gone_screen("Context and cache", 3.0), p2.screen_text()
         p2.send("/quit\r")
         rc2 = p2.wait_exit(5.0)
         p2.close()
@@ -1145,6 +1145,7 @@ def test_cli_compat(srv):
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         for args in (["-p", ""], ["-p"]):
             p = PtyProc(args, env, cwd=proj)
+            assert p.read_until("usage: bloodrun", 5.0), p.text()
             rc = p.wait_exit(2.0)
             txt = p.text()
             alive_check = "\x1b[?1049h" in p.buf.decode("utf-8", "replace")
@@ -1186,6 +1187,254 @@ def click_until_gone(proc, label, timeout=3.0):
         if clicked and proc.screen.find(label) is None:
             return True
     return proc.screen.find(label) is None
+
+
+def test_skills_memory_prefix_stability(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True, with_project_cfg=True)
+        home = env["HOME"]
+        # User skill + user memory are always loaded.
+        user_skill = os.path.join(home, ".config", "bloodrun", "skills", "us-skill", "SKILL.md")
+        _write(user_skill, _skill_md("us-skill", "User skill one.", "User skill body one."))
+        user_mem = os.path.join(home, ".config", "bloodrun", "memory.md")
+        _write(user_mem, "- USER_MEMORY_ONE\n")
+        # Project skill, memory and AGENTS.md must stay off until trusted, and
+        # trusting mid-session must not change the already frozen prefix.
+        _write(os.path.join(proj, "AGENTS.md"), "UNTRUSTED_AGENTS_MARKER_777\n")
+        proj_skill = os.path.join(proj, ".bloodrun", "skills", "proj-skill", "SKILL.md")
+        _write(proj_skill, _skill_md("proj-skill", "Project skill two.", "Project skill body two."))
+        _write(os.path.join(proj, ".bloodrun", "memory.md"), "- PROJECT_MEMORY_TWO\n")
+        srv.set_script([
+            ("fast", reply("FIRST_REPLY", usage=(1000, 50))),
+            ("fast", reply("SECOND_REPLY", usage=(1000, 50))),
+            ("fast", reply("M2_REPLY", usage=(1000, 50))),
+            ("fast", reply("BACK_REPLY", usage=(1000, 50))),
+            ("fast", reply("RESUME_REPLY", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        assert p.wait_screen("untrusted folder", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("first\r")
+        assert p.read_until("FIRST_REPLY", 8.0, start_pos=m), f"No first reply:\n{p.screen_text()}"
+        assert wait_seen(srv, base + 1, 5.0, p), "first request missing"
+        first_raw = srv.seen[base][1]
+        prefix1 = _prefix_bytes(first_raw)
+        sys1 = prefix1[0].decode("utf-8")
+        assert "us-skill: User skill one." in sys1, f"User skill missing from prefix:\n{sys1}"
+        assert "USER_MEMORY_ONE" in sys1, f"User memory missing from prefix:\n{sys1}"
+        assert "proj-skill" not in sys1 and "PROJECT_MEMORY_TWO" not in sys1
+        assert "UNTRUSTED_AGENTS_MARKER_777" not in first_raw
+        print("PASS 17a-user-skills-memory-in-prefix-project-off")
+
+        # Edit skill and memory on disk, then trust the folder in the middle of
+        # the session. None of that may change the frozen prefix.
+        _write(user_skill, _skill_md("us-skill", "User skill EDITED.", "User skill body EDITED."))
+        _write(user_mem, "- USER_MEMORY_ONE\n- USER_MEMORY_EDITED\n")
+        p.send("\x0b")
+        assert p.wait_screen("Type a command", 4.0), p.screen_text()
+        p.send("first run\r")
+        assert p.wait_screen("Pick how to run models", 4.0), p.screen_text()
+        p.send("y")
+        p.send("\x1b")
+        assert p.wait_gone_screen("Pick how to run models", 3.0), p.screen_text()
+        assert p.wait_screen("Trusted", 3.0), p.screen_text()
+        m = p.mark()
+        p.send("second\r")
+        assert p.read_until("SECOND_REPLY", 8.0, start_pos=m), f"No second reply:\n{p.screen_text()}"
+        assert wait_seen(srv, base + 2, 5.0, p)
+        second_raw = srv.seen[base + 1][1]
+        assert _prefix_bytes(second_raw) == prefix1, "Skills/memory/trust changed the frozen prefix"
+        assert "us-skill: User skill one." in second_raw
+        assert "User skill EDITED" not in second_raw
+        assert "USER_MEMORY_EDITED" not in second_raw
+        assert "proj-skill" not in second_raw and "PROJECT_MEMORY_TWO" not in second_raw
+        print("PASS 17b-skill-edit-trust-mid-session-prefix-unchanged")
+
+        # Switch model and back; the frozen start stays byte identical.
+        p.send("\x0c")
+        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        p.send("m2\r")
+        assert p.wait_screen("switched model to local/m2", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("on m2\r")
+        assert p.read_until("M2_REPLY", 8.0, start_pos=m), p.screen_text()
+        assert wait_seen(srv, base + 3, 5.0, p)
+        assert _prefix_bytes(srv.seen[base + 2][1]) == prefix1, "Model switch changed the frozen prefix"
+        p.send("\x0c")
+        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        p.send("m1\r")
+        assert p.wait_screen("switched model to local/m1", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("back on m1\r")
+        assert p.read_until("BACK_REPLY", 8.0, start_pos=m), p.screen_text()
+        assert wait_seen(srv, base + 4, 5.0, p)
+        assert _prefix_bytes(srv.seen[base + 3][1]) == prefix1, "Switching back changed the frozen prefix"
+        print("PASS 17c-model-switch-and-back-prefix-identical")
+
+        sid = os.path.basename(sorted(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl")))[0])[:-6]
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+
+        # Resume after changing the files again: still the saved prefix/catalog.
+        _write(user_skill, _skill_md("us-skill", "User skill RESUME-EDIT.", "User skill body RESUME."))
+        _write(user_mem, "- USER_MEMORY_RESUME\n")
+        p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        m = p2.mark()
+        p2.send("after resume\r")
+        assert p2.read_until("RESUME_REPLY", 8.0, start_pos=m), p2.screen_text()
+        assert wait_seen(srv, base + 5, 5.0, p2)
+        resume_raw = srv.seen[base + 4][1]
+        assert _prefix_bytes(resume_raw) == prefix1, "Resume rebuilt the prefix from today's files"
+        assert "us-skill: User skill one." in resume_raw and "User skill RESUME-EDIT" not in resume_raw
+        assert "USER_MEMORY_ONE" in resume_raw and "USER_MEMORY_RESUME" not in resume_raw
+        # Saved skills remain in the palette/slash catalog after resume.
+        p2.send("\x0b")
+        assert p2.wait_screen("Type a command", 4.0), p2.screen_text()
+        assert p2.wait_screen("User skill one.", 3.0), f"Saved skill missing in palette:\n{p2.screen_text()}"
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("Type a command", 3.0), p2.screen_text()
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
+        print("PASS 17d-resume-uses-saved-prefix-and-palette")
+
+
+def test_skills_read_slash_and_memory_note(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        home = env["HOME"]
+        user_mem = os.path.join(home, ".config", "bloodrun", "memory.md")
+        cfg = os.path.join(home, ".config", "bloodrun", "config.toml")
+        txt = open(cfg).read().replace('mode = "ask"', 'mode = "auto-edit"')
+        txt += '\n[permissions]\nallow = ["read(*)", "write(*)", "edit(*)"]\n'
+        open(cfg, "w").write(txt)
+        skill_dir = os.path.join(home, ".config", "bloodrun", "skills", "deploy")
+        _write(os.path.join(skill_dir, "SKILL.md"), _skill_md("deploy", "Deploy things safely.", "Deploy body: run the deploy steps."))
+        _write(os.path.join(skill_dir, "ref", "guide.md"), "Guide line: use staging first.\n")
+        outside = os.path.join(td, "outside_secret.txt")
+        _write(outside, "OUTSIDE_SECRET_999\n")
+        os.symlink(outside, os.path.join(skill_dir, "leak.md"))
+        srv.set_script([
+            ("fast", reply(calls=[
+                ("c1", "read", {"path": "skill:deploy"}),
+                ("c2", "read", {"path": "skill:deploy/ref/guide.md"}),
+                ("c3", "read", {"path": "skill:deploy/leak.md"}),
+            ])),
+            ("fast", reply("SKILL_READ_DONE", usage=(1000, 50))),
+            ("fast", reply("SLASH_SKILL_DONE", usage=(1000, 50))),
+            ("fast", reply(calls=[("m1", "write", {"path": user_mem, "content": "- EXACT_MEMORY_TEXT\n"})])),
+            ("fast", reply("MEMORY_WRITE_DONE", usage=(1000, 50))),
+            ("fast", reply("AFTER_MEMORY", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("read skills\r")
+        assert p.read_until("SKILL_READ_DONE", 10.0, start_pos=m), f"Skill read failed:\n{p.screen_text()}"
+        assert wait_seen(srv, base + 2, 5.0, p)
+        req2 = srv.seen[base + 1][1]
+        assert "Deploy body: run the deploy steps." in req2, "skill:NAME did not open SKILL.md"
+        assert "Guide line: use staging first." in req2, "file beside skill not read"
+        assert "OUTSIDE_SECRET_999" not in req2, "skill read escaped its folder"
+        assert "virtual path not found" in req2 or "denied" in req2 or "error" in req2
+        print("PASS 18a-read-skill-name-beside-and-refuse-escape")
+
+        # /skill-name in the box forces the skill (it goes through palette from slash).
+        m = p.mark()
+        p.send("/deploy\r")
+        assert p.read_until("SLASH_SKILL_DONE", 10.0, start_pos=m), f"Slash skill failed:\n{p.screen_text()}"
+        assert wait_seen(srv, base + 3, 5.0, p)
+        req3 = srv.seen[base + 2][1]
+        assert "Skill" in req3 and "Deploy body: run the deploy steps." in req3, "slash skill did not send skill body"
+        print("PASS 18b-slash-skill-runs")
+
+        # Palette lists the skill name and description.
+        p.send("\x0b")
+        assert p.wait_screen("Type a command", 4.0), p.screen_text()
+        assert p.wait_screen("Deploy things safely.", 3.0), f"Skill missing from palette:\n{p.screen_text()}"
+        p.send("\x1b")
+        assert p.wait_gone_screen("Type a command", 3.0), p.screen_text()
+        print("PASS 18c-palette-lists-skill")
+
+        # Memory write always asks even in auto-edit with a broad allow rule,
+        # shows the exact text, and a change becomes a note at the end.
+        before_prefix = _prefix_bytes(srv.seen[base + 2][1])
+        m = p.mark()
+        p.send("remember this\r")
+        assert p.wait_screen("Allow this action?", 8.0), f"Memory write did not ask:\n{p.screen_text()}"
+        assert p.wait_screen("- EXACT_MEMORY_TEXT", 5.0), p.screen_text()
+        scr = p.screen_text()
+        assert "memory.md" in scr and "- EXACT_MEMORY_TEXT" in scr, f"Memory text not shown:\n{scr}"
+        assert click_until_gone(p, "Allow  y", 3.0), f"Approval click failed:\n{p.screen_text()}"
+        assert p.read_until("MEMORY_WRITE_DONE", 10.0, start_pos=m), f"Memory write failed:\n{p.screen_text()}"
+        assert wait_seen(srv, base + 5, 5.0, p)
+        memory_file = user_mem
+        assert open(memory_file).read() == "- EXACT_MEMORY_TEXT\n"
+        m = p.mark()
+        p.send("next turn\r")
+        assert p.read_until("AFTER_MEMORY", 10.0, start_pos=m), p.screen_text()
+        assert wait_seen(srv, base + 6, 5.0, p)
+        after_raw = srv.seen[base + 5][1]
+        assert "Memory file changed during this session" in after_raw, "Memory change note missing"
+        assert "frozen memory in the prompt is unchanged" in after_raw
+        assert _prefix_bytes(after_raw) == before_prefix, "Memory write changed the frozen prefix"
+        print("PASS 18d-memory-write-asks-exact-text-and-change-note")
+
+        # Headless -p refuses memory writes even with auto-edit + allow write(*).
+        open(memory_file, "w").write("- UNCHANGED_MEMORY\n")
+        srv.set_script([
+            ("fast", reply(calls=[("h1", "write", {"path": memory_file, "content": "- SHOULD_NOT_WRITE\n"})])),
+            ("fast", reply("HEADLESS_MEMORY_REFUSED", usage=(1000, 50))),
+        ])
+        hp = subprocess.run([BIN, "-p", "write memory", "--model", "local/m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        assert hp.returncode == 0, f"headless failed: {hp.stderr}"
+        assert "HEADLESS_MEMORY_REFUSED" in hp.stdout
+        assert open(memory_file).read() == "- UNCHANGED_MEMORY\n", "-p wrote memory!"
+        assert "SHOULD_NOT_WRITE" not in open(memory_file).read()
+        assert "denied" in srv.seen[-1][1] or "permission required" in srv.seen[-1][1]
+        print("PASS 18e-headless-refuses-memory-write")
+
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+
+
+def test_memory_skip_warning_and_notify_config(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        home = env["HOME"]
+        outside = os.path.join(td, "linked_memory.txt")
+        _write(outside, "- LINKED MEMORY SHOULD BE SKIPPED\n")
+        os.symlink(outside, os.path.join(home, ".config", "bloodrun", "memory.md"))
+        srv.set_script([("fast", reply("SKIP_WARN_OK", usage=(1000, 50)))])
+        hp = subprocess.run([BIN, "-p", "hello", "--model", "local/m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        assert hp.returncode == 0, hp.stderr
+        assert "SKIP_WARN_OK" in hp.stdout
+        assert hp.stderr.count("memory: ignored") == 1, f"skipped memory warning not said once: {hp.stderr!r}"
+        assert "LINKED MEMORY SHOULD BE SKIPPED" not in srv.seen[-1][1]
+        print("PASS 19a-skipped-memory-warning-once-stderr")
+
+        # Screen path says the skipped file once too.
+        srv.set_script([("fast", reply("SCREEN_SKIP_OK", usage=(1000, 50)))])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.wait_screen("memory: ignored", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("hello\r")
+        assert p.read_until("SCREEN_SKIP_OK", 8.0, start_pos=m), p.screen_text()
+        assert "LINKED MEMORY SHOULD BE SKIPPED" not in srv.seen[-1][1]
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 19b-skipped-memory-warning-on-screen")
 
 
 def test_first_run_custom_url_validation(srv):
@@ -1284,6 +1533,9 @@ def main():
         test_queued_saved_and_restored(srv)
         test_denied_shown_once_in_order(srv)
         test_cli_compat(srv)
+        test_skills_memory_prefix_stability(srv)
+        test_skills_read_slash_and_memory_note(srv)
+        test_memory_skip_warning_and_notify_config(srv)
         test_first_run_custom_url_validation(srv)
         test_approval_click_guard(srv)
     finally:
