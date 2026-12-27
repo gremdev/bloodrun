@@ -12,6 +12,7 @@ const MAX_ERROR_BODY_BYTES: u64 = 65_536
 pub enum Error {
     UnknownProvider { name: str }
     UnsupportedWire { wire: str }
+    BadModel
     MissingKey { provider: str }
     BadKeySource { provider: str }
     KeyCommandFailed { provider: str, program: str }
@@ -28,7 +29,8 @@ pub enum Error {
 pub fn Error.message(e: Error) -> str {
     match e {
         Error.UnknownProvider { name } => "unknown provider \"${name}\" in settings",
-        Error.UnsupportedWire { wire } => "wire format \"${wire}\" is not supported yet; only anthropic-messages and openai-chat are available",
+        Error.UnsupportedWire { wire } => "wire format \"${wire}\" is not supported; available formats are anthropic-messages, openai-responses, openai-chat and gemini",
+        Error.BadModel => "the provider model id is empty or invalid",
         Error.MissingKey { provider } => "provider \"${provider}\" needs an API key; set key to env:NAME, cmd:..., or a keychain command (local providers need no key)",
         Error.BadKeySource { provider } => "provider \"${provider}\" has an empty or malformed key command",
         Error.KeyCommandFailed { provider, program } => "provider \"${provider}\" could not read its key from the command \"${program}\"",
@@ -108,7 +110,7 @@ pub struct Provider {
 impl std.Show for Provider {
     fn show(p: Provider, mut s: str) {
         let warning = if p.plain_warning.is_some() { "plain text key warning" } else { "none" }
-        s.push("Provider { name: ${p.name}, wire: ${p.wire}, url: ${p.url}, key: ${p.key_label}, warning: ${warning} }")
+        s.push("Provider { name: ${p.name}, wire: ${p.wire}, url: ${strip_query(p.url)}, key: ${p.key_label}, warning: ${warning} }")
     }
 }
 
@@ -403,15 +405,22 @@ pub fn wire_name(w: core.Wire) -> str {
 
 /// Fail unless this wire format is implemented by the wire package today.
 pub fn check_wire(w: core.Wire) fails { Error } {
-    match w {
-        core.Wire.AnthropicMessages => {},
-        core.Wire.OpenAiChat => {},
-        _ => fail Error.UnsupportedWire { wire: wire_name(w) },
+    if w is core.Wire.AnthropicMessages || w is core.Wire.OpenAiResponses || w is core.Wire.OpenAiChat || w is core.Wire.Gemini {
+        return
     }
+    fail Error.UnsupportedWire { wire: wire_name(w) }
 }
 
-/// The full messages endpoint for a provider base URL and wire format.
+/// The full messages endpoint for a provider base URL and wire format. Gemini
+/// needs a model id, so callers for that format use `endpoint_for_model`.
 pub fn endpoint(base: str, w: core.Wire) -> str fails { Error } {
+    endpoint_for_model(base, w, "")?
+}
+
+/// Build the request address, including a safely encoded Gemini model path.
+/// New-format base URLs may include or omit the version and may name the full
+/// endpoint. Query strings are discarded so keys never remain in the address.
+pub fn endpoint_for_model(base: str, w: core.Wire, model: str) -> str fails { Error } {
     check_wire(w)?
     let b = trim_base(base)
     match w {
@@ -424,6 +433,16 @@ pub fn endpoint(base: str, w: core.Wire) -> str fails { Error } {
                 join_path(b, "/v1/messages")
             }
         },
+        core.Wire.OpenAiResponses => {
+            let clean = trim_base(strip_query(b))
+            if clean.ends_with("/responses") {
+                clean
+            } else if clean.ends_with("/v1") {
+                join_path(clean, "/responses")
+            } else {
+                join_path(clean, "/v1/responses")
+            }
+        },
         core.Wire.OpenAiChat => {
             if b.ends_with("/chat/completions") {
                 b
@@ -433,10 +452,124 @@ pub fn endpoint(base: str, w: core.Wire) -> str fails { Error } {
                 join_path(b, "/v1/chat/completions")
             }
         },
-        _ => {
-            fail Error.UnsupportedWire { wire: wire_name(w) }
-        },
+        core.Wire.Gemini => gemini_endpoint(b, model)?,
     }
+}
+
+priv fn strip_query(base: str) -> str {
+    let text = base.trim()
+    let query = text.find("?") ?? text.len()
+    let fragment = text.find("#") ?? text.len()
+    let end = if query < fragment { query } else { fragment }
+    text[0..end].clone()
+}
+
+priv fn gemini_endpoint(base: str, model: str) -> str fails { Error } {
+    let clean = trim_base(strip_query(base))
+    if clean.ends_with(":streamGenerateContent") {
+        // A pasted single-model example is only a base shape. The request's
+        // model always replaces the model in that example.
+        let marker = clean.find("/models/") ?? clean.len()
+        if marker == clean.len() {
+            fail Error.BadModel
+        }
+        let root = gemini_root(clean[0..marker].clone())
+        let path = gemini_model_path(model)?
+        return "${root}/${path}:streamGenerateContent?alt=sse"
+    }
+    let root = gemini_root(clean)
+    let path = gemini_model_path(model)?
+    "${root}/${path}:streamGenerateContent?alt=sse"
+}
+
+priv fn gemini_root(base: str) -> str {
+    let without_models = if base.ends_with("/models") {
+        base[0..base.len() - 7].clone()
+    } else {
+        base.clone()
+    }
+    if without_models.ends_with("/v1beta") || without_models.ends_with("/v1") {
+        without_models.clone()
+    } else {
+        "${without_models}/v1beta"
+    }
+}
+
+priv fn gemini_model_path(model: str) -> str fails { Error } {
+    let trimmed = model.trim()
+    let id = if trimmed.starts_with("models/") {
+        trimmed[7..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if id.is_empty() {
+        fail Error.BadModel
+    }
+    let out = "models/"
+    out.push(percent_encode_model(id)?)
+    out
+}
+
+priv fn percent_encode_model(text: str) -> str fails { Error } {
+    let out = ""
+    for segment in text.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            fail Error.BadModel
+        }
+        if !out.is_empty() {
+            out.push("/")
+        }
+        out.push(percent_encode_segment(segment))
+    }
+    if out.is_empty() {
+        fail Error.BadModel
+    }
+    out
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    match n {
+        0u8 => 48u8,
+        1u8 => 49u8,
+        2u8 => 50u8,
+        3u8 => 51u8,
+        4u8 => 52u8,
+        5u8 => 53u8,
+        6u8 => 54u8,
+        7u8 => 55u8,
+        8u8 => 56u8,
+        9u8 => 57u8,
+        10u8 => 65u8,
+        11u8 => 66u8,
+        12u8 => 67u8,
+        13u8 => 68u8,
+        14u8 => 69u8,
+        _ => 70u8,
+    }
+}
+
+priv fn push_percent(mut out: str, b: u8) {
+    out.push_byte(37u8)
+    out.push_byte(hex_digit((b >> 4) & 15u8) & 127u8)
+    out.push_byte(hex_digit(b & 15u8) & 127u8)
+}
+
+priv fn percent_encode_segment(text: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(text)
+    for b in bytes {
+        if b < 128u8 {
+            let unreserved = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+            if unreserved {
+                out.push_byte(b)
+            } else {
+                push_percent(mut out, b)
+            }
+        } else {
+            push_percent(mut out, b)
+        }
+    }
+    out
 }
 
 priv fn join_path(base: str, suffix: str) -> str {
@@ -454,9 +587,9 @@ priv fn trim_base(base: str) -> str {
     b
 }
 
-/// Add the headers for this wire format to a transport request. The key, when
-/// present, goes in `x-api-key` for Anthropic and `Authorization: Bearer` for
-/// OpenAI chat.
+/// Add the headers for this wire format to a transport request. Keys go in
+/// `x-api-key` for Anthropic, `x-goog-api-key` for Gemini, and an
+/// `Authorization: Bearer` header for both OpenAI formats.
 pub fn add_headers(mut req: transport.Request, w: core.Wire, key: Option<str>) {
     req.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
     req.headers.push(transport.Header { name: "Accept", value: "text/event-stream" })
@@ -472,6 +605,16 @@ pub fn add_headers(mut req: transport.Request, w: core.Wire, key: Option<str>) {
                 .None => {},
             }
         },
+        core.Wire.OpenAiResponses => {
+            match key {
+                .Some(k) => {
+                    if !k.is_empty() {
+                        req.headers.push(transport.Header { name: "Authorization", value: "Bearer ${k}" })
+                    }
+                },
+                .None => {},
+            }
+        },
         core.Wire.OpenAiChat => {
             match key {
                 .Some(k) => {
@@ -482,13 +625,27 @@ pub fn add_headers(mut req: transport.Request, w: core.Wire, key: Option<str>) {
                 .None => {},
             }
         },
-        _ => {},
+        core.Wire.Gemini => {
+            match key {
+                .Some(k) => {
+                    if !k.is_empty() {
+                        req.headers.push(transport.Header { name: "x-goog-api-key", value: k.clone() })
+                    }
+                },
+                .None => {},
+            }
+        },
     }
 }
 
 /// Build the transport request for one provider call, with encoded body.
 pub fn build_request(p: Provider, body: str, key: Option<str>) -> transport.Request fails { Error } {
-    let url = endpoint(p.url, p.wire)?
+    build_request_for_model(p, "", body, key)?
+}
+
+/// Build a request whose address depends on the model id.
+pub fn build_request_for_model(p: Provider, model: str, body: str, key: Option<str>) -> transport.Request fails { Error } {
+    let url = endpoint_for_model(p.url, p.wire, model)?
     let req = transport.Request.new(url)
     req.method = "POST"
     add_headers(mut req, p.wire, key)
