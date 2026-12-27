@@ -568,7 +568,7 @@ def test_main_flows(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0)
         # untrusted folder notice even when provider is configured
-        assert p.read_until("untrusted folder", 5.0), f"Expected untrusted folder notice:\n{p.text()}"
+        assert p.read_until("folder not trusted", 5.0), f"Expected untrusted folder notice:\n{p.text()}"
         print("PASS 13-untrusted-folder-notice")
         assert p.wait_screen("AGENTS.md skipped", 5.0), f"Expected AGENTS skipped notice:\n{p.screen_text()}"
         print("PASS 5a-agents-untrusted-skipped-notice")
@@ -1591,7 +1591,7 @@ def test_skills_memory_prefix_stability(srv):
         base = len(srv.seen)
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
-        assert p.wait_screen("untrusted folder", 5.0), p.screen_text()
+        assert p.wait_screen("folder not trusted", 5.0), p.screen_text()
         m = p.mark()
         p.send("first\r")
         assert p.read_until("FIRST_REPLY", 8.0, start_pos=m), f"No first reply:\n{p.screen_text()}"
@@ -1611,12 +1611,11 @@ def test_skills_memory_prefix_stability(srv):
         _write(user_mem, "- USER_MEMORY_ONE\n- USER_MEMORY_EDITED\n")
         p.send("\x0b")
         assert p.wait_screen("Type a command", 4.0), p.screen_text()
-        p.send("connect\r")
-        assert p.wait_screen("Pick how to run models", 4.0), p.screen_text()
+        p.send("trust\r")
+        assert p.wait_screen("Trust this folder?", 4.0), p.screen_text()
         p.send("y")
-        p.send("\x1b")
-        assert p.wait_gone_screen("Pick how to run models", 3.0), p.screen_text()
-        assert p.wait_screen("Trusted", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Trust this folder?", 3.0), p.screen_text()
+        assert p.wait_screen("Trusted this folder", 3.0), p.screen_text()
         m = p.mark()
         p.send("second\r")
         assert p.read_until("SECOND_REPLY", 8.0, start_pos=m), f"No second reply:\n{p.screen_text()}"
@@ -4480,7 +4479,7 @@ def test_mcp_screen_tool_and_always_allow(srv):
         p2.send("call it\r")
         assert p2.wait_screen("Use echo from fake?", 10.0), f"MCP call did not ask:\n{p2.screen_text()}"
         ask_scr = p2.screen_text()
-        assert "server: fake" in ask_scr and "tool: echo" in ask_scr and '"hi"' in ask_scr, f"Question missing call details:\n{ask_scr}"
+        assert "text:" in ask_scr and "hi" in ask_scr, f"Question missing call details:\n{ask_scr}"
         assert "Always allow mcp(fake.echo)" in ask_scr, f"Always allow missing:\n{ask_scr}"
         print("MCP APPROVAL 120x40:\n" + ask_scr)
         assert wait_seen(srv, before + 1, 6.0, p2), "model request did not arrive"
@@ -4508,7 +4507,7 @@ def test_mcp_screen_tool_and_always_allow(srv):
         m2 = p2.mark()
         p2.send("again\r")
         assert p2.read_until("MCP_DONE2", 10.0, start_pos=m2), f"Allowed call failed:\n{p2.screen_text()}"
-        assert "Allow this action?" not in p2.screen_text(), "Saved rule still asked"
+        assert "Use echo from fake?" not in p2.screen_text(), "Saved rule still asked"
         p2.send("\x15")
         p2.drain(0.1)
         p2.send("/quit\r")
@@ -4713,16 +4712,15 @@ end)
         assert tools_names[-2:] == ["echoer", "lookup"], f"Plugin tools not last/fixed order: {tools_names}"
         print("PASS plugin-command-prompt-hook-and-tool-list")
 
-        # Tools: shell is denied by the plugin hook, lookup and echoer ask and run.
+        # Tools: shell is denied by the plugin hook, lookup runs, echoer asks first.
         m = p2.mark()
         p2.send("run tools\r")
-        assert p2.wait_screen("Allow this action?", 8.0), f"No approval for plugin tool:\n{p2.screen_text()}"
-        assert p2.wait_screen("tool: lookup", 4.0), p2.screen_text()
         assert not os.path.exists(os.path.join(proj, "keep-me.txt")) or os.path.exists(keep), "shell hook did not prevent delete"
         assert os.path.exists(keep), "deny hook let shell delete the file"
-        time.sleep(0.35)
-        p2.send("y\r")
-        assert p2.wait_screen("tool: echoer", 8.0), f"No approval for echoer:\n{p2.screen_text()}"
+        # lookup is only a function in the plugin's sandbox: it does not ask.
+        assert p2.wait_screen("Use echoer?", 8.0), f"No approval for echoer:\n{p2.screen_text()}"
+        assert "Use lookup?" not in p2.screen_text(), p2.screen_text()
+        assert os.path.exists(keep), "deny hook let shell delete the file"
         time.sleep(0.35)
         p2.send("y\r")
         assert p2.read_until("TOOLS_DONE", 10.0, start_pos=m), f"Plugin tools failed:\n{p2.screen_text()}"
@@ -5099,7 +5097,7 @@ def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
         _write(os.path.join(plug, "init.lua"), 'bloodrun.on("prompt", function(c) return { prompt = "PROJ_PLUGIN" } end)\n')
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
-        assert p.wait_screen("untrusted folder", 5.0), p.screen_text()
+        assert p.wait_screen("folder not trusted", 5.0), p.screen_text()
         p.send("/plugins\r")
         assert p.wait_screen("projplug", 4.0), p.screen_text()
         assert p.wait_screen("folder not trusted", 4.0), p.screen_text()
