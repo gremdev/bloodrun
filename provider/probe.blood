@@ -1,0 +1,573 @@
+namespace provider
+
+// Server limit lookups (provider server table). Every request has a bounded timeout
+// and runs through `transport.Transport`, so tests use the fake layer offline.
+
+const MAX_PROBE_BODY_BYTES: u64 = 67_108_864
+
+/// Limits and input modalities reported by one server model endpoint.
+@derive(Eq, Show)
+pub struct ServerModel {
+    pub window: Option<u64>
+    pub input: Option<u64>
+    pub output: Option<u64>
+    pub inputs: Vec<core.Modality>
+}
+
+/// Outcome of asking a server for one model's limits.
+@derive(Eq, Show)
+pub enum ProbeOutcome {
+    Found { info: ServerModel }
+    NoLimits
+    Failed
+}
+
+priv fn native_root(base: str) -> str {
+    let b = trim_base(base)
+    if b.ends_with("/v1") && b.len() > 3 {
+        return b[0..b.len() - 3].clone()
+    }
+    b
+}
+
+/// The URL to ask for a server family. Ollama's URL is `/api/ps` (after loading).
+pub fn models_endpoint_url(kind: ServerKind, base: str) -> str {
+    let b = trim_base(base)
+    match kind {
+        ServerKind.Anthropic => {
+            let clean = if b.ends_with("/messages") { b[0..b.len() - 9].clone() } else { b }
+            if clean.ends_with("/v1") { "${clean}/models" } else { "${clean}/v1/models" }
+        },
+        ServerKind.Gemini => {
+            if b.ends_with("/models") {
+                b
+            } else if b.ends_with("/v1beta") || b.ends_with("/v1") {
+                "${b}/models"
+            } else {
+                "${b}/v1beta/models"
+            }
+        },
+        ServerKind.OpenRouter => {
+            if b.ends_with("/models") {
+                b
+            } else if b.ends_with("/v1") {
+                "${b}/models"
+            } else {
+                "${b}/api/v1/models"
+            }
+        },
+        ServerKind.Ollama => {
+            let r = native_root(b)
+            "${r}/api/ps"
+        },
+        ServerKind.LmStudio => {
+            if b.ends_with("/api/v0/models") {
+                b
+            } else if b.ends_with("/api/v0") {
+                "${b}/models"
+            } else {
+                let r = native_root(b)
+                "${r}/api/v0/models"
+            }
+        },
+        ServerKind.LlamaCpp => {
+            let r = native_root(b)
+            "${r}/props"
+        },
+        ServerKind.Vllm => {
+            if b.ends_with("/models") {
+                b
+            } else if b.ends_with("/v1") {
+                "${b}/models"
+            } else {
+                "${b}/v1/models"
+            }
+        },
+        ServerKind.OpenAi => {
+            if b.ends_with("/models") {
+                b
+            } else if b.ends_with("/v1") {
+                "${b}/models"
+            } else {
+                "${b}/v1/models"
+            }
+        },
+        ServerKind.Other => "${b}/models",
+    }
+}
+
+priv fn positive(n: Option<u64>) -> Option<u64> {
+    match n {
+        .Some(v) => if v > 0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn opt_str_eq(opt: Option<str>, want: str) -> bool {
+    match opt {
+        .Some(s) => s == want,
+        .None => false,
+    }
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+priv fn item_id_matches(el: std.json.Cursor, model: str, allow_name: bool) -> bool fails { std.json.Bad } {
+    if el.kind()? != std.json.Kind.Object {
+        return false
+    }
+    if el.opt_str("id")? is .Some(id) {
+        if id == model {
+            return true
+        }
+    }
+    if allow_name {
+        if el.opt_str("name")? is .Some(n) {
+            if n == model {
+                return true
+            }
+            if n.starts_with("models/") {
+                return n[7..n.len()] == model
+            }
+            // Ollama tags often carry a `:latest` suffix in `name`.
+            let colon = n.find(":") ?? n.len()
+            if colon > 0 && n[0..colon] == model {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_ollama_ps_impl(model: str, body: str) -> Option<ServerModel> fails { std.json.Bad } {
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw.view_of())
+    if root.kind()? != std.json.Kind.Object {
+        return .None
+    }
+    let models_opt = root.opt_field("models")?
+    let .Some(models) = models_opt else { return .None }
+    let cur_val = models
+    if cur_val.kind()? != std.json.Kind.Array {
+        return .None
+    }
+    // First pass: exact `name` or `model` match, so two tags of one base do not mix.
+    for pass in 0..2 {
+        while true {
+            let next = cur_val.next_elem()?
+            if next is .None { break }
+            if next is .Some(el) {
+                if el.kind()? == std.json.Kind.Object {
+                    let exact = opt_str_eq(el.opt_str("model")?, model) || opt_str_eq(el.opt_str("name")?, model)
+                    let hit = exact
+                    if !exact && pass == 1 {
+                        if el.opt_str("name")? is .Some(n) {
+                            let colon = n.find(":") ?? n.len()
+                            hit = colon > 0 && n[0..colon] == model
+                        }
+                        if !hit {
+                            if el.opt_str("model")? is .Some(m) {
+                                let colon2 = m.find(":") ?? m.len()
+                                hit = colon2 > 0 && m[0..colon2] == model
+                            }
+                        }
+                    }
+                    if hit {
+                        if positive(el.opt_u64("context_length")?) is .Some(ctx) {
+                            return .Some(ServerModel { window: .Some(ctx), input: .None, output: .None, inputs: [] })
+                        }
+                    }
+                }
+            }
+        }
+        // Rewind cursor to start of array for pass 1.
+        let models_again = root.opt_field("models")?
+        if models_again is .Some(m2) {
+            cur_val = m2
+        }
+    }
+    .None
+}
+
+priv fn parse_server_impl(kind: ServerKind, model: str, body: str, pinned_host: Option<str>) -> Option<ServerModel> fails { std.json.Bad } {
+    if kind == ServerKind.Ollama {
+        return parse_ollama_ps_impl(model, body)?
+    }
+    if kind == ServerKind.OpenAi {
+        // OpenAI-compatible `/v1/models` lists names only; source 4 supplies limits.
+        return .None
+    }
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw.view_of())
+    if kind == ServerKind.LlamaCpp {
+        if root.kind()? != std.json.Kind.Object {
+            return .None
+        }
+        let top = positive(root.opt_u64("n_ctx")?)
+        let nctx: Option<u64> = match top {
+            .Some(v) => Option.Some(v),
+            .None => {
+                match root.opt_field("default_generation_settings")? {
+                    .Some(g) => positive(g.opt_u64("n_ctx")?),
+                    .None => .None,
+                }
+            },
+        }
+        return match nctx {
+            .Some(v) => .Some(ServerModel { window: .Some(v), input: .None, output: .None, inputs: [] }),
+            .None => .None,
+        }
+    }
+    if root.kind()? != std.json.Kind.Object {
+        return .None
+    }
+    let field_name = if kind == ServerKind.Gemini { "models" } else { "data" }
+    let list_opt = root.opt_field(field_name)?
+    let .Some(list_c) = list_opt else { return .None }
+    let arr = list_c
+    if arr.kind()? != std.json.Kind.Array {
+        return .None
+    }
+    while true {
+        let next = arr.next_elem()?
+        if next is .None { break }
+        if next is .Some(el) {
+            if !item_id_matches(el, model, kind == ServerKind.Gemini || kind == ServerKind.Other)? {
+                continue
+            }
+            if kind == ServerKind.Anthropic {
+                let mi = positive(el.opt_u64("max_input_tokens")?)
+                let mo = positive(el.opt_u64("max_tokens")?)
+                if mi.is_none() && mo.is_none() {
+                    return .None
+                }
+                let ins: Vec<core.Modality> = [core.Modality.Text]
+                if el.opt_field("capabilities")? is .Some(cap) {
+                    if cap.opt_field("image_input")? is .Some(ii) {
+                        if ii.opt_bool("supported")? ?? false {
+                            ins.push(core.Modality.Image)
+                        }
+                    }
+                    if cap.opt_field("pdf_input")? is .Some(pi) {
+                        if pi.opt_bool("supported")? ?? false {
+                            ins.push(core.Modality.Pdf)
+                        }
+                    }
+                }
+                return .Some(ServerModel { window: mi, input: mi, output: mo, inputs: ins })
+            } else if kind == ServerKind.Gemini {
+                let ilim = positive(el.opt_u64("inputTokenLimit")?)
+                let olim = positive(el.opt_u64("outputTokenLimit")?)
+                if ilim.is_none() {
+                    return .None
+                }
+                return .Some(ServerModel { window: ilim, input: ilim, output: olim, inputs: [] })
+            } else if kind == ServerKind.OpenRouter {
+                let chosen = openrouter_context(el, pinned_host)?
+                if chosen is .None {
+                    return .None
+                }
+                return .Some(ServerModel { window: chosen, input: .None, output: .None, inputs: [] })
+            } else if kind == ServerKind.LmStudio {
+                let loaded = lmstudio_loaded_context(el)?
+                if loaded is .None {
+                    return .None
+                }
+                return .Some(ServerModel { window: loaded, input: .None, output: .None, inputs: [] })
+            } else if kind == ServerKind.Vllm {
+                let mlen = positive(el.opt_u64("max_model_len")?)
+                if mlen is .None {
+                    return .None
+                }
+                return .Some(ServerModel { window: mlen, input: .None, output: .None, inputs: [] })
+            } else {
+                // Any other address: accept context_length, max_model_len,
+                // max_input_tokens, max_context_length in that order.
+                let c1 = positive(el.opt_u64("context_length")?)
+                let c2 = positive(el.opt_u64("max_model_len")?)
+                let c3 = positive(el.opt_u64("max_input_tokens")?)
+                let c4 = positive(el.opt_u64("max_context_length")?)
+                let win: Option<u64> = if c1.is_some() { c1 } else if c2.is_some() { c2 } else if c3.is_some() { c3 } else { c4 }
+                if win.is_none() {
+                    return .None
+                }
+                let inp: Option<u64> = if c1.is_none() && c2.is_none() && c3.is_some() { c3 } else { .None }
+                return .Some(ServerModel { window: win, input: inp, output: .None, inputs: [] })
+            }
+        }
+    }
+    .None
+}
+
+/// Parse a server's models payload for `model`. Pure and allocation-light:
+/// uses the streaming JSON cursor rather than building a DOM.
+pub fn parse_server_body(kind: ServerKind, model: str, body: str, pinned_host: Option<str>) -> Option<ServerModel> {
+    let out: Result<Option<ServerModel>, std.json.Bad> = try parse_server_impl(kind, model, body, pinned_host)
+    match move out {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn host_matches(item: std.json.Cursor, h: str) -> bool fails { std.json.Bad } {
+    if item.opt_str("provider_name")? is .Some(v) {
+        if eq_ci(v, h) { return true }
+    }
+    if item.opt_str("name")? is .Some(v) {
+        if eq_ci(v, h) { return true }
+    }
+    if item.opt_str("tag")? is .Some(v) {
+        if eq_ci(v, h) { return true }
+    }
+    false
+}
+
+priv fn openrouter_context(el: std.json.Cursor, pinned_host: Option<str>) -> Option<u64> fails { std.json.Bad } {
+    let top_len: Option<u64> = match el.opt_field("top_provider")? {
+        .Some(tc) => positive(tc.opt_u64("context_length")?),
+        .None => .None,
+    }
+    let plain = positive(el.opt_u64("context_length")?)
+    let eps: Option<std.json.Cursor> = match el.opt_field("endpoints")? {
+        .Some(e1) => .Some(e1),
+        .None => el.opt_field("providers")?,
+    }
+    if eps is .Some(ec0) {
+        let ec = ec0
+        if ec.kind()? == std.json.Kind.Array {
+            let smallest: Option<u64> = .None
+            while true {
+                let nxt = ec.next_elem()?
+                if nxt is .None { break }
+                if nxt is .Some(item) {
+                    if item.kind()? != std.json.Kind.Object { continue }
+                    let allowed: bool = item.opt_bool("allowed")? ?? true
+                    if !allowed { continue }
+                    if pinned_host is .Some(h) {
+                        if !host_matches(item, h)? { continue }
+                    }
+                    if positive(item.opt_u64("context_length")?) is .Some(v) {
+                        smallest = match smallest {
+                            .Some(cur) => {
+                                let mn = if v < cur { v } else { cur }
+                                Option.Some(mn)
+                            },
+                            .None => Option.Some(v),
+                        }
+                    }
+                }
+            }
+            if smallest is .Some(m) {
+                return .Some(m)
+            }
+        }
+    }
+    match top_len {
+        .Some(t) => .Some(t),
+        .None => plain,
+    }
+}
+
+priv fn lmstudio_loaded_context(el: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    if el.opt_field("loaded_instances")? is .Some(li0) {
+        let li = li0
+        if li.kind()? == std.json.Kind.Array {
+            while true {
+                let nxt = li.next_elem()?
+                if nxt is .None { break }
+                if nxt is .Some(inst) {
+                    if inst.kind()? != std.json.Kind.Object { continue }
+                    let from_cfg: Option<u64> = match inst.opt_field("config")? {
+                        .Some(cfg) => positive(cfg.opt_u64("context_length")?),
+                        .None => .None,
+                    }
+                    let found: Option<u64> = match from_cfg {
+                        .Some(v) => Option.Some(v),
+                        .None => positive(inst.opt_u64("context_length")?),
+                    }
+                    if found.is_some() {
+                        return found
+                    }
+                }
+            }
+        }
+    }
+    positive(el.opt_u64("context_length")?)
+}
+
+// --- HTTP probe ---
+
+priv fn add_probe_headers(mut req: transport.Request, kind: ServerKind, key: Option<str>, has_body: bool) {
+    req.headers.push(transport.Header { name: "Accept", value: "application/json" })
+    if has_body {
+        req.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+    }
+    if kind == ServerKind.Anthropic {
+        req.headers.push(transport.Header { name: "anthropic-version", value: "2023-06-01" })
+        if key is .Some(k) {
+            if !k.is_empty() {
+                req.headers.push(transport.Header { name: "x-api-key", value: k.clone() })
+            }
+        }
+    } else if kind == ServerKind.Gemini {
+        if key is .Some(k) {
+            if !k.is_empty() {
+                req.headers.push(transport.Header { name: "x-goog-api-key", value: k.clone() })
+            }
+        }
+    } else if key is .Some(k) {
+        if !k.is_empty() {
+            req.headers.push(transport.Header { name: "Authorization", value: "Bearer ${k}" })
+        }
+    }
+}
+
+priv fn probe_key(p: Provider) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let res: Result<Option<str>, Error> = try resolve_key(p)
+    match move res {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = e
+            .None
+        },
+    }
+}
+
+/// Perform one bounded HTTP exchange and return its 2xx UTF-8 body. Always
+/// consumes or cancels the exchange; any failure returns `None`.
+pub fn fetch_text(
+    method: str,
+    url: str,
+    body: str,
+    key: Option<str>,
+    kind: ServerKind,
+    timeout_ns: u64,
+) -> Option<str> needs { transport.Transport } {
+    let req = transport.Request.new(url)
+    req.method = method.clone()
+    add_probe_headers(mut req, kind, key, !body.is_empty())
+    if !body.is_empty() {
+        req.body.push_str(body)
+    }
+    let opts = transport.Options { timeout_ns }
+    let started: Result<transport.Exchange, transport.Error> = try transport.Transport.start(req, opts)
+    let ex = match move started {
+        .Ok(e) => e,
+        .Err(_) => return .None,
+    }
+    let head_out: Result<transport.ResponseHead, transport.Error> = try transport.Transport.read_head(mut ex)
+    let head = match move head_out {
+        .Ok(h) => h,
+        .Err(_) => {
+            transport.Transport.cancel(move ex)
+            return .None
+        },
+    }
+    let status = head.status
+    let buf = std.bytes.Bytes.with_capacity(65_536)
+    let failed = false
+    loop {
+        let step: Result<u64, transport.Error> = try transport.Transport.read_body_some(mut ex, mut buf)
+        match move step {
+            .Ok(0) => break,
+            .Ok(_) => {
+                if buf.len() > MAX_PROBE_BODY_BYTES {
+                    failed = true
+                    break
+                }
+            },
+            .Err(_) => {
+                failed = true
+                break
+            },
+        }
+    }
+    if failed || status < 200 || status > 299 || std.tasks.scope_cancelled() {
+        transport.Transport.cancel(move ex)
+        return .None
+    }
+    let fin: Result<transport.Finished, transport.Error> = try transport.Transport.finish(move ex)
+    match move fin {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    let text: Result<str, std.Malformed> = try std.text.from_utf8(std.bytes.Bytes.into_vec(move buf))
+    match move text {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None,
+    }
+}
+
+/// Ask a provider server for `model`'s limits by server family.
+/// For Ollama: loads the model first, then reads `/api/ps` `context_length` as
+/// loaded. Never calls or trusts `/api/show` for the limit. Never fails.
+pub fn probe_server(
+    p: Provider,
+    model: str,
+    options: LookupOptions,
+) -> ProbeOutcome needs { transport.Transport, std.sys.Env, std.sys.Process } {
+    let key = probe_key(p)
+    let kind = options.kind
+    if kind == ServerKind.Ollama {
+        let r = native_root(p.url)
+        let payload = "{\"model\":"
+        payload.push(std.json.encode(model))
+        payload.push(",\"prompt\":\"\",\"stream\":false,\"keep_alive\":\"10m\"}")
+        let loaded = fetch_text("POST", "${r}/api/generate", payload, key, kind, options.load_timeout_ns)
+        if loaded.is_none() {
+            return ProbeOutcome.Failed
+        }
+    }
+    let url = models_endpoint_url(kind, p.url)
+    let body = match fetch_text("GET", url, "", key, kind, options.timeout_ns) {
+        .Some(t) => t,
+        .None => return ProbeOutcome.Failed,
+    }
+    let parsed: Result<Option<ServerModel>, std.json.Bad> = try parse_server_impl(kind, model, body, options.pinned_host)
+    match move parsed {
+        .Err(_) => ProbeOutcome.Failed,
+        .Ok(v) => match v {
+            .Some(info) => ProbeOutcome.Found { info },
+            .None => {
+                if kind == ServerKind.Ollama { ProbeOutcome.Failed } else { ProbeOutcome.NoLimits }
+            },
+        },
+    }
+}
+
+/// Probe the server (when the user setting does not already win) and update the
+/// disk cache. Never fails and never blocks on errors: a failed lookup keeps
+/// the old cached value marked stale with its age. Intended to be called in a
+/// background task after first paint, at local session start and after loads.
+pub fn LimitCache.refresh(
+    mut l: LimitCache,
+    settings: config.Settings,
+    p: Provider,
+    model: str,
+    options: LookupOptions,
+) -> Resolved needs { transport.Transport, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let setting = settings.models.lookup("${p.name}/${model}")
+    if setting is .Some(ml) {
+        if ml.context.is_some() || ml.input.is_some() || ml.output.is_some() {
+            return l.resolve(settings, p, model, now_ms())
+        }
+    }
+    let outcome = probe_server(p, model, options)
+    let at = now_ms()
+    match outcome {
+        ProbeOutcome.Found { info } => {
+            l.record_server(p.url, model, info.window, info.input, info.output, info.inputs, at)
+            l.save()
+        },
+        ProbeOutcome.NoLimits => {
+            l.save()
+        },
+        ProbeOutcome.Failed => {
+            l.mark_server_failed(p.url, model)
+            l.save()
+        },
+    }
+    l.resolve(settings, p, model, at)
+}

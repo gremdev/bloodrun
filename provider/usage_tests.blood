@@ -1,0 +1,358 @@
+namespace provider
+
+priv fn ureq(model: str) -> wire.Request {
+    let r = wire.Request.new(model).with_max_tokens(64)
+    r.messages.push(wire.Message.user([core.Block.Text { text: "Hello" }]))
+    r
+}
+
+priv fn uenv_provider(name: str, url: str) -> Provider {
+    lprov(name, core.Wire.OpenAiChat, url, "env:BLOODRUN_TEST_LIMIT_KEY")
+}
+
+priv fn ov_limit(status: u64, body: str) -> Option<u64> {
+    let r = parse_overflow(status, body)
+    match r {
+        .Some(info) => info.limit,
+        .None => .None,
+    }
+}
+
+test "parse_overflow reads limits from many formats and never rate limits" {
+    assert ov_limit(400, provider.fixtures.OVERFLOW_GT_JSON) == .Some(200000)
+    assert ov_limit(400, provider.fixtures.OVERFLOW_OPENAI_JSON) == .Some(128000)
+    assert ov_limit(400, provider.fixtures.OVERFLOW_GEMINI_JSON) == .Some(1048576)
+    assert ov_limit(400, provider.fixtures.OVERFLOW_OPENROUTER_JSON) == .Some(65536)
+    assert ov_limit(400, provider.fixtures.OVERFLOW_LLAMACPP_JSON) == .Some(8192)
+
+    assert ov_limit(413, "213462 tokens > 200000 maximum") == .Some(200000)
+    assert ov_limit(400, "{\"error\":\"context length exceeded: maximum context window of 32768 tokens\"}") == .Some(32768)
+    assert ov_limit(400, "{\"message\":\"max context length is 16384, reduce input\"}") == .Some(16384)
+
+    // Overflow without a stated number still reports overflow with limit None.
+    let nonum = parse_overflow(400, provider.fixtures.OVERFLOW_NO_NUMBER_JSON)
+    assert nonum is .Some(_)
+    if nonum is .Some(info) {
+        assert info.limit is .None
+    }
+
+    // Rate limits never mistaken for context overflow, even with token numbers.
+    assert parse_overflow(429, provider.fixtures.RATE_LIMIT_WAIT_JSON) is .None
+    assert parse_overflow(400, provider.fixtures.RATE_LIMIT_WAIT_JSON) is .None
+    assert parse_overflow(429, provider.fixtures.RATE_LIMIT_TPM_JSON) is .None
+    assert parse_overflow(400, provider.fixtures.RATE_LIMIT_TPM_JSON) is .None
+    assert parse_overflow(429, provider.fixtures.OVERFLOW_OPENAI_JSON) is .None
+    assert parse_overflow(429, "maximum context length is 200000 tokens") is .None
+    assert parse_overflow(429, provider.fixtures.RATE_LIMIT_429_JSON) is .None
+
+    // Billing/quota and unrelated request errors are not context overflow.
+    assert parse_overflow(400, provider.fixtures.ANTHROPIC_BALANCE_JSON) is .None
+    assert parse_overflow(402, provider.fixtures.OPENROUTER_BALANCE_JSON) is .None
+    assert parse_overflow(400, "{\"error\":{\"message\":\"temperature must be at most 2\"}}") is .None
+    assert parse_overflow(500, "{\"error\":{\"message\":\"internal server error\"}}") is .None
+    assert parse_overflow(400, "") is .None
+}
+
+test "learning from refusals saves per provider and model on disk and expires" {
+    provide { std.sys.Clock.Test, std.sys.MemFs() } {
+        std.sys.Clock.Test.advance(std.time.millis(100_000))
+        let p1 = lprov("pa", core.Wire.OpenAiChat, "https://pa.test/v1", "")
+        let p2 = lprov("pb", core.Wire.OpenAiChat, "https://pb.test/v1", "")
+        let settings = config.Settings.defaults()
+        let cache = LimitCache.new("/learned/cache.json")
+
+        let cat_models: Vec<CatalogModel> = [
+            CatalogModel { provider_url: "https://pa.test/v1", model: "shared", window: .Some(131072), input: .None, output: .None, price: .None, inputs: [] },
+            CatalogModel { provider_url: "https://pb.test/v1", model: "shared", window: .Some(32768), input: .None, output: .None, price: .None, inputs: [] },
+        ]
+        cache.put_catalog(cat_models, now_ms())
+
+        // A rate-limit error teaches nothing.
+        assert learn_from_error(mut cache, p1, "shared", 429, provider.fixtures.RATE_LIMIT_WAIT_JSON) is .None
+        assert cache.resolve(settings, p1, "shared", now_ms()).limits.source == core.LimitSource.Catalog
+
+        // Real context overflow teaches 200000 and persists to disk.
+        let info = learn_from_error(mut cache, p1, "shared", 400, provider.fixtures.OVERFLOW_GT_JSON)
+        assert info is .Some(_)
+        let r1 = cache.resolve(settings, p1, "shared", now_ms())
+        assert r1.limits.source == core.LimitSource.Learned
+        assert r1.limits.window == .Some(200000)
+
+        // p2 at the same model name is untouched.
+        let r2 = cache.resolve(settings, p2, "shared", now_ms())
+        assert r2.limits.source == core.LimitSource.Catalog
+        assert r2.limits.window == .Some(32768)
+
+        // Fresh cache instance loads the learned limit from disk.
+        let reopened = LimitCache.open("/learned/cache.json")
+        let r_disk = reopened.resolve(settings, p1, "shared", now_ms())
+        assert r_disk.limits.source == core.LimitSource.Learned
+        assert r_disk.limits.window == .Some(200000)
+
+        // Still valid right up to 7 days; expires after 7 days back to catalog.
+        std.sys.Clock.Test.advance(std.time.millis(LEARNED_TTL_MS.to_i64()))
+        assert reopened.resolve(settings, p1, "shared", now_ms()).limits.source == core.LimitSource.Learned
+        std.sys.Clock.Test.advance(std.time.millis(1000))
+        assert reopened.resolve(settings, p1, "shared", now_ms()).limits.source == core.LimitSource.Catalog
+    }
+}
+
+test "silent input cut warns and treats reported input as the limit" {
+    provide { std.sys.Clock.Test, std.sys.MemFs() } {
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        let p = lprov("cutprov", core.Wire.OpenAiChat, "https://cut.test/v1", "")
+        let settings = config.Settings.defaults()
+        let cache = LimitCache.new("")
+
+        let cut_usage = core.Usage { fresh: 18000, cache_read: 0, cache_write: 0, output: 200, reasoning: 0 }
+        let sc = check_silent_cut(50000, cut_usage)
+        assert sc is .Some(_)
+        assert check_silent_cut(50000, core.Usage { fresh: 48000, cache_read: 0, cache_write: 0, output: 10, reasoning: 0 }) is .None
+        assert check_silent_cut(3000, core.Usage { fresh: 500, cache_read: 0, cache_write: 0, output: 10, reasoning: 0 }) is .None
+
+        let warn = learn_silent_cut(mut cache, p, "m", 50000, cut_usage)
+        assert warn is .Some(_)
+        if warn is .Some(w) {
+            assert w.contains("reported")
+        }
+        let r = cache.resolve(settings, p, "m", now_ms())
+        assert r.limits.source == core.LimitSource.Learned
+        assert r.limits.window == .Some(18000)
+        assert r.limits.input == .Some(18000)
+        assert usable(r.limits, 1024) == .Some(18000 - 1024 - 4096)
+    }
+}
+
+test "usage meter counts exact totals, calibrates bytes per token and flags missing usage" {
+    let meter = UsageMeter.new()
+    assert meter.approximate()
+
+    let u1 = core.Usage { fresh: 9900, cache_read: 50, cache_write: 0, output: 50, reasoning: 0 }
+    assert context_tokens(u1) == 10000
+    meter.note_usage(u1)
+    assert !meter.approximate()
+    assert meter.used_tokens() == 10000
+
+    // Only what was added since the exact report is estimated (initial 4.0 B/token).
+    meter.note_bytes(4000)
+    assert meter.used_tokens() == 11000
+
+    // Next reply corrects ratio from 4.0 to 4000/850 B/token.
+    let u2 = core.Usage { fresh: 10800, cache_read: 0, cache_write: 0, output: 50, reasoning: 0 }
+    meter.note_usage(u2)
+    assert meter.bytes_per_token > 4.6 && meter.bytes_per_token < 4.8
+    assert meter.used_tokens() == 10850
+    meter.note_bytes(4706)
+    assert meter.used_tokens() >= 11849 && meter.used_tokens() <= 11852
+
+    // Provider never sends usage: meter stays approximate.
+    let meter2 = UsageMeter.new()
+    meter2.note_bytes(144_000)
+    assert meter2.approximate()
+    assert meter2.used_tokens() == 36000
+    let known = Resolved {
+        limits: core.Limits { window: .Some(200000), input: .None, output: .None, source: core.LimitSource.Server, checked_at: 1 },
+        price: .None,
+        inputs: [core.Modality.Text],
+        stale: false,
+        age_ms: 0,
+    }
+    let v = context_view(known, meter2.used_tokens(), meter2.approximate())
+    assert v.text.contains("~36k")
+    assert v.percent == .Some(18)
+    let t_known = compact_target("80%", known.limits, meter2.approximate(), 8192)
+    assert t_known.tokens == .Some(140000)
+    assert !t_known.compact_on_refusal
+}
+
+test "stream without usage leaves meter approximate and shows ~" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = lprov("ollama", core.Wire.OpenAiChat, "http://localhost:11434/v1", "")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(lsse(provider.fixtures.NO_USAGE_SSE))
+        let meter = UsageMeter.new()
+        meter.note_bytes(144_000)
+        let events: Vec<core.Event> = []
+        let reply = stream(p, ureq("shared-model-a"), .None, { move e => events.push(e) })?
+        assert reply.usage is .None
+        if reply.usage is .Some(u) {
+            meter.note_usage(u)
+        }
+        assert meter.approximate()
+        let r = Resolved {
+            limits: core.Limits { window: .None, input: .None, output: .None, source: core.LimitSource.Unknown, checked_at: 0 },
+            price: .None,
+            inputs: [core.Modality.Text],
+            stale: false,
+            age_ms: 0,
+        }
+        let v = context_view(r, meter.used_tokens(), meter.approximate())
+        assert v.text == "~36k used, limit unknown"
+        assert !v.text.contains("%")
+        assert v.percent is .None
+        assert v.action == .Some("set limit")
+    }
+}
+
+test "usable space, compact targets and model switching follow the plan rules" {
+    let lim = core.Limits { window: .Some(131072), input: .Some(120000), output: .Some(16384), source: core.LimitSource.Catalog, checked_at: 1 }
+    // min(120000, 131072 - 8192 = 122880) - 4096 = 115904
+    assert usable(lim, 8192) == .Some(115904)
+    let lim2 = core.Limits { window: .Some(131072), input: .Some(125000), ..lim }
+    assert usable(lim2, 8192) == .Some(118784)
+    assert usable(lim, 131072 + 10) == .Some(0)
+
+    let big = core.Limits { window: .Some(200000), input: .None, output: .None, source: core.LimitSource.Server, checked_at: 1 }
+    assert usable(big, 8192) == .Some(200000 - 8192 - 4096)
+    let t_max = compact_target("max", big, false, 8192)
+    assert t_max.tokens == .Some(187712)
+    assert !t_max.lowered_to_usable
+    assert compact_target("80%", big, false, 8192).tokens == .Some(160000)
+    let t_hi = compact_target("95%", big, false, 8192)
+    assert t_hi.tokens == .Some(187712)
+    assert t_hi.lowered_to_usable
+
+    let unk = core.Limits { window: .None, input: .None, output: .None, source: core.LimitSource.Unknown, checked_at: 0 }
+    let t_pct_unk = compact_target("80%", unk, false, 8192)
+    assert t_pct_unk.tokens is .None
+    assert t_pct_unk.compact_on_refusal
+    assert compact_target("max", unk, false, 8192).compact_on_refusal
+    let t_count = compact_target("120000", unk, false, 8192)
+    assert t_count.tokens == .Some(120000)
+    assert !t_count.compact_on_refusal
+
+    let new_lim = core.Limits { window: .Some(100000), input: .Some(90000), output: .None, source: core.LimitSource.Server, checked_at: 1 }
+    let ok = switch_decision(50000, new_lim, 4096)
+    assert ok.fits && !ok.compact_with_old_first
+    let too_big_in = switch_decision(92000, new_lim, 4096)
+    assert !too_big_in.fits && too_big_in.compact_with_old_first
+    let too_big_win = switch_decision(98000, new_lim, 4096)
+    assert !too_big_win.fits && too_big_win.compact_with_old_first
+}
+
+test "stream_compact_retry learns, compacts and retries once, never on 429" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, std.sys.MemFs(), wire.MediaSource.Empty } {
+        std.sys.Clock.Test.advance(std.time.millis(77_000))
+        std.sys.Env.Test.set(LIM_KEY_NAME, FAKE_ANTHROPIC_KEY.clone())
+        let p = uenv_provider("or-stream", "https://openrouter.test/api/v1")
+
+        // 1. Overflow with a number: learns limit, saves to disk, compacts once, retries once.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(json_response(400, provider.fixtures.OVERFLOW_GT_JSON))
+        transport.FakeControl.push(lsse(provider.fixtures.OPENROUTER_SSE))
+        let cache = LimitCache.new("/compact-cache/limits.json")
+        let compact_calls: u64 = 0
+        let reply = stream_compact_retry(
+            p,
+            ureq("shared-model-a"),
+            .None,
+            RetryPolicy.none(),
+            mut cache,
+            { move r =>
+                compact_calls += 1
+                .Some(wire.Request.new(r.model).with_max_tokens(32).with_system("COMPACTED"))
+            },
+            { move _ => () },
+        )?
+        assert reply.attempts == 1
+        assert compact_calls == 1
+        let seen = transport.FakeControl.requests()
+        assert seen.len() == 2
+        assert !std.text.from_utf8(seen[0].body.clone())?.contains("COMPACTED")
+        assert std.text.from_utf8(seen[1].body.clone())?.contains("COMPACTED")
+        let settings = config.Settings.defaults()
+        assert cache.resolve(settings, p, "shared-model-a", now_ms()).limits.source == core.LimitSource.Learned
+        assert cache.resolve(settings, p, "shared-model-a", now_ms()).limits.window == .Some(200000)
+        let on_disk = LimitCache.open("/compact-cache/limits.json").resolve(settings, p, "shared-model-a", now_ms())
+        assert on_disk.limits.source == core.LimitSource.Learned
+        assert on_disk.limits.window == .Some(200000)
+
+        // 2. Repeated overflow: compacts and retries at most once, then fails.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(json_response(400, provider.fixtures.OVERFLOW_GT_JSON))
+        transport.FakeControl.push(json_response(400, provider.fixtures.OVERFLOW_GT_JSON))
+        transport.FakeControl.push(lsse(provider.fixtures.OPENROUTER_SSE))
+        let calls2: u64 = 0
+        let cache2 = LimitCache.new("")
+        let got2: Result<Reply, Error> = try stream_compact_retry(
+            p,
+            ureq("shared-model-a"),
+            .None,
+            RetryPolicy.none(),
+            mut cache2,
+            { move r =>
+                calls2 += 1
+                .Some(r)
+            },
+            { move _ => () },
+        )
+        assert got2.is_err()
+        if got2 is .Err(e) {
+            assert e is Error.ContextOverflow { .. }
+        }
+        assert calls2 == 1
+        assert transport.FakeControl.requests().len() == 2
+
+        // 3. Rate-limit message on 429: never learned, never compacted.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(json_response(429, provider.fixtures.RATE_LIMIT_WAIT_JSON))
+        let calls3: u64 = 0
+        let cache3 = LimitCache.new("")
+        let got3: Result<Reply, Error> = try stream_compact_retry(
+            p,
+            ureq("shared-model-a"),
+            .None,
+            RetryPolicy.none(),
+            mut cache3,
+            { move r =>
+                calls3 += 1
+                .Some(r)
+            },
+            { move _ => () },
+        )
+        assert got3.is_err()
+        if got3 is .Err(e) {
+            match e {
+                Error.Http { status, .. } => assert status == 429,
+                _ => assert false,
+            }
+        }
+        assert calls3 == 0
+        assert transport.FakeControl.requests().len() == 1
+        assert cache3.resolve(settings, p, "shared-model-a", now_ms()).limits.source != core.LimitSource.Learned
+
+        // 4. Overflow without a stated number still compacts and retries once, learns no number.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(json_response(400, provider.fixtures.OVERFLOW_NO_NUMBER_JSON))
+        transport.FakeControl.push(lsse(provider.fixtures.OPENROUTER_SSE))
+        let cache4 = LimitCache.new("")
+        let calls4: u64 = 0
+        let r4 = stream_compact_retry(
+            p,
+            ureq("another-model"),
+            .None,
+            RetryPolicy.none(),
+            mut cache4,
+            { move r =>
+                calls4 += 1
+                .Some(r)
+            },
+            { move _ => () },
+        )?
+        assert r4.usage.is_some()
+        assert calls4 == 1
+        assert transport.FakeControl.requests().len() == 2
+        assert cache4.resolve(settings, p, "another-model", now_ms()).limits.source != core.LimitSource.Learned
+
+        // 5. Context-overflow error text redacts keys.
+        let leak_body = "{\"error\":{\"message\":\"213462 tokens > 200000 maximum; key ${FAKE_ANTHROPIC_KEY}\"}}"
+        transport.FakeControl.reset()
+        transport.FakeControl.push(json_response(400, leak_body))
+        let got_key: Result<Reply, Error> = try stream(p, ureq("m"), .None, { move _ => () })
+        assert got_key.is_err()
+        if got_key is .Err(e) {
+            assert !Error.message(e).contains(FAKE_ANTHROPIC_KEY)
+            assert !("${e}").contains(FAKE_ANTHROPIC_KEY)
+        }
+    }
+}

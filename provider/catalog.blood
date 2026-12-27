@@ -1,0 +1,538 @@
+namespace provider
+
+// Streaming reader for the models.dev catalog. Processes one top-level
+// provider entry at a time from chunks as they arrive and keeps only limits,
+// prices and input types, and only for configured providers (in the default
+// mode). Never builds a DOM of the whole catalog and holds no API keys.
+
+const CATALOG_CHUNK: u64 = 65_536
+
+@derive(Eq, Show)
+pub struct CatalogModel {
+    pub provider_url: str
+    pub model: str
+    pub window: Option<u64>
+    pub input: Option<u64>
+    pub output: Option<u64>
+    pub price: Option<core.Price>
+    pub inputs: Vec<core.Modality>
+}
+
+priv struct WantedProvider {
+    name: str
+    url: str
+}
+
+/// Incremental catalog parser. Feed arbitrary byte chunks with `feed`, then
+/// call `finish` at end of input. Malformed or truncated JSON fails cleanly
+/// with `Error.BadCatalog`.
+pub struct CatalogStream {
+    buf: Vec<u8>,
+    pos: u64,
+    started: bool,
+    first: bool,
+    done: bool,
+    all: bool,
+    wanted: Vec<WantedProvider>,
+}
+
+priv fn wanted_from(providers: Vec<Provider>) -> Vec<WantedProvider> {
+    let out: Vec<WantedProvider> = []
+    for p in providers {
+        out.push(WantedProvider { name: p.name.clone(), url: trim_base(p.url) })
+    }
+    out
+}
+
+pub fn CatalogStream.for_providers(providers: Vec<Provider>) -> CatalogStream {
+    CatalogStream {
+        buf: Vec.new(),
+        pos: 0,
+        started: false,
+        first: true,
+        done: false,
+        all: false,
+        wanted: wanted_from(providers),
+    }
+}
+
+/// Stream with no provider filter; `provider_url` falls back to the catalog's
+/// `api` URL (or provider key when `api` is absent). Prefer `for_providers`.
+pub fn CatalogStream.all() -> CatalogStream {
+    CatalogStream {
+        buf: Vec.new(),
+        pos: 0,
+        started: false,
+        first: true,
+        done: false,
+        all: true,
+        wanted: [],
+    }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn skip_ws(data: [u8], at: u64) -> u64 {
+    let i = at
+    while i < data.len() && is_ws(data[i]) {
+        i += 1
+    }
+    i
+}
+
+/// End offset just past the closing quote of a string starting at `at`.
+priv fn scan_string_end(data: [u8], at: u64) -> Option<u64> {
+    if at >= data.len() || data[at] != 34u8 {
+        return .None
+    }
+    let i = at + 1
+    let escaped = false
+    while i < data.len() {
+        let b = data[i]
+        if escaped {
+            escaped = false
+        } else if b == 92u8 {
+            escaped = true
+        } else if b == 34u8 {
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// End offset just past one complete JSON value starting at `start` (leading
+/// whitespace skipped). `.None` while incomplete. `eof` lets trailing scalars
+/// end at end of input.
+priv fn scan_value_end(data: [u8], start: u64, eof: bool) -> Option<u64> {
+    let i0 = skip_ws(data, start)
+    if i0 >= data.len() {
+        return .None
+    }
+    let b0 = data[i0]
+    if b0 == 123u8 || b0 == 91u8 {
+        let depth: u64 = 0
+        let in_str = false
+        let escaped = false
+        let i = i0
+        while i < data.len() {
+            let b = data[i]
+            if in_str {
+                if escaped {
+                    escaped = false
+                } else if b == 92u8 {
+                    escaped = true
+                } else if b == 34u8 {
+                    in_str = false
+                }
+            } else if b == 34u8 {
+                in_str = true
+            } else if b == 123u8 || b == 91u8 {
+                depth += 1
+            } else if b == 125u8 || b == 93u8 {
+                if depth == 0 {
+                    return .None
+                }
+                depth -= 1
+                if depth == 0 {
+                    return .Some(i + 1)
+                }
+            }
+            i += 1
+        }
+        return .None
+    }
+    if b0 == 34u8 {
+        return scan_string_end(data, i0)
+    }
+    let i = i0
+    while i < data.len() {
+        let b = data[i]
+        if is_ws(b) || b == 44u8 || b == 125u8 || b == 93u8 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    if eof { .Some(i) } else { .None }
+}
+
+priv fn parse_f64_nonneg(c: std.json.Cursor, key: str) -> f64 fails { std.json.Bad } {
+    let v = c.opt_f64(key)? ?? 0.0
+    if v > 0.0 { v } else { 0.0 }
+}
+
+priv fn positive_u64(n: Option<u64>) -> Option<u64> {
+    match n {
+        .Some(v) => if v > 0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn push_modality(mut out: Vec<core.Modality>, m: core.Modality) {
+    if !out.contains(m) {
+        out.push(m)
+    }
+}
+
+priv fn model_from_cursor(provider_url: str, model_id: str, c: std.json.Cursor) -> CatalogModel fails { std.json.Bad } {
+    let win: Option<u64> = .None
+    let inp: Option<u64> = .None
+    let outp: Option<u64> = .None
+    if c.opt_field("limit")? is .Some(lc) {
+        if lc.kind()? == std.json.Kind.Object {
+            win = positive_u64(lc.opt_u64("context")?)
+            inp = positive_u64(lc.opt_u64("input")?)
+            outp = positive_u64(lc.opt_u64("output")?)
+        }
+    }
+    let price_val: Option<core.Price> = .None
+    if c.opt_field("cost")? is .Some(cc) {
+        if cc.kind()? == std.json.Kind.Object {
+            let ci = cc.opt_f64("input")?
+            let co = cc.opt_f64("output")?
+            if ci.is_some() || co.is_some() {
+                price_val = .Some(core.Price {
+                    input: parse_f64_nonneg(cc, "input")?,
+                    output: parse_f64_nonneg(cc, "output")?,
+                    cache_read: parse_f64_nonneg(cc, "cache_read")?,
+                    cache_write: parse_f64_nonneg(cc, "cache_write")?,
+                })
+            }
+        }
+    }
+    let ins: Vec<core.Modality> = []
+    if c.opt_field("modalities")? is .Some(mc) {
+        if mc.kind()? == std.json.Kind.Object {
+            if mc.opt_field("input")? is .Some(arr0) {
+                let arr = arr0
+                if arr.kind()? == std.json.Kind.Array {
+                    while true {
+                        let nxt = arr.next_elem()?
+                        if nxt is .None { break }
+                        if nxt is .Some(ev) {
+                            if ev.kind()? == std.json.Kind.Str {
+                                let name = ev.as_str()?
+                                if name == "text" {
+                                    push_modality(mut ins, core.Modality.Text)
+                                } else if name == "image" {
+                                    push_modality(mut ins, core.Modality.Image)
+                                } else if name == "pdf" {
+                                    push_modality(mut ins, core.Modality.Pdf)
+                                } else if name == "audio" {
+                                    push_modality(mut ins, core.Modality.Audio)
+                                } else if name == "video" {
+                                    push_modality(mut ins, core.Modality.Video)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CatalogModel { provider_url: provider_url.clone(), model: model_id.clone(), window: win, input: inp, output: outp, price: price_val, inputs: ins }
+}
+
+priv fn provider_targets(cs: CatalogStream, key: str, api: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if cs.all {
+        let target = if api.is_empty() { key } else { trim_base(api) }
+        out.push(target)
+        return out
+    }
+    for w in cs.wanted {
+        if w.name == key || (!api.is_empty() && trim_base(api) == trim_base(w.url)) {
+            let u = trim_base(w.url)
+            if !out.contains(u) {
+                out.push(u)
+            }
+        }
+    }
+    out
+}
+
+priv fn CatalogStream.process_provider(
+    cs: CatalogStream,
+    key_raw: [u8],
+    val_start: u64,
+    val_end: u64,
+    mut out: Vec<CatalogModel>,
+) -> () fails { std.json.Bad } {
+    let key_cur = std.json.Cursor.new(key_raw)
+    let key = key_cur.as_str()?
+    let val_bytes: [u8] = cs.buf.view_of()[val_start..val_end]
+    let pc = std.json.Cursor.new(val_bytes)
+    if pc.kind()? != std.json.Kind.Object {
+        return
+    }
+    let api = pc.opt_str("api")? ?? ""
+    let targets = provider_targets(cs, key, api)
+    if targets.is_empty() {
+        return
+    }
+    let models_opt = pc.opt_field("models")?
+    let .Some(models) = models_opt else { return }
+    if models.kind()? != std.json.Kind.Object {
+        return
+    }
+    while true {
+        let next = models.next_field()?
+        if next is .None { break }
+        if next is .Some(f) {
+            let model_id = f.key_str()?
+            for t in targets {
+                let item = model_from_cursor(t, model_id, f.value)?
+                out.push(item)
+            }
+        }
+    }
+}
+
+priv fn CatalogStream.pump(mut cs: CatalogStream, eof: bool, mut out: Vec<CatalogModel>) -> () fails { Error } {
+    loop {
+        if cs.done {
+            return
+        }
+        // Compact consumed bytes once no slice view into `cs.buf` is live.
+        if cs.pos >= CATALOG_CHUNK {
+            let tail = cs.buf.slice(cs.pos, cs.buf.len())
+            cs.buf = tail
+            cs.pos = 0
+        }
+        let cur_pos = skip_ws(cs.buf.view_of(), cs.pos)
+        if cur_pos >= cs.buf.len() {
+            if eof { fail Error.BadCatalog }
+            return
+        }
+        if !cs.started {
+            if cs.buf[cur_pos] != 123u8 {
+                fail Error.BadCatalog
+            }
+            cs.started = true
+            cs.pos = cur_pos + 1
+            continue
+        }
+        if cs.buf[cur_pos] == 125u8 {
+            cs.done = true
+            cs.pos = cur_pos + 1
+            return
+        }
+        // Everything below works on locals and commits `cs.pos` and `cs.first`
+        // only when a whole member has been processed, so partial chunks can
+        // be retried without re-parsing consumed bytes or losing delimiters.
+        let after_comma: u64 = if cs.first { cur_pos } else {
+            if cs.buf[cur_pos] != 44u8 {
+                fail Error.BadCatalog
+            }
+            skip_ws(cs.buf.view_of(), cur_pos + 1)
+        }
+        let kpos = skip_ws(cs.buf.view_of(), after_comma)
+        if kpos >= cs.buf.len() {
+            if eof { fail Error.BadCatalog }
+            return
+        }
+        let key_end_opt = scan_string_end(cs.buf.view_of(), kpos)
+        let .Some(key_end) = key_end_opt else {
+            if eof { fail Error.BadCatalog }
+            return
+        }
+        let colon_pos = skip_ws(cs.buf.view_of(), key_end)
+        if colon_pos >= cs.buf.len() {
+            if eof { fail Error.BadCatalog }
+            return
+        }
+        if cs.buf[colon_pos] != 58u8 {
+            fail Error.BadCatalog
+        }
+        let val_start = skip_ws(cs.buf.view_of(), colon_pos + 1)
+        if val_start >= cs.buf.len() {
+            if eof { fail Error.BadCatalog }
+            return
+        }
+        let val_end_opt = scan_value_end(cs.buf.view_of(), val_start, eof)
+        let .Some(val_end) = val_end_opt else {
+            if eof { fail Error.BadCatalog }
+            return
+        }
+        let proc: Result<(), std.json.Bad> = try cs.process_provider(cs.buf.view_of()[kpos..key_end], val_start, val_end, mut out)
+        if proc.is_err() {
+            fail Error.BadCatalog
+        }
+        cs.first = false
+        cs.pos = val_end
+    }
+}
+
+pub fn CatalogStream.feed(mut cs: CatalogStream, chunk: [u8], mut out: Vec<CatalogModel>) -> () fails { Error } {
+    if chunk.is_empty() {
+        return
+    }
+    for b in chunk {
+        cs.buf.push(b)
+    }
+    cs.pump(false, mut out)?
+}
+
+pub fn CatalogStream.finish(mut cs: CatalogStream, mut out: Vec<CatalogModel>) -> () fails { Error } {
+    cs.pump(true, mut out)?
+    if !cs.done {
+        fail Error.BadCatalog
+    }
+    let tail = skip_ws(cs.buf.view_of(), cs.pos)
+    if tail != cs.buf.len() {
+        fail Error.BadCatalog
+    }
+}
+
+/// Merge streamed catalog models into the cache under provider address plus
+/// model id, merging catalog prices. Call `save` to persist to disk.
+pub fn LimitCache.put_catalog(mut l: LimitCache, models: Vec<CatalogModel>, at_ms: u64) {
+    for cm in models {
+        let key = limit_key(cm.provider_url, cm.model)
+        let existing = l.entries.lookup(key)
+        let e = match existing {
+            .Some(old) => old,
+            .None => fresh_entry(cm.provider_url, cm.model),
+        }
+        e.has_catalog = true
+        e.catalog = core.Limits {
+            window: cm.window,
+            input: cm.input,
+            output: cm.output,
+            source: core.LimitSource.Catalog,
+            checked_at: at_ms,
+        }
+        if cm.price.is_some() {
+            e.price = cm.price
+        }
+        if !cm.inputs.is_empty() {
+            e.catalog_inputs = cm.inputs.clone()
+        }
+        l.entries.insert(key, e)
+    }
+}
+
+/// Read a catalog JSON file from disk as a stream of chunks. On any read or
+/// parse failure, leaves existing cached catalog entries untouched and returns
+/// `false`.
+pub fn LimitCache.load_catalog(
+    mut l: LimitCache,
+    path: str,
+    providers: Vec<Provider>,
+    at_ms: u64,
+) -> bool needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+    let fd = match move opened {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let cs_val = CatalogStream.for_providers(providers)
+    let parsed: Vec<CatalogModel> = []
+    let chunk = std.bytes.Bytes.with_capacity(CATALOG_CHUNK)
+    let ok_val = true
+    loop {
+        let n: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut chunk)
+        match move n {
+            .Ok(0) => break,
+            .Ok(_) => {
+                let fed: Result<(), Error> = try cs_val.feed(chunk.view_of(), mut parsed)
+                chunk.clear()
+                if fed.is_err() {
+                    ok_val = false
+                    break
+                }
+            },
+            .Err(_) => {
+                ok_val = false
+                break
+            },
+        }
+    }
+    if !ok_val {
+        return false
+    }
+    let fin: Result<(), Error> = try cs_val.finish(mut parsed)
+    if fin.is_err() {
+        return false
+    }
+    l.put_catalog(parsed, at_ms)
+    l.save()
+    true
+}
+
+/// Fetch and stream-parse the catalog from `url` over `transport.Transport`
+/// (fake transport in tests). Honors `settings.catalog`: when the catalog is
+/// turned off, makes no network call and returns `false`. On failure, old
+/// cached catalog limits and prices stay untouched and `false` is returned.
+pub fn LimitCache.fetch_catalog(
+    mut l: LimitCache,
+    settings: config.Settings,
+    url: str,
+    providers: Vec<Provider>,
+    timeout_ns: u64,
+) -> bool needs { transport.Transport, std.sys.Fs, std.sys.Clock } {
+    if !settings.catalog {
+        return false
+    }
+    let req = transport.Request.new(url)
+    req.method = "GET"
+    req.headers.push(transport.Header { name: "Accept", value: "application/json" })
+    let opts = transport.Options { timeout_ns }
+    let started: Result<transport.Exchange, transport.Error> = try transport.Transport.start(req, opts)
+    let ex = match move started {
+        .Ok(e) => e,
+        .Err(_) => return false,
+    }
+    let head_out: Result<transport.ResponseHead, transport.Error> = try transport.Transport.read_head(mut ex)
+    let head = match move head_out {
+        .Ok(h) => h,
+        .Err(_) => {
+            transport.Transport.cancel(move ex)
+            return false
+        },
+    }
+    let status = head.status
+    let cs = CatalogStream.for_providers(providers)
+    let cs_val = cs
+    let parsed: Vec<CatalogModel> = []
+    let chunk = std.bytes.Bytes.with_capacity(CATALOG_CHUNK)
+    let ok_val = status >= 200 && status <= 299
+    if ok_val {
+        loop {
+            let step: Result<u64, transport.Error> = try transport.Transport.read_body_some(mut ex, mut chunk)
+            match move step {
+                .Ok(0) => break,
+                .Ok(_) => {
+                    let fed: Result<(), Error> = try cs_val.feed(chunk.view_of(), mut parsed)
+                    chunk.clear()
+                    if fed.is_err() {
+                        ok_val = false
+                        break
+                    }
+                },
+                .Err(_) => {
+                    ok_val = false
+                    break
+                },
+            }
+        }
+    }
+    if !ok_val || std.tasks.scope_cancelled() {
+        transport.Transport.cancel(move ex)
+        return false
+    }
+    let fin_ex: Result<transport.Finished, transport.Error> = try transport.Transport.finish(move ex)
+    if fin_ex.is_err() {
+        return false
+    }
+    let fin: Result<(), Error> = try cs_val.finish(mut parsed)
+    if fin.is_err() {
+        return false
+    }
+    l.put_catalog(parsed, now_ms())
+    l.save()
+    true
+}

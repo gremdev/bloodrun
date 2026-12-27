@@ -1,0 +1,613 @@
+namespace provider
+
+// Model limits: source order, disk cache, usable space and context display.
+// Everything is keyed by provider address plus model id, never by model name
+// alone. No model names, limits or prices are compiled in.
+
+pub const LIMIT_TTL_MS: u64 = 86_400_000
+pub const LEARNED_TTL_MS: u64 = 604_800_000
+pub const SUMMARY_RESERVE_TOKENS: u64 = 4096
+pub const NO_USAGE_COMPACT_PENALTY: u64 = 10
+pub const SET_LIMIT_LABEL: str = "set limit"
+pub const DEFAULT_BYTES_PER_TOKEN: f64 = 4.0
+
+const LOOKUP_TIMEOUT_NS: u64 = 10_000_000_000
+const LOAD_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// Which server family a provider speaks, for picking the models endpoint.
+@derive(Copy, Eq, Show)
+pub enum ServerKind {
+    Anthropic
+    Gemini
+    OpenRouter
+    Ollama
+    LmStudio
+    LlamaCpp
+    Vllm
+    OpenAi
+    Other
+}
+
+/// Detect the server family from provider name, host and port. Never inspects model names.
+pub fn ServerKind.detect(p: Provider) -> ServerKind {
+    let n = std.text.lower(p.name)
+    let h = std.text.lower(url_host(p.url))
+    if n == "ollama" || h.contains("ollama") || p.url.contains(":11434") {
+        return ServerKind.Ollama
+    }
+    if n == "lmstudio" || n == "lm-studio" || h.contains("lmstudio") || p.url.contains(":1234") {
+        return ServerKind.LmStudio
+    }
+    if n == "openrouter" || h.contains("openrouter") {
+        return ServerKind.OpenRouter
+    }
+    if n == "anthropic" || h.contains("anthropic") {
+        return ServerKind.Anthropic
+    }
+    if n == "gemini" || h.contains("generativelanguage") {
+        return ServerKind.Gemini
+    }
+    if n == "llama.cpp" || n == "llamacpp" || h.contains("llama.cpp") {
+        return ServerKind.LlamaCpp
+    }
+    if n.contains("vllm") {
+        return ServerKind.Vllm
+    }
+    if n == "openai" || h.contains("openai") {
+        return ServerKind.OpenAi
+    }
+    if p.wire == core.Wire.AnthropicMessages {
+        return ServerKind.Anthropic
+    }
+    ServerKind.Other
+}
+
+/// Per-lookup choices. `kind` selects the server table row; `pinned_host`
+/// restricts OpenRouter routing to one host. Timeouts bound each request.
+@derive(Eq, Show)
+pub struct LookupOptions {
+    pub kind: ServerKind
+    pub pinned_host: Option<str>
+    pub timeout_ns: u64
+    pub load_timeout_ns: u64
+}
+
+pub fn LookupOptions.for_provider(p: Provider) -> LookupOptions {
+    LookupOptions {
+        kind: ServerKind.detect(p),
+        pinned_host: .None,
+        timeout_ns: LOOKUP_TIMEOUT_NS,
+        load_timeout_ns: LOAD_TIMEOUT_NS,
+    }
+}
+
+pub fn LookupOptions.with_kind(move o: LookupOptions, kind: ServerKind) -> LookupOptions {
+    LookupOptions { kind, ..o }
+}
+
+/// The resolved limits for one provider address and model, plus price, input
+/// modalities and age/staleness of the kept value.
+@derive(Eq, Show)
+pub struct Resolved {
+    pub limits: core.Limits
+    pub price: Option<core.Price>
+    pub inputs: Vec<core.Modality>
+    pub stale: bool
+    pub age_ms: u64
+}
+
+/// One cached model entry. `server`, `learned` and `catalog` limits are kept
+/// separately so source order can be applied without losing older values.
+@derive(Eq, Show, std.Json)
+pub struct CacheEntry {
+    pub provider_url: str
+    pub model: str
+    pub server: core.Limits
+    pub has_server: bool
+    pub server_stale: bool
+    pub learned: core.Limits
+    pub has_learned: bool
+    pub catalog: core.Limits
+    pub has_catalog: bool
+    pub price: Option<core.Price>
+    pub server_inputs: Vec<core.Modality>
+    pub catalog_inputs: Vec<core.Modality>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LimitCacheFile {
+    pub version: u64
+    pub entries: Vec<CacheEntry>
+}
+
+/// Disk-backed store for server, learned and catalog limits, prices and input
+/// types. All methods tolerate filesystem and JSON errors: a cache problem
+/// never blocks a request. `path` may be empty for an in-memory-only cache.
+@derive(Eq, Show)
+pub struct LimitCache {
+    pub path: str
+    pub entries: Map<str, CacheEntry>
+}
+
+/// Cache key: normalized provider address, newline separator, model id.
+pub fn limit_key(provider_url: str, model: str) -> str {
+    let out = trim_base(provider_url)
+    out.push("\n")
+    out.push(model)
+    out
+}
+
+pub fn age_ms(now_ms: u64, checked_at: u64) -> u64 {
+    if now_ms >= checked_at { now_ms - checked_at } else { 0 }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+priv fn blank_limits(source: core.LimitSource, checked_at: u64) -> core.Limits {
+    core.Limits { window: .None, input: .None, output: .None, source, checked_at }
+}
+
+priv fn fresh_entry(provider_url: str, model: str) -> CacheEntry {
+    CacheEntry {
+        provider_url: trim_base(provider_url),
+        model: model.clone(),
+        server: blank_limits(core.LimitSource.Server, 0),
+        has_server: false,
+        server_stale: false,
+        learned: blank_limits(core.LimitSource.Learned, 0),
+        has_learned: false,
+        catalog: blank_limits(core.LimitSource.Catalog, 0),
+        has_catalog: false,
+        price: .None,
+        server_inputs: [],
+        catalog_inputs: [],
+    }
+}
+
+pub fn LimitCache.new(path: str) -> LimitCache {
+    LimitCache { path: path.clone(), entries: Map.new() }
+}
+
+/// Load the cache file from disk. Missing, unreadable or malformed files give
+/// an empty cache and never raise an error.
+pub fn LimitCache.open(path: str) -> LimitCache needs { std.sys.Fs } {
+    let cache_val = LimitCache.new(path)
+    let read: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if read is .Some(text) {
+        let decoded: Option<LimitCacheFile> = try {
+            .Some(std.json.decode<LimitCacheFile>(text)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if decoded is .Some(file) {
+            for e in file.entries {
+                cache_val.entries.insert(limit_key(e.provider_url, e.model), e.clone())
+            }
+        }
+    }
+    cache_val
+}
+
+priv fn write_cache_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent is .Some(dir) {
+        if !dir.is_empty() {
+            let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+            if made.is_err() {
+                return false
+            }
+        }
+    }
+    let written: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    written.is_ok()
+}
+
+/// Persist the cache atomically and best effort.
+pub fn LimitCache.save(l: LimitCache) -> () needs { std.sys.Fs } {
+    if l.path.is_empty() {
+        return
+    }
+    let out: Vec<CacheEntry> = []
+    for k in l.entries.keys_view() {
+        if l.entries.lookup(k) is .Some(v) {
+            out.push(v)
+        }
+    }
+    let file = LimitCacheFile { version: 1, entries: out }
+    let ok = write_cache_file(l.path, std.json.encode(file))
+    let _ = ok
+}
+
+priv fn slot_of(l: LimitCache, provider_url: str, model: str) -> CacheEntry {
+    let key = limit_key(provider_url, model)
+    let existing = l.entries.lookup(key)
+    match existing {
+        .Some(e) => e,
+        .None => fresh_entry(provider_url, model),
+    }
+}
+
+priv fn store_entry(mut l: LimitCache, move e: CacheEntry) {
+    l.entries.insert(limit_key(e.provider_url, e.model), move e)
+}
+
+/// Record a limit learned from a provider refusal. `input` optionally bounds
+/// input tokens separately from the window.
+pub fn LimitCache.record_learned(
+    mut l: LimitCache,
+    provider_url: str,
+    model: str,
+    window: u64,
+    input: Option<u64>,
+    at_ms: u64,
+) {
+    let e = slot_of(l, provider_url, model)
+    e.has_learned = true
+    e.learned = core.Limits {
+        window: .Some(window),
+        input,
+        output: .None,
+        source: core.LimitSource.Learned,
+        checked_at: at_ms,
+    }
+    store_entry(mut l, move e)
+}
+
+pub fn LimitCache.clear_learned(mut l: LimitCache, provider_url: str, model: str) {
+    let existing = l.entries.lookup(limit_key(provider_url, model))
+    if existing is .Some(e) {
+        e.has_learned = false
+        store_entry(mut l, move e)
+    }
+}
+
+pub fn LimitCache.mark_server_failed(mut l: LimitCache, provider_url: str, model: str) {
+    let existing = l.entries.lookup(limit_key(provider_url, model))
+    if existing is .Some(e) {
+        if e.has_server {
+            e.server_stale = true
+            store_entry(mut l, move e)
+        }
+    }
+}
+
+/// Whether a background refresh is due. Remote limits refresh after 24 hours;
+/// local servers are asked again at session start and after any model load.
+@derive(Copy, Eq, Show)
+pub struct RefreshTrigger {
+    pub is_local: bool
+    pub session_start: bool
+    pub after_load: bool
+}
+
+pub fn should_refresh_server(
+    l: LimitCache,
+    provider_url: str,
+    model: str,
+    trigger: RefreshTrigger,
+    at_ms: u64,
+) -> bool {
+    let existing = l.entries.lookup(limit_key(provider_url, model))
+    let .Some(e) = existing else { return true }
+    if !e.has_server {
+        return true
+    }
+    if trigger.is_local && (trigger.session_start || trigger.after_load) {
+        return true
+    }
+    age_ms(at_ms, e.server.checked_at) >= LIMIT_TTL_MS
+}
+
+/// Resolve limits in source order from memory and settings only (no network
+/// or disk access, never blocks):
+/// 1. user setting, 2. learned (7 days, until a newer server report),
+/// 3. server value (old value kept with age), 4. catalog when enabled, 5. unknown.
+pub fn LimitCache.resolve(
+    l: LimitCache,
+    settings: config.Settings,
+    p: Provider,
+    model: str,
+    at_ms: u64,
+) -> Resolved {
+    let skey = "${p.name}/${model}"
+    let setting = settings.models.lookup(skey)
+    if setting is .Some(ml) {
+        if ml.context.is_some() || ml.input.is_some() || ml.output.is_some() {
+            let cached = l.entries.lookup(limit_key(p.url, model))
+            let price: Option<core.Price> = if settings.catalog { match cached { .Some(e) => e.price, .None => .None } } else { .None }
+            return Resolved {
+                limits: core.Limits {
+                    window: ml.context,
+                    input: ml.input,
+                    output: ml.output,
+                    source: core.LimitSource.Setting,
+                    checked_at: 0,
+                },
+                price,
+                inputs: inputs_for(l, p.url, model, settings.catalog),
+                stale: false,
+                age_ms: 0,
+            }
+        }
+    }
+
+    let entry = l.entries.lookup(limit_key(p.url, model))
+    let inputs = inputs_for(l, p.url, model, settings.catalog)
+    if entry is .Some(e) {
+        let price: Option<core.Price> = if settings.catalog { e.price } else { .None }
+        if e.has_learned {
+            let lage = age_ms(at_ms, e.learned.checked_at)
+            let newer_server = e.has_server && e.server.checked_at > e.learned.checked_at
+            if lage <= LEARNED_TTL_MS && !newer_server {
+                return Resolved {
+                    limits: core.Limits {
+                        window: e.learned.window,
+                        input: e.learned.input,
+                        output: e.learned.output,
+                        source: core.LimitSource.Learned,
+                        checked_at: e.learned.checked_at,
+                    },
+                    price,
+                    inputs,
+                    stale: false,
+                    age_ms: lage,
+                }
+            }
+        }
+        if e.has_server && (e.server.window.is_some() || e.server.input.is_some() || e.server.output.is_some()) {
+            let sage = age_ms(at_ms, e.server.checked_at)
+            return Resolved {
+                limits: core.Limits {
+                    window: e.server.window,
+                    input: e.server.input,
+                    output: e.server.output,
+                    source: core.LimitSource.Server,
+                    checked_at: e.server.checked_at,
+                },
+                price,
+                inputs,
+                stale: e.server_stale || sage >= LIMIT_TTL_MS,
+                age_ms: sage,
+            }
+        }
+        if settings.catalog && e.has_catalog {
+            return Resolved {
+                limits: core.Limits {
+                    window: e.catalog.window,
+                    input: e.catalog.input,
+                    output: e.catalog.output,
+                    source: core.LimitSource.Catalog,
+                    checked_at: e.catalog.checked_at,
+                },
+                price,
+                inputs,
+                stale: false,
+                age_ms: age_ms(at_ms, e.catalog.checked_at),
+            }
+        }
+        return Resolved { limits: blank_limits(core.LimitSource.Unknown, 0), price, inputs, stale: false, age_ms: 0 }
+    }
+
+    Resolved {
+        limits: blank_limits(core.LimitSource.Unknown, 0),
+        price: .None,
+        inputs,
+        stale: false,
+        age_ms: 0,
+    }
+}
+
+priv fn inputs_for(l: LimitCache, provider_url: str, model: str, catalog_on: bool) -> Vec<core.Modality> {
+    let entry = l.entries.lookup(limit_key(provider_url, model))
+    if entry is .Some(e) {
+        if !e.server_inputs.is_empty() {
+            return e.server_inputs.clone()
+        }
+        if catalog_on && !e.catalog_inputs.is_empty() {
+            return e.catalog_inputs.clone()
+        }
+    }
+    [core.Modality.Text]
+}
+
+/// Usable conversation space before compaction: `min(input limit if present,
+/// window - reply reserve) - 4k summary reserve`. `None` when window is unknown.
+pub fn usable(limits: core.Limits, reply_reserve: u64) -> Option<u64> {
+    let .Some(w) = limits.window else { return .None }
+    if w == 0 || limits.source == core.LimitSource.Unknown {
+        return .None
+    }
+    let room = if w > reply_reserve { w - reply_reserve } else { 0 }
+    let bound = match limits.input {
+        .Some(i) => if i < room { i } else { room },
+        .None => room,
+    }
+    .Some(if bound > SUMMARY_RESERVE_TOKENS { bound - SUMMARY_RESERVE_TOKENS } else { 0 })
+}
+
+/// Percentage of the context window used. Never returns a percentage when the
+/// window limit is unknown or zero.
+pub fn percent(used: u64, limits: core.Limits) -> Option<u64> {
+    if limits.source == core.LimitSource.Unknown {
+        return .None
+    }
+    let .Some(w) = limits.window else { return .None }
+    if w == 0 {
+        return .None
+    }
+    .Some((used.to_f64() * 100.0 / w.to_f64()).to_u64())
+}
+
+pub fn fmt_tokens(n: u64) -> str {
+    if n < 1000 {
+        return "${n}"
+    }
+    let tenths = (n % 1000) / 100
+    if tenths == 0 {
+        "${n / 1000}k"
+    } else {
+        "${n / 1000}.${tenths}k"
+    }
+}
+
+pub fn age_label(ms: u64) -> str {
+    if ms < 60_000 {
+        "<1m"
+    } else if ms < 3_600_000 {
+        "${ms / 60_000}m"
+    } else if ms < LIMIT_TTL_MS {
+        "${ms / 3_600_000}h"
+    } else {
+        "${ms / LIMIT_TTL_MS}d"
+    }
+}
+
+/// What to show for context usage. When the limit is unknown, `percent` is
+/// `None`, `text` has no percentage (`"36k used, limit unknown"`), and `action`
+/// is the `"set limit"` button label. `~` marks approximate counts when the
+/// provider never sends usage.
+@derive(Eq, Show)
+pub struct ContextView {
+    pub text: str
+    pub percent: Option<u64>
+    pub action: Option<str>
+    pub stale: bool
+    pub age_ms: u64
+}
+
+pub fn context_view(r: Resolved, used: u64, approximate: bool) -> ContextView {
+    let raw = fmt_tokens(used)
+    let shown = if approximate { "~${raw}" } else { raw }
+    let p = percent(used, r.limits)
+    let text_val = match p {
+        .Some(pct) => "${shown} used (${pct}%)",
+        .None => "${shown} used, limit unknown",
+    }
+    if r.stale {
+        text_val.push(" (limit age ")
+        text_val.push(age_label(r.age_ms))
+        text_val.push(")")
+    }
+    let action: Option<str> = match p {
+        .Some(_) => .None,
+        .None => .Some(SET_LIMIT_LABEL),
+    }
+    ContextView { text: text_val, percent: p, action, stale: r.stale, age_ms: r.age_ms }
+}
+
+/// Auto-compact threshold resolution. `tokens == None` with `compact_on_refusal`
+/// means the limit is unknown so compaction must wait for provider refusal.
+@derive(Copy, Eq, Show)
+pub struct CompactTarget {
+    pub tokens: Option<u64>,
+    pub lowered_to_usable: bool,
+    pub compact_on_refusal: bool,
+}
+
+pub fn compact_target(at: str, limits: core.Limits, approximate: bool, reply_reserve: u64) -> CompactTarget {
+    let t = at.trim()
+    let u = usable(limits, reply_reserve)
+    if t == "max" {
+        return match u {
+            .Some(space) => CompactTarget { tokens: .Some(space), lowered_to_usable: false, compact_on_refusal: false },
+            .None => CompactTarget { tokens: .None, lowered_to_usable: false, compact_on_refusal: true },
+        }
+    }
+    if t.ends_with("%") {
+        let raw_pct = std.num.parse_u64(t[0..t.len() - 1]) ?? 0
+        if raw_pct == 0 {
+            return CompactTarget { tokens: .None, lowered_to_usable: false, compact_on_refusal: false }
+        }
+        if limits.window.is_none() || limits.source == core.LimitSource.Unknown {
+            return CompactTarget { tokens: .None, lowered_to_usable: false, compact_on_refusal: true }
+        }
+        let w = limits.window ?? 1
+        let eff = if approximate {
+            if raw_pct > NO_USAGE_COMPACT_PENALTY { raw_pct - NO_USAGE_COMPACT_PENALTY } else { 1 }
+        } else {
+            raw_pct
+        }
+        let tok_val = (w.to_f64() * eff.to_f64() / 100.0).to_u64()
+        let lowered_val = false
+        if u is .Some(space) {
+            if tok_val > space {
+                tok_val = space
+                lowered_val = true
+            }
+        }
+        return CompactTarget { tokens: .Some(tok_val), lowered_to_usable: lowered_val, compact_on_refusal: false }
+    }
+    let count: Option<u64> = try {
+        let n = std.num.parse_u64(t)?
+        if n == 0 { .None } else { .Some(n) }
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    CompactTarget { tokens: count, lowered_to_usable: false, compact_on_refusal: false }
+}
+
+/// Whether a conversation of `used` tokens fits inside `limits` with room for
+/// the reply reserve. An unknown limit cannot be ruled out up front (`true`).
+pub fn fits(used: u64, limits: core.Limits, reply_reserve: u64) -> bool {
+    if limits.source == core.LimitSource.Unknown {
+        return true
+    }
+    let .Some(w) = limits.window else { return true }
+    let needed = if used > std.u64.MAX - reply_reserve { std.u64.MAX } else { used + reply_reserve }
+    if needed > w {
+        return false
+    }
+    match limits.input {
+        .Some(i) => used <= i,
+        .None => true,
+    }
+}
+
+/// Decision when switching models: recalculate at once, and compact with the
+/// old model first if the conversation does not fit the new model.
+@derive(Copy, Eq, Show)
+pub struct SwitchDecision {
+    pub fits: bool
+    pub compact_with_old_first: bool
+}
+
+pub fn switch_decision(used: u64, new_limits: core.Limits, reply_reserve: u64) -> SwitchDecision {
+    let ok = fits(used, new_limits, reply_reserve)
+    SwitchDecision { fits: ok, compact_with_old_first: !ok }
+}
+
+/// Record a fresh server-reported limit. A new server report supersedes an
+/// earlier learned limit and clears the stale marker.
+pub fn LimitCache.record_server(
+    mut l: LimitCache,
+    provider_url: str,
+    model: str,
+    window: Option<u64>,
+    input: Option<u64>,
+    output: Option<u64>,
+    inputs: Vec<core.Modality>,
+    at_ms: u64,
+) {
+    let e = slot_of(l, provider_url, model)
+    e.has_server = true
+    e.server_stale = false
+    e.server = core.Limits { window, input, output, source: core.LimitSource.Server, checked_at: at_ms }
+    if !inputs.is_empty() {
+        e.server_inputs = inputs.clone()
+    }
+    e.has_learned = false
+    store_entry(mut l, move e)
+}

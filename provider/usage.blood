@@ -1,0 +1,446 @@
+namespace provider
+
+// Usage counting, learning context limits from refusals, silent input-cut
+// detection, and compact-and-retry-once for context overflows. Rate-limit
+// messages are never treated as context overflow.
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Exact context size reported by a provider: fresh + cache_read + cache_write + output.
+pub fn context_tokens(u: core.Usage) -> u64 {
+    sat_add(sat_add(sat_add(u.fresh, u.cache_read), u.cache_write), u.output)
+}
+
+/// Reported input-side tokens (fresh + cache_read + cache_write).
+pub fn input_context_tokens(u: core.Usage) -> u64 {
+    sat_add(sat_add(u.fresh, u.cache_read), u.cache_write)
+}
+
+/// Tracks exact usage from replies and estimates only what was appended since
+/// the last reported reply, calibrating bytes-per-token from earlier replies of
+/// the same model. No tokenizer is shipped or used.
+@derive(Copy, Eq, Show)
+pub struct UsageMeter {
+    pub bytes_per_token: f64
+    pub exact_total: u64
+    pub has_exact: bool
+    pub pending_bytes: u64
+}
+
+pub fn UsageMeter.new() -> UsageMeter {
+    UsageMeter {
+        bytes_per_token: DEFAULT_BYTES_PER_TOKEN,
+        exact_total: 0,
+        has_exact: false,
+        pending_bytes: 0,
+    }
+}
+
+/// Note newly appended conversation bytes (tool results, user text, etc.)
+/// since the last exact usage report.
+pub fn UsageMeter.note_bytes(mut m: UsageMeter, bytes: u64) {
+    m.pending_bytes = sat_add(m.pending_bytes, bytes)
+}
+
+/// Record a reply's exact usage and recalibrate bytes-per-token from the
+/// estimated gap since the previous exact report.
+pub fn UsageMeter.note_usage(mut m: UsageMeter, u: core.Usage) {
+    let total = context_tokens(u)
+    if m.pending_bytes > 0 {
+        let base = if m.has_exact { m.exact_total } else { 0 }
+        if total > base {
+            let delta = (total - base).to_f64()
+            let ratio = m.pending_bytes.to_f64() / delta
+            if ratio >= 0.5 && ratio <= 64.0 {
+                m.bytes_per_token = ratio
+            }
+        }
+    }
+    m.exact_total = total
+    m.has_exact = true
+    m.pending_bytes = 0
+}
+
+/// Estimated context tokens right now (exact last report plus estimate of additions).
+pub fn UsageMeter.used_tokens(m: UsageMeter) -> u64 {
+    let est = (m.pending_bytes.to_f64() / m.bytes_per_token).to_u64()
+    if m.has_exact {
+        sat_add(m.exact_total, est)
+    } else {
+        est
+    }
+}
+
+/// True when the provider has never sent usage; the number should be shown
+/// with `~` and percentage auto-compaction runs 10 points earlier.
+pub fn UsageMeter.approximate(m: UsageMeter) -> bool {
+    !m.has_exact
+}
+
+// --- Refusal parsing ---
+
+/// A context-overflow refusal. `limit` is the real context limit when the
+/// provider stated a readable number, `None` when it only reported overflow.
+@derive(Eq, Show)
+pub struct OverflowInfo {
+    pub limit: Option<u64>
+    pub message: str
+}
+
+priv fn rate_limit_phrases_list() -> Vec<str> { [
+    "too many tokens, please wait",
+    "too many tokens",
+    "rate limit",
+    "rate_limit",
+    "rate-limit",
+    "too many requests",
+    "requests per minute",
+    "tokens per minute",
+    "tokens per hour",
+    "token quota",
+    "please wait",
+    "try again in",
+    "retry after",
+    "throttl",
+    "slow down",
+] }
+
+priv fn quota_phrases_list() -> Vec<str> { [
+    "credit balance",
+    "balance too low",
+    "balance is too low",
+    "insufficient credit",
+    "insufficient balance",
+    "insufficient_quota",
+    "out of credit",
+] }
+
+priv fn find_at(text: str, needle: str) -> Option<u64> {
+    let r: Result<u64, std.NotFound> = try text.find(needle)
+    match move r {
+        .Ok(p) => .Some(p),
+        .Err(_) => .None,
+    }
+}
+
+priv fn has_any(text: str, phrases: Vec<str>) -> bool {
+    for p in phrases {
+        if text.contains(p) {
+            return true
+        }
+    }
+    false
+}
+
+/// First unsigned integer within `lookahead` bytes after `start` (skipping
+/// punctuation and short words such as `is` / `of` / `(`). Commas between
+/// digit groups are accepted. Returns `.None` if no digits are found or the
+/// number is 0 or overflows u64.
+priv fn read_uint_near(data: [u8], start: u64, lookahead: u64) -> Option<u64> {
+    let n = data.len()
+    let i_pos = start
+    let scanned: u64 = 0
+    while i_pos < n && scanned < lookahead {
+        let b = data[i_pos]
+        if b >= 48u8 && b <= 57u8 {
+            break
+        }
+        i_pos += 1
+        scanned += 1
+    }
+    if i_pos >= n || data[i_pos] < 48u8 || data[i_pos] > 57u8 {
+        return .None
+    }
+    let value: u64 = 0
+    let found_digit = false
+    while i_pos < n {
+        let b = data[i_pos]
+        if b >= 48u8 && b <= 57u8 {
+            let d = (b - 48u8).to_u64()
+            if value > (std.u64.MAX - d) / 10 {
+                return .None
+            }
+            value = value * 10 + d
+            found_digit = true
+            i_pos += 1
+        } else if b == 44u8 && found_digit && i_pos + 1 < n && data[i_pos + 1] >= 48u8 && data[i_pos + 1] <= 57u8 {
+            i_pos += 1
+        } else {
+            break
+        }
+    }
+    if found_digit && value > 0 { .Some(value) } else { .None }
+}
+
+priv fn json_direct_u64(body: str, field: str) -> Option<u64> {
+    let raw = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(raw.view_of())
+    let out: Result<Option<u64>, std.json.Bad> = try {
+        if c.opt_u64(field)? is .Some(v) {
+            return .Some(v)
+        }
+        if c.opt_field("error")? is .Some(ec) {
+            if ec.opt_u64(field)? is .Some(v) {
+                return .Some(v)
+            }
+        }
+        .None
+    }
+    match move out {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn limit_after_markers_list() -> Vec<str> { [
+    "maximum context length is",
+    "maximum context length of",
+    "max context length is",
+    "max context length of",
+    "maximum context window is",
+    "maximum context window of",
+    "max context window is",
+    "maximum context size is",
+    "maximum context size of",
+    "context length limit is",
+    "context length limit of",
+    "context limit is",
+    "context limit of",
+    "maximum number of tokens allowed",
+    "max tokens allowed",
+] }
+
+priv fn overflow_phrases_list() -> Vec<str> { [
+    "prompt is too long",
+    "prompt too long",
+    "input is too long",
+    "input too long",
+    "context length exceeded",
+    "context window exceeded",
+    "context_length_exceeded",
+    "exceed_context_size_error",
+    "exceeds the context",
+    "exceeds the available context",
+    "exceed the context",
+    "exceeds context",
+    "exceed context",
+    "context overflow",
+    "maximum context length",
+    "max context length",
+    "maximum context window",
+    "context length limit",
+    "context window limit",
+    "exceeds the maximum context",
+    "exceeds maximum context",
+    "exceeds the max context",
+    "token limit exceeded",
+    "input length exceeds",
+    "prompt length exceeds",
+    "requested tokens exceed",
+    "reduce the length of the messages",
+    "reduce the length of your input",
+    "too many tokens in the context",
+    "too many tokens in prompt",
+    "context size exceeded",
+] }
+
+/// Parse a provider error response for context-window overflow and its real
+/// token limit. Returns `None` for rate limits (HTTP 429, "too many tokens,
+/// please wait", TPM/RPM messages), billing/quota errors and unrelated 4xx/5xx
+/// messages. Pure; safe on arbitrary text.
+pub fn parse_overflow(status: u64, body: str) -> Option<OverflowInfo> {
+    if status == 429 {
+        return .None
+    }
+    let raw_msg = parse_error_body(body, .None).message
+    let msg = if raw_msg.is_empty() { body.trim() } else { raw_msg }
+    let lower = std.text.lower(msg)
+    let lower_body = std.text.lower(body)
+
+    // Rate-limit guard comes first: never mistake throttling for overflow.
+    if has_any(lower, rate_limit_phrases_list()) {
+        return .None
+    }
+    if has_any(lower, quota_phrases_list()) {
+        return .None
+    }
+
+    let bytes: Vec<u8> = std.bytes.of_str(lower)
+    let data = bytes.view_of()
+
+    // High-specificity pattern: "213462 tokens > 200000 maximum".
+    for arrow in ["tokens >", "tokens>", "token >"] {
+        if find_at(lower, arrow) is .Some(pos) {
+            let after = read_uint_near(data, pos + arrow.len(), 8)
+            if after is .Some(n) {
+                return .Some(OverflowInfo { limit: .Some(n), message: msg.clone() })
+            }
+        }
+    }
+
+    // Numbered maximum phrases: read the limit right after the phrase.
+    for marker in limit_after_markers_list() {
+        if find_at(lower, marker) is .Some(pos) {
+            let lim = read_uint_near(data, pos + marker.len(), 24)
+            if lim is .Some(n) {
+                return .Some(OverflowInfo { limit: .Some(n), message: msg.clone() })
+            }
+        }
+    }
+
+    // "context_length": N / "context window: N" near overflow wording.
+    let overflow_hit = has_any(lower, overflow_phrases_list())
+        || has_any(lower_body, ["exceed_context_size_error", "context_length_exceeded"])
+    if !overflow_hit {
+        // "context_length is N" / "context window of N" only with context overflow context.
+        for m in ["context_length is", "context_length of", "context window of", "context window is"] {
+            if find_at(lower, m) is .Some(pos) {
+                if read_uint_near(data, pos + m.len(), 16) is .Some(n) {
+                    overflow_hit = true
+                    return .Some(OverflowInfo { limit: .Some(n), message: msg.clone() })
+                }
+            }
+        }
+    }
+
+    if !overflow_hit {
+        // A bare "maximum of N tokens" only when overflow and tokens are both named.
+        if lower.contains("exceed") && lower.contains("token") {
+            if find_at(lower, "maximum of") is .Some(pos) {
+                if read_uint_near(data, pos + 11, 16) is .Some(n) {
+                    return .Some(OverflowInfo { limit: .Some(n), message: msg.clone() })
+                }
+            }
+            if lower.contains("context") || lower.contains("prompt") || lower.contains("input") {
+                overflow_hit = true
+            }
+        }
+    }
+
+    if !overflow_hit {
+        return .None
+    }
+
+    // Overflow confirmed; try context_length fields (llama.cpp `n_ctx` etc.).
+    let from_ctx: Option<u64> = match json_direct_u64(body, "n_ctx") {
+        .Some(v) => .Some(v),
+        .None => match json_direct_u64(body, "context_length") {
+            .Some(v) => .Some(v),
+            .None => {
+                if find_at(lower, "context_length") is .Some(pos) {
+                    read_uint_near(data, pos + 14, 16)
+                } else if find_at(lower, "context window") is .Some(pos) {
+                    read_uint_near(data, pos + 13, 16)
+                } else {
+                    .None
+                }
+            },
+        },
+    }
+    let clean_limit: Option<u64> = match from_ctx {
+        .Some(v) => if v > 0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+    .Some(OverflowInfo { limit: clean_limit, message: msg.clone() })
+}
+
+/// Parse and, when a numeric limit is stated, save it as a learned limit for
+/// this provider address and model and persist it to disk. Returns `None` and
+/// saves nothing for rate-limit or non-overflow errors.
+pub fn learn_from_error(
+    mut l: LimitCache,
+    p: Provider,
+    model: str,
+    status: u64,
+    body: str,
+) -> Option<OverflowInfo> needs { std.sys.Clock, std.sys.Fs } {
+    let info = match parse_overflow(status, body) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if info.limit is .Some(n) {
+        l.record_learned(p.url, model, n, .None, now_ms())
+        l.save()
+    }
+    .Some(info)
+}
+
+// --- Silent input truncation ---
+
+@derive(Eq, Show)
+pub struct SilentCut {
+    pub limit: u64
+    pub warning: str
+}
+
+/// Some servers silently truncate the input instead of refusing. When reported
+/// input tokens are well below our estimate (over 25% and at least 2,048 tokens
+/// below, with an estimate of at least 4,096), warn and treat the reported count
+/// as the limit.
+pub fn check_silent_cut(estimated_input: u64, usage: core.Usage) -> Option<SilentCut> {
+    let reported = input_context_tokens(usage)
+    if estimated_input < 4096 || reported == 0 || reported >= estimated_input {
+        return .None
+    }
+    let drop = estimated_input - reported
+    if drop >= 2048 && reported.to_f64() < estimated_input.to_f64() * 0.75 {
+        let w = "provider input appears truncated: about ${estimated_input} tokens estimated, ${reported} reported; treating ${reported} as the limit"
+        return .Some(SilentCut { limit: reported, warning: w })
+    }
+    .None
+}
+
+/// Learn from a confirmed silent input cut: saves the reported number as the
+/// learned limit for this provider and model and returns the warning text.
+pub fn learn_silent_cut(
+    mut l: LimitCache,
+    p: Provider,
+    model: str,
+    estimated_input: u64,
+    usage: core.Usage,
+) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    if check_silent_cut(estimated_input, usage) is .Some(sc) {
+        l.record_learned(p.url, model, sc.limit, .Some(sc.limit), now_ms())
+        l.save()
+        return .Some(sc.warning)
+    }
+    .None
+}
+
+// --- Overflow-aware streaming ---
+
+/// Stream a request; on a context-window refusal, learn the limit into `cache`
+/// (persisted to disk best effort), compact via `compact` and retry exactly
+/// once. Rate limits never trigger compaction here, and the second overflow is
+/// returned to the caller without a third attempt.
+pub fn stream_compact_retry(
+    p: Provider,
+    req: wire.Request,
+    price: Option<core.Price>,
+    policy: RetryPolicy,
+    mut cache: LimitCache,
+    compact: (move wire.Request) -> Option<wire.Request>,
+    on_event: (move core.Event) -> (),
+) -> Reply needs { wire.MediaSource, transport.Transport, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Error } {
+    let first: Result<Reply, Error> = try stream_with(p, req, price, policy, on_event)
+    match move first {
+        .Ok(reply) => reply,
+        .Err(e) => {
+            match move e {
+                Error.ContextOverflow { limit, message } => {
+                    if limit is .Some(n) {
+                        cache.record_learned(p.url, req.model, n, .None, now_ms())
+                        cache.save()
+                    }
+                    if compact(req.clone()) is .Some(next_req) {
+                        return stream_with(p, next_req, price, policy, on_event)?
+                    }
+                    fail Error.ContextOverflow { limit, message }
+                },
+                other => fail other,
+            }
+        },
+    }
+}

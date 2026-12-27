@@ -1,0 +1,161 @@
+namespace provider
+
+test "catalog streaming produces identical results across chunk sizes" {
+    let providers = lprov_names("prov-alpha", "https://prov-alpha.test/v1", "prov-beta", "https://prov-beta.test/api/v1")
+    let raw = std.bytes.of_str(provider.fixtures.MODELS_DEV_FIXTURE_JSON)
+
+    let cs_all = CatalogStream.for_providers(providers)
+    let whole = cs_all
+    let out_whole: Vec<CatalogModel> = []
+    whole.feed(raw.view_of(), mut out_whole)?
+    whole.finish(mut out_whole)?
+
+    for step_size in [1u64, 2u64, 13u64, 257u64, 65_536u64] {
+        let cs_step = CatalogStream.for_providers(providers)
+        let part = cs_step
+        let out_part: Vec<CatalogModel> = []
+        let at: u64 = 0
+        while at < raw.len() {
+            let end = std.num.min<u64>(at + step_size, raw.len())
+            part.feed(raw.view_of()[at..end], mut out_part)?
+            at = end
+        }
+        part.finish(mut out_part)?
+        assert out_part == out_whole
+    }
+
+    // Only limits, prices and input types are retained; input != window preserved.
+    assert out_whole.len() == 3
+    let first = out_whole[0]
+    assert first.provider_url == "https://prov-alpha.test/v1"
+    assert first.model == "shared-model-a"
+    assert first.window == .Some(131072)
+    assert first.input == .Some(120000)
+    assert first.output == .Some(16384)
+    assert first.inputs == [core.Modality.Text, core.Modality.Image, core.Modality.Pdf, core.Modality.Audio]
+    if first.price is .Some(p) {
+        assert p.input == 2.5
+        assert p.output == 10.0
+        assert p.cache_read == 1.25
+        assert p.cache_write == 3.0
+    } else {
+        assert false
+    }
+
+    // Only-alpha-model has no input limit and no cache prices.
+    let second = out_whole[1]
+    assert second.model == "only-alpha-model"
+    assert second.input is .None
+    if second.price is .Some(p) {
+        assert p.cache_read == 0.0
+        assert p.cache_write == 0.0
+    } else {
+        assert false
+    }
+    assert second.inputs == [core.Modality.Text, core.Modality.Video]
+
+    // `all()` mode keeps providers by their catalog `api` URL (or key when absent).
+    let all_cs = CatalogStream.all()
+    let all_out: Vec<CatalogModel> = []
+    all_cs.feed(raw.view_of(), mut all_out)?
+    all_cs.finish(mut all_out)?
+    assert all_out.len() == 4
+    assert all_out.any { m => m.provider_url == "https://ignored.test/v1" && m.model == "not-in-config-model" }
+}
+
+test "catalog stream rejects malformed and truncated input without trapping" {
+    let providers = lprov_names("prov-alpha", "https://prov-alpha.test/v1", "prov-beta", "https://prov-beta.test/api/v1")
+    let raw = std.bytes.of_str(provider.fixtures.MODELS_DEV_FIXTURE_JSON)
+
+    // Truncated halfway: finish must fail with BadCatalog.
+    let half = raw.len() / 2
+    let cs1 = CatalogStream.for_providers(providers)
+    let out1: Vec<CatalogModel> = []
+    cs1.feed(raw.view_of()[0..half], mut out1)?
+    let fin1: Result<(), Error> = try cs1.finish(mut out1)
+    assert fin1.is_err()
+
+    // Garbage root and trailing garbage.
+    for bad in ["not json", "[]", "{\"a\": {}} trailing", "{\"a\": {\"models\": {bad}}}", "{\"a\":1,}"] {
+        let cs = CatalogStream.for_providers(providers)
+        let out: Vec<CatalogModel> = []
+        let fed: Result<(), Error> = try {
+            cs.feed(std.bytes.of_str(bad).view_of(), mut out)?
+            cs.finish(mut out)?
+        }
+        assert fed.is_err()
+    }
+
+    // Empty object is a valid empty catalog.
+    let cs_empty = CatalogStream.for_providers(providers)
+    let empty_out: Vec<CatalogModel> = []
+    cs_empty.feed(std.bytes.of_str("{}").view_of(), mut empty_out)?
+    cs_empty.finish(mut empty_out)?
+    assert empty_out.is_empty()
+}
+
+test "catalog disk load and fetch keep old values on failure and honor the catalog setting" {
+    provide { TestProcess, transport.Transport.Fake, std.sys.Clock.Test, std.sys.Env.Test, std.sys.MemFs(), wire.MediaSource.Empty } {
+        std.sys.Clock.Test.advance(std.time.millis(50_000))
+        let providers = lprov_names("prov-alpha", "https://prov-alpha.test/v1", "prov-beta", "https://prov-beta.test/api/v1")
+        let pa = providers[0].clone()
+        let settings = config.Settings.defaults()
+        let cache = LimitCache.new("/catalog-cache/limits.json")
+        let file_path = "/catalog-cache/api.json"
+        std.sys.Fs.make_dir_all("/catalog-cache")?
+        std.sys.Fs.write(file_path, std.bytes.of_str(provider.fixtures.MODELS_DEV_FIXTURE_JSON))?
+
+        assert cache.load_catalog(file_path, providers, now_ms())
+        let at_load = now_ms()
+        let r_before = cache.resolve(settings, pa, "shared-model-a", now_ms())
+        assert r_before.limits.source == core.LimitSource.Catalog
+        assert r_before.limits.window == .Some(131072)
+        assert r_before.price is .Some(_)
+
+        // Corrupt file: load_catalog returns false and leaves old catalog value and its timestamp intact.
+        std.sys.Fs.write(file_path, std.bytes.of_str("{\"prov-alpha\": {\"models\": "))?
+        std.sys.Clock.Test.advance(std.time.millis(2 * 3_600_000))
+        assert !cache.load_catalog(file_path, providers, now_ms())
+        let r_kept = cache.resolve(settings, pa, "shared-model-a", now_ms())
+        assert r_kept.limits.window == .Some(131072)
+        assert r_kept.limits.checked_at == at_load
+        assert r_kept.age_ms == 2 * 3_600_000
+
+        // Missing file also fails cleanly without touching cache.
+        assert !cache.load_catalog("/no/such/catalog.json", providers, now_ms())
+
+        // fetch_catalog via fake transport streams chunks (not one big buffer).
+        let cs_split = provider.fixtures.MODELS_DEV_FIXTURE_JSON
+        let b = std.bytes.of_str(cs_split)
+        let resp = transport.FakeResponse.new(200)
+        resp.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+        let off: u64 = 0
+        while off < b.len() {
+            let end = std.num.min<u64>(off + 3000, b.len())
+            resp.chunks.push(transport.FakeChunk.text(std.text.from_utf8_lossy(b[off..end])))
+            off = end
+        }
+        transport.FakeControl.reset()
+        transport.FakeControl.push(resp)
+        let fresh = LimitCache.new("")
+        assert fresh.fetch_catalog(settings, "https://models.test/api.json", providers, 30_000_000_000)
+        assert fresh.resolve(settings, pa, "only-alpha-model", now_ms()).limits.window == .Some(64000)
+        assert transport.FakeControl.requests().len() == 1
+
+        // A failed fetch (HTTP 503 or malformed body) keeps old catalog values.
+        transport.FakeControl.push(ljson(503, "unavailable"))
+        assert !fresh.fetch_catalog(settings, "https://models.test/api.json", providers, 30_000_000_000)
+        assert fresh.resolve(settings, pa, "only-alpha-model", now_ms()).limits.window == .Some(64000)
+        transport.FakeControl.push(ljson(200, "{\"prov-alpha\": {\"models\": {\"x\": "))
+        assert !fresh.fetch_catalog(settings, "https://models.test/api.json", providers, 30_000_000_000)
+        assert fresh.resolve(settings, pa, "only-alpha-model", now_ms()).limits.window == .Some(64000)
+
+        // Turning the catalog off is one setting: no network request, and lookup skips catalog.
+        let cat_off = settings
+        cat_off.catalog = false
+        transport.FakeControl.reset()
+        assert !fresh.fetch_catalog(cat_off, "https://models.test/api.json", providers, 30_000_000_000)
+        assert transport.FakeControl.requests().len() == 0
+        assert fresh.resolve(cat_off, pa, "only-alpha-model", now_ms()).limits.source == core.LimitSource.Unknown
+    }
+}
