@@ -46,6 +46,7 @@ class Screen:
         self.grid = [[" "] * cols for _ in range(rows)]
         self.r = 0
         self.c = 0
+        self.top, self.bot = 0, rows - 1  # scroll region
         self.dec = codecs.getincrementaldecoder("utf-8")("replace")
         self.pend = ""
 
@@ -63,11 +64,20 @@ class Screen:
         self.c = min(self.cols - 1, self.c + w)
 
     def newline(self):
-        self.r += 1
-        if self.r >= self.rows:
-            self.grid.pop(0)
-            self.grid.append([" "] * self.cols)
-            self.r = self.rows - 1
+        if self.r == self.bot:
+            self.scroll(1)
+        elif self.r < self.rows - 1:
+            self.r += 1
+
+    def scroll(self, n):
+        """Move the scroll region up by n rows, or down when n is negative."""
+        for _ in range(min(abs(n), self.bot - self.top + 1)):
+            if n > 0:
+                self.grid.pop(self.top)
+                self.grid.insert(self.bot, [" "] * self.cols)
+            else:
+                self.grid.pop(self.bot)
+                self.grid.insert(self.top, [" "] * self.cols)
 
     def feed(self, data):
         text = self.pend + self.dec.decode(data)
@@ -179,6 +189,14 @@ class Screen:
         elif final == "X":
             for cc in range(self.c, min(self.cols, self.c + (a or 1))):
                 self.grid[self.r][cc] = " "
+        elif final == "S" and params == p:
+            self.scroll(a or 1)
+        elif final == "T" and len(parts) < 2 and params == p:
+            self.scroll(-(a or 1))
+        elif final == "r" and params == p:
+            self.top = (a or 1) - 1
+            self.bot = (parts[1] if len(parts) > 1 and parts[1] else self.rows) - 1
+            self.r = self.c = 0
         elif final == "h" and params.startswith("?") and p == "1049":
             self.grid = [[" "] * self.cols for _ in range(self.rows)]
             self.r = self.c = 0
@@ -636,13 +654,15 @@ def test_first_run_and_api_key(srv):
 
         # typed API key -> URL + model -> live session works, key never on disk
         p.send("1")
+        assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
+        p.send("5")
         assert p.read_until("Held in memory for this run only", 5.0)
         # Pasted, as most people would do it.
         p.send("\x1b[200~sk-test-secret-999\x1b[201~\r")
         assert p.read_until("Enter URL and model ID", 5.0)
         p.send("\t")  # switch OpenAI -> Anthropic
         p.send(f"\x1b[200~http://127.0.0.1:{srv.port} my-live-model\n\x1b[201~\r")
-        assert p.read_until("configured Anthropic/my-live-model", 5.0), f"Provider configure failed:\n{p.text()[-600:]}"
+        assert p.read_until("Ready: my-live-model at 127.0.0.1", 5.0), f"Provider configure failed:\n{p.text()[-600:]}"
         m = p.mark()
         p.send("hello key\r")
         assert p.read_until("KEY_SESSION_OK", 10.0, start_pos=m), f"In-memory key session failed:\n{p.text()[-800:]}"
@@ -665,6 +685,32 @@ def test_first_run_and_api_key(srv):
         p.close()
         assert rc == 0
         print("PASS 8-in-memory-api-key-session-no-leak")
+
+
+def test_provider_list(srv):
+    """Picking a provider fills in its address, so only the key and the model are typed."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        p = PtyProc([], env, cwd=proj)
+        assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
+        p.send("1")
+        for name in ("DeepSeek", "Anthropic", "OpenAI", "OpenRouter", "Any other provider"):
+            assert p.wait_screen(name, 3.0), p.screen_text()
+        pos = p.screen.find("DeepSeek")
+        p.mouse_click(pos[1] + 1, pos[0])
+        assert p.wait_screen("Enter API key for DeepSeek", 3.0), p.screen_text()
+        p.send("sk-list-secret-1\r")
+        assert p.wait_screen("Type the model ID after the address.", 3.0), p.screen_text()
+        assert "https://api.deepseek.com/v1" in p.screen_text() and "Format: OpenAI" in p.screen_text(), p.screen_text()
+        p.send("some-model\r")
+        # Nothing is sent to the provider until the first message.
+        assert p.wait_screen("Ready: some-model at api.deepseek.com.", 5.0), p.screen_text()
+        assert "sk-list-secret-1" not in p.buf.decode("utf-8", "replace")
+        p.send("/quit\r")
+        rc = p.wait_exit(5.0)
+        p.close()
+        assert rc == 0
+        print("PASS 22-provider-list")
 
 
 def test_cancel_during_tool_and_approval(srv):
@@ -876,6 +922,8 @@ def test_api_key_cleanup(srv):
         assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
         # Back click clears the typed key buffer.
         p.send("1")
+        assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
+        p.send("5")
         assert p.wait_screen("Enter API key", 4.0), p.screen_text()
         p.send("sk-old-secret-123")
         assert p.wait_screen("•", 3.0), p.screen_text()
@@ -884,6 +932,8 @@ def test_api_key_cleanup(srv):
         p.mouse_click(pos[1] + 3, pos[0])
         assert p.wait_screen("Pick how to run models", 4.0), f"Back click failed:\n{p.screen_text()}"
         p.send("1")
+        assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
+        p.send("5")
         assert p.wait_screen("Paste API key", 4.0), p.screen_text()
         p.send("\r")
         assert p.wait_screen("Paste an API key first", 3.0), f"Old key survived Back click:\n{p.screen_text()}"
@@ -893,6 +943,8 @@ def test_api_key_cleanup(srv):
         p.send("\x1b")
         assert p.wait_screen("Pick how to run models", 4.0), p.screen_text()
         p.send("1")
+        assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
+        p.send("5")
         assert p.wait_screen("Enter API key", 4.0)
         p.send("sk-old-secret-123\r")
         assert p.wait_screen("Enter URL and model ID", 4.0), p.screen_text()
@@ -906,7 +958,7 @@ def test_api_key_cleanup(srv):
         assert "Format: Anthropic" in p.screen_text(), f"Did not select Anthropic wire:\n{p.screen_text()}"
         srv.set_script([("fast", reply("OTHER_ENDPOINT_OK"))])
         p.send(f"http://127.0.0.1:{srv.port} m1\r")
-        assert p.wait_screen("configured", 5.0), p.screen_text()
+        assert p.wait_screen("Ready: m1 at 127.0.0.1", 5.0), p.screen_text()
         m = p.mark()
         p.send("hello\r")
         assert p.read_until("OTHER_ENDPOINT_OK", 8.0, start_pos=m), p.screen_text()
@@ -1021,6 +1073,7 @@ def test_hidden_banner_compact(srv):
         assert "Allow  click" in scr, f"Short banner should allow:\n{scr}"
         print("PASS 7c-banner-tool-reason-full-text")
         p.send("\x1b")
+        assert p.wait_gone_screen("Type a command", 4.0), p.screen_text()
         assert p.wait_screen("Run this command?", 4.0), p.screen_text()
         time.sleep(0.35)
         p.send("n\r")
@@ -1444,6 +1497,8 @@ def test_first_run_custom_url_validation(srv):
         p = PtyProc([], env, cwd=proj)
         assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
         p.send("1")
+        assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
+        p.send("5")
         assert p.wait_screen("Enter API key", 4.0), p.screen_text()
         p.send("sk-custom-keep-777\r")
         assert p.wait_screen("Enter URL and model ID", 4.0), p.screen_text()
@@ -1457,7 +1512,7 @@ def test_first_run_custom_url_validation(srv):
         assert addr in scr, f"Address was not kept:\n{scr}"
         print("PASS 20a-missing-model-stays-on-address-step")
         p.send(" my-live-model\r")
-        assert p.wait_screen("configured Anthropic/my-live-model", 5.0), p.screen_text()
+        assert p.wait_screen("Ready: my-live-model at 127.0.0.1", 5.0), p.screen_text()
         m = p.mark()
         p.send("hello\r")
         assert p.read_until("CUSTOM_URL_KEY_KEPT", 8.0, start_pos=m), p.screen_text()
@@ -1524,6 +1579,7 @@ def main():
     try:
         test_main_flows(srv)
         test_first_run_and_api_key(srv)
+        test_provider_list(srv)
         test_cancel_during_tool_and_approval(srv)
         test_copy_selected_text(srv)
         test_summary_switch_failures(srv)
