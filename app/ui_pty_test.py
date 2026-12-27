@@ -636,14 +636,17 @@ def test_first_run_and_api_key(srv):
         # typed API key -> URL + model -> live session works, key never on disk
         p.send("1")
         assert p.read_until("Held in memory for this run only", 5.0)
-        p.send("sk-test-secret-999\r")
+        # Pasted, as most people would do it.
+        p.send("\x1b[200~sk-test-secret-999\x1b[201~\r")
         assert p.read_until("Enter URL and model ID", 5.0)
         p.send("\t")  # switch OpenAI -> Anthropic
-        p.send(f"http://127.0.0.1:{srv.port} my-live-model\r")
+        p.send(f"\x1b[200~http://127.0.0.1:{srv.port} my-live-model\n\x1b[201~\r")
         assert p.read_until("configured Anthropic/my-live-model", 5.0), f"Provider configure failed:\n{p.text()[-600:]}"
         m = p.mark()
         p.send("hello key\r")
         assert p.read_until("KEY_SESSION_OK", 10.0, start_pos=m), f"In-memory key session failed:\n{p.text()[-800:]}"
+        # The pasted address must not have gone to the message box hidden behind the setup screen.
+        assert srv.seen[-1][1].count("my-live-model") == 1, "Pasted address was sent as a message!"
         # Verify secret never appears on screen or in any file under td
         assert "sk-test-secret-999" not in p.text()
         # Verify BLOODRUN_NOTIFY=off emitted no bell or OSC notification sequences
