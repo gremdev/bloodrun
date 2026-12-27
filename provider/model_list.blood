@@ -18,6 +18,8 @@ pub const MODEL_LIST_MAX_ID_BYTES: u64 = 256u64
 pub struct ModelInfo {
     pub id: str
     pub context: Option<u64>
+    pub output: Option<u64> = .None
+    pub price: Option<core.Price> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -95,7 +97,7 @@ pub fn ModelListStore.open(path: str) -> ModelListStore needs { std.sys.Fs } {
                         continue
                     }
                     let _ = seen.insert(id.clone())
-                    clean.push(ModelInfo { id, context: m.context })
+                    clean.push(ModelInfo { id, context: m.context, output: m.output, price: m.price })
                 }
                 store.providers.insert(key, clean)
             }
@@ -130,7 +132,7 @@ pub fn ModelListStore.record(mut l: ModelListStore, provider_url: str, models: V
             continue
         }
         let _ = seen.insert(id.clone())
-        clean.push(ModelInfo { id, context: m.context })
+        clean.push(ModelInfo { id, context: m.context, output: m.output, price: m.price })
     }
     l.providers.insert(key, clean)
 }
@@ -168,13 +170,19 @@ pub fn ModelListStore.save(l: ModelListStore) needs { std.sys.Fs } {
     let _ = ok
 }
 
-/// Record each context size reported in a fetched model list as a fresh
-/// server report in the shared limit cache. Models without a size stay absent
-/// from the limit cache (the list cache still remembers them for "All models").
+/// Record each context/output size and price reported in a fetched model list
+/// as a fresh server report in the shared limit cache. Models with none stay
+/// absent from the limit cache (the list cache still remembers them for "All
+/// models").
 pub fn LimitCache.record_listed_models(mut l: LimitCache, provider_url: str, models: Vec<ModelInfo>, at_ms: u64) {
     for m in models {
-        if m.context is .Some(win) {
-            l.record_server(provider_url, m.id, .Some(win), .None, .None, [], at_ms)
+        if m.context is .Some(_) || m.output is .Some(_) {
+            l.record_server(provider_url, m.id, m.context, .None, m.output, [], at_ms)
+        }
+        if m.price is .Some(p) {
+            let e = slot_of(l, provider_url, m.id)
+            e.server_price = .Some(p)
+            store_entry(mut l, move e)
         }
     }
 }
@@ -473,10 +481,97 @@ priv fn context_from_item(kind: ServerKind, item: std.json.DocNode) -> Option<u6
             }
         }
     }
-    for key in ["context_length", "max_model_len", "max_input_tokens", "max_context_length", "n_ctx", "context_window"] {
+    for key in ["context_length", "max_model_len", "max_input_tokens", "max_context_length", "input_token_limit", "n_ctx", "context_window"] {
         if node_u64(item, key) is .Some(n) {
             return .Some(n)
         }
+    }
+    .None
+}
+
+priv fn output_from_item(kind: ServerKind, item: std.json.DocNode) -> Option<u64> {
+    if kind is ServerKind.Anthropic {
+        return node_u64(item, "max_tokens")
+    }
+    if kind is ServerKind.Gemini {
+        return node_u64(item, "outputTokenLimit")
+    }
+    if item.get("top_provider") is .Some(tp) {
+        if tp.is_object() {
+            if node_u64(tp, "max_completion_tokens") is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    for key in ["max_output_tokens", "max_completion_tokens", "max_tokens"] {
+        if node_u64(item, key) is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn node_f64(node: std.json.DocNode, key: str) -> Option<f64> {
+    if node.get(key) is .Some(v) {
+        if v.is_number() {
+            return v.as_f64()
+        }
+        if v.is_str() {
+            let text = v.as_str() ?? ""
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(text)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            return parsed
+        }
+    }
+    .None
+}
+
+/// Read a price from a provider's model list when it includes one. OpenRouter
+/// style `pricing.prompt` / `pricing.completion` values are dollars per token;
+/// they are converted to dollars per million, like the catalog prices. A list
+/// without both input and output prices leaves the price unknown.
+priv fn price_from_item(item: std.json.DocNode) -> Option<core.Price> {
+    if item.get("pricing") is .Some(pr) {
+        if !pr.is_object() {
+            return .None
+        }
+        // Gateways that resell models may list the official list price in
+        // dollars per million tokens, alongside their own ask prices.
+        let official_in = node_f64(pr, "official_in")
+        let official_out = node_f64(pr, "official_out")
+        if official_in is .Some(oi) && official_out is .Some(oo) {
+            if oi >= 0.0 && oo >= 0.0 {
+                return .Some(core.Price { input: oi, output: oo, cache_read: 0.0, cache_write: 0.0 })
+            }
+        }
+        let pin: Option<f64> = if node_f64(pr, "prompt") is .Some(v) { .Some(v) } else { node_f64(pr, "input") }
+        let pout: Option<f64> = if node_f64(pr, "completion") is .Some(v) { .Some(v) } else { node_f64(pr, "output") }
+        let .Some(v_in) = pin else { return .None }
+        let .Some(v_out) = pout else { return .None }
+        if v_in < 0.0 || v_out < 0.0 {
+            return .None
+        }
+        let cr: f64 = 0.0
+        let cw: f64 = 0.0
+        if node_f64(pr, "input_cache_read") is .Some(v) {
+            if v >= 0.0 { cr = v }
+        } else if node_f64(pr, "cache_read") is .Some(v) {
+            if v >= 0.0 { cr = v }
+        }
+        if node_f64(pr, "input_cache_write") is .Some(v) {
+            if v >= 0.0 { cw = v }
+        } else if node_f64(pr, "cache_write") is .Some(v) {
+            if v >= 0.0 { cw = v }
+        }
+        return .Some(core.Price {
+            input: v_in * 1_000_000.0,
+            output: v_out * 1_000_000.0,
+            cache_read: cr * 1_000_000.0,
+            cache_write: cw * 1_000_000.0,
+        })
     }
     .None
 }
@@ -534,7 +629,7 @@ priv fn parse_page(kind: ServerKind, body: str) -> Result<ParsedPage, ListError>
         if id.is_empty() {
             continue
         }
-        models.push(ModelInfo { id, context: context_from_item(kind, item) })
+        models.push(ModelInfo { id, context: context_from_item(kind, item), output: output_from_item(kind, item), price: price_from_item(item) })
     }
     let has_more = match root.get("has_more") {
         .Some(v) => v.as_bool() ?? false,
@@ -616,7 +711,7 @@ pub fn fetch_models(
             let mid = parsed.models[mi].id.clone()
             if seen.lookup(mid.clone()).is_none() {
                 seen.insert(mid.clone(), true)
-                out.push(ModelInfo { id: mid, context: parsed.models[mi].context })
+                out.push(ModelInfo { id: mid, context: parsed.models[mi].context, output: parsed.models[mi].output, price: parsed.models[mi].price })
             }
             mi += 1u64
         }

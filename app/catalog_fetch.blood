@@ -1,0 +1,89 @@
+namespace app
+
+/// Requests to the background catalog task. It runs beside the worker so a
+/// slow network fetch can never delay painting, turns, or quitting.
+pub enum CatalogCommand {
+    Fetch { settings: config.Settings, force: bool }
+    Stop
+}
+
+/// Run one catalog refresh inside a cancellable scope, like a model-list fetch.
+priv fn fetch_catalog_cancelled(
+    move cancel_src: std.tasks.CancelSource,
+    mut cache: provider.LimitCache,
+    settings: config.Settings,
+    providers: Vec<provider.Provider>,
+    root: str,
+    url: str,
+    now_ms: u64,
+    force: bool,
+) -> bool needs { transport.Transport, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let outcome = false
+    scope {
+        let tok = std.tasks.scope_token()
+        let cwatch = fork {
+            let csrc_w = cancel_src.share()
+            let ctok = csrc_w.token()
+            let _ = std.tasks.CancelToken.wait(ctok)
+            std.tasks.CancelToken.cancel(tok)
+            std.tasks.CancelSource.close(move csrc_w)
+        }
+        outcome = provider.refresh_catalog(mut cache, settings, providers, root, url, now_ms, force)
+        cancel_src.cancel()
+        match std.tasks.Task.join(move cwatch) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+    outcome
+}
+
+/// Background task: fetch the shared catalog into the on-disk limit cache,
+/// then tell the screen so it can reload prices. One request at a time; a
+/// stop request or cancellation ends a fetch promptly.
+pub fn catalog_fetch_worker(
+    requests: std.sync.Channel<CatalogCommand>,
+    move ui_sink: std.sync.Sink<UiEvent>,
+    waker: terminal.Waker,
+    root: str,
+    url: str,
+    move cancel_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Env,
+    transport.Transport,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    loop {
+        let cmd = match try std.sync.Channel.recv(requests) {
+            .Ok(c) => c,
+            .Err(_) => break,
+        }
+        match cmd {
+            CatalogCommand.Stop => break,
+            CatalogCommand.Fetch { settings, force } => {
+                if settings.catalog {
+                    let providers = provider.configured_providers(settings.clone())
+                    if providers.len() > 0u64 {
+                        let cache_path = std.path.join(root.clone(), "limits.json")
+                        let cache = provider.LimitCache.open(cache_path)
+                        let csrc = std.tasks.CancelSource.new()
+                        let slot_handle = csrc.share()
+                        set_csrc_slot(cancel_slot, .Some(move slot_handle))
+                        let ok = fetch_catalog_cancelled(move csrc, mut cache, settings.clone(), providers, root.clone(), url.clone(), session.now_ms(), force)
+                        set_csrc_slot(cancel_slot, .None)
+                        if ok {
+                            let _ = std.sync.Sink.send(ui_sink, UiEvent.CatalogFetched { ok: true })
+                            let _ = waker.wake()
+                        }
+                    }
+                }
+            },
+        }
+    }
+    std.sync.Sink.release(move ui_sink)
+    release_csrc_slot(move cancel_slot)
+}

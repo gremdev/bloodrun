@@ -322,7 +322,15 @@ def sse(event_type, **fields):
     return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
 
 
-def reply(text=None, calls=(), usage=(1000, 50), cache_read=0):
+def reply(text=None, calls=(), usage=(1000, 50), cache_read=0, cost=None):
+    start_usage = dict(
+        input_tokens=usage[0],
+        cache_creation_input_tokens=0,
+        cache_read_input_tokens=cache_read,
+        output_tokens=1,
+    )
+    if cost is not None:
+        start_usage["cost"] = cost
     out = sse(
         "message_start",
         message=dict(
@@ -332,12 +340,7 @@ def reply(text=None, calls=(), usage=(1000, 50), cache_read=0):
             model="replay",
             content=[],
             stop_reason=None,
-            usage=dict(
-                input_tokens=usage[0],
-                cache_creation_input_tokens=0,
-                cache_read_input_tokens=cache_read,
-                output_tokens=1,
-            ),
+            usage=start_usage,
         ),
     )
     if text:
@@ -367,6 +370,9 @@ class LoopbackServer:
         self.get_seen = []
         self.models_body = json.dumps({"object": "list", "data": [{"id": "m1"}, {"id": "m2"}]})
         self.models_status = 200
+        self.catalog_body = "{}"
+        self.catalog_status = 200
+        self.catalog_seen = []
         srv_self = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -375,12 +381,17 @@ class LoopbackServer:
 
             def do_GET(self):
                 auth = self.headers.get("x-api-key") or self.headers.get("authorization") or ""
+                catalog_req = self.path.startswith("/catalog")
                 with srv_self.lock:
-                    srv_self.get_seen.append((self.path, auth))
-                    if srv_self.get_queue:
-                        item = srv_self.get_queue.pop(0)
+                    if catalog_req:
+                        srv_self.catalog_seen.append(self.path)
+                        item = (srv_self.catalog_status, srv_self.catalog_body)
                     else:
-                        item = (srv_self.models_status, srv_self.models_body)
+                        srv_self.get_seen.append((self.path, auth))
+                        if srv_self.get_queue:
+                            item = srv_self.get_queue.pop(0)
+                        else:
+                            item = (srv_self.models_status, srv_self.models_body)
                 status = item[0]
                 body = item[1]
                 if isinstance(body, str):
@@ -406,11 +417,19 @@ class LoopbackServer:
                 if kind == "hold":
                     payload[0].wait(timeout=5.0)
                     body = payload[1]
+                    status = 200
+                    ctype = "text/event-stream"
+                elif kind == "error":
+                    status = payload[0]
+                    body = payload[1] if isinstance(payload[1], bytes) else str(payload[1]).encode("utf-8")
+                    ctype = "application/json"
                 else:
+                    status = 200
                     body = payload
+                    ctype = "text/event-stream"
                 try:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_response(status)
+                    self.send_header("Content-Type", ctype)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -425,6 +444,12 @@ class LoopbackServer:
     def set_script(self, items):
         with self.lock:
             self.queue = list(items)
+
+    def set_catalog(self, body, status=200):
+        self.catalog_body = body if isinstance(body, str) else json.dumps(body)
+        self.catalog_status = status
+        with self.lock:
+            self.catalog_seen = []
 
     def set_models(self, models):
         data = []
@@ -475,10 +500,12 @@ def make_env(td, port, with_provider=True, with_project_cfg=False):
                 'context = 100000\n\n'
                 '[model."local/m2"]\n'
                 'context = 50000\n'
+                '\n[cache]\n'
+                'catalog = false\n'
             )
     else:
         with open(cfg_path, "w") as f:
-            f.write('mode = "ask"\n')
+            f.write('mode = "ask"\n\n[cache]\ncatalog = false\n')
     if with_project_cfg:
         os.makedirs(os.path.join(proj, ".bloodrun"), exist_ok=True)
         with open(os.path.join(proj, ".bloodrun", "config.toml"), "w") as f:
@@ -762,12 +789,11 @@ def test_first_run_and_api_key(srv):
         srv.set_models(["my-live-model"])
         srv.set_script([("fast", reply("KEY_SESSION_OK"))])
         p = PtyProc([], env, cwd=proj)
-        assert p.read_until("Pick how to run models", 5.0)
-        # empty connectors dir explained plainly
+        open_connect(p)
         print("PASS 14-empty-connectors-note")
 
         # address first, format, key, model list, pick, save, live session
-        p.send("4")  # Add any other address
+        p.send("3")  # Add any other address
         assert p.wait_screen("Add any other address", 4.0), p.screen_text()
         p.send("\t")  # switch OpenAI -> Anthropic
         assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
@@ -822,7 +848,7 @@ def test_provider_list(srv):
         srv.set_models(["some-model"])
         srv.set_script([("fast", reply("LISTED_SESSION_OK"))])
         p = PtyProc([], env, cwd=proj)
-        assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
+        open_connect(p)
         p.send("1")
         for name in ("DeepSeek", "Anthropic", "OpenAI", "OpenRouter", "Any other provider"):
             assert p.wait_screen(name, 3.0), p.screen_text()
@@ -1063,7 +1089,7 @@ def test_api_key_cleanup(srv):
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}"
         p = PtyProc([], env, cwd=proj)
-        assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
+        open_connect(p)
         # Back click clears the typed key buffer.
         p.send("1")
         assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
@@ -1098,7 +1124,7 @@ def test_api_key_cleanup(srv):
         assert p.wait_screen("Pick how to run models", 4.0), p.screen_text()
         srv.set_models(["m1"])
         srv.set_script([("fast", reply("OTHER_ENDPOINT_OK"))])
-        p.send("4")
+        p.send("3")
         assert p.wait_screen("Add any other address", 4.0), p.screen_text()
         p.send("\t")
         assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
@@ -1562,7 +1588,7 @@ def test_skills_memory_prefix_stability(srv):
         _write(user_mem, "- USER_MEMORY_ONE\n- USER_MEMORY_EDITED\n")
         p.send("\x0b")
         assert p.wait_screen("Type a command", 4.0), p.screen_text()
-        p.send("first run\r")
+        p.send("connect\r")
         assert p.wait_screen("Pick how to run models", 4.0), p.screen_text()
         p.send("y")
         p.send("\x1b")
@@ -1773,8 +1799,8 @@ def test_first_run_custom_url_validation(srv):
         srv.set_models(["local-m"])
         srv.set_script([("fast", reply("LOCAL_NO_KEY_OK"))])
         p = PtyProc([], env, cwd=proj)
-        assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
-        p.send("4")
+        open_connect(p)
+        p.send("3")
         assert p.wait_screen("Add any other address", 4.0), p.screen_text()
         p.send("not-a-url\r")
         assert p.wait_screen("starting with http://", 4.0), p.screen_text()
@@ -1991,7 +2017,7 @@ def assert_key_absent(key, td, proc, raw_output):
 
 def _start_listed_setup(srv, env, proj, provider_key="1", key="sk-e2e-secret-1"):
     p = PtyProc([], env, cwd=proj)
-    assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
+    open_connect(p)
     p.send("1")
     assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
     p.send(provider_key)
@@ -2240,11 +2266,19 @@ def test_next_start_uses_saved_provider(srv):
         assert rc2 == 0
         print("PASS 29-next-start-key-found")
 
-        # Next start without the env var goes straight to the key step with how to set it.
+        # Next start without the env var opens the session, says in one line that
+        # the saved key is missing, and /connect fixes it.
         env3 = dict(env)
         env3.pop("ANTHROPIC_API_KEY", None)
         srv.set_script([("fast", reply("RESUME_KEY_OK"))])
         p3 = PtyProc([], env3, cwd=proj)
+        assert p3.wait_screen("The saved key for Anthropic is missing (ANTHROPIC_API_KEY is not set). Type /connect to set it.", 5.0), p3.screen_text()
+        assert "Pick how to run models" not in p3.screen_text(), p3.screen_text()
+        p3.send("/connect\r")
+        assert p3.wait_screen("Pick how to run models", 5.0), p3.screen_text()
+        p3.send("1")
+        assert p3.wait_screen("Which provider is your API key for?", 4.0), p3.screen_text()
+        p3.send("2")
         assert p3.wait_screen("Enter API key for Anthropic", 5.0), p3.screen_text()
         scr = p3.screen_text()
         assert "Address  http://127.0.0.1:" in scr, scr
@@ -2253,6 +2287,8 @@ def test_next_start_uses_saved_provider(srv):
         assert "export " not in scr, scr
         assert "Pick how to run models" not in scr, scr
         p3.send("sk-typed-resume-7\r")
+        assert p3.wait_screen("Pick models at 127.0.0.1", 5.0), p3.screen_text()
+        p3.send(" \r")
         assert p3.wait_screen("Ready: m-next at 127.0.0.1", 6.0), p3.screen_text()
         m3 = p3.mark()
         p3.send("hello\r")
@@ -3396,6 +3432,354 @@ def test_undo_during_running_turn(srv):
         print("PASS undo-stops-running-turn-first")
 
 
+def enable_catalog(env):
+    path = _cfg_path(env)
+    txt = open(path).read().replace("catalog = false", "catalog = true")
+    open(path, "w").write(txt)
+
+
+def open_connect(p):
+    """Start screen shows the empty state; /connect opens the provider setup."""
+    assert p.wait_screen("No model connected yet", 5.0), p.screen_text()
+    p.send("/connect\r")
+    assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
+
+
+def wait_file_has(path, needle, timeout=4.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            if needle in open(path).read():
+                return True
+        except OSError:
+            pass
+        time.sleep(0.05)
+    try:
+        return needle in open(path).read()
+    except OSError:
+        return False
+
+
+def wait_catalog_seen(srv, count, proc, timeout=6.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if len(srv.catalog_seen) >= count:
+            return True
+        proc.drain(0.05)
+    return len(srv.catalog_seen) >= count
+
+
+def test_empty_state_connect_and_slash_commands(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_models(["m1"])
+        srv.set_script([("fast", reply("READY_REPLY"))])
+        p = PtyProc([], env, cwd=proj, cols=80, rows=24)
+        assert p.wait_screen("No model connected yet", 5.0), p.screen_text()
+        assert p.wait_screen("Type /connect to connect a provider.", 3.0), p.screen_text()
+        scr = p.screen_text()
+        assert "no model" in scr, scr
+        # Palette lists the new slash commands and keys.
+        p.send("\x0b")
+        assert p.wait_screen("Type a command", 3.0), p.screen_text()
+        pal = p.screen_text()
+        assert "Connect a provider" in pal and "/connect" in pal, pal
+        assert "Thinking level" in pal and "/thinking" in pal, pal
+        assert "Switch model" in pal and "/model" in pal, pal
+        p.send("\x1b")
+        assert p.wait_gone_screen("Type a command", 3.0), p.screen_text()
+        # Typing works; sending with no model keeps the text and opens connect.
+        p.send("hello draft")
+        assert p.wait_screen("hello draft", 3.0), p.screen_text()
+        p.send("\r")
+        assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
+        scr = p.screen_text()
+        assert "Use an API key" in scr and "Use a local model" in scr and "Add any other address" in scr
+        assert "Use agents you already have" not in scr and "First run setup" not in scr
+        assert "close esc" in scr
+        p.send("\x1b")
+        assert p.wait_gone_screen("Pick how to run models", 3.0), p.screen_text()
+        assert p.wait_screen("hello draft", 3.0), f"Draft lost on Esc:\n{p.screen_text()}"
+        # Sending again opens setup; after the provider is saved the draft is
+        # still in the box and a plain Enter sends it.
+        p.send("\r")
+        assert p.wait_screen("Pick how to run models", 5.0), p.screen_text()
+        p.send("1")
+        assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
+        p.send("2")
+        assert p.wait_screen("Enter API key for Anthropic", 4.0), p.screen_text()
+        p.send("sk-slash-connect-1\r")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: m1 at 127.0.0.1", 6.0), p.screen_text()
+        assert p.wait_screen("hello draft", 3.0), f"Draft lost after connect:\n{p.screen_text()}"
+        m = p.mark()
+        p.send("\r")
+        assert p.read_until("READY_REPLY", 8.0, start_pos=m), p.screen_text()
+        assert "hello draft" in srv.seen[-1][1], srv.seen[-1][1]
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 34-empty-state-connect-and-slash-commands")
+
+
+def test_thinking_picker_cycle_saved_refusal_and_headless(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg_path = _cfg_path(env)
+        srv.set_script([
+            ("fast", reply("THINK_OK")),
+            ("fast", reply("THINK_AUTO_OK")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        assert p.wait_screen("m1", 5.0), p.screen_text()
+        assert "high" not in p.screen_text()
+        # /thinking opens the picker with all four levels when support is unknown.
+        p.send("/thinking\r")
+        assert p.wait_screen("Thinking level", 4.0), p.screen_text()
+        scr = p.screen_text()
+        assert "Off" in scr and "Low" in scr and "Medium" in scr and "High" in scr, scr
+        assert "current" in scr and "shift+tab cycles" in scr, scr
+        p.send("4")
+        assert p.wait_gone_screen("Thinking level", 3.0), p.screen_text()
+        assert p.wait_screen("high", 4.0), p.screen_text()
+        scr = p.screen_text()
+        assert any(("m1" in line and "high" in line) for line in scr.splitlines()), scr
+        assert wait_file_has(cfg_path, 'thinking = "high"'), open(cfg_path).read()
+        # A turn sends the chosen level.
+        m = p.mark()
+        p.send("hi\r")
+        assert p.read_until("THINK_OK", 8.0, start_pos=m), p.screen_text()
+        req = srv.seen[-1][1]
+        assert '"effort":"high"' in req and '"thinking"' in req, req
+        # Shift+Tab cycles the level (High -> Off), so the quiet label goes away.
+        p.send("\x1b[Z")
+        p.drain(0.25)
+        scr2 = p.screen_text()
+        assert not any(("m1" in line and "high" in line) for line in scr2.splitlines()), scr2
+        assert wait_file_has(cfg_path, 'thinking = "off"'), open(cfg_path).read()
+        # Back on High for the restart check.
+        p.send("/thinking\r")
+        assert p.wait_screen("Thinking level", 4.0), p.screen_text()
+        p.send("4")
+        assert p.wait_gone_screen("Thinking level", 3.0), p.screen_text()
+        assert wait_file_has(cfg_path, 'thinking = "high"'), open(cfg_path).read()
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+
+        # Restart: the saved level is applied without asking again.
+        srv.set_script([
+            ("fast", reply("THINK_RESTART_OK")),
+            ("error", (400, '{"error":{"message":"reasoning_effort is not supported for this model"}}')),
+            ("fast", reply("AFTER_REFUSAL_OK")),
+        ])
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        assert p2.wait_screen("m1", 5.0), p2.screen_text()
+        assert p2.wait_screen("high", 4.0), p2.screen_text()
+        assert any(("m1" in line and "high" in line) for line in p2.screen_text().splitlines()), p2.screen_text()
+        m2 = p2.mark()
+        p2.send("hello\r")
+        assert p2.read_until("THINK_RESTART_OK", 8.0, start_pos=m2), p2.screen_text()
+        assert '"effort":"high"' in srv.seen[-1][1]
+        # Provider refuses the setting: clear message, not a broken session.
+        m3 = p2.mark()
+        p2.send("refuse\r")
+        assert p2.read_until("refused thinking level", 8.0, start_pos=m3), p2.screen_text()
+        assert "Thinking is off for this session" in p2.screen_text(), p2.screen_text()
+        assert wait_file_has(cfg_path, 'thinking = "off"') or not wait_file_has(cfg_path, 'thinking = "high"', 0.1)
+        p2.drain(0.3)
+        assert not any(("m1" in line and "high" in line) for line in p2.screen_text().splitlines()), p2.screen_text()
+        m4 = p2.mark()
+        p2.send("next\r")
+        assert p2.read_until("AFTER_REFUSAL_OK", 8.0, start_pos=m4), p2.screen_text()
+        req2 = srv.seen[-1][1]
+        assert '"thinking"' not in req2 and '"effort"' not in req2, req2
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
+
+        # --thinking works for -p and applies to the request.
+        srv.set_script([("fast", reply("HEADLESS_THINK_OK"))])
+        hp = subprocess.run([BIN, "-p", "hello", "--model", "local/m1", "--thinking", "medium"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        assert hp.returncode == 0, f"headless failed rc={hp.returncode} err={hp.stderr}"
+        assert "HEADLESS_THINK_OK" in hp.stdout
+        assert '"effort":"medium"' in srv.seen[-1][1], srv.seen[-1][1]
+        # Invalid --thinking gives a clear error before any request.
+        before = len(srv.seen)
+        bad = subprocess.run([BIN, "-p", "hello", "--model", "local/m1", "--thinking", "bogus"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        assert bad.returncode == 1 and "unknown thinking level" in bad.stderr, bad.stderr
+        assert len(srv.seen) == before
+        print("PASS 35-thinking-picker-cycle-saved-refusal-and-headless")
+
+
+def test_prices_model_list_catalog_cost_and_omitted_unknown(srv):
+    # Part A: prices from the provider's own model list, unknown price/context left out.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_models([
+            {"id": "m-price", "max_input_tokens": 128000, "pricing": {"prompt": "0.000002", "completion": "0.00001"}},
+            {"id": "m-plain"},
+        ])
+        srv.set_script([("fast", reply("PRICE_OK", usage=(1000, 50)))])
+        p = PtyProc([], env, cwd=proj, cols=120, rows=40)
+        open_connect(p)
+        p.send("1")
+        assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
+        p.send("2")
+        assert p.wait_screen("Enter API key for Anthropic", 4.0), p.screen_text()
+        p.send("sk-price-secret-1\r")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        pick = p.screen_text()
+        assert "m-price" in pick and "m-plain" in pick, pick
+        assert "$2.00 / $10.00 per 1M" in pick, pick
+        assert "128k" in pick, pick
+        assert "price not listed" not in pick and "unknown" not in pick, pick
+        p.send(" ")
+        p.send("\x1b[B")
+        p.send(" ")
+        p.send("\r")
+        if p.wait_screen("Choose the model to start with", 2.0):
+            p.send("\r")
+        assert p.wait_screen("Ready: m-price at 127.0.0.1", 6.0), p.screen_text()
+        m = p.mark()
+        p.send("hi\r")
+        assert p.read_until("PRICE_OK", 8.0, start_pos=m), p.screen_text()
+        assert p.wait_screen("$0.0025", 4.0), p.screen_text()
+        p.send("/context\r")
+        assert p.wait_screen("Context and cache", 4.0), p.screen_text()
+        p.drain(0.3)
+        cs = p.screen_text()
+        assert "Session cost $0.0025" in cs, cs
+        p.send("\x1b")
+        assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
+        p.send("/model\r")
+        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        sw = p.screen_text()
+        assert "$2.00 / $10.00 per 1M" in sw, sw
+        assert "m-plain" in sw, sw
+        assert "price not listed" not in sw and "unknown" not in sw and "$0.00" not in sw, sw
+        p.send("\x1b")
+        assert p.wait_gone_screen("Switch model", 3.0), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        # A later start reuses the saved provider-list price without the list.
+        srv.set_script([("fast", reply("CACHED_PRICE_OK"))])
+        env2 = dict(env)
+        env2["ANTHROPIC_API_KEY"] = "sk-price-secret-1"
+        p2 = PtyProc(["--model", "anthropic/m-price"], env2, cwd=proj, cols=120, rows=40)
+        assert p2.wait_screen("m-price", 5.0), p2.screen_text()
+        p2.send("hi\r")
+        assert p2.read_until("CACHED_PRICE_OK", 8.0), p2.screen_text()
+        assert p2.wait_screen("$0.0025", 4.0), p2.screen_text()
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
+        print("PASS 36a-model-list-prices-and-session-cost")
+
+    # Part B: shared catalog is fetched in the background, cached on disk, and updates prices.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg_path = _cfg_path(env)
+        head = open(cfg_path).read().split("[model.")[0]
+        open(cfg_path, "w").write(head + "\n[cache]\ncatalog = true\n")
+        env["BLOODRUN_CATALOG_URL"] = f"http://127.0.0.1:{srv.port}/catalog"
+        cat_body = {
+            "local": {
+                "id": "local",
+                "name": "Local",
+                "api": f"http://127.0.0.1:{srv.port}",
+                "models": {
+                    "m1": {"cost": {"input": 2.0, "output": 8.0}, "limit": {"context": 200000}, "reasoning": True},
+                    "m2": {},
+                },
+            }
+        }
+        srv.set_catalog(cat_body)
+        srv.set_script([("fast", reply("CAT_OK", usage=(1000, 50)))])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        assert p.wait_screen("m1", 4.0), p.screen_text()
+        assert wait_catalog_seen(srv, 1, p), "catalog was not fetched in background"
+        p.drain(0.3)
+        # Model picker shows catalog price and context.
+        p.send("\x0c")
+        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        sw = p.screen_text()
+        assert "$2.00 / $8.00 per 1M" in sw, sw
+        assert "200k (catalog)" in sw, sw
+        assert "price not listed" not in sw and "unknown" not in sw, sw
+        p.send("\x1b")
+        assert p.wait_gone_screen("Switch model", 3.0), p.screen_text()
+        m = p.mark()
+        p.send("hi\r")
+        assert p.read_until("CAT_OK", 8.0, start_pos=m), p.screen_text()
+        assert p.wait_screen("$0.0024", 4.0), p.screen_text()
+        p.send("/context\r")
+        assert p.wait_screen("Context and cache", 4.0), p.screen_text()
+        p.drain(0.3)
+        cs = p.screen_text()
+        assert "Session cost $0.0024" in cs, cs
+        assert "200k tokens in use" in cs or "of 200k tokens in use" in cs, cs
+        p.send("\x1b")
+        assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
+        # Cached on disk; the catalog stamp prevents a second fetch within the day.
+        assert os.path.exists(os.path.join(data_dir, "catalog.checked")), "catalog stamp missing"
+        limits_raw = open(os.path.join(data_dir, "limits.json")).read()
+        limits = json.loads(limits_raw)
+        assert any(e["model"] == "m1" and e.get("price") is not None for e in limits["entries"]), limits
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+
+        srv.set_catalog(cat_body)
+        srv.set_script([("fast", reply("CAT_CACHED_OK"))])
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        assert p2.wait_screen("m1", 4.0), p2.screen_text()
+        p2.drain(0.5)
+        assert len(srv.catalog_seen) == 0, f"catalog fetched again within a day: {srv.catalog_seen}"
+        p2.send("\x0c")
+        assert p2.wait_screen("Switch model", 4.0), p2.screen_text()
+        assert "$2.00 / $8.00 per 1M" in p2.screen_text(), p2.screen_text()
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("Switch model", 3.0), p2.screen_text()
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
+        print("PASS 36b-catalog-background-cache-price-and-cost")
+
+    # Part C: a reply's own usage.cost in dollars drives the running cost when present.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([("fast", reply("PROVIDER_COST_OK", usage=(1000, 50), cost=0.00456))])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        assert p.wait_screen("m1", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("hi\r")
+        assert p.read_until("PROVIDER_COST_OK", 8.0, start_pos=m), p.screen_text()
+        assert p.wait_screen("$0.0046", 4.0), p.screen_text()
+        p.send("/context\r")
+        assert p.wait_screen("Context and cache", 4.0), p.screen_text()
+        p.drain(0.3)
+        assert "Session cost $0.0046" in p.screen_text(), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS 36c-provider-usage-cost")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -3438,6 +3822,9 @@ def main():
         ("test_todo_strip_and_env_prefix", test_todo_strip_and_env_prefix),
         ("test_undo_redo", test_undo_redo),
         ("test_undo_during_running_turn", test_undo_during_running_turn),
+        ("test_empty_state_connect_and_slash_commands", test_empty_state_connect_and_slash_commands),
+        ("test_thinking_picker_cycle_saved_refusal_and_headless", test_thinking_picker_cycle_saved_refusal_and_headless),
+        ("test_prices_model_list_catalog_cost_and_omitted_unknown", test_prices_model_list_catalog_cost_and_omitted_unknown),
     ]
     try:
         for name, fn in tests:
