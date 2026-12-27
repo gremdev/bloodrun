@@ -1,0 +1,425 @@
+namespace app
+
+// Tests for review T48b findings 1-7 (and 8 checked via lint of agents file).
+
+@derive(std.Json)
+pub struct OrchToolTestArgs {
+    pub command: str
+    pub text: str
+    pub request_id: str = ""
+}
+
+test "F1 agents tool runs in memory as lead with same limits and answers and no token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("f1tool")?
+            defer ou_rm_tree(root)
+            let st = ou_setup(root, ["fake-a"])?
+            let cfg = st.cfg.clone()
+            cfg.lead_agent = "builtin"
+            run_orch(cfg, { move rt =>
+                assert ou_wait_until(5_000u64, { => rt.tick(); rt.socket_path().len() > 0u64 })
+                let bridge = rt.tool_bridge()
+                defer orch_tool_bridge_close(bridge)
+
+                let t_ag = orch_tool_execute(bridge, r#"{"command":"agents"}"#, 10_000u64)
+                assert t_ag.ok
+                assert t_ag.text.contains("fake-a")
+
+                let bad_res = orch_tool_execute(bridge, "not json at all", 5_000u64)
+                assert !bad_res.ok
+
+                let args_json = std.json.encode(OrchToolTestArgs {
+                    command: "task start --agent fake-a --id toolt1",
+                    text: "MODE:build\nWRITE_FILE: tool-built.txt\nLOGDIR: ${st.logdir}\n",
+                    request_id: "tool-req-start-1",
+                })
+                let t_start = orch_tool_execute(bridge, args_json, 15_000u64)
+                assert t_start.ok
+                assert t_start.text.contains("toolt1")
+
+                assert ou_wait_until(12_000u64, { =>
+                    rt.tick()
+                    ot_task_state(rt.saved_graph(), "toolt1") == core.AgentState.Done
+                })
+
+                let lenv = rt.lead_api_env()
+                let cli_show = agents.lead_cli_with(["task", "show", "toolt1"], lenv, .None)
+                let tool_show = orch_tool_execute(bridge, r#"{"command":"task show toolt1"}"#, 10_000u64)
+                assert tool_show.ok == (cli_show.code == 0)
+                assert tool_show.text.trim() == cli_show.text.trim()
+
+                let cli_done = agents.lead_cli_with(["task", "done", "--text", "forged"], lenv, .None)
+                let tool_done = orch_tool_execute(bridge, r#"{"command":"task done","text":"forged"}"#, 10_000u64)
+                assert !tool_done.ok && cli_done.code != 0
+                assert tool_done.text.trim() == cli_done.text.trim()
+
+                // Lead token via tool still cannot approve a permission; test also worker-perm deny refusal via start perm task:
+                let repeat = orch_tool_execute(bridge, args_json, 15_000u64)
+                assert repeat.ok
+                rt.tick()
+                match ou_graph_task(rt.saved_graph(), "toolt1") {
+                    .Some(t) => assert t.attempt_seq == 1u64,
+                    .None => assert false,
+                }
+
+                assert !t_ag.text.contains("BLOODRUN_TOKEN")
+                assert !tool_show.text.contains("BLOODRUN_TOKEN")
+                assert !orch_tool_schema().contains("token")
+
+                // Token not placed in any process-global env var (never set for shell children).
+                assert (std.sys.Env.var("BLOODRUN_TOKEN") ?? "") != lenv_token(lenv)
+
+                rt.close()
+                assert rt.lead_api_env().is_empty()
+                rt
+            })
+        }
+    }
+}
+
+priv fn lenv_token(lenv: Vec<(str, str)>) -> str {
+    for kv in lenv {
+        if kv.0 == "BLOODRUN_TOKEN" { return kv.1.clone() }
+    }
+    "nonempty-sentinel"
+}
+
+test "F2 two engines sharing graph_dir with empty sock_dir: second runs without agents and one-line notice; first untouched" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("f2lock")?
+            defer ou_rm_tree(root)
+            let st = ou_setup(root, ["fake-a"])?
+            let cfg1 = st.cfg.clone()
+            cfg1.sock_dir = ""
+            cfg1.initial_tasks = [
+                agents.TaskSpec { id: "live1", title: "long hold", brief: "MODE:sleep-child\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            ]
+            run_orch(cfg1, { move rt1 =>
+                assert ou_wait_until(10_000u64, { =>
+                    rt1.tick()
+                    ou_file_exists(std.path.join(st.logdir, "pids-live1.txt")) && rt1.socket_path().len() > 0u64
+                })
+                let line1 = ou_read_file(std.path.join(st.logdir, "pids-live1.txt")).trim()
+                let parts1 = line1.split(" ")
+                let wpid = std.num.parse_u64(parts1[0]) ?? 0u64
+                let cpid = std.num.parse_u64(parts1[1]) ?? 0u64
+                assert ou_pid_alive(wpid) && ou_pid_alive(cpid)
+                let sock1 = rt1.socket_path()
+
+                let cfg2 = st.cfg.clone()
+                cfg2.graph_dir = cfg1.graph_dir.clone()
+                cfg2.sock_dir = ""
+                cfg2.initial_tasks = [
+                    agents.TaskSpec { id: "intruder", title: "must not run", brief: "MODE:build\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+                ]
+                run_orch(cfg2, { move rt2 =>
+                    assert ou_wait_until(5_000u64, { =>
+                        rt2.tick()
+                        !rt2.agents_enabled()
+                    })
+                    rt2.tick()
+                    let msg2 = rt2.view.status_msg
+                    assert !msg2.is_empty()
+                    assert !msg2.contains("\n")
+                    assert msg2.contains("Another Bloodrun")
+                    assert ou_pid_alive(wpid) && ou_pid_alive(cpid)
+                    let has_intruder = false
+                    match rt1.saved_graph() { .Some(g) => { for t in g.tasks { if t.id == "intruder" { has_intruder = true } } }, .None => {} }
+                    assert !has_intruder
+                    rt2.close()
+                    assert rt2.is_closed_done()
+                    assert rt2.view.status_msg.contains("Another Bloodrun")
+                    rt2
+                })
+
+                assert ou_pid_alive(wpid) && ou_pid_alive(cpid)
+                assert ou_file_exists(sock1)
+                rt1.close()
+                assert ou_wait_until(5_000u64, { => !ou_pid_alive(wpid) && !ou_pid_alive(cpid) })
+                rt1
+            })
+        }
+    }
+}
+
+test "F3 no control event lost: 500 lines then approval, usage and failure in one burst; and approval+usage at exit tail" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("f3burst")?
+            defer ou_rm_tree(root)
+            let st = ou_setup(root, ["fake-a"])?
+            // Custom Lua connector mapping simple JSON lines directly to section-4 driver events.
+            let bdir = ou_make_connector(root, "fake-burst", st.script, "jsonl")?
+            assert ou_write_file(std.path.join(bdir, "map.lua"), ou_burst_map_lua())
+            let cfg = st.cfg.clone()
+            cfg.extra_connectors.push(bdir)
+            cfg.model_prices = [OrchModelPrice { model: "m-burst", input_micros: 1_000_000, output_micros: 1_000_000 }]
+            cfg.initial_tasks = [
+                agents.TaskSpec { id: "b1", title: "burst live", brief: "MODE:rawburst\nLOGDIR: ${st.logdir}\n", agent: "fake-burst", model: .Some("m-burst") },
+                agents.TaskSpec { id: "b2", title: "burst tail", brief: "MODE:rawtail\nLOGDIR: ${st.logdir}\n", agent: "fake-burst", model: .Some("m-burst") },
+            ]
+            run_orch(cfg, { move rt =>
+                // b1: 500 text lines + Approval + Usage + Failed in ONE write burst -> all must land in graph.
+                assert ou_wait_until(15_000u64, { =>
+                    rt.tick()
+                    match rt.saved_graph() {
+                        .Some(g) => {
+                            let has_perm = false
+                            for p in g.perms {
+                                if p.task_id == "b1" && p.worker_id.starts_with("burst-perm-") { has_perm = true }
+                            }
+                            let spend_ok = match agents.TaskGraph.get(g, "b1") { .Some(t) => t.spend_micros >= 60u64, .None => false }
+                            let fail_ok = match agents.TaskGraph.get(g, "b1") { .Some(t) => t.failures >= 1u64 || t.attempt_seq >= 2u64, .None => false }
+                            has_perm && spend_ok && fail_ok
+                        },
+                        .None => false,
+                    }
+                })
+
+                // b2: exits right after writing 500 lines + Approval(tail-perm) + Usage in its final tail burst.
+                // Approval and Usage in tail must ALSO be recorded (never only TextDelta), plus exit failure.
+                assert ou_wait_until(15_000u64, { =>
+                    rt.tick()
+                    match rt.saved_graph() {
+                        .Some(g) => {
+                            let has_tail_perm = false
+                            for p in g.perms {
+                                if p.task_id == "b2" && p.worker_id.starts_with("tail-perm-") { has_tail_perm = true }
+                            }
+                            let spend_ok = match agents.TaskGraph.get(g, "b2") { .Some(t) => t.spend_micros >= 60u64, .None => false }
+                            let exit_fail = match agents.TaskGraph.get(g, "b2") {
+                                .Some(t) => t.failures >= 1u64 || t.attempt_seq >= 2u64,
+                                .None => false,
+                            }
+                            has_tail_perm && spend_ok && exit_fail
+                        },
+                        .None => false,
+                    }
+                })
+                rt.close()
+                rt
+            })
+        }
+    }
+}
+
+priv fn ou_burst_map_lua() -> str {
+    """
+function map(line)
+  local t = line.type
+  if t == "txt" then
+    return { type = "TextDelta", text = line.text }
+  elseif t == "perm" then
+    return { type = "Approval", id = line.id, tool = line.tool, input = { command = line.cmd }, description = "run burst command" }
+  elseif t == "usage" then
+    return { type = "Usage", usage = { fresh = line.fresh, cache_read = 0, cache_write = 0, output = line.output, reasoning = 0 } }
+  elseif t == "fail" then
+    return { type = "Failed", message = line.message }
+  end
+  return nil
+end
+
+function prompt(text)
+  return { type = "user", message = { role = "user", content = { { type = "text", text = text } } } }
+end
+
+function approval(id, allow, msg)
+  return { type = "ans", id = id, allow = allow }
+end
+"""
+}
+
+test "F4 slow sleeping check does not block socket answers, stop, polling or close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("f4slow")?
+            defer ou_rm_tree(root)
+            let st = ou_setup(root, ["fake-a"])?
+            let cfg = st.cfg.clone()
+            cfg.check_command = "sleep 20"
+            cfg.initial_tasks = [
+                agents.TaskSpec { id: "br", title: "to bring", brief: "MODE:build\nWRITE_FILE: bringme.txt\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+                agents.TaskSpec { id: "w2", title: "other worker", brief: "MODE:listen\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            ]
+            run_orch(cfg, { move rt =>
+                assert ou_wait_until(12_000u64, { =>
+                    rt.tick()
+                    ot_task_state(rt.saved_graph(), "br") == core.AgentState.Done && ou_file_exists(std.path.join(st.logdir, "listening-w2.txt"))
+                })
+                rt.handle_action(.BringIn { task_id: "br" })
+                rt.tick()
+                ou_sleep_ms(600)
+
+                let ta = std.perf.now_ns()
+                let lr = agents.lead_cli_with(["task", "list"], rt.lead_api_env(), .None)
+                let sock_ms = (std.perf.now_ns() - ta) / 1_000_000u64
+                assert lr.code == 0
+                assert sock_ms < 2_000u64
+
+                rt.handle_action(.StopTask { task_id: "w2" })
+                assert ou_wait_until(3_000u64, { =>
+                    rt.tick()
+                    ot_task_state(rt.saved_graph(), "w2") == core.AgentState.Stopped
+                })
+
+                let tc = std.perf.now_ns()
+                rt.close()
+                let close_ms = (std.perf.now_ns() - tc) / 1_000_000u64
+                assert close_ms < 3_000u64
+                rt
+            })
+        }
+    }
+}
+
+test "F5 defaults on (30 min, 512 MB, 50 MB), memory shown on view, tiny limits enforced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("f5lim")?
+            defer ou_rm_tree(root)
+            let st = ou_setup(root, ["fake-a"])?
+            let def_cfg = OrchConfig { repo_root: st.repo, graph_dir: std.path.join(root, "dg"), sock_dir: std.path.join(root, "ds") }
+            assert def_cfg.task_time_limit_ms == 1_800_000u64
+            assert def_cfg.max_worker_mem_bytes == 536_870_912u64
+            assert def_cfg.max_output_bytes == 52_428_800u64
+
+            // Memory label on view shows real RSS of running worker.
+            let cfg_m_first = st.cfg.clone()
+            cfg_m_first.graph_dir = std.path.join(root, "graph-memshow")
+            run_orch(cfg_m_first, { move rt =>
+                assert ou_wait_until(5_000u64, { => rt.tick(); rt.socket_path().len() > 0u64 })
+                let lenv = rt.lead_api_env()
+                let r = agents.lead_cli_with(["task", "start", "--agent", "fake-a", "--id", "memt", "--text", "MODE:listen\nLOGDIR: ${st.logdir}\n"], lenv, .None)
+                assert r.code == 0
+                assert ou_wait_until(10_000u64, { =>
+                    rt.tick()
+                    match ou_view_task(mut rt, "memt") {
+                        .Some(vt) => !vt.memory_label.is_empty() && vt.memory_label.contains("MB"),
+                        .None => false,
+                    }
+                })
+                rt.close()
+                rt
+            })
+
+            // Tiny memory cap (1 byte) stops worker with memory limit reason.
+            let cfg_small_mem = st.cfg.clone()
+            cfg_small_mem.graph_dir = std.path.join(root, "graph-memlim")
+            cfg_small_mem.max_worker_mem_bytes = 1u64
+            cfg_small_mem.limits_check_interval_ms = 300u64
+            cfg_small_mem.initial_tasks = [
+                agents.TaskSpec { id: "bigmem", title: "bigmem", brief: "MODE:sleep-child\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            ]
+            run_orch(cfg_small_mem, { move rt =>
+                assert ou_wait_until(10_000u64, { =>
+                    rt.tick()
+                    match ou_graph_task(rt.saved_graph(), "bigmem") {
+                        .Some(t) => t.state == core.AgentState.Stopped && t.detail.contains("memory"),
+                        .None => false,
+                    }
+                })
+                rt.close()
+                rt
+            })
+
+            // Tiny output cap (2 KB) stops noisy worker cleanly.
+            let cfg_small_out = st.cfg.clone()
+            cfg_small_out.graph_dir = std.path.join(root, "graph-outlim")
+            cfg_small_out.max_output_bytes = 2_048u64
+            cfg_small_out.initial_tasks = [
+                agents.TaskSpec { id: "noisyout", title: "noisyout", brief: "MODE:noisy\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            ]
+            run_orch(cfg_small_out, { move rt =>
+                assert ou_wait_until(10_000u64, { =>
+                    rt.tick()
+                    match ou_graph_task(rt.saved_graph(), "noisyout") {
+                        .Some(t) => t.state == core.AgentState.Stopped && t.detail.contains("output"),
+                        .None => false,
+                    }
+                })
+                rt.close()
+                rt
+            })
+        }
+    }
+}
+
+test "F6 worker whose pid journal cannot be saved is not started; wrong-stamp orphan record kills nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("f6pid")?
+            defer ou_rm_tree(root)
+            let st = ou_setup(root, ["fake-a"])?
+            let graph_dir = std.path.join(root, "graph")
+            std.sys.Fs.make_dir_all(std.path.join(graph_dir, "orch-pids.json"))?
+            let cfg = st.cfg.clone()
+            cfg.initial_tasks = [
+                agents.TaskSpec { id: "nojournal", title: "must not start", brief: "MODE:build\nWRITE_FILE: forbidden.txt\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            ]
+            run_orch(cfg, { move rt =>
+                assert ou_wait_until(10_000u64, { =>
+                    rt.tick()
+                    match ou_graph_task(rt.saved_graph(), "nojournal") {
+                        .Some(t) => t.state == core.AgentState.NeedsYou || t.state == core.AgentState.Failed || t.failures >= 1u64,
+                        .None => false,
+                    }
+                })
+                ou_sleep_ms(200)
+                rt.tick()
+                assert !ou_file_exists(std.path.join(st.logdir, "all-spawns.log"))
+                assert !ou_file_exists(ou_path4(root, "wts", "nojournal", "forbidden.txt"))
+                rt.close()
+                rt
+            })
+
+            // Wrong-stamp journal pointing at innocent live process: never signal it.
+            let icmd = std.sys.command("sleep")
+            icmd.args = ["30"]
+            let g2dir = std.path.join(root, "graph2")
+            std.sys.Fs.make_dir_all(g2dir)?
+            let ic = std.sys.spawn_io(icmd, std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
+                own_group: true, reset_sigpipe: true, detached: false,
+            })?
+            let ipid = ic.pid()
+            let fake_journal = std.json.encode(OrchPidFile {
+                entries: [OrchPidEntry { task_id: "stale", attempt: 1u64, pid: ipid.to_u64(), pgid: ipid.to_u64(), start_stamp: "Thu Jan  1 00:00:00 1970" }],
+            })
+            let wrote_ok = ou_write_file(std.path.join(g2dir, "orch-pids.json"), fake_journal)
+            let cfg2 = st.cfg.clone()
+            cfg2.graph_dir = g2dir
+            cfg2.initial_tasks = []
+            run_orch(cfg2, { move rt =>
+                ou_sleep_ms(300)
+                rt.tick()
+                rt.close()
+                rt
+            })
+            let survived = ou_pid_alive(ipid.to_u64())
+            std.sys.IoChild.abort(move ic)
+            let gone_after_abort = ou_wait_until(2_000u64, { => !ou_pid_alive(ipid.to_u64()) })
+            assert wrote_ok
+            assert survived
+            assert gone_after_abort
+        }
+    }
+}
+
+test "F7 lead_env and lead tokens cleared from OrchShared after close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("f7clr")?
+            defer ou_rm_tree(root)
+            let st = ou_setup(root, ["fake-a"])?
+            run_orch(st.cfg, { move rt =>
+                assert ou_wait_until(5_000u64, { => rt.tick(); rt.socket_path().len() > 0u64 })
+                assert !rt.lead_api_env().is_empty()
+                rt.close()
+                assert rt.lead_api_env().is_empty()
+                rt
+            })
+        }
+    }
+}

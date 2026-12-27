@@ -1,0 +1,556 @@
+namespace app
+
+// Pure data mapping between graph/workers/trees and the Screen 2 view types,
+// plus connector/account discovery and the git diff / bring-in jobs that run
+// on the background engine thread (never on the screen thread).
+
+pub fn orch_tree_task_id(task_id: str) -> str {
+    if task_id.len() <= 80u64 {
+        return task_id.clone()
+    }
+    let h = agents.tree_hash_text(task_id)
+    let head = task_id[0..48].clone()
+    "t${head}_${h[0..16]}"
+}
+
+pub fn orch_map_task_state(s: core.AgentState) -> bloodrun_tui.AgentsTaskState {
+    match s {
+        .Queued => bloodrun_tui.AgentsTaskState.Queued
+        .Working => bloodrun_tui.AgentsTaskState.Working
+        .NeedsYou => bloodrun_tui.AgentsTaskState.NeedsYou
+        .Done => bloodrun_tui.AgentsTaskState.Done
+        .Failed => bloodrun_tui.AgentsTaskState.Failed
+        .Stopped => bloodrun_tui.AgentsTaskState.Stopped
+    }
+}
+
+pub fn orch_map_task_wait(w: agents.TaskWait) -> bloodrun_tui.AgentsTaskWait {
+    match w {
+        .None => bloodrun_tui.AgentsTaskWait.None
+        .Handover => bloodrun_tui.AgentsTaskWait.Handover
+        .Attempts => bloodrun_tui.AgentsTaskWait.Attempts
+        .Question => bloodrun_tui.AgentsTaskWait.Question
+        .Permission => bloodrun_tui.AgentsTaskWait.Permission
+        .Usage => bloodrun_tui.AgentsTaskWait.Usage
+    }
+}
+
+pub fn orch_fmt_ms(ms: u64) -> str {
+    let s = ms / 1000u64
+    if s < 60u64 {
+        return "${s}s"
+    }
+    "${s / 60u64}m ${s % 60u64}s"
+}
+
+pub fn orch_fmt_micros(micros: u64) -> str {
+    let whole = micros / 1_000_000u64
+    let cents = (micros % 1_000_000u64) / 10_000u64
+    if cents < 10u64 {
+        return std.text.concat("$", "${whole}.0${cents}")
+    }
+    std.text.concat("$", "${whole}.${cents}")
+}
+
+priv fn orch_activity_for(activities: Vec<(str, str)>, task_id: str) -> str {
+    for kv in activities {
+        if kv.0 == task_id {
+            return kv.1.clone()
+        }
+    }
+    ""
+}
+
+priv fn orch_mark_of(id: str, g: agents.TaskGraph, marks: Vec<bool>) -> bool {
+    if agents.TaskGraph.index_of(g, id) is .Some(i) {
+        return marks[i]
+    }
+    false
+}
+
+/// Ids of tasks that would cascade-stop if `task_id` stopped.
+pub fn orch_stop_cascade(g: agents.TaskGraph, task_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let marks: Vec<bool> = Vec.filled(g.tasks.len(), false)
+    if agents.TaskGraph.index_of(g, task_id) is .Some(i) {
+        marks[i] = true
+    }
+    loop {
+        let changed = false
+        for i in 0..g.tasks.len() {
+            if marks[i] {
+                continue
+            }
+            for need in g.tasks[i].needs {
+                if orch_mark_of(need, g, marks) {
+                    marks[i] = true
+                    changed = true
+                    out.push(g.tasks[i].id.clone())
+                    break
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    out
+}
+
+priv fn orch_view_task_of(g: agents.TaskGraph, t: agents.TaskItem, activities: Vec<(str, str)>, check_cmd: str, now_ms: u64) -> bloodrun_tui.AgentsViewTask {
+    let activity_txt = orch_activity_for(activities, t.id)
+    if activity_txt.is_empty() && !t.detail.is_empty() {
+        activity_txt = agents.lead_sanitize_worker_text(t.detail)
+    }
+    let account_s = match t.account { .Some(a) => if a.is_empty() { "default" } else { a.clone() }, .None => "default" }
+    let model_s = match t.model { .Some(m) => m.clone(), .None => "" }
+    let elapsed = if t.state == .Working && t.attempt_started_ms > 0u64 {
+        orch_fmt_ms(if now_ms > t.attempt_started_ms { now_ms - t.attempt_started_ms } else { 0u64 })
+    } else { "" }
+    let time_used = if t.used_ms > 0u64 { orch_fmt_ms(t.used_ms) } else { "" }
+    let time_lim = if g.limits.task_time_limit_ms > 0u64 { orch_fmt_ms(g.limits.task_time_limit_ms) } else { "" }
+    let spend_used = if t.spend_micros > 0u64 { orch_fmt_micros(t.spend_micros) } else { "" }
+    let spend_lim = if g.limits.task_spend_limit_micros > 0u64 { orch_fmt_micros(g.limits.task_spend_limit_micros) } else { "" }
+    let wt_note = if t.read_only { "shared folder (read-only)" } else { "own worktree" }
+    let title_txt = if t.title.is_empty() { t.brief } else { t.title }
+    bloodrun_tui.AgentsViewTask {
+        id: t.id.clone(),
+        title: agents.lead_cap_text(agents.lead_sanitize_worker_text(title_txt), 120u64),
+        state: orch_map_task_state(t.state),
+        wait: orch_map_task_wait(t.wait),
+        wait_note: agents.lead_sanitize_worker_text(t.detail),
+        agent: t.agent.clone(),
+        account: account_s,
+        model: model_s,
+        elapsed_label: elapsed,
+        needs: t.needs.clone(),
+        brief: agents.lead_sanitize_worker_text(t.brief),
+        activity: agents.lead_cap_text(activity_txt, 240u64),
+        report: match t.report {
+            .Some(r) => agents.lead_sanitize_worker_text(r),
+            .None => "",
+        },
+        changed_files: t.changed_files.clone(),
+        time_used_label: time_used,
+        time_limit_label: time_lim,
+        spend_used_label: spend_used,
+        spend_limit_label: spend_lim,
+        memory_label: "",
+        worktree_note: wt_note,
+        check_command: check_cmd.clone(),
+        stop_cascade: orch_stop_cascade(g, t.id),
+    }
+}
+
+pub fn orch_apply_lead_to_view(mut view: bloodrun_tui.AgentsState, busy: bool, note: str, lead_agent: str) {
+    let is_none_lead = lead_agent.is_empty() || lead_agent == "none"
+    let name = if is_none_lead { "none (you direct tasks)" } else if lead_agent == "builtin" { "Bloodrun" } else { lead_agent.clone() }
+    let account = if view.lead.account.is_empty() { "default" } else { view.lead.account.clone() }
+    view.lead = bloodrun_tui.AgentsLeadState {
+        name: name,
+        account: account,
+        model: view.lead.model.clone(),
+        sleeping: !busy,
+        note: note.clone(),
+    }
+}
+
+/// Applies graph state, worker activities, pending permissions and questions
+/// (including step handover prompts, answered via user-only `ApproveStep`).
+pub fn orch_apply_graph_to_view(mut view: bloodrun_tui.AgentsState, g: agents.TaskGraph, activities: Vec<(str, str)>, check_cmd: str) {
+    view.step_mode = match g.step_approval {
+        .Ask => bloodrun_tui.AgentsStepMode.Ask
+        .Run => bloodrun_tui.AgentsStepMode.Run
+    }
+    let now_ms = g.now_ms
+    let tasks: Vec<bloodrun_tui.AgentsViewTask> = []
+    for t in g.tasks {
+        tasks.push(orch_view_task_of(g, t, activities, check_cmd, now_ms))
+    }
+    bloodrun_tui.agents_set_tasks(mut view, tasks)
+    view.lead.model = g.lead_model.clone() ?? ""
+    if g.lead_account is .Some(_) {
+        view.lead.account = g.lead_account.clone() ?? view.lead.account.clone()
+    }
+
+    let valid_perm: Set<str> = Set.new()
+    for p in g.perms {
+        if p.status != agents.PermStatus.Pending {
+            continue
+        }
+        if agents.TaskGraph.get(g, p.task_id) is .Some(t) {
+            if t.active_attempt == p.attempt {
+                let _ = valid_perm.insert(p.id.clone())
+            }
+        }
+    }
+    let kept_perms: Vec<bloodrun_tui.AgentsPermission> = []
+    for p in view.permissions {
+        if valid_perm.contains(p.id.clone()) {
+            kept_perms.push(p.clone())
+        }
+    }
+    view.permissions = kept_perms
+    for p in g.perms {
+        if !valid_perm.contains(p.id.clone()) {
+            continue
+        }
+        let found = false
+        for vp in view.permissions {
+            if vp.id == p.id {
+                found = true
+            }
+        }
+        if found {
+            continue
+        }
+        let subj = agents.lead_sanitize_worker_text(p.subject)
+        let tool_name = if subj.contains(":") { subj[0..(subj.find(":") ?? 0u64)].trim().clone() } else { "tool" }
+        bloodrun_tui.agents_push_permission(mut view, bloodrun_tui.AgentsPermission {
+            id: p.id.clone(),
+            task_id: p.task_id.clone(),
+            attempt: p.attempt,
+            tool_name: tool_name,
+            prompt: "Allow this action?",
+            why: agents.lead_sanitize_worker_text(p.why),
+            command: subj,
+            allow_always_available: false,
+            allow_rule: "",
+        }, std.perf.now_ns())
+    }
+
+    let valid_q: Set<str> = Set.new()
+    for t in g.tasks {
+        if t.state != .NeedsYou {
+            continue
+        }
+        if t.wait == agents.TaskWait.Question {
+            if t.question is .Some(_) {
+                if !t.question_id.is_empty() {
+                    let _ = valid_q.insert(t.question_id.clone())
+                }
+            }
+        } else if t.wait == agents.TaskWait.Handover {
+            let _ = valid_q.insert("handover:${t.id}")
+        }
+    }
+    let kept_q: Vec<bloodrun_tui.AgentsQuestion> = []
+    for q in view.questions {
+        if valid_q.contains(q.id.clone()) {
+            kept_q.push(q.clone())
+        }
+    }
+    view.questions = kept_q
+    for t in g.tasks {
+        if t.state != .NeedsYou {
+            continue
+        }
+        if t.wait == agents.TaskWait.Question {
+            if !t.question_id.is_empty() && t.question is .Some(_) {
+                let found = false
+                for vq in view.questions {
+                    if vq.id == t.question_id {
+                        found = true
+                    }
+                }
+                if !found {
+                    let qt = t.question ?? ""
+                    bloodrun_tui.agents_push_question(mut view, bloodrun_tui.AgentsQuestion {
+                        id: t.question_id.clone(),
+                        task_id: t.id.clone(),
+                        attempt: t.active_attempt,
+                        prompt: agents.lead_sanitize_worker_text(qt),
+                        options: [],
+                    }, std.perf.now_ns())
+                }
+            }
+        } else if t.wait == agents.TaskWait.Handover {
+            let hid = "handover:${t.id}"
+            let found = false
+            for vq in view.questions {
+                if vq.id == hid {
+                    found = true
+                }
+            }
+            if !found {
+                let opts: Vec<bloodrun_tui.AgentsQuestionOption> = [
+                    bloodrun_tui.AgentsQuestionOption { key: "1", label: "Start step" },
+                    bloodrun_tui.AgentsQuestionOption { key: "2", label: "Keep waiting" },
+                ]
+                bloodrun_tui.agents_push_question(mut view, bloodrun_tui.AgentsQuestion {
+                    id: hid,
+                    task_id: t.id.clone(),
+                    attempt: t.active_attempt,
+                    prompt: "Step '${t.title}' (${t.id}) is ready to start (needs: ${std.text.join(t.needs, ", ")}). Approve starting it?",
+                    options: opts,
+                }, std.perf.now_ns())
+            }
+        }
+    }
+}
+
+/// Connector + account info loaded on the engine thread.
+pub struct OrchAgentCatalog {
+    pub connectors: Vec<agents.LoadedConnector>
+    pub accounts: Vec<bloodrun_tui.AgentsAccountRow>
+    pub lead_infos: Vec<agents.LeadAgentInfo>
+    pub notes: Vec<str>
+}
+
+priv fn orch_program_installed(program: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if program.contains("/") {
+        return std.sys.Fs.exists(program) ?? false
+    }
+    std.sys.which(program, .BinaryOnly).is_some()
+}
+
+priv fn orch_signed_in_text(subj: str) -> bool {
+    let low = subj.lower()
+    if low.is_empty() || low.contains("not signed") || low.contains("not logged") || low.contains("signed out") || low.contains("logged out") {
+        return false
+    }
+    low.contains("signed in") || low.contains("logged in") || low.contains("@")
+}
+
+pub fn orch_load_catalog(cfg: OrchConfig) -> OrchAgentCatalog needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let loaded: Vec<agents.LoadedConnector> = []
+    let seen_ids: Set<str> = Set.new()
+    let notes: Vec<str> = []
+    for extra_path in cfg.extra_connectors {
+        match try { agents.load(extra_path, false)? } {
+            .Ok(l) => {
+                if !seen_ids.contains(l.connector.id.clone()) {
+                    let _ = seen_ids.insert(l.connector.id.clone())
+                    loaded.push(l)
+                }
+            },
+            .Err(e) => notes.push("connector ${extra_path} could not be loaded: ${e.detail}"),
+        }
+    }
+    let cdir: Option<str> = match cfg.connectors_dir {
+        .Some(d) => .Some(d.clone()),
+        .None => agents.connectors_dir(),
+    }
+    match cdir {
+        .Some(d) => {
+            for path in agents.list_in(d) {
+                match try { agents.load(path, false)? } {
+                    .Ok(l) => {
+                        if !seen_ids.contains(l.connector.id.clone()) {
+                            let _ = seen_ids.insert(l.connector.id.clone())
+                            loaded.push(l)
+                        }
+                    },
+                    .Err(e) => notes.push("connector ${path}: ${e.detail}"),
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let store_opt: Option<agents.AccountStore> = match cfg.accounts_root {
+        .Some(root) => .Some(agents.AccountStore.new(root)),
+        .None => match try { agents.AccountStore.from_env()? } {
+            .Ok(st) => .Some(st),
+            .Err(_) => .None,
+        },
+    }
+
+    let rows: Vec<bloodrun_tui.AgentsAccountRow> = []
+    let infos: Vec<agents.LeadAgentInfo> = []
+    for l in loaded {
+        let c = l.connector.clone()
+        let installed = orch_program_installed(c.program)
+        let models: Vec<str> = []
+        let acct_names: Vec<str> = []
+        let def_signed = false
+        let def_note = ""
+        match store_opt {
+            .Some(ref_st) => {
+                let st = ref_st.clone()
+                let list = match try { agents.AccountStore.list(st, c)? } {
+                    .Ok(v) => v,
+                    .Err(_) => [],
+                }
+                for ai in list {
+                    if ai.half_removed {
+                        continue
+                    }
+                    acct_names.push(ai.name.clone())
+                    let base_st: bloodrun_tui.AgentsAccountStatus = if !c.enabled || !installed {
+                        bloodrun_tui.AgentsAccountStatus.NotInstalled
+                    } else if c.tested.starts_with("not tested") {
+                        bloodrun_tui.AgentsAccountStatus.Untested
+                    } else {
+                        bloodrun_tui.AgentsAccountStatus.SignIn
+                    }
+                    let st_now = base_st
+                    let note_now = ""
+                    if ai.is_default {
+                        if c.account.status.len() > 0u64 && c.enabled && installed {
+                            match try { agents.AccountStore.status(st, c, "default")? } {
+                                .Ok(subj) => {
+                                    if orch_signed_in_text(subj) {
+                                        st_now = bloodrun_tui.AgentsAccountStatus.SignedIn
+                                    }
+                                    note_now = agents.lead_cap_text(agents.lead_sanitize_worker_text(subj), 80u64)
+                                },
+                                .Err(_) => note_now = "status check unavailable",
+                            }
+                        } else if !ai.status.is_empty() {
+                            if orch_signed_in_text(ai.status) {
+                                st_now = bloodrun_tui.AgentsAccountStatus.SignedIn
+                            }
+                            note_now = agents.lead_cap_text(agents.lead_sanitize_worker_text(ai.status), 80u64)
+                        }
+                        def_signed = st_now == bloodrun_tui.AgentsAccountStatus.SignedIn
+                        def_note = note_now.clone()
+                    } else if orch_signed_in_text(ai.status) {
+                        st_now = bloodrun_tui.AgentsAccountStatus.SignedIn
+                    }
+                    rows.push(bloodrun_tui.AgentsAccountRow {
+                        id: "${c.id}:${ai.name}",
+                        name: c.id.clone(),
+                        account: ai.name.clone(),
+                        status: st_now,
+                        note: note_now,
+                    })
+                }
+            },
+            .None => {},
+        }
+        if acct_names.is_empty() {
+            acct_names.push("default")
+            rows.push(bloodrun_tui.AgentsAccountRow {
+                id: "${c.id}:default",
+                name: c.id.clone(),
+                account: "default",
+                status: if installed && def_signed { bloodrun_tui.AgentsAccountStatus.SignedIn } else { bloodrun_tui.AgentsAccountStatus.SignIn },
+                note: def_note,
+            })
+        }
+        let avail = c.enabled && installed && c.speaks != agents.Speaks.Screen
+        infos.push(agents.LeadAgentInfo {
+            id: c.id.clone(),
+            name: c.id.clone(),
+            enabled: c.enabled,
+            accounts: acct_names,
+            models: models,
+            busy: false,
+            available: avail,
+            note: if !c.enabled { "switched off" } else if !installed { "program not found on PATH" } else if c.speaks == agents.Speaks.Screen { "screen-pane agent: not driven as a pipe worker" } else { "" },
+        })
+    }
+    OrchAgentCatalog { connectors: loaded, accounts: rows, lead_infos: infos, notes: notes }
+}
+
+/// Finds a loaded, enabled connector by id.
+pub fn orch_find_loaded(cat: OrchAgentCatalog, id: str) -> Option<agents.LoadedConnector> {
+    for l in cat.connectors {
+        if l.connector.id == id && l.connector.enabled {
+            return .Some(l.clone())
+        }
+    }
+    .None
+}
+
+pub fn orch_price_for(cfg: OrchConfig, model: Option<str>) -> Option<OrchModelPrice> {
+    let m = match model {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    for p in cfg.model_prices {
+        if p.model == m {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+pub fn orch_usage_micros(p: OrchModelPrice, u: core.Usage) -> u64 {
+    let inp = (u.fresh * p.input_micros) / 1_000_000u64
+    let out = (u.output * p.output_micros) / 1_000_000u64
+    let cr = (u.cache_read * p.cache_read_micros) / 1_000_000u64
+    let cw = (u.cache_write * p.cache_write_micros) / 1_000_000u64
+    inp + out + cr + cw
+}
+
+/// Computes a worktree diff on the engine thread. Never touches main checkout.
+pub fn orch_run_diff(tm_opt: Option<agents.TreeManager>, task_id: str, tree_id: str, title_hint: str) -> (Option<bloodrun_tui.AgentsDiffState>, str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match tm_opt {
+        .Some(m) => {
+            let tm = m.clone()
+            let _ = tm.snapshot(tree_id) catch { e => return (.None, "Snapshot failed for ${task_id}: ${e.message}") }
+            let d = match try { tm.show_diff(tree_id)? } {
+                .Ok(v) => v,
+                .Err(e) => return (.None, "No branch diff for ${task_id}: ${e.message}"),
+            }
+            let full = try { std.sys.Fs.read_text(d.patch_path)? } catch { std.sys.IoError { .. } => d.patch_preview.clone(), std.Malformed { .. } => d.patch_preview.clone() }
+            let raw_lines = full.lines()
+            let lines: Vec<str> = []
+            let max_lines: u64 = 20_000
+            for i in 0..raw_lines.len() {
+                if i >= max_lines {
+                    break
+                }
+                lines.push(raw_lines[i].clone())
+            }
+            if lines.is_empty() {
+                lines.push("(no diff lines on task branch)")
+            }
+            let title = if title_hint.is_empty() { task_id.clone() } else { title_hint.clone() }
+            (.Some(bloodrun_tui.AgentsDiffState { task_id: task_id.clone(), title: title, lines: lines, scroll_y: 0u64 }), "")
+        },
+        .None => (.None, "Diff unavailable: ${task_id} has no worktree manager (not a git repository)."),
+    }
+}
+
+/// Maps TreeManager's BringReport to the view's bring result banner.
+pub fn orch_bring_report_result(task_id: str, rep: agents.BringReport) -> bloodrun_tui.AgentsBringResult {
+    let out_prev = match rep.check {
+        .Some(cr) => cr.output_preview.clone(),
+        .None => rep.diff_stat.clone(),
+    }
+    match rep.outcome {
+        .Merged => bloodrun_tui.AgentsBringResult {
+            task_id: task_id.clone(),
+            kind: bloodrun_tui.AgentsBringResultKind.Merged,
+            summary: "Merged branch ${rep.branch} into main.",
+            files: rep.files.clone(),
+            output: out_prev,
+            action_hint: "",
+        },
+        .AlreadyMerged => bloodrun_tui.AgentsBringResult {
+            task_id: task_id.clone(),
+            kind: bloodrun_tui.AgentsBringResultKind.Nothing,
+            summary: rep.reason.clone(),
+            files: rep.files.clone(),
+            output: "",
+            action_hint: "Nothing new to bring in.",
+        },
+        .Conflict => bloodrun_tui.AgentsBringResult {
+            task_id: task_id.clone(),
+            kind: bloodrun_tui.AgentsBringResultKind.Conflict,
+            summary: if rep.reason.is_empty() { "Merge conflict; main was left clean and nothing forced." } else { rep.reason.clone() },
+            files: rep.conflict_files.clone(),
+            output: out_prev,
+            action_hint: "Hand the conflict to an agent as a new task (n) or resolve it, then bring in again.",
+        },
+        .CheckFailed | .CheckBlocked => bloodrun_tui.AgentsBringResult {
+            task_id: task_id.clone(),
+            kind: bloodrun_tui.AgentsBringResultKind.CheckFailed,
+            summary: rep.reason.clone(),
+            files: rep.files.clone(),
+            output: out_prev,
+            action_hint: "Fix the failing check in the task worktree, then bring in again.",
+        },
+        _ => bloodrun_tui.AgentsBringResult {
+            task_id: task_id.clone(),
+            kind: bloodrun_tui.AgentsBringResultKind.MainChanged,
+            summary: rep.reason.clone(),
+            files: rep.conflict_files.clone(),
+            output: out_prev,
+            action_hint: "Check main checkout state before trying again; nothing was forced.",
+        },
+    }
+}

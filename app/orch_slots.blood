@@ -1,0 +1,624 @@
+namespace app
+
+// Per-process worker / outside-lead slot helpers, process-group memory/owner
+// checks and the PID journal with verified start times.
+
+@derive(Eq, Show, std.Json)
+pub struct OrchPidEntry {
+    pub task_id: str = ""
+    pub attempt: u64 = 0
+    pub pid: u64 = 0
+    pub pgid: u64 = 0
+    pub start_stamp: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OrchPidFile {
+    pub schema: u64 = 1
+    pub entries: Vec<OrchPidEntry> = []
+}
+
+priv struct OrchPsRow {
+    pid: u64
+    pgid: u64
+    rss_kb: u64
+    stamp: str
+}
+
+priv linear struct OrchWorkerSlot {
+    is_lead: bool
+    task_id: str
+    attempt: u64
+    agent: str
+    model: Option<str>
+    read_only: bool
+    cwd: str
+    tree_id: str
+    drv: agents.JsonlDriver
+    activity: str
+    nudges: u64
+    stop_reason: str
+    retired: bool
+    perms_seen: Vec<str>
+    pgid: u64
+    mem_bytes: u64
+    out_bytes: u64
+}
+
+priv fn orch_close_one_slot(move s: OrchWorkerSlot) needs { std.sys.Process, std.sys.Fs } {
+    let OrchWorkerSlot {
+        is_lead: _, task_id: _, attempt: _, agent: _, model: _, read_only: _,
+        cwd: _, tree_id: _, drv, activity: _, nudges: _, stop_reason: _,
+        retired: _, perms_seen: _, pgid: _, mem_bytes: _, out_bytes: _,
+    } = move s
+    agents.JsonlDriver.close(move drv)
+}
+
+priv fn orch_close_all_slots(move slots: Vec<OrchWorkerSlot>) needs { std.sys.Process, std.sys.Fs } {
+    slots.drain_with { move s => orch_close_one_slot(s) }
+}
+
+priv fn orch_pid_path(graph_dir: str) -> str {
+    std.path.join(graph_dir, "orch-pids.json")
+}
+
+priv fn orch_pid_read(graph_dir: str) -> Vec<OrchPidEntry> needs { std.sys.Fs } {
+    match orch_pid_read_strict(graph_dir) {
+        .Some(v) => v,
+        .None => [],
+    }
+}
+
+priv fn orch_pid_read_strict(graph_dir: str) -> Option<Vec<OrchPidEntry>> needs { std.sys.Fs } {
+    let p = orch_pid_path(graph_dir)
+    if !(std.sys.Fs.exists(p) ?? false) {
+        return .Some([])
+    }
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    let .Some(txt) = txt_opt else { return .None }
+    match try { std.json.decode<OrchPidFile>(txt)? } {
+        .Ok(f) => .Some(f.entries),
+        .Err(_) => .None,
+    }
+}
+
+/// Durable write; returns false on ANY failure (caller must not start a worker
+/// whose record could not be saved).
+priv fn orch_pid_write(graph_dir: str, entries: Vec<OrchPidEntry>) -> bool needs { std.sys.Fs } {
+    let data = std.json.encode(OrchPidFile { entries: entries.clone() })
+    let res: Result<(), std.sys.IoError> = try { std.sys.Fs.write_durable(orch_pid_path(graph_dir), std.bytes.of_str(data).view_of(), std.os.SyncMode.Ordered)? }
+    res.is_ok()
+}
+
+/// Persists worker pid + pgid + exact process start stamp before any task brief
+/// is sent. Refuses if journal file is unreadable or cannot be written durably.
+priv fn orch_pid_add(graph_dir: str, task_id: str, attempt: u64, pid: u32, pgid: u64, stamp: str) -> bool needs { std.sys.Fs } {
+    let cur = orch_pid_read_strict(graph_dir)
+    let .Some(entries) = cur else { return false }
+    let kept: Vec<OrchPidEntry> = []
+    for e in entries {
+        if !(e.task_id == task_id && e.attempt == attempt) {
+            kept.push(e.clone())
+        }
+    }
+    kept.push(OrchPidEntry {
+        task_id: task_id.clone(),
+        attempt: attempt,
+        pid: pid.to_u64(),
+        pgid: pgid,
+        start_stamp: stamp.clone(),
+    })
+    orch_pid_write(graph_dir, kept)
+}
+
+priv fn orch_pid_remove(graph_dir: str, task_id: str, attempt: u64) -> bool needs { std.sys.Fs } {
+    let cur = orch_pid_read_strict(graph_dir)
+    match cur {
+        .Some(entries) => {
+            let kept: Vec<OrchPidEntry> = []
+            for e in entries {
+                if !(e.task_id == task_id && e.attempt == attempt) {
+                    kept.push(e.clone())
+                }
+            }
+            orch_pid_write(graph_dir, kept)
+        },
+        .None => false,
+    }
+}
+
+/// Reads `/bin/ps` once (bounded 2 s timeout) for pid, pgid, rss (KiB) and
+/// canonical start stamp (`lstart` single-space normalized). Never blocks screen.
+priv fn orch_ps_snapshot() -> (bool, Vec<OrchPsRow>) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-axo", "pid=,pgid=,rss=,lstart="]
+    cmd.timeout_ns = 2_000_000_000u64
+    let rows: Vec<OrchPsRow> = []
+    match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(out) => {
+            if out.status != (std.sys.Exit.Code { code: 0 }) {
+                return (false, rows)
+            }
+            for line in out.stdout.lines() {
+                let parts: Vec<str> = []
+                for t in line.split(" ") {
+                    let tt = t.trim()
+                    if !tt.is_empty() { parts.push(tt.clone()) }
+                }
+                if parts.len() < 8u64 { continue }
+                let pid_u = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+                let pgid_u = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+                let rss_u = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+                let stamp_parts: Vec<str> = []
+                for i in 3..parts.len() {
+                    stamp_parts.push(parts[i].clone())
+                }
+                let stamp = std.text.join(stamp_parts, " ")
+                rows.push(OrchPsRow { pid: pid_u, pgid: pgid_u, rss_kb: rss_u, stamp: stamp })
+            }
+            (true, rows)
+        },
+        .Err(_) => (false, rows),
+    }
+}
+
+/// Looks up a process's pgid and start stamp in a ps snapshot. `.None` if not found.
+priv fn orch_ps_find_pid(rows: Vec<OrchPsRow>, pid: u64) -> Option<OrchPsRow> {
+    for r in rows {
+        if r.pid == pid {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// Kills recorded process groups from a crashed previous run ONLY when `ps`
+/// confirms that the exact recorded leader pid is still alive, has the exact
+/// recorded pgid (equal to its own pid), and has the exact recorded start time
+/// stamp. A recycled PID or mismatched start time is NEVER signaled. Never
+/// removes the journal unless `ps` succeeded (so failures stay retryable).
+/// Caller holds the graph folder's exclusive engine lock (never a live peer's).
+priv fn orch_kill_orphan_pgids(graph_dir: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let entries = orch_pid_read(graph_dir)
+    if entries.is_empty() {
+        return 0u64
+    }
+    let ps = orch_ps_snapshot()
+    if !ps.0 || ps.1.is_empty() {
+        return 0u64
+    }
+    let mut_killed: u64 = 0u64
+    for e in entries {
+        if e.pid <= 1u64 || e.pgid != e.pid || e.start_stamp.is_empty() {
+            continue
+        }
+        if opt_ps_row(orch_ps_find_pid(ps.1, e.pid)) is .Some(r) {
+            if r.pgid == e.pgid && r.stamp == e.start_stamp {
+                let cmd = std.sys.command("/bin/kill")
+                cmd.args = ["-9", "-${e.pgid}"]
+                cmd.timeout_ns = 3_000_000_000u64
+                match try { std.sys.Process.run_status(cmd)? } {
+                    .Ok(_) => mut_killed += 1u64,
+                    .Err(_) => {},
+                }
+            }
+        }
+    }
+    // Safe to forget entries now: every entry still matching our exact live
+    // process was signaled; entries for recycled/dead pids are never ours to touch.
+    let _ = orch_pid_write(graph_dir, [])
+    mut_killed
+}
+
+priv fn opt_ps_row(move o: Option<OrchPsRow>) -> Option<OrchPsRow> { o }
+
+priv fn orch_account_dir_for(store: Option<agents.AccountStore>, c: agents.Connector, wanted: Option<str>) -> (Option<str>, str) needs { std.sys.Fs } {
+    match store {
+        .Some(s) => {
+            match try { agents.AccountStore.resolve(s, c, wanted)? } {
+                .Ok(sel) => (sel.folder.clone(), ""),
+                .Err(e) => (.None, e.detail.clone()),
+            }
+        },
+        .None => (.None, ""),
+    }
+}
+
+priv fn orch_acp_opts_of(o: agents.JsonlStartOptions) -> agents.AcpStartOptions {
+    agents.AcpStartOptions {
+        key: o.key.clone(),
+        cwd: o.cwd.clone(),
+        account_dir: o.account_dir.clone(),
+        skill_dir: o.skill_dir.clone(),
+        extra_env: o.extra_env.clone(),
+        allow_secret_extra: o.allow_secret_extra,
+        allow_risky: o.allow_risky,
+        session_id: o.session_id.clone(),
+        idle_limit_ms: o.idle_limit_ms,
+        close_grace_ms: o.close_grace_ms,
+        cancel_timeout_ms: o.cancel_timeout_ms,
+        model: o.model.clone(),
+    }
+}
+
+priv fn orch_open_driver_for(loaded: agents.LoadedConnector, opts: agents.JsonlStartOptions) -> agents.JsonlDriver needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { agents.Error } {
+    match loaded.connector.speaks {
+        .Acp => agents.AcpDriver.open(loaded, loaded.hash, orch_acp_opts_of(opts))?
+        .Codex => agents.CodexDriver.open(loaded, loaded.hash, opts)?
+        .Jsonl => agents.JsonlDriver.open(loaded, loaded.hash, opts)?
+        .Screen => fail agents.Error { kind: .UnsafeProgram, detail: "screen-pane connector '${loaded.connector.id}' cannot run as a pipe driver" }
+    }
+}
+
+priv fn orch_report_start_failure(mut srv: agents.LeadServer, task_id: str, attempt: u64, reason: str) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let clean = agents.lead_cap_text(agents.lead_sanitize_worker_text(reason), 2000u64)
+    match try { srv.runner.apply(agents.GraphRequest {
+        cmd: agents.GraphCmd.Done { task_id: task_id.clone(), attempt: attempt, ok: false, report: clean, changed: [] },
+        now_ms: agents.clock_ms(),
+        actor: agents.Actor.Worker { task_id: task_id.clone(), attempt: attempt },
+        id: "",
+    })? } {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn orch_attempt_working(g: agents.TaskGraph, task_id: str, attempt: u64) -> bool {
+    match agents.TaskGraph.get(g, task_id) {
+        .Some(t) => t.active_attempt == attempt && attempt != 0u64 && t.state == core.AgentState.Working,
+        .None => false,
+    }
+}
+
+priv fn orch_attempt_live_any(g: agents.TaskGraph, task_id: str, attempt: u64) -> bool {
+    match agents.TaskGraph.get(g, task_id) {
+        .Some(t) => t.active_attempt == attempt && attempt != 0u64 && !agents.lead_task_is_finished(t),
+        .None => false,
+    }
+}
+
+priv fn orch_append_activity(cur: str, add: str) -> str {
+    let clean = agents.lead_sanitize_worker_text(add).replace("\n", " ")
+    let joined = if cur.is_empty() { clean } else { "${cur} ${clean}" }
+    if joined.len() > 360u64 {
+        return joined[(joined.len() - 360u64)..joined.len()].clone()
+    }
+    joined
+}
+
+/// Byte size of one driver event's payload (for the per-attempt output budget).
+priv fn orch_event_bytes(ev: agents.DriverEvent) -> u64 {
+    match ev {
+        .Event(ce) => match ce {
+            .TextDelta { text } => text.len(),
+            .ThinkDelta { text } => text.len(),
+            .ToolStart { id: _, name } => name.len() + 8u64,
+            .ToolArgs { id: _, args } => args.len(),
+            .ToolEnd { id: _ } => 8u64,
+            .Usage { usage: _ } => 24u64,
+            .Done { reason: _ } => 16u64,
+            .Failed { message } => message.len(),
+        },
+        .Approval(a) => a.id.len() + a.tool.len() + a.args.len() + a.detail.len(),
+        .ApprovalCancelled { id } => id.len() + 8u64,
+        .ApprovalDenied { id, why } => id.len() + why.len() + 8u64,
+        .Session { id } => id.len() + 8u64,
+        .Cancelled => 16u64,
+        .Ready => 8u64,
+        .ReadyFailed { message } => message.len(),
+        .ProtocolReply { line } => line.len(),
+        .LineError { line, message } => line.len() + message.len(),
+    }
+}
+
+/// Handles ONE driver event completely. Shared by live poll and exit-tail
+/// drain so no control event is ever dropped regardless of count or timing.
+priv fn orch_handle_driver_event(
+    mut s: OrchWorkerSlot,
+    mut srv: agents.LeadServer,
+    cfg: OrchConfig,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+    ev: agents.DriverEvent,
+) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    s.out_bytes += orch_event_bytes(ev)
+    match ev {
+        .Event(ce) => {
+            match ce {
+                .TextDelta { text } => s.activity = orch_append_activity(s.activity, text),
+                .ThinkDelta { text: _ } => {},
+                .ToolStart { id: _, name } => s.activity = "running ${agents.lead_cap_text(agents.lead_sanitize_worker_text(name), 60u64)}",
+                .ToolArgs { id: _, args: _ } => {},
+                .ToolEnd { id: _ } => {},
+                .Usage { usage } => {
+                    if !s.is_lead {
+                        if orch_price_for(cfg, s.model) is .Some(p0) {
+                            let micros = orch_usage_micros(p0, usage)
+                            if micros > 0u64 {
+                                let _ = srv.runner.apply(agents.GraphRequest {
+                                    cmd: agents.GraphCmd.Spend { task_id: s.task_id.clone(), attempt: s.attempt, amount_micros: micros },
+                                    now_ms: agents.clock_ms(),
+                                    actor: agents.Actor.Worker { task_id: s.task_id.clone(), attempt: s.attempt },
+                                    id: "",
+                                }) ?? []
+                            }
+                        }
+                    }
+                },
+                .Done { reason: _ } => {
+                    if !s.is_lead && !s.retired && s.stop_reason.is_empty() {
+                        if orch_attempt_working(srv.runner.graph, s.task_id, s.attempt) {
+                            if s.nudges < 2u64 {
+                                s.nudges += 1u64
+                                let note = agents.lead_worker_brief_note(s.task_id)
+                                let nudge = "You ended your turn without reporting or asking a question. Please finish by running one of your two commands now (task done with a report, or task ask with a question), then end your turn.\n${note}"
+                                let _ = agents.JsonlDriver.prompt(mut s.drv, nudge) ?? ()
+                            }
+                        }
+                    }
+                },
+                .Failed { message } => {
+                    if !s.is_lead && !s.retired && s.stop_reason.is_empty() {
+                        if orch_is_usage_limit_msg(message) {
+                            s.stop_reason = "usage limit"
+                            s.nudges = 99u64
+                            let _ = srv.runner.apply(agents.GraphRequest {
+                                cmd: agents.GraphCmd.UsageLimit { task_id: s.task_id.clone(), attempt: s.attempt, retry_after_ms: cfg.usage_retry_after_ms },
+                                now_ms: agents.clock_ms(),
+                                actor: agents.Actor.Worker { task_id: s.task_id.clone(), attempt: s.attempt },
+                                id: "",
+                            }) ?? []
+                        } else {
+                            s.stop_reason = "agent turn failed"
+                            s.retired = true
+                            s.nudges = 99u64
+                            orch_report_start_failure(mut srv, s.task_id, s.attempt, "agent turn failed: ${message}")
+                            agents.JsonlDriver.stop(mut s.drv)
+                            let _ = orch_pid_remove(srv.runner.dir_path(), s.task_id, s.attempt)
+                        }
+                    }
+                },
+            }
+        }
+        .Approval(a) => {
+            if s.is_lead {
+                std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+                    let found = false
+                    for lp in sh_v.lead_perms {
+                        if lp.id == a.id { found = true }
+                    }
+                    if !found {
+                        sh_v.lead_perms.push(OrchLeadPerm {
+                            id: a.id.clone(),
+                            tool: a.tool.clone(),
+                            args: a.args.clone(),
+                            detail: a.detail.clone(),
+                        })
+                    }
+                })
+            } else if !s.retired {
+                let seen = false
+                for x in s.perms_seen {
+                    if x == a.id { seen = true }
+                }
+                if !seen {
+                    if s.perms_seen.len() >= 256u64 {
+                        let _ = s.perms_seen.try_remove(0u64)
+                    }
+                    s.perms_seen.push(a.id.clone())
+                    let cmd_part = if !a.args.is_empty() { a.args.clone() } else { a.detail.clone() }
+                    let subject = agents.lead_cap_text("${a.tool}: ${cmd_part}", 1000u64)
+                    let _ = srv.runner.apply(agents.GraphRequest {
+                        cmd: agents.GraphCmd.PermAsk {
+                            id: a.id.clone(),
+                            task_id: s.task_id.clone(),
+                            attempt: s.attempt,
+                            subject: subject,
+                            why: a.detail.clone(),
+                        },
+                        now_ms: agents.clock_ms(),
+                        actor: agents.Actor.Worker { task_id: s.task_id.clone(), attempt: s.attempt },
+                        id: "",
+                    }) ?? []
+                }
+            }
+        }
+        .ApprovalCancelled { id } => {
+            if !s.is_lead {
+                orch_close_agent_auto_perm(mut srv, s.task_id, s.attempt, id, "agent cancelled its permission request")
+            }
+        }
+        .ApprovalDenied { id, why } => {
+            if !s.is_lead {
+                orch_close_agent_auto_perm(mut srv, s.task_id, s.attempt, id, why)
+            }
+        }
+        .Session { id: _ } => {},
+        .Cancelled => {},
+        .Ready => {},
+        .ReadyFailed { message } => s.activity = "agent ready check failed: ${agents.lead_cap_text(message, 140u64)}",
+        .ProtocolReply { line: _ } => {},
+        .LineError { line: _, message } => s.activity = "line error: ${agents.lead_cap_text(message, 120u64)}",
+    }
+}
+
+/// Stops a runaway worker whose memory or output budget was exceeded. Applies
+/// `GraphCmd.Stop` with actor `.System` (never `.User`) so task and dependents
+/// stop cleanly and `StopWorker` is journaled, and stops its process group now.
+priv fn orch_stop_for_limit(
+    mut s: OrchWorkerSlot,
+    mut srv: agents.LeadServer,
+    reason: str,
+) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.retired || s.is_lead {
+        return
+    }
+    s.stop_reason = reason.clone()
+    s.retired = true
+    s.nudges = 99u64
+    agents.JsonlDriver.stop(mut s.drv)
+    let _ = orch_pid_remove(srv.runner.dir_path(), s.task_id, s.attempt)
+    let _ = srv.runner.apply(agents.GraphRequest {
+        cmd: agents.GraphCmd.Stop { task_id: s.task_id.clone(), reason: reason.clone() },
+        now_ms: agents.clock_ms(),
+        actor: agents.Actor.System,
+        id: "",
+    }) ?? []
+}
+
+priv fn orch_check_output_limit(mut s: OrchWorkerSlot, mut srv: agents.LeadServer, cfg: OrchConfig) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if cfg.max_output_bytes == 0u64 || s.retired || s.is_lead {
+        return
+    }
+    if s.out_bytes > cfg.max_output_bytes {
+        let mb = cfg.max_output_bytes / (1024u64 * 1024u64)
+        orch_stop_for_limit(mut s, mut srv, "worker output limit of ${mb} MB exceeded (${s.out_bytes} bytes emitted)")
+    }
+}
+
+/// Polls one live slot without blocking. Processes EVERY returned event (no
+/// per-poll cap that could drop an approval, usage, done or failure), and after
+/// process exit drains and processes every remaining event through the same
+/// handler before recording the exit.
+priv fn orch_poll_slot(
+    mut s: OrchWorkerSlot,
+    mut srv: agents.LeadServer,
+    cfg: OrchConfig,
+    graph_dir: str,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if s.retired {
+        return
+    }
+    let evs = match try { agents.JsonlDriver.poll(mut s.drv, 0u64)? } {
+        .Ok(v) => v,
+        .Err(e) => {
+            s.activity = "driver read error: ${agents.lead_cap_text(e.detail, 120u64)}"
+            if !s.is_lead {
+                s.stop_reason = "driver error"
+                s.retired = true
+                agents.JsonlDriver.stop(mut s.drv)
+                let _ = orch_pid_remove(graph_dir, s.task_id, s.attempt)
+                orch_report_start_failure(mut srv, s.task_id, s.attempt, "worker stream error: ${e.detail}")
+            }
+            return
+        }
+    }
+    for ev in evs {
+        orch_handle_driver_event(mut s, mut srv, cfg, sh, ev)
+    }
+    orch_check_output_limit(mut s, mut srv, cfg)
+
+    let alive = agents.JsonlDriver.is_live(mut s.drv)
+    if !alive && !s.retired {
+        // Drain any lines read into driver buffers by is_live() and handle ALL
+        // event kinds (Approval, Usage, Failed, Done, ...) — never only TextDelta.
+        for _pass in 0..8u64 {
+            let tail_evs = agents.JsonlDriver.poll(mut s.drv, 0u64) ?? []
+            if tail_evs.is_empty() {
+                break
+            }
+            for ev in tail_evs {
+                orch_handle_driver_event(mut s, mut srv, cfg, sh, ev)
+            }
+        }
+        orch_check_output_limit(mut s, mut srv, cfg)
+        if s.is_lead {
+            s.activity = "lead process exited"
+            s.stop_reason = "lead exited"
+            s.retired = true
+        } else if !s.retired {
+            if s.stop_reason.is_empty() {
+                let _ = srv.report_worker_exit(s.task_id, s.attempt, "worker process exited without reporting", agents.clock_ms()) ?? []
+            }
+            s.retired = true
+            let _ = orch_pid_remove(graph_dir, s.task_id, s.attempt)
+            agents.JsonlDriver.stop(mut s.drv)
+        }
+    }
+}
+
+/// Periodically measures per-process-group RSS via one `ps` snapshot on the
+/// engine thread and enforces `max_worker_mem_bytes`. Returns (task_id, label)
+/// pairs for the view.
+priv fn orch_check_slot_memory(mut slots: Vec<OrchWorkerSlot>, mut srv: agents.LeadServer, cfg: OrchConfig) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ps = orch_ps_snapshot()
+    if ps.0 {
+        for s in mut slots {
+            if s.is_lead || s.retired || s.pgid == 0u64 {
+                continue
+            }
+            let rss_kb: u64 = 0u64
+            for r in ps.1 {
+                if r.pgid == s.pgid {
+                    rss_kb += r.rss_kb
+                }
+            }
+            s.mem_bytes = rss_kb * 1024u64
+            if cfg.max_worker_mem_bytes > 0u64 && s.mem_bytes > cfg.max_worker_mem_bytes {
+                let lim_mb = cfg.max_worker_mem_bytes / (1024u64 * 1024u64)
+                orch_stop_for_limit(mut s, mut srv, "worker memory limit of ${lim_mb} MB exceeded (process group using ${s.mem_bytes / (1024u64 * 1024u64)} MB)")
+            }
+        }
+    }
+    let labels: Vec<(str, str)> = []
+    for s in slots {
+        if !s.is_lead && !s.retired {
+            labels.push((s.task_id.clone(), orch_fmt_mem_label(s.mem_bytes)))
+        }
+    }
+    labels
+}
+
+priv fn orch_fmt_mem_label(bytes: u64) -> str {
+    if bytes == 0u64 {
+        return ""
+    }
+    let mb = (bytes + 524_288u64) / (1024u64 * 1024u64)
+    "${mb} MB"
+}
+
+priv fn orch_close_agent_auto_perm(mut srv: agents.LeadServer, task_id: str, attempt: u64, worker_id: str, why: str) -> () needs { std.sys.Fs, std.sys.Clock } {
+    if task_id.is_empty() {
+        return
+    }
+    let perms_snap = srv.runner.graph.perms.clone()
+    for p in perms_snap {
+        if p.task_id == task_id && p.attempt == attempt && p.worker_id == worker_id && p.status == agents.PermStatus.Pending {
+            let _ = srv.runner.apply(agents.GraphRequest {
+                cmd: agents.GraphCmd.PermAnswer { id: p.id.clone(), allow: false, why: agents.lead_cap_text(why, 300u64) },
+                now_ms: agents.clock_ms(),
+                actor: agents.Actor.Lead,
+                id: "",
+            }) ?? []
+        }
+    }
+}
+
+priv fn orch_deliver_to_worker(mut slots: Vec<OrchWorkerSlot>, task_id: str, attempt: u64, text: str, g: agents.TaskGraph) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    for s in mut slots {
+        if s.is_lead || s.retired || s.task_id != task_id || s.attempt != attempt {
+            continue
+        }
+        if !orch_attempt_live_any(g, task_id, attempt) {
+            return true
+        }
+        let live = agents.JsonlDriver.is_live(mut s.drv)
+        if !live {
+            match try { agents.JsonlDriver.resume(mut s.drv)? } {
+                .Ok(_) => {},
+                .Err(_) => return false,
+            }
+        }
+        if s.drv.busy {
+            return false
+        }
+        match try { agents.JsonlDriver.prompt(mut s.drv, text)? } {
+            .Ok(_) => return true,
+            .Err(e) => {
+                s.activity = "deliver error: ${agents.lead_cap_text(e.detail, 150u64)}"
+                return false
+            },
+        }
+    }
+    false
+}

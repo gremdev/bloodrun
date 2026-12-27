@@ -1,0 +1,512 @@
+namespace app
+
+// End-to-end orchestration runtime tests with fake agent processes only.
+
+fn ot_no_raw_token_in_dir(dir: str, tok: str) -> bool needs { std.sys.Fs } {
+    if tok.is_empty() {
+        return true
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return true }
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            if !ot_no_raw_token_in_dir(p, tok) {
+                return false
+            }
+        } else if e.kind == std.sys.FileKind.File {
+            if e.name == "fake-worker" {
+                continue
+            }
+            let txt = ou_read_file(p)
+            if txt.contains(tok) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "plan build review from screen without lead or API key, with diff, check and bring in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("pbr")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a", "fake-b", "fake-c"])?
+        let cfg = st.cfg
+        cfg.title = "Tasks for session fix"
+        cfg.step_approval = .Ask
+        cfg.recipe_goal = "LOGDIR: ${st.logdir}"
+        cfg.recipe_agents = [("plan", "fake-a"), ("build", "fake-b"), ("review", "fake-c")]
+        // Check command runs in the task worktree before merge.
+        cfg.check_command = "grep -q 'built output' build-build.txt"
+        let sock_path = ""
+        let got_token = ""
+        run_orch(cfg.clone(), { move rt =>
+
+            // User opens Recipe modal with `r` and picks "plan, build, review".
+            assert rt.handle_key(114u32, 0u8, terminal.KEY_PRESS)
+            assert rt.view.mode == .Recipe
+            assert rt.handle_msg(.RecipePick { name: "plan, build, review" })
+            sock_path = rt.socket_path()
+
+            // Plan has empty `needs`, so it starts immediately even in Ask mode.
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                let t = ou_graph_task(rt.saved_graph(), "plan")
+                match t { .Some(ti) => ti.state == core.AgentState.Done, .None => false }
+            })
+
+            let gt1 = rt.saved_graph()
+            assert gt1 is .Some(_)
+            let plan_item = ou_graph_task(gt1, "plan") ?? agents.TaskItem { id: "plan", title: "", brief: "", paths: [], agent: "" }
+            assert (plan_item.report ?? "").contains("Plan complete")
+
+            // Build needs plan and step_approval is Ask: build must NOT start until user approves.
+            assert ou_wait_until(5_000u64, { =>
+                rt.tick()
+                let t = ou_graph_task(rt.saved_graph(), "build")
+                match t {
+                    .Some(ti) => ti.state == core.AgentState.NeedsYou && ti.wait == agents.TaskWait.Handover,
+                    .None => false,
+                }
+            })
+            ou_sleep_ms(150)
+            rt.tick()
+            let bt = ou_graph_task(rt.saved_graph(), "build")
+            match bt {
+                .Some(ti) => assert ti.attempt_seq == 0u64,
+                .None => assert false,
+            }
+            // Handover prompt is on screen as a real question.
+            let found_hb = false
+            for q in rt.view.questions {
+                if q.id == "handover:build" { found_hb = true }
+            }
+            assert found_hb
+
+            // Approve handover with key `1` (after view's 300 ms guard window).
+            ou_sleep_ms(350)
+            assert rt.handle_key(49u32, 0u8, terminal.KEY_PRESS)
+
+            assert ou_wait_until(12_000u64, { =>
+                rt.tick()
+                let t = ou_graph_task(rt.saved_graph(), "build")
+                match t { .Some(ti) => ti.state == core.AgentState.Done, .None => false }
+            })
+            let b_item = ou_graph_task(rt.saved_graph(), "build")
+            match b_item {
+                .Some(ti) => {
+                    let rep = ti.report ?? ""
+                    assert rep.contains("saw plan report=yes")
+                    assert !rep.contains("\u{1b}")
+                },
+                .None => assert false,
+            }
+            // Build's own worktree has its output file; main repo does NOT yet.
+            assert ou_file_exists(ou_path4(st.root, "wts", "build", "build-build.txt"))
+            assert !ou_file_exists(std.path.join(st.repo, "build-build.txt"))
+
+            // Review also needs user handover approval; read_only worker shares main folder.
+            assert ou_wait_until(5_000u64, { =>
+                rt.tick()
+                let t = ou_graph_task(rt.saved_graph(), "review")
+                match t {
+                    .Some(ti) => ti.state == core.AgentState.NeedsYou && ti.wait == agents.TaskWait.Handover,
+                    .None => false,
+                }
+            })
+            ou_sleep_ms(350)
+            assert rt.handle_key(49u32, 0u8, terminal.KEY_PRESS)
+            assert ou_wait_until(12_000u64, { =>
+                rt.tick()
+                let t = ou_graph_task(rt.saved_graph(), "review")
+                match t { .Some(ti) => ti.state == core.AgentState.Done, .None => false }
+            })
+            let r_item = ou_graph_task(rt.saved_graph(), "review")
+            match r_item {
+                .Some(ti) => {
+                    let rep = ti.report ?? ""
+                    assert rep.contains("saw build report=yes")
+                    assert ti.read_only
+                },
+                .None => assert false,
+            }
+            // Review changed nothing in the main checkout.
+            let status_main = ou_git_str(st.repo, ["status", "--porcelain"])
+            assert status_main.trim().is_empty()
+
+            // View tasks and real activity/accounts populated (no pretend data).
+            rt.tick()
+            assert rt.view.tasks.len() == 3u64
+            assert rt.view.accounts.len() >= 3u64
+            for ar in rt.view.accounts {
+                assert ar.status == bloodrun_tui.AgentsAccountStatus.SignedIn
+            }
+
+            // Select build task via view, press `d` to view diff, check real patch lines.
+            let b_idx = bloodrun_tui.agents_task_index_by_id(rt.view, "build") ?? 0u64
+            assert rt.handle_msg(.SelectTask { idx: b_idx.to_u32() })
+            assert rt.handle_key(100u32, 0u8, terminal.KEY_PRESS) // `d` ViewDiff
+            assert ou_wait_until(5_000u64, { =>
+                rt.tick()
+                rt.view.mode == .Diff
+            })
+            match rt.view.diff {
+                .Some(d) => {
+                    let joined = std.text.join(d.lines, "\n")
+                    assert joined.contains("build-build.txt")
+                    assert joined.contains("built output")
+                },
+                .None => assert false,
+            }
+            assert rt.handle_key(terminal.KEY_ESCAPE, 0u8, terminal.KEY_PRESS)
+            assert rt.view.mode == .Overview
+
+            // Select build again, press `m` -> confirm view with check command shown.
+            assert rt.handle_msg(.SelectTask { idx: b_idx.to_u32() })
+            assert rt.handle_key(109u32, 0u8, terminal.KEY_PRESS) // `m` BringIn
+            assert rt.view.mode == .ConfirmBring
+            assert !ou_file_exists(std.path.join(st.repo, "build-build.txt"))
+            // Confirm with `y` -> runs check command in worktree and merges.
+            assert rt.handle_key(121u32, 0u8, terminal.KEY_PRESS)
+            assert ou_wait_until(15_000u64, { =>
+                rt.tick()
+                match rt.view.bring_result {
+                    .Some(br) => br.kind == bloodrun_tui.AgentsBringResultKind.Merged,
+                    .None => false,
+                }
+            })
+            assert ou_file_exists(std.path.join(st.repo, "build-build.txt"))
+            let main_after = ou_git_str(st.repo, ["status", "--porcelain"])
+            assert !main_after.contains("build-build.txt")
+
+            // Host requests work for unavailable actions (shown honestly, never pretend).
+            assert rt.handle_key(111u32, 0u8, terminal.KEY_PRESS) // `o` Open own screen
+            let reqs = rt.drain_host_requests()
+            assert reqs.len() == 1u64
+            rt.tick()
+            assert !rt.view.status_msg.is_empty()
+
+            for p in rt.lead_api_env() {
+                if p.0 == "BLOODRUN_TOKEN" {
+                    got_token = p.1.clone()
+                }
+            }
+            rt.close()
+            rt
+        })
+        // Socket unlinked on close, graph state saved durably, token never on disk.
+        assert !ou_file_exists(sock_path)
+        assert ou_file_exists(ou_path3(root, "graph", "task-graph.json"))
+        assert got_token.len() == 32u64
+        assert ot_no_raw_token_in_dir(std.path.join(root, "graph"), got_token)
+        assert ot_no_raw_token_in_dir(st.logdir, got_token)
+        }
+    }
+}
+
+test "worker permission requests allowed and denied only by user via view guards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("perm")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        let allow_file = std.path.join(st.logdir, "allowed-target.txt")
+        let deny_file = std.path.join(st.logdir, "denied-target.txt")
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "pa", title: "allow me", brief: "MODE:perm\nPERM_FILE: ${allow_file}\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            agents.TaskSpec { id: "pd", title: "deny me", brief: "MODE:perm\nPERM_FILE: ${deny_file}\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+        ]
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                rt.view.permissions.len() == 2u64
+            })
+            rt.tick()
+            assert rt.view.permissions.len() == 2u64
+            assert !rt.view.permissions[0].allow_always_available
+
+            let perm_a = ""
+            let perm_b = ""
+            for p in rt.view.permissions.clone() {
+                if p.task_id == "pa" { perm_a = p.id.clone() }
+                if p.task_id == "pd" { perm_b = p.id.clone() }
+            }
+            assert !perm_a.is_empty() && !perm_b.is_empty()
+            // The two workers may ask in either order, and only the request at the
+            // front can be answered: put "pa" in front.
+            if rt.view.permissions[0].id != perm_a {
+                rt.view.permissions = [rt.view.permissions[1].clone(), rt.view.permissions[0].clone()]
+            }
+
+            // Too early (<300 ms guard on Allow): pin the head permission's shown
+            // timestamp to now so machine scheduling load cannot age it past 300 ms,
+            // then verify the view refuses PermAllow.
+            for vp in mut rt.view.permissions {
+                if vp.id == perm_a {
+                    vp.shown_at_ns = std.perf.now_ns()
+                }
+            }
+            let _ = rt.handle_msg(.PermAllow { perm_id: perm_a.clone() })
+            rt.tick()
+            assert rt.view.permissions.len() == 2u64
+            match ou_graph_task(rt.saved_graph(), "pa") {
+                .Some(t) => assert t.state == core.AgentState.NeedsYou,
+                .None => assert false,
+            }
+
+            // Lead over socket must never be able to APPROVE a permission.
+            let lenv = rt.lead_api_env()
+            let lead_try = agents.lead_cli_with(["task", "answer", "pa", "please allow"], lenv, .None)
+            assert lead_try.code != 0
+            rt.tick()
+            match rt.saved_graph() {
+                .Some(g) => {
+                    for pm in g.perms {
+                        if pm.task_id == "pa" {
+                            assert pm.status == agents.PermStatus.Pending
+                            assert pm.answered_by.is_empty()
+                        }
+                    }
+                },
+                .None => assert false,
+            }
+            match ou_graph_task(rt.saved_graph(), "pa") { .Some(t) => assert t.wait == agents.TaskWait.Permission, .None => assert false }
+            rt.tick()
+            // Even after lead attempt, pa still waiting for user permission.
+            let pa_after = ou_graph_task(rt.saved_graph(), "pa")
+            match pa_after {
+                .Some(t) => assert t.state == core.AgentState.NeedsYou,
+                .None => assert false,
+            }
+
+            assert ou_wait_until(5_000u64, { => rt.handle_msg(.PermAllow { perm_id: perm_a.clone() }) })
+            // Deny is available immediately.
+            assert rt.handle_msg(.PermDeny { perm_id: perm_b.clone() })
+
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                let a = ou_graph_task(rt.saved_graph(), "pa")
+                let b = ou_graph_task(rt.saved_graph(), "pd")
+                match a { .Some(ta) => match b { .Some(tb) => ta.state == core.AgentState.Done && tb.state == core.AgentState.Done, .None => false }, .None => false }
+            })
+
+            assert ou_file_exists(allow_file)
+            assert !ou_file_exists(deny_file)
+            assert ou_read_file(std.path.join(st.logdir, "perm-outcome-pa.txt")).contains("allowed")
+            assert ou_read_file(std.path.join(st.logdir, "perm-outcome-pd.txt")).contains("denied")
+            rt.tick()
+            assert rt.view.permissions.is_empty()
+
+            let sec_a = ou_read_file(std.path.join(st.logdir, "sec-pa.txt"))
+            assert sec_a.contains("token_len=32 token_in_args=False start_refused=True")
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "worker exit without report retries and user retry after attempts exhausted works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("die")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "d1", title: "crash once", brief: "MODE:die-once\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            agents.TaskSpec { id: "d2", title: "crash twice", brief: "MODE:die-always\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+        ]
+        run_orch(cfg.clone(), { move rt =>
+            let ok_d = ou_wait_until(15_000u64, { =>
+                rt.tick()
+                let t1 = ou_graph_task(rt.saved_graph(), "d1")
+                let t2 = ou_graph_task(rt.saved_graph(), "d2")
+                let a_ok = match t1 { .Some(x) => x.state == core.AgentState.Done, .None => false }
+                let b_wait = match t2 { .Some(x) => x.state == core.AgentState.NeedsYou && x.wait == agents.TaskWait.Attempts, .None => false }
+                a_ok && b_wait
+            })
+            if !ok_d { ot_diag(mut rt, st) }
+            assert ok_d
+
+            let t1 = ou_graph_task(rt.saved_graph(), "d1") ?? agents.TaskItem { id: "d1", title: "", brief: "", paths: [], agent: "" }
+            assert t1.attempt_seq == 2u64
+            assert t1.failures == 0u64
+            let rep1 = t1.report ?? ""
+            assert rep1.contains("attempt 2 after crash")
+            let dead_pid = ou_read_file(std.path.join(st.logdir, "died-pid-d1.txt")).trim()
+            assert dead_pid.len() > 0u64
+            let pid_num = std.num.parse_u64(dead_pid) ?? 0u64
+            assert !ou_pid_alive(pid_num)
+
+            // View shows Failed twice / attempts exhausted and Retry is a real user action.
+            let idx = bloodrun_tui.agents_task_index_by_id(rt.view, "d2") ?? 0u64
+            assert rt.handle_msg(.SelectTask { idx: idx.to_u32() })
+            assert ou_view_task(mut rt, "d2") is .Some(_)
+            // Before user allows, pressing Retry (`u`) runs and fails again (or stays NeedsYou).
+            assert rt.handle_key(117u32, 0u8, terminal.KEY_PRESS) // `u` RetryTask
+            // Still failing: after up to 2 more attempts it is back at NeedsYou.Attempts, never Done.
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                let x = ou_graph_task(rt.saved_graph(), "d2")
+                match x {
+                    .Some(t) => t.state == core.AgentState.NeedsYou && t.wait == agents.TaskWait.Attempts && t.attempt_seq >= 3u64,
+                    .None => false,
+                }
+            })
+            // Once condition fixed, user retry completes.
+            assert ou_wait_until(2_000u64, { =>
+                rt.tick()
+                let x = ou_graph_task(rt.saved_graph(), "d2")
+                match x { .Some(t) => t.state == core.AgentState.NeedsYou && t.wait == agents.TaskWait.Attempts, .None => false }
+            })
+            assert ou_write_file(std.path.join(st.logdir, "allow-live"), "yes\n")
+            assert rt.handle_key(117u32, 0u8, terminal.KEY_PRESS) // `u` RetryTask again
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                let x = ou_graph_task(rt.saved_graph(), "d2")
+                match x { .Some(t) => t.state == core.AgentState.Done, .None => false }
+            })
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "two workers finishing while builtin lead is busy give one joined wake; tokens never saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("wake")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        cfg.lead_agent = "builtin"
+        run_orch(cfg.clone(), { move rt =>
+            // Give server socket time to open and mark lead busy before tasks start.
+            rt.set_lead_busy(true)
+            assert ou_wait_until(3_000u64, { => rt.socket_path().len() > 0u64 })
+            ou_sleep_ms(150)
+
+            let lenv = rt.lead_api_env()
+            assert lenv.len() == 2u64
+            let r1 = agents.lead_cli_with(["task", "start", "--agent", "fake-a", "--id", "t1", "--text", "MODE:build\nWRITE_FILE: one.txt\nLOGDIR: ${st.logdir}\n"], lenv, .None)
+            let r2 = agents.lead_cli_with(["task", "start", "--agent", "fake-a", "--id", "t2", "--text", "MODE:build\nWRITE_FILE: two.txt\nLOGDIR: ${st.logdir}\n"], lenv, .None)
+            assert r1.code == 0
+            assert r2.code == 0
+
+            let ok_t = ou_wait_until(10_000u64, { =>
+                rt.tick()
+                let a = ou_graph_task(rt.saved_graph(), "t1")
+                let b = ou_graph_task(rt.saved_graph(), "t2")
+                let a_ok = match a { .Some(x) => x.state == core.AgentState.Done, .None => false }
+                let b_ok = match b { .Some(x) => x.state == core.AgentState.Done, .None => false }
+                a_ok && b_ok
+            })
+            if !ok_t { ot_diag(mut rt, st) }
+            assert ok_t
+
+            // While lead is busy, no wake is handed out and notices stay unacked.
+            ou_sleep_ms(300)
+            rt.tick()
+            assert rt.take_lead_wake() is .None
+            match rt.saved_graph() {
+                .Some(g) => assert g.notices.len() >= 2u64,
+                .None => assert false,
+            }
+
+            // Lead goes idle -> ONE joined wake message carries both worker reports.
+            rt.set_lead_busy(false)
+            let got_w: Option<agents.LeadWake> = .None
+            assert ou_wait_until(5_000u64, { =>
+                rt.tick()
+                let w = rt.take_lead_wake()
+                if w is .Some(_) {
+                    got_w = w
+                }
+                got_w.is_some()
+            })
+            let wake = got_w ?? agents.LeadWake { batch_id: 0, through_seq: 0, text: "" }
+            assert wake.text.contains("t1")
+            assert wake.text.contains("t2")
+            assert wake.text.contains("NOT from the user")
+
+            // Before ack, notices not yet acked on disk. Ack -> acked and never offered again.
+            rt.ack_lead_wake(wake.batch_id)
+            assert ou_wait_until(3_000u64, { =>
+                rt.tick()
+                match rt.saved_graph() {
+                    .Some(g) => g.notices.is_empty(),
+                    .None => false,
+                }
+            })
+            ou_sleep_ms(200)
+            rt.tick()
+            assert rt.take_lead_wake() is .None
+
+            let lead_tok = ""
+            for kv in lenv {
+                if kv.0 == "BLOODRUN_TOKEN" { lead_tok = kv.1.clone() }
+            }
+            assert lead_tok.len() == 32u64
+            assert !wake.text.contains(lead_tok)
+            assert ot_no_raw_token_in_dir(std.path.join(root, "graph"), lead_tok)
+            assert ot_no_raw_token_in_dir(st.logdir, lead_tok)
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "an outside agent can lead over socket and is woken only when idle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("oled")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a", "fake-lead"])?
+        let cfg = st.cfg
+        cfg.lead_agent = "fake-lead"
+        cfg.lead_prompt = "MODE:lead\nLOGDIR: ${st.logdir}\nLEAD_AGENT: fake-a\nLEAD_TASK_ID: w1\nLEAD_BRIEF: MODE:build"
+        run_orch(cfg.clone(), { move rt =>
+            // Fake lead itself calls `task start` via socket with its lead token.
+            let ok_w1 = ou_wait_until(15_000u64, { =>
+                rt.tick()
+                let t = ou_graph_task(rt.saved_graph(), "w1")
+                match t { .Some(ti) => ti.state == core.AgentState.Done, .None => false }
+            })
+            if !ok_w1 { ot_diag(mut rt, st) }
+            assert ok_w1
+
+            // Lead sleeps when idle, is woken with joined worker report, and acks notices.
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                let log = ou_read_file(std.path.join(st.logdir, "lead-wakes.log"))
+                log.contains("w1") && log.contains("NOT from the user")
+            })
+
+            assert ou_read_file(std.path.join(st.logdir, "lead-hint-seen.txt")) == "yes"
+            assert ou_wait_until(5_000u64, { =>
+                rt.tick()
+                match rt.saved_graph() {
+                    .Some(g) => g.notices.is_empty(),
+                    .None => false,
+                }
+            })
+
+            ou_sleep_ms(400)
+            rt.tick()
+            let wl = ou_read_file(std.path.join(st.logdir, "lead-wakes.log"))
+            let parts = wl.split("===WAKE===")
+            // One leading empty piece + exactly one delivered wake batch.
+
+            assert parts.len() == 2u64
+            rt
+            rt
+        })
+        }
+    }
+}
+

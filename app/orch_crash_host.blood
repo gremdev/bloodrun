@@ -1,0 +1,472 @@
+namespace app.orchhost
+
+// Standalone orchestration host used by app/orch_pty_test.py to test REAL SIGKILL
+// of a running Bloodrun orchestration process and subsequent recovery, plus
+// the real CLI subcommand entry (`lead_cli_env_run`) from separate OS processes.
+// Never starts a real model; uses only the fake connector dir passed to it.
+
+priv fn ch_read(path: str) -> str needs { std.sys.Fs } {
+    let r: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    match r { .Some(t) => t.trim().clone(), .None => "" }
+}
+
+priv fn ch_write(path: str, text: str) needs { std.sys.Fs } {
+    let _ = std.sys.write_text(path, text) ?? ()
+}
+
+priv fn ch_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn ch_now_ns() -> u64 {
+    std.perf.now_ns()
+}
+
+priv fn ch_base_cfg(root: str) -> app.OrchConfig needs { std.sys.Fs } {
+    let conn_line = ch_read(std.path.join(root, "conn.txt"))
+    let agent_id = ch_read(std.path.join(root, "agent.txt"))
+    let check_c = ch_read(std.path.join(root, "check.txt"))
+    app.OrchConfig {
+        repo_root: std.path.join(root, "repo"),
+        graph_dir: std.path.join(root, "graph"),
+        sock_dir: std.path.join(root, "s"),
+        worktree_base: .Some(std.path.join(root, "wts")),
+        connectors_dir: .Some(std.path.join(root, "none-conns")),
+        extra_connectors: if conn_line.is_empty() { [] } else { [conn_line] },
+        accounts_root: .Some(std.path.join(root, "accounts")),
+        lead_agent: "none",
+        step_approval: .Run,
+        max_workers: 4,
+        close_grace_ms: 250,
+        check_command: check_c,
+        new_task_agent: if agent_id.is_empty() { "fake-a" } else { agent_id },
+    }
+}
+
+priv fn ch_victim(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.tasks.Tasks } {
+    let mut_cfg = ch_base_cfg(root)
+    let brief = ch_read(std.path.join(root, "brief.txt"))
+    let agent_id = mut_cfg.new_task_agent.clone()
+    mut_cfg.initial_tasks = [
+        agents.TaskSpec { id: "ct1", title: "crash target", brief: brief, agent: agent_id, needs: [] },
+    ]
+    let mut_code: u8 = 3u8
+    app.run_orch(mut_cfg, { move rt =>
+        let start_ns = ch_now_ns()
+        // Wait until worker attempt 1 is working and wrote its process group ids.
+        loop {
+            rt.tick()
+            let logdir = std.path.join(root, "logs")
+            let found_worker = false
+            if ch_exists(logdir) {
+                let ents = std.sys.Fs.list(logdir) catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+                for e in ents {
+                    if e.name.starts_with("crash-pids-ct1-") {
+                        found_worker = true
+                    }
+                }
+            }
+            if found_worker {
+                break
+            }
+            if ch_now_ns() - start_ns > 20_000_000_000u64 {
+                break
+            }
+            std.time.sleep(std.time.millis(10))
+        }
+        rt.tick()
+        ch_write(std.path.join(root, "victim-ready.flag"), "ready\n")
+        // Wait to be SIGKILLed; safety deadline avoids ever hanging a runaway test.
+        let t0 = ch_now_ns()
+        while ch_now_ns() - t0 < 45_000_000_000u64 {
+            rt.tick()
+            if ch_exists(std.path.join(root, "graceful.flag")) {
+                mut_code = 0u8
+                break
+            }
+            std.time.sleep(std.time.millis(15))
+        }
+        rt
+    })
+    mut_code
+}
+
+priv fn ch_recover(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.tasks.Tasks } {
+    let mut_cfg = ch_base_cfg(root)
+    mut_cfg.initial_tasks = []
+    mut_cfg.auto_continue = false
+    let mut_code: u8 = 1u8
+    app.run_orch(mut_cfg, { move rt =>
+        let t0 = ch_now_ns()
+        while !rt.continue_offered() && ch_now_ns() - t0 < 15_000_000_000u64 {
+            rt.tick()
+            std.time.sleep(std.time.millis(15))
+        }
+        rt.tick()
+        if rt.continue_offered() {
+            ch_write(std.path.join(root, "offer.flag"), std.text.join(rt.continue_summary(), "\n"))
+        }
+        // Hold until external driver confirms orphan processes are dead.
+        let t1 = ch_now_ns()
+        while !ch_exists(std.path.join(root, "go.flag")) && ch_now_ns() - t1 < 25_000_000_000u64 {
+            rt.tick()
+            std.time.sleep(std.time.millis(15))
+        }
+        rt.continue_run()
+        let t2 = ch_now_ns()
+        let done_ok = false
+        while ch_now_ns() - t2 < 25_000_000_000u64 {
+            rt.tick()
+            let g_opt = rt.saved_graph()
+            match g_opt {
+                .Some(g) => {
+                    match agents.TaskGraph.get(g, "ct1") {
+                        .Some(ti) => {
+                            if ti.state == core.AgentState.Done {
+                                done_ok = true
+                                ch_write(std.path.join(root, "recover-result.txt"), "state=Done attempt_seq=${ti.attempt_seq} report=${ti.report ?? ""}\n")
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            if done_ok {
+                break
+            }
+            std.time.sleep(std.time.millis(15))
+        }
+        rt.close()
+        if done_ok {
+            ch_write(std.path.join(root, "recover-closed.flag"), "closed\n")
+            mut_code = 0u8
+        } else {
+            ch_write(std.path.join(root, "recover-error.txt"), rt.view.status_msg)
+        }
+        rt
+    })
+    mut_code
+}
+
+/// Starts a leadless host and exercises `bloodrun cli task ...` as real child
+/// processes (`orch_crash_host cli ...` with lead env in child environment only,
+/// never on argv or in a file). Writes cli-check.txt for the external script.
+priv fn ch_cli_host(root: str, self_bin: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.tasks.Tasks } {
+    let mut_cfg = ch_base_cfg(root)
+    let mut_code: u8 = 1u8
+    app.run_orch(mut_cfg, { move rt =>
+        let ok_sock = true
+        let deadline = ch_now_ns() + 8_000_000_000u64
+        while rt.socket_path().is_empty() && ch_now_ns() < deadline {
+            rt.tick()
+            std.time.sleep(std.time.millis(10))
+        }
+        rt.tick()
+        let _ = ok_sock
+        let lenv = rt.lead_api_env()
+        let logdir = std.path.join(root, "logs")
+        let brief_text = "MODE:generic\nLOGDIR: ${logdir}\n"
+        let brief_path = std.path.join(root, "brief-cli.md")
+        ch_write(brief_path, brief_text)
+        let lines: Vec<str> = []
+
+        // 1. Real subprocess `cli task start` with lead token in env.
+        let r1 = ch_run_cli_subprocess(self_bin, ["task", "start", "--agent", mut_cfg.new_task_agent, "--id", "cli1", "--file", brief_path], lenv)
+        lines.push("START code=${r1.0} text=${r1.1.trim()}")
+
+        // 2. `cli task list` and `cli task show cli1`.
+        let r2 = ch_run_cli_subprocess(self_bin, ["task", "list"], lenv)
+        lines.push("LIST code=${r2.0} text=${r2.1.trim()}")
+
+        // 3. A lead token cannot run `task done` (worker-only): must exit nonzero.
+        let r3 = ch_run_cli_subprocess(self_bin, ["task", "done", "--text", "forged by lead"], lenv)
+        lines.push("LEAD_DONE code=${r3.0} ok=${r3.0 == 0u8}")
+
+        // 4. Worker command `guide orchestrate` needs no socket and prints guide.
+        let r4 = ch_run_cli_subprocess(self_bin, ["guide", "orchestrate"], lenv)
+        lines.push("GUIDE code=${r4.0} has_hint=${r4.1.contains("bloodrun task done")}")
+
+        // Wait for cli1 to complete via runtime (task finishes by worker itself).
+        let t0 = ch_now_ns()
+        let done_ok = false
+        while ch_now_ns() - t0 < 15_000_000_000u64 {
+            rt.tick()
+            match ou_ch_task_state(rt.saved_graph(), "cli1") {
+                .Some(st) => {
+                    if st == core.AgentState.Done {
+                        done_ok = true
+                        break
+                    }
+                },
+                .None => {},
+            }
+            std.time.sleep(std.time.millis(15))
+        }
+        let r5 = ch_run_cli_subprocess(self_bin, ["task", "show", "cli1"], lenv)
+        lines.push("SHOW code=${r5.0} text=${r5.1.trim().replace("\n", " | ")}")
+        lines.push("CLI1_DONE=${done_ok}")
+        ch_write(std.path.join(root, "cli-check.txt"), "${std.text.join(lines, "\n")}\n")
+        if r1.0 == 0u8 && r2.0 == 0u8 && r3.0 != 0u8 && done_ok {
+            mut_code = 0u8
+        }
+        rt.close()
+        rt
+    })
+    mut_code
+}
+
+priv fn ou_ch_task_state(g: Option<agents.TaskGraph>, id: str) -> Option<core.AgentState> {
+    match g {
+        .Some(gg) => {
+            match agents.TaskGraph.get(gg, id) {
+                .Some(t) => .Some(t.state),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn ch_run_cli_subprocess(bin: str, sub: Vec<str>, lenv: Vec<(str, str)>) -> (u8, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let cmd = std.sys.command(bin)
+    let args: Vec<str> = ["cli"]
+    for s in sub { args.push(s.clone()) }
+    cmd.args = args
+    // Inherit clean base environment + explicit BLOODRUN_SOCK / BLOODRUN_TOKEN only in child env.
+    let full_env = agents.build_env_checked(agents.Connector { id: "cli-probe", program: bin.clone(), speaks: agents.Speaks.Screen, start: [] }, std.sys.Env.vars(), .None, lenv, true) ?? []
+    let env_pairs: Vec<str> = []
+    for pair in full_env {
+        env_pairs.push(pair.clone())
+    }
+    env_pairs.push("SSH_CONNECTION=test")
+    env_pairs.push("BLOODRUN_NOTIFY=off")
+    cmd.env = .Some(env_pairs)
+    cmd.timeout_ns = 20_000_000_000u64
+    match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(out) => (ch_exit_code_of(out.status), out.stdout.clone()),
+        .Err(_) => (1u8, "process run error"),
+    }
+}
+
+priv fn ch_exit_code_of(ex: std.sys.Exit) -> u8 {
+    match ex {
+        .Code { code } => code,
+        .Signal { number: _ } => 1u8,
+        .Unknown => 1u8,
+    }
+}
+
+
+/// Reads lines from `<root>/ui-input.txt` (if present) and applies them to the
+/// view like a host key/msg loop, then forwards any host requests.
+priv fn ch_pump_ui_input(root: str, mut rt: app.OrchRuntime) needs { std.sys.Fs } {
+    let p = std.path.join(root, "ui-input.txt")
+    if ch_exists(p) {
+        let txt = ch_read(p)
+        let _ = std.sys.Fs.remove(p) ?? ()
+        for line in txt.split("\n") {
+            let l = line.trim()
+            if l.is_empty() { continue }
+            if l.starts_with("key:") {
+                let code = std.num.parse_u64(l[4..l.len()]) ?? 0u64
+                let _ = rt.handle_key(code.to_u32(), 0u8, 0u8)
+            } else if l == "back" {
+                let _ = rt.handle_msg(.Back)
+            } else if l.starts_with("open-own:") {
+                // handled by host_requests below via message path
+                rt.handle_action(.OpenOwnScreen { task_id: l[9..l.len()].clone() })
+            }
+        }
+        let reqs = rt.drain_host_requests()
+        if !reqs.is_empty() {
+            ch_write(std.path.join(root, "host-requests-seen.txt"), "${reqs.len()}\n")
+        }
+    }
+}
+
+/// Host loop for Bloodrun's own lead loop (`lead_agent = "builtin"`): drives
+/// busy/idle around simulated turns and hands lead wakes into its turn queue.
+priv fn ch_builtin_host(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.tasks.Tasks } {
+    let mut_cfg = ch_base_cfg(root)
+    mut_cfg.lead_agent = "builtin"
+    mut_cfg.auto_continue = true
+    mut_cfg.initial_tasks = []
+    let mut_code: u8 = 0u8
+    app.run_orch(mut_cfg, { move rt =>
+        let brief_path = std.path.join(root, "brief.txt")
+        let t0 = ch_now_ns()
+        while !ch_exists(brief_path) && ch_now_ns() - t0 < 10_000_000_000u64 {
+            rt.tick()
+            std.time.sleep(std.time.millis(15))
+        }
+        let brief = ch_read(brief_path)
+        if !brief.is_empty() {
+            rt.handle_action(.NewTask { text: brief })
+        }
+        let start2 = ch_now_ns()
+        while !ch_exists(std.path.join(root, "stop.flag")) && ch_now_ns() - start2 < 30_000_000_000u64 {
+            rt.tick()
+            ch_pump_ui_input(root, mut rt)
+            match rt.take_lead_wake() {
+                .Some(w) => {
+                    ch_write_append(root, w.text)
+                    rt.set_lead_busy(true)
+                    // Simulated lead turn accepted: ack wake durably, then mark idle.
+                    rt.ack_lead_wake(w.batch_id)
+                    rt.set_lead_busy(false)
+                },
+                .None => {},
+            }
+            std.time.sleep(std.time.millis(15))
+        }
+        rt.close()
+        rt
+    })
+    mut_code
+}
+
+priv fn ch_write_append(root: str, text: str) needs { std.sys.Fs } {
+    let p = std.path.join(root, "builtin-wakes.txt")
+    let old = ch_read(p)
+    ch_write(p, "${old}\n---WAKE---\n${text}")
+}
+
+
+@derive(std.Json)
+priv struct ChToolArgs {
+    pub command: str = ""
+    pub text: str = ""
+}
+
+priv fn ch_second(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.tasks.Tasks } {
+    let mut_cfg = ch_base_cfg(root)
+    mut_cfg.sock_dir = ""
+    mut_cfg.lead_agent = "builtin"
+    let intruder_agent = mut_cfg.new_task_agent.clone()
+    mut_cfg.initial_tasks = [
+        agents.TaskSpec { id: "second-intruder", title: "intruder", brief: "MODE:build\nLOGDIR: ${std.path.join(root, "logs")}\n", agent: intruder_agent },
+    ]
+    let ok_flag = false
+    app.run_orch(mut_cfg.clone(), { move rt =>
+        let t0 = ch_now_ns()
+        while rt.agents_enabled() && ch_now_ns() - t0 < 5_000_000_000u64 {
+            rt.tick()
+            std.time.sleep(std.time.millis(10))
+        }
+        rt.tick()
+        let msg = rt.view.status_msg
+        let one_line = !msg.is_empty() && msg.lines().len() == 1u64 && !msg.contains("\n")
+        let other_line = msg.contains("Another Bloodrun")
+        let intruder_absent = !ch_graph_has_task(rt.saved_graph(), "second-intruder")
+        ch_write(std.path.join(root, "second-result.txt"), "agents_enabled=${rt.agents_enabled()} line_count=${msg.lines().len()} other_line=${other_line} intruder_absent=${intruder_absent}\n")
+        std.time.sleep(std.time.millis(200))
+        rt.tick()
+        let still_off = !rt.agents_enabled()
+        rt.close()
+        let closed_ok = rt.is_closed_done()
+        if !rt.agents_enabled() && one_line && other_line && intruder_absent && still_off && closed_ok {
+            ok_flag = true
+        }
+        rt
+    })
+    if ok_flag { 0u8 } else { 1u8 }
+}
+
+priv fn ch_graph_has_task(g: Option<agents.TaskGraph>, id: str) -> bool {
+    match g {
+        .Some(gg) => agents.TaskGraph.get(gg, id).is_some(),
+        .None => false,
+    }
+}
+
+/// Exercises the `agents` tool bridge in a standalone production host binary.
+priv fn ch_tool_host(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.tasks.Tasks } {
+    let mut_cfg = ch_base_cfg(root)
+    mut_cfg.lead_agent = "builtin"
+    mut_cfg.initial_tasks = []
+    let logdir = std.path.join(root, "logs")
+    let agent_id = mut_cfg.new_task_agent.clone()
+    let ok_flag = false
+    app.run_orch(mut_cfg.clone(), { move rt =>
+        let t0 = ch_now_ns()
+        while rt.socket_path().is_empty() && ch_now_ns() - t0 < 5_000_000_000u64 {
+            rt.tick()
+            std.time.sleep(std.time.millis(10))
+        }
+        let bridge = rt.tool_bridge()
+        let name_ok = app.orch_tool_name() == "agents"
+        let schema_ok = app.orch_tool_schema().contains("command") && !app.orch_tool_description().is_empty()
+        let start_args = std.json.encode(ChToolArgs {
+            command: "task start --agent ${agent_id} --id th1",
+            text: "MODE:build\nWRITE_FILE: th-out.txt\nLOGDIR: ${logdir}\n",
+        })
+        let r_start = app.orch_tool_execute(bridge, start_args, 15_000u64)
+        let r_forbid = app.orch_tool_execute(bridge, std.json.encode(ChToolArgs { command: "task done", text: "forged" }), 10_000u64)
+        let t1 = ch_now_ns()
+        let task_done = false
+        while ch_now_ns() - t1 < 15_000_000_000u64 {
+            rt.tick()
+            if ch_graph_done(rt.saved_graph(), "th1") {
+                task_done = true
+                break
+            }
+            std.time.sleep(std.time.millis(15))
+        }
+        app.orch_tool_bridge_close(bridge)
+        rt.close()
+        let closed_ok = rt.is_closed_done()
+        ch_write(std.path.join(root, "tool-host-result.txt"), "start_ok=${r_start.ok} done_forbidden=${!r_forbid.ok} task_done=${task_done} closed=${closed_ok} schema_ok=${schema_ok}\n")
+        if r_start.ok && !r_forbid.ok && task_done && closed_ok && name_ok && schema_ok {
+            ok_flag = true
+        }
+        rt
+    })
+    if ok_flag { 0u8 } else { 1u8 }
+}
+
+priv fn ch_graph_done(g: Option<agents.TaskGraph>, id: str) -> bool {
+    match g {
+        .Some(gg) => {
+            match agents.TaskGraph.get(gg, id) {
+                .Some(t) => t.state == core.AgentState.Done,
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn ch_dispatch(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix,
+    std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+} {
+    if args.is_empty() {
+        return 2u8
+    }
+    if args[0] == "cli" {
+        let sub = if args.len() > 1u64 { args[1..].to_vec() } else { Vec.new<str>() }
+        let r = agents.lead_cli_env_run(sub)
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(r.text)) ?? ()
+        return r.code
+    }
+    if args[0] == "host" && args.len() >= 4u64 {
+        let root = args[1].clone()
+        let role = args[2].clone()
+        if role == "victim" { return ch_victim(root) }
+        if role == "recover" { return ch_recover(root) }
+        if role == "cli-host" { return ch_cli_host(root, args[3].clone()) }
+        if role == "builtin-host" { return ch_builtin_host(root) }
+        if role == "second" { return ch_second(root) }
+        if role == "tool-host" { return ch_tool_host(root) }
+    }
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            ch_dispatch(std.os.args())
+        }
+    }
+}

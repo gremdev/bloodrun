@@ -1,0 +1,600 @@
+namespace app
+
+// Orchestration runtime.
+//
+// Threading model (mirrors app/ui.blood):
+// - The caller/screen thread owns `OrchRuntime` and its `view` (`AgentsState`).
+//   `tick()` only takes a short mutex copy of plain data from `OrchShared`,
+//   updates the view in memory and enqueues jobs on an unbounded channel with
+//   `try_send`. It never runs git, spawns processes, touches child pipes or
+//   steps `LeadServer`.
+// - A single background engine task (`orch_engine_main`, forked inside
+//   `run_orch`'s `scope`) exclusively owns `LeadServer` (linear), all worker and
+//   outside-lead `JsonlDriver` handles (linear), and `TreeManager`.
+// - Slow work (git worktrees/diffs/bring-in/check command, starting agents) runs
+//   on that background thread, never on the screen thread.
+// - Every graph change initiated from the screen passes `.User` as actor ONLY on
+//   the `OrchJob.UserGraph` path (user input on screen). Lead and worker requests
+//   go exclusively through `LeadServer`'s socket and its tokens.
+
+pub struct OrchModelPrice {
+    pub model: str = ""
+    pub input_micros: u64 = 0
+    pub output_micros: u64 = 0
+    pub cache_read_micros: u64 = 0
+    pub cache_write_micros: u64 = 0
+}
+
+pub struct OrchConfig {
+    pub repo_root: str
+    pub graph_dir: str
+    pub sock_dir: str
+    pub title: str = "Orchestration"
+    pub worktree_base: Option<str> = .None
+    pub connectors_dir: Option<str> = .None
+    pub extra_connectors: Vec<str> = []
+    /// Connector id of the outside lead, `"builtin"` for Bloodrun's own loop
+    /// (driven by app/loop.blood on the UI worker), or `"none"`/`""` for no lead.
+    pub lead_agent: str = "builtin"
+    pub lead_model: Option<str> = .None
+    pub lead_account: Option<str> = .None
+    pub lead_prompt: str = ""
+    pub lead_permission: agents.PermLevel = .Ask
+    pub step_approval: agents.StepApproval = .Ask
+    pub max_workers: u64 = 4
+    pub task_time_limit_ms: u64 = 1_800_000
+    pub total_time_limit_ms: u64 = 0
+    pub task_spend_limit_micros: u64 = 0
+    pub check_command: str = ""
+    pub accounts_root: Option<str> = .None
+    pub model_prices: Vec<OrchModelPrice> = []
+    pub recipe_goal: str = ""
+    /// Role name -> agent connector id overrides for recipes (e.g. plan/build/review).
+    pub recipe_agents: Vec<(str, str)> = []
+    pub new_task_agent: str = ""
+    pub default_model: Option<str> = .None
+    /// Start (after automatic recovery) right away instead of offering to continue.
+    pub auto_continue: bool = false
+    pub close_grace_ms: u64 = 800
+    /// When true, host consumes OpenOwnScreen / AddAgentOrAccount requests and
+    /// the runtime does not show a fallback status line for them.
+    pub host_handles_open: bool = false
+    pub idle_limit_ms: u64 = 0
+    pub max_worker_mem_bytes: u64 = 536_870_912
+    pub max_output_bytes: u64 = 52_428_800
+    pub limits_check_interval_ms: u64 = 3_000
+    pub initial_tasks: Vec<agents.TaskSpec> = []
+    pub usage_retry_after_ms: u64 = 60_000
+    pub recipe_dirs: Vec<str> = []
+    pub recipe_choices: Vec<str> = []
+}
+
+/// Requests for the host UI (app/ui.blood) that only the host can perform.
+@derive(Eq, Show)
+pub enum OrchHostRequest {
+    Back
+    OpenOwnScreen { task_id: str }
+    AddAgentOrAccount
+}
+
+pub enum OrchJob {
+    UserGraph { cmd: agents.GraphCmd }
+    ViewDiff { task_id: str }
+    BringIn { task_id: str }
+    NewTask { text: str }
+    ChooseRecipe { name: str }
+    ContinueRun
+    DismissContinue
+    SetLeadBusy { busy: bool }
+    LeadWakeDelivered { batch_id: u64 }
+    LeadWakeFailed { batch_id: u64 }
+    LeadPermAnswer { id: str, allow: bool, why: str }
+    Shutdown
+}
+
+pub struct OrchLeadPerm {
+    pub id: str
+    pub tool: str = ""
+    pub args: str = ""
+    pub detail: str = ""
+}
+
+/// Plain data shared between the engine thread and the screen thread.
+/// The mutex is never held while doing file, git, socket or child I/O.
+pub struct OrchShared {
+    pub fatal_error: str = ""
+    pub closing: bool = false
+    pub closed_done: bool = false
+    pub continue_offer: bool = false
+    pub continue_summary: Vec<str> = []
+    pub graph: Option<agents.TaskGraph> = .None
+    pub graph_seq: u64 = 0
+    pub accounts: Vec<bloodrun_tui.AgentsAccountRow> = []
+    pub accounts_seq: u64 = 0
+    pub lead_busy: bool = false
+    pub lead_alive: bool = false
+    pub lead_note: str = ""
+    pub lead_seq: u64 = 0
+    pub activities: Vec<(str, str)> = []
+    pub diff: Option<bloodrun_tui.AgentsDiffState> = .None
+    pub diff_seq: u64 = 0
+    pub bring: Option<bloodrun_tui.AgentsBringResult> = .None
+    pub bring_seq: u64 = 0
+    pub status_msg: str = ""
+    pub status_is_error: bool = false
+    pub status_seq: u64 = 0
+    pub host_requests: Vec<OrchHostRequest> = []
+    pub builtin_wake: Option<agents.LeadWake> = .None
+    pub sock_path: str = ""
+    pub agent_choices: Vec<str> = []
+    pub lead_perms: Vec<OrchLeadPerm> = []
+    pub lead_env: Vec<(str, str)> = []
+    pub agents_enabled: bool = true
+    pub mem_labels: Vec<(str, str)> = []
+    pub mem_seq: u64 = 0
+}
+
+/// Small snapshot of `OrchShared` pulled on `tick()`: the large `graph` and
+/// `accounts` values are only cloned when their sequence changed.
+priv struct OrchTickPull {
+    fatal_error: str
+    mem_seq: u64
+    mem_labels: Vec<(str, str)>
+    activities: Vec<(str, str)>
+    continue_offer: bool
+    graph_seq: u64
+    graph: Option<agents.TaskGraph>
+    accounts_seq: u64
+    accounts: Vec<bloodrun_tui.AgentsAccountRow>
+    agent_choices: Vec<str>
+    lead_seq: u64
+    lead_busy: bool
+    lead_note: str
+    diff_seq: u64
+    diff: Option<bloodrun_tui.AgentsDiffState>
+    bring_seq: u64
+    bring: Option<bloodrun_tui.AgentsBringResult>
+    status_seq: u64
+    status_msg: str
+    status_is_error: bool
+}
+
+/// The object the main loop calls every tick. Never blocks on I/O or slow work.
+pub struct OrchRuntime {
+    pub view: bloodrun_tui.AgentsState
+    pub cfg: OrchConfig
+    pub closed: bool = false
+    sink: std.sync.Sink<OrchJob>
+    shared: std.sync.Shared<std.sync.Mutex<OrchShared>>
+    last_graph_seq: u64 = 0
+    last_accounts_seq: u64 = 0
+    last_lead_seq: u64 = 0
+    last_diff_seq: u64 = 0
+    last_bring_seq: u64 = 0
+    last_status_seq: u64 = 0
+    last_mem_seq: u64 = 0
+    tool_inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>
+    pending_diff_task: str = ""
+}
+
+/// One loop tick on the caller's thread: non-blocking, in-memory only.
+pub fn OrchRuntime.tick(mut rt: OrchRuntime) {
+    if rt.closed {
+        return
+    }
+    let last_gs = rt.last_graph_seq
+    let last_as = rt.last_accounts_seq
+    let last_ds = rt.last_diff_seq
+    let last_bs = rt.last_bring_seq
+    let last_ms_mem = rt.last_mem_seq
+    let pull: OrchTickPull = std.sync.Shared.with_mutex<OrchShared, OrchTickPull>(rt.shared, { s =>
+        let g_take: Option<agents.TaskGraph> = if s.graph_seq != last_gs { s.graph.clone() } else { .None }
+        let a_take: Vec<bloodrun_tui.AgentsAccountRow> = if s.accounts_seq != last_as { s.accounts.clone() } else { Vec.new<bloodrun_tui.AgentsAccountRow>() }
+        OrchTickPull {
+            fatal_error: s.fatal_error.clone(),
+            mem_seq: s.mem_seq,
+            mem_labels: if s.mem_seq != last_ms_mem { s.mem_labels.clone() } else { Vec.new<(str, str)>() },
+            activities: if s.graph_seq != last_gs { s.activities.clone() } else { Vec.new<(str, str)>() },
+            continue_offer: s.continue_offer,
+            graph_seq: s.graph_seq,
+            graph: g_take,
+            accounts_seq: s.accounts_seq,
+            accounts: a_take,
+            agent_choices: if s.accounts_seq != last_as { s.agent_choices.clone() } else { Vec.new<str>() },
+            lead_seq: s.lead_seq,
+            lead_busy: s.lead_busy,
+            lead_note: s.lead_note.clone(),
+            diff_seq: s.diff_seq,
+            diff: if s.diff_seq != last_ds { s.diff.clone() } else { .None },
+            bring_seq: s.bring_seq,
+            bring: if s.bring_seq != last_bs { s.bring.clone() } else { .None },
+            status_seq: s.status_seq,
+            status_msg: s.status_msg.clone(),
+            status_is_error: s.status_is_error,
+        }
+    })
+    if pull.fatal_error.len() > 0u64 && rt.view.status_msg != pull.fatal_error {
+        rt.view.status_msg = pull.fatal_error.clone()
+        rt.view.status_is_error = true
+    }
+    if pull.graph_seq != rt.last_graph_seq {
+        rt.last_graph_seq = pull.graph_seq
+        match pull.graph {
+            .Some(g) => orch_apply_graph_to_view(mut rt.view, g, pull.activities, rt.cfg.check_command.clone()),
+            .None => {},
+        }
+    }
+    if pull.accounts_seq != rt.last_accounts_seq {
+        rt.last_accounts_seq = pull.accounts_seq
+        rt.view.accounts = pull.accounts.clone()
+        rt.view.agent_choices = pull.agent_choices.clone()
+        rt.view.recipes = if rt.cfg.recipe_choices.is_empty() { ["plan, build, review"] } else { rt.cfg.recipe_choices.clone() }
+    }
+    if pull.lead_seq != rt.last_lead_seq {
+        rt.last_lead_seq = pull.lead_seq
+        orch_apply_lead_to_view(mut rt.view, pull.lead_busy, pull.lead_note.clone(), rt.cfg.lead_agent.clone())
+    }
+    if pull.diff_seq != rt.last_diff_seq {
+        rt.last_diff_seq = pull.diff_seq
+        if pull.diff is .Some(_) {
+            let d_opt = pull.diff
+            match d_opt {
+                .Some(d) => {
+                    if !rt.pending_diff_task.is_empty() && rt.pending_diff_task == d.task_id {
+                        bloodrun_tui.agents_open_diff(mut rt.view, d)
+                        rt.pending_diff_task = ""
+                    } else if rt.view.mode == .Diff {
+                        rt.view.diff = .Some(d.clone())
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    if pull.bring_seq != rt.last_bring_seq {
+        rt.last_bring_seq = pull.bring_seq
+        if pull.bring is .Some(_) {
+            let br_opt = pull.bring
+            match br_opt {
+                .Some(br) => bloodrun_tui.agents_set_bring_result(mut rt.view, br),
+                .None => {},
+            }
+        }
+    }
+    if pull.status_seq != rt.last_status_seq {
+        rt.last_status_seq = pull.status_seq
+        rt.view.status_msg = pull.status_msg.clone()
+        rt.view.status_is_error = pull.status_is_error
+    }
+    if pull.mem_seq != rt.last_mem_seq {
+        rt.last_mem_seq = pull.mem_seq
+        for i in 0..rt.view.tasks.len() {
+            for kv in pull.mem_labels {
+                if rt.view.tasks[i].id == kv.0 {
+                    rt.view.tasks[i].memory_label = kv.1.clone()
+                }
+            }
+        }
+    }
+    let acts = bloodrun_tui.agents_drain_actions(mut rt.view)
+    for act in acts {
+        orch_dispatch_view_action(mut rt, act)
+    }
+}
+
+pub fn OrchRuntime.resize(mut rt: OrchRuntime, cols: u16, rows: u16) {
+    bloodrun_tui.agents_resize(mut rt.view, cols, rows)
+}
+
+pub fn OrchRuntime.handle_msg(mut rt: OrchRuntime, msg: bloodrun_tui.AgentsMsg) -> bool {
+    if rt.closed {
+        return false
+    }
+    let ok = bloodrun_tui.agents_handle_msg(mut rt.view, msg, std.perf.now_ns())
+    if msg is .Back {
+        rt.pending_diff_task = ""
+    }
+    let acts = bloodrun_tui.agents_drain_actions(mut rt.view)
+    for act in acts {
+        orch_dispatch_view_action(mut rt, act)
+    }
+    ok
+}
+
+pub fn OrchRuntime.handle_key(mut rt: OrchRuntime, code: u32, mods: u8, kind: u8) -> bool {
+    if rt.closed {
+        return false
+    }
+    let ok = bloodrun_tui.agents_handle_key(mut rt.view, code, mods, kind, std.perf.now_ns())
+    if code == terminal.KEY_ESCAPE {
+        rt.pending_diff_task = ""
+    }
+    let acts = bloodrun_tui.agents_drain_actions(mut rt.view)
+    for act in acts {
+        orch_dispatch_view_action(mut rt, act)
+    }
+    ok
+}
+
+/// Directly apply one view action as a user action on screen.
+pub fn OrchRuntime.handle_action(mut rt: OrchRuntime, act: bloodrun_tui.AgentsAction) {
+    orch_dispatch_view_action(mut rt, act)
+}
+
+priv fn orch_dispatch_view_action(mut rt: OrchRuntime, act: bloodrun_tui.AgentsAction) {
+    if rt.closed {
+        return
+    }
+    match act {
+        .Back => {
+            orch_push_host_request(rt.shared, .Back)
+        }
+        .AnswerQuestion { question_id, task_id, attempt: _, text } => {
+            if question_id == "handover:${task_id}" {
+                if text == "Start step" {
+                    let _ = rt.sink.try_send(.UserGraph { cmd: .ApproveStep { task_id: task_id.clone() } })
+                } else {
+                    orch_publish_status(rt.shared, "Step not approved; still waiting for step approval.", false)
+                }
+            } else {
+                let _ = rt.sink.try_send(.UserGraph { cmd: .Answer { task_id: task_id.clone(), question_id: question_id.clone(), text: text.clone() } })
+            }
+        }
+        .AnswerPermission { perm_id, task_id: _, attempt: _, allow, always: _ } => {
+            let _ = rt.sink.try_send(.UserGraph { cmd: .PermAnswer { id: perm_id.clone(), allow: allow, why: "" } })
+        }
+        .ViewDiff { task_id } => {
+            rt.pending_diff_task = task_id.clone()
+            orch_publish_status(rt.shared, "Reading worktree diff...", false)
+            let _ = rt.sink.try_send(.ViewDiff { task_id: task_id.clone() })
+        }
+        .BringIn { task_id } => {
+            orch_publish_status(rt.shared, "Bringing changes in (running check and merge)...", false)
+            let _ = rt.sink.try_send(.BringIn { task_id: task_id.clone() })
+        }
+        .OpenOwnScreen { task_id } => {
+            orch_push_host_request(rt.shared, .OpenOwnScreen { task_id: task_id.clone() })
+            if !rt.cfg.host_handles_open {
+                orch_publish_status(rt.shared, "Open own screen is not available in this view; activity and report are shown above.", false)
+            }
+        }
+        .StopTask { task_id } => {
+            let _ = rt.sink.try_send(.UserGraph { cmd: .Stop { task_id: task_id.clone(), reason: "stopped by user on agents screen" } })
+        }
+        .RetryTask { task_id } => {
+            let _ = rt.sink.try_send(.UserGraph { cmd: .Retry { task_id: task_id.clone() } })
+        }
+        .ReassignTask { task_id, agent } => {
+            let _ = rt.sink.try_send(.UserGraph { cmd: .Reassign { task_id: task_id.clone(), agent: agent.clone() } })
+        }
+        .NewTask { text } => {
+            let _ = rt.sink.try_send(.NewTask { text: text.clone() })
+        }
+        .ToggleStepApproval { mode } => {
+            let m: agents.StepApproval = match mode {
+                bloodrun_tui.AgentsStepMode.Ask => agents.StepApproval.Ask
+                bloodrun_tui.AgentsStepMode.Run => agents.StepApproval.Run
+            }
+            let _ = rt.sink.try_send(.UserGraph { cmd: .SetApproval { mode: m } })
+        }
+        .ChooseRecipe { name } => {
+            let _ = rt.sink.try_send(.ChooseRecipe { name: name.clone() })
+        }
+        .AddAgentOrAccount => {
+            orch_push_host_request(rt.shared, .AddAgentOrAccount)
+            if !rt.cfg.host_handles_open {
+                orch_publish_status(rt.shared, "Adding an agent or account is done from the main screen's agent setup.", false)
+            }
+        }
+    }
+}
+
+priv fn orch_push_host_request(sh: std.sync.Shared<std.sync.Mutex<OrchShared>>, req: OrchHostRequest) {
+    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s =>
+        s.host_requests.push(req.clone())
+    })
+}
+
+priv fn orch_publish_status(sh: std.sync.Shared<std.sync.Mutex<OrchShared>>, msg: str, is_err: bool) {
+    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s =>
+        s.status_msg = msg.clone()
+        s.status_is_error = is_err
+        s.status_seq += 1u64
+    })
+}
+
+/// Drains requests the host UI should act on (back, own screen, add account).
+pub fn OrchRuntime.drain_host_requests(rt: OrchRuntime) -> Vec<OrchHostRequest> {
+    std.sync.Shared.with_mutex<OrchShared, Vec<OrchHostRequest>>(rt.shared, { mut s =>
+        std.mem.take(mut s.host_requests)
+    })
+}
+
+pub fn OrchRuntime.continue_offered(rt: OrchRuntime) -> bool {
+    std.sync.Shared.with_mutex<OrchShared, bool>(rt.shared, { s => s.continue_offer })
+}
+
+pub fn OrchRuntime.continue_summary(rt: OrchRuntime) -> Vec<str> {
+    std.sync.Shared.with_mutex<OrchShared, Vec<str>>(rt.shared, { s => s.continue_summary.clone() })
+}
+
+/// User chose to continue the recovered run. Unblocks graph scheduling and
+/// runs the graph's `recover` (stopping interrupted attempts first).
+pub fn OrchRuntime.continue_run(rt: OrchRuntime) {
+    let _ = rt.sink.try_send(.ContinueRun)
+}
+
+/// User chose not to continue right now; keeps the run held until `continue_run`.
+pub fn OrchRuntime.dismiss_continue(rt: OrchRuntime) {
+    let _ = rt.sink.try_send(.DismissContinue)
+}
+
+/// For Bloodrun's own lead loop in app/ui.blood: mark lead turn busy/idle.
+pub fn OrchRuntime.set_lead_busy(mut rt: OrchRuntime, busy: bool) {
+    std.sync.Shared.with_mutex<OrchShared, ()>(rt.shared, { mut s =>
+        s.lead_busy = busy
+        s.lead_seq += 1u64
+    })
+    let _ = rt.sink.try_send(.SetLeadBusy { busy: busy })
+}
+
+/// For Bloodrun's own lead loop: take the pending wake message to hand to
+/// `Loop.run_turn` / `WorkerJob.RunTurn`. `w.text` already carries the
+/// "NOT from the user" worker-data header. After the turn is accepted, call
+/// `ack_lead_wake(w.batch_id)`; if it could not be handed over, call
+/// `fail_lead_wake(w.batch_id)`.
+pub fn OrchRuntime.take_lead_wake(rt: OrchRuntime) -> Option<agents.LeadWake> {
+    std.sync.Shared.with_mutex<OrchShared, Option<agents.LeadWake>>(rt.shared, { mut s =>
+        let w = s.builtin_wake.clone()
+        s.builtin_wake = .None
+        w
+    })
+}
+
+pub fn OrchRuntime.ack_lead_wake(rt: OrchRuntime, batch_id: u64) {
+    let _ = rt.sink.try_send(.LeadWakeDelivered { batch_id: batch_id })
+}
+
+pub fn OrchRuntime.fail_lead_wake(rt: OrchRuntime, batch_id: u64) {
+    let _ = rt.sink.try_send(.LeadWakeFailed { batch_id: batch_id })
+}
+
+/// Pending permission prompts raised by an outside lead process (never shown
+/// as worker graph permissions; only the user's own UI answers them).
+pub fn OrchRuntime.lead_permissions(rt: OrchRuntime) -> Vec<OrchLeadPerm> {
+    std.sync.Shared.with_mutex<OrchShared, Vec<OrchLeadPerm>>(rt.shared, { s => s.lead_perms.clone() })
+}
+
+/// User's own decision on an outside lead's permission prompt.
+pub fn OrchRuntime.answer_lead_permission(rt: OrchRuntime, id: str, allow: bool, why: str) {
+    std.sync.Shared.with_mutex<OrchShared, ()>(rt.shared, { mut s =>
+        let kept: Vec<OrchLeadPerm> = []
+        for p in s.lead_perms {
+            if p.id != id {
+                kept.push(p.clone())
+            }
+        }
+        s.lead_perms = kept
+    })
+    let _ = rt.sink.try_send(.LeadPermAnswer { id: id.clone(), allow: allow, why: why.clone() })
+}
+
+pub fn OrchRuntime.saved_graph(rt: OrchRuntime) -> Option<agents.TaskGraph> {
+    std.sync.Shared.with_mutex<OrchShared, Option<agents.TaskGraph>>(rt.shared, { s => s.graph.clone() })
+}
+
+/// False when this Bloodrun shares a graph folder already owned by another
+/// running Bloodrun, so agents were disabled here rather than started twice.
+pub fn OrchRuntime.agents_enabled(rt: OrchRuntime) -> bool {
+    std.sync.Shared.with_mutex<OrchShared, bool>(rt.shared, { s => s.agents_enabled })
+}
+
+/// Creates an `agents` tool bridge for Bloodrun's own loop. Calls are handled
+/// in memory on the engine thread with the lead's identity — no token ever
+/// touches a shell, environment variable, file or log.
+pub fn OrchRuntime.tool_bridge(rt: OrchRuntime) -> OrchToolBridge {
+    OrchToolBridge { inbox: rt.tool_inbox.share() }
+}
+
+pub fn OrchRuntime.is_closed_done(rt: OrchRuntime) -> bool {
+    std.sync.Shared.with_mutex<OrchShared, bool>(rt.shared, { s => s.closed_done })
+}
+
+/// Path of the private orchestration socket (no token).
+pub fn OrchRuntime.socket_path(rt: OrchRuntime) -> str {
+    std.sync.Shared.with_mutex<OrchShared, str>(rt.shared, { s => s.sock_path.clone() })
+}
+
+/// In-memory lead socket/token pairs for direct in-process API calls ONLY.
+/// Never put these into any shell environment, argv or `Toolbox` shell env:
+/// Bloodrun's own lead uses the `agents` tool instead (zero tokens in shell).
+pub fn OrchRuntime.lead_api_env(rt: OrchRuntime) -> Vec<(str, str)> {
+    std.sync.Shared.with_mutex<OrchShared, Vec<(str, str)>>(rt.shared, { s => s.lead_env.clone() })
+}
+
+/// Graceful close: stops workers and their children cleanly and keeps saved state.
+/// Blocks the caller (bounded) so call from shutdown path, not from rendering.
+/// `run_orch` also always shuts down cleanly on exit.
+pub fn OrchRuntime.close(mut rt: OrchRuntime) needs { std.sys.Clock } {
+    if rt.closed {
+        return
+    }
+    rt.closed = true
+    rt.view.actions = []
+    std.sync.Shared.with_mutex<OrchShared, ()>(rt.shared, { mut s =>
+        s.closing = true
+    })
+    let _ = rt.sink.try_send(.Shutdown)
+    let deadline = std.perf.now_ns() + 15_000_000_000u64
+    loop {
+        let done = std.sync.Shared.with_mutex<OrchShared, bool>(rt.shared, { s => s.closed_done })
+        if done || std.perf.now_ns() >= deadline {
+            break
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+/// Runs the orchestration runtime with its background engine task inside one
+/// Blood `scope`. The engine (and the git pool it manages in its own scope)
+/// always shuts down and joins cleanly before `run_orch` returns.
+@inline
+pub fn run_orch(cfg: OrchConfig, body: (move OrchRuntime) -> OrchRuntime) -> () needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let job_ch = std.sync.Channel.new<OrchJob>(0u64)
+    let job_sink = job_ch.sink()
+    let sh = std.sync.Shared.new_mutex<OrchShared>(OrchShared {})
+    let tool_inbox_root = std.sync.Shared.new_mutex<OrchToolInbox>(OrchToolInbox {})
+    let title = cfg.title.clone()
+    let palette = bloodrun_tui.palette_dark()
+    let lead_state = bloodrun_tui.AgentsLeadState { name: cfg.lead_agent.clone(), sleeping: true, note: "starting" }
+    let mut_view = bloodrun_tui.AgentsState.new(title, lead_state, [], [], 100u16, 30u16, palette)
+    mut_view.step_mode = match cfg.step_approval {
+        .Ask => bloodrun_tui.AgentsStepMode.Ask
+        .Run => bloodrun_tui.AgentsStepMode.Run
+    }
+    let view = mut_view
+    let worker_cfg = cfg.clone()
+    // Caller root (app/main.blood's `main` or test root) already provides
+    // `std.sys.Env.Snapshot` above `run_orch`, so `std.sys.Env` reaching forks
+    // is the shareable snapshot, never raw C `environ`.
+    scope {
+        let worker = fork {
+            orch_engine_main(job_ch, tool_inbox_root.share(), worker_cfg, sh)
+        }
+        let rt = OrchRuntime {
+            view: view,
+            cfg: cfg.clone(),
+            closed: false,
+            sink: job_sink.share(),
+            shared: sh.share(),
+            tool_inbox: tool_inbox_root.share(),
+        }
+        let rt_back = body(move rt)
+        if !rt_back.closed {
+            rt_back.close()
+        }
+        std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s => s.closing = true })
+        let _ = job_sink.try_send(.Shutdown)
+        std.sync.Channel.close(job_ch)
+        match std.tasks.Task.join(move worker) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        std.sync.Sink.release(move rt_back.sink)
+        std.sync.Shared.release_mutex(move rt_back.shared)
+        std.sync.Shared.release_mutex(move rt_back.tool_inbox)
+    }
+    std.sync.Sink.release(move job_sink)
+    std.sync.Channel.release(move job_ch)
+    std.sync.Shared.release_mutex(move sh)
+    std.sync.Shared.release_mutex(move tool_inbox_root)
+}

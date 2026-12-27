@@ -1,0 +1,1326 @@
+namespace app
+
+// Background engine loop for orchestration. Owns `LeadServer` (linear), all
+// worker/outside-lead `JsonlDriver` handles (linear) and `TreeManager` on its
+// own task; the screen thread never calls into here directly.
+
+priv fn orch_now_ms() -> u64 needs { std.sys.Clock } {
+    agents.clock_ms()
+}
+
+priv fn orch_next_tick_ms(prev: u64, wall: u64) -> u64 {
+    if wall > prev { wall } else { prev + 1u64 }
+}
+
+priv fn orch_is_usage_limit_msg(msg: str) -> bool {
+    let low = msg.lower()
+    low.contains("rate limit") || low.contains("rate_limit") || low.contains("usage limit") || low.contains("usagelimit") || low.contains("quota exceeded") || low.contains("429 too many")
+}
+
+priv fn orch_store_set_fatal(sh: std.sync.Shared<std.sync.Mutex<OrchShared>>, msg: str) {
+    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s =>
+        s.fatal_error = msg.clone()
+        s.status_msg = msg.clone()
+        s.status_is_error = true
+        s.status_seq += 1u64
+    })
+}
+
+priv fn orch_store_status(sh: std.sync.Shared<std.sync.Mutex<OrchShared>>, msg: str, is_err: bool) {
+    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s =>
+        s.status_msg = msg.clone()
+        s.status_is_error = is_err
+        s.status_seq += 1u64
+    })
+}
+
+priv fn orch_store_bring(sh: std.sync.Shared<std.sync.Mutex<OrchShared>>, br: bloodrun_tui.AgentsBringResult) {
+    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s =>
+        s.bring = .Some(br.clone())
+        s.bring_seq += 1u64
+    })
+}
+
+priv fn orch_store_diff(sh: std.sync.Shared<std.sync.Mutex<OrchShared>>, d: Option<bloodrun_tui.AgentsDiffState>, note: str) {
+    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s =>
+        if d is .Some(_) {
+            s.diff = d.clone()
+        }
+        s.diff_seq += 1u64
+        if !note.is_empty() {
+            s.status_msg = note.clone()
+            s.status_is_error = false
+            s.status_seq += 1u64
+        }
+    })
+}
+
+priv fn orch_shared_closing(sh: std.sync.Shared<std.sync.Mutex<OrchShared>>) -> bool {
+    std.sync.Shared.with_mutex<OrchShared, bool>(sh, { s => s.closing })
+}
+
+priv fn orch_upstream_context(g: agents.TaskGraph, t: agents.TaskItem) -> str {
+    let parts: Vec<str> = []
+    for need_id in t.needs {
+        if agents.TaskGraph.get(g, need_id) is .Some(up) {
+            if up.report is .Some(_) {
+                parts.push("[${up.title} (${up.id}) report]\n${up.report ?? ""}")
+            }
+        }
+    }
+    if parts.is_empty() {
+        return ""
+    }
+    "\n\nContext from earlier tasks:\n${std.text.join(parts, "\n\n")}"
+}
+
+/// Adds task specs to an open `GraphRunner` and applies `GraphCmd.Start` with
+/// the given actor. Rolls back unpersisted pushes if `apply` refuses.
+priv fn orch_add_task_specs(mut srv: agents.LeadServer, specs: Vec<agents.TaskSpec>, move actor: agents.Actor, now_ms: u64, req_id: str) -> () needs { std.sys.Fs } fails { agents.TaskFail } {
+    if specs.is_empty() {
+        return
+    }
+    let combined = srv.runner.graph.tasks.clone()
+    let items: Vec<agents.TaskItem> = []
+    for spec in specs {
+        let item = agents.TaskItem.from_spec(spec)
+        combined.push(item.clone())
+        items.push(item)
+    }
+    agents.validate_task_items(combined)?
+    let n_push = items.len()
+    for it in items {
+        srv.runner.graph.tasks.push(it.clone())
+    }
+    let first_id = srv.runner.graph.tasks[srv.runner.graph.tasks.len() - n_push].id.clone()
+    let applied: Result<Vec<agents.TaskEffect>, agents.TaskFail> = try { srv.runner.apply(agents.GraphRequest {
+        cmd: agents.GraphCmd.Start { task_id: first_id },
+        now_ms: now_ms,
+        actor: actor,
+        id: req_id.clone(),
+    })? }
+    match applied {
+        .Ok(_) => {},
+        .Err(e) => {
+            let ids: Set<str> = Set.new()
+            for sp in specs {
+                let _ = ids.insert(sp.id.clone())
+            }
+            let kept: Vec<agents.TaskItem> = []
+            for t in srv.runner.graph.tasks {
+                if !ids.contains(t.id.clone()) {
+                    kept.push(t.clone())
+                }
+            }
+            srv.runner.graph.tasks = kept
+            fail e
+        },
+    }
+}
+
+priv fn orch_map_recipe_agent_name(raw: str, cat: OrchAgentCatalog) -> str {
+    if raw == "claude" && orch_find_loaded(cat, "claude").is_none() && orch_find_loaded(cat, "claude-code").is_some() {
+        return "claude-code"
+    }
+    raw.clone()
+}
+
+priv fn orch_recipe_fail(msg: str) -> agents.TaskFail {
+    agents.TaskFail { reason: msg.clone() }
+}
+
+priv fn orch_apply_recipe_choice(
+    mut srv: agents.LeadServer,
+    name: str,
+    cfg: OrchConfig,
+    cat: OrchAgentCatalog,
+    now_ms: u64,
+) -> () needs { std.sys.Fs, std.sys.Random } fails { agents.TaskFail } {
+    let base_recipe = if name == "plan, build, review" || name == "plan-build-review" || name.is_empty() {
+        agents.default_recipe()?
+    } else {
+        agents.read_named_recipe(name, cfg.recipe_dirs)?
+    }
+    let mapped_roles: Vec<agents.RecipeRole> = []
+    for role in base_recipe.roles {
+        let role_agent = role.agent.clone()
+        for kv in cfg.recipe_agents {
+            if kv.0 == role.name {
+                role_agent = kv.1.clone()
+            }
+        }
+        let final_agent = orch_map_recipe_agent_name(role_agent, cat)
+        if orch_find_loaded(cat, final_agent).is_none() {
+            fail orch_recipe_fail("recipe role '${role.name}' names agent '${final_agent}' which is not connected or enabled")
+        }
+        mapped_roles.push(agents.RecipeRole {
+            name: role.name.clone(),
+            agent: final_agent,
+            model: role.model.clone(),
+            account: role.account.clone(),
+            needs: role.needs.clone(),
+            read_only: role.read_only,
+        })
+    }
+    let r = agents.Recipe { name: base_recipe.name.clone(), roles: mapped_roles, instructions: base_recipe.instructions.clone() }
+    let raw_specs = agents.recipe_specs(r, cfg.recipe_goal)
+    let id_map: Vec<(str, str)> = []
+    let out_specs: Vec<agents.TaskSpec> = []
+    for sp in raw_specs {
+        let base_id = if agents.valid_task_id(sp.id) { sp.id.clone() } else { "role-${agents.lead_random_token()[0..10]}" }
+        let chosen_id = orch_unused_task_id(srv.runner.graph, base_id)
+        id_map.push((sp.id.clone(), chosen_id.clone()))
+        out_specs.push(agents.TaskSpec {
+            id: chosen_id,
+            title: sp.title.clone(),
+            brief: sp.brief.clone(),
+            agent: sp.agent.clone(),
+            model: sp.model.clone(),
+            account: sp.account.clone(),
+            needs: sp.needs.clone(),
+            paths: sp.paths.clone(),
+            read_only: sp.read_only,
+            perm_level: sp.perm_level,
+        })
+    }
+    // Remap `needs` role ids to the chosen (possibly suffixed) task ids.
+    let final_specs: Vec<agents.TaskSpec> = []
+    for sp in out_specs {
+        let new_needs: Vec<str> = []
+        for n in sp.needs {
+            new_needs.push(orch_mapped_id(id_map, n))
+        }
+        final_specs.push(agents.TaskSpec {
+            id: sp.id.clone(),
+            title: sp.title.clone(),
+            brief: sp.brief.clone(),
+            agent: sp.agent.clone(),
+            model: sp.model.clone(),
+            account: sp.account.clone(),
+            needs: new_needs,
+            paths: sp.paths.clone(),
+            read_only: sp.read_only,
+            perm_level: sp.perm_level,
+        })
+    }
+    orch_add_task_specs(mut srv, final_specs, agents.Actor.User, now_ms, "recipe-${agents.lead_random_token()}")?
+}
+
+priv fn orch_mapped_id(pairs: Vec<(str, str)>, key: str) -> str {
+    for kv in pairs {
+        if kv.0 == key {
+            return kv.1.clone()
+        }
+    }
+    key.clone()
+}
+
+priv fn orch_unused_task_id(g: agents.TaskGraph, base_id: str) -> str needs { std.sys.Random } {
+    if agents.TaskGraph.get(g, base_id).is_none() {
+        return base_id.clone()
+    }
+    for n in 2..10000u64 {
+        let cand = "${base_id}-${n}"
+        if agents.TaskGraph.get(g, cand).is_none() && cand.len() <= 80u64 {
+            return cand
+        }
+    }
+    "${base_id}-${agents.lead_random_token()[0..8]}"
+}
+
+priv fn orch_has_live_slot(slots: Vec<OrchWorkerSlot>, task_id: str, attempt: u64) -> bool {
+    for s in slots {
+        if !s.is_lead && !s.retired && s.task_id == task_id && s.attempt == attempt {
+            return true
+        }
+    }
+    false
+}
+
+priv fn orch_spawn_worker_on_cwd(
+    mut slots: Vec<OrchWorkerSlot>,
+    mut srv: agents.LeadServer,
+    loaded: agents.LoadedConnector,
+    task_id: str,
+    attempt: u64,
+    agent: str,
+    model: Option<str>,
+    account: Option<str>,
+    brief: str,
+    read_only: bool,
+    cwd: str,
+    store: Option<agents.AccountStore>,
+    cfg: OrchConfig,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let ad_res = orch_account_dir_for(store, loaded.connector, account)
+    if !ad_res.1.is_empty() {
+        orch_store_status(sh, "Task ${task_id}: account error for '${agent}': ${ad_res.1}", true)
+        orch_report_start_failure(mut srv, task_id, attempt, "account error for '${agent}': ${ad_res.1}")
+        return false
+    }
+    // ONLY worker's own attempt token (never lead token) and ONLY in worker child env.
+    let opts = agents.JsonlStartOptions {
+        key: "task-${task_id}-a${attempt}",
+        cwd: cwd.clone(),
+        account_dir: ad_res.0.clone(),
+        model: model.clone(),
+        extra_env: srv.worker_env(task_id, attempt),
+        allow_secret_extra: true,
+        allow_risky: false,
+        idle_limit_ms: cfg.idle_limit_ms,
+        close_grace_ms: cfg.close_grace_ms,
+    }
+    let d_res: Result<agents.JsonlDriver, agents.Error> = try { orch_open_driver_for(loaded, opts)? }
+    match move d_res {
+        .Err(e) => {
+            orch_store_status(sh, "Task ${task_id}: could not start ${agent}: ${e.detail}", false)
+            orch_report_start_failure(mut srv, task_id, attempt, "could not start ${agent}: ${e.detail}")
+            false
+        },
+        .Ok(d) => {
+            let md = d
+            let pid = agents.JsonlDriver.pid(md)
+            // Verify process identity (own group + exact start stamp) and durably
+            // save the PID record BEFORE any brief reaches the worker. A worker
+            // whose record cannot be saved is NOT started.
+            let ps = orch_ps_snapshot()
+            let row_opt = orch_ps_find_pid(ps.1, pid.to_u64())
+            if !ps.0 {
+                agents.JsonlDriver.close(move md)
+                orch_report_start_failure(mut srv, task_id, attempt, "could not verify worker process identity (ps failed); worker not started")
+                return false
+            }
+            let found_row = false
+            let found_pgid: u64 = 0u64
+            let found_stamp = ""
+            if row_opt is .Some(r) {
+                found_row = true
+                found_pgid = r.pgid
+                found_stamp = r.stamp.clone()
+            }
+            if !found_row || found_pgid != pid.to_u64() || found_stamp.is_empty() {
+                agents.JsonlDriver.close(move md)
+                orch_report_start_failure(mut srv, task_id, attempt, "could not confirm worker process group/start time; worker not started")
+                return false
+            }
+            if !orch_pid_add(srv.runner.dir_path(), task_id, attempt, pid, found_pgid, found_stamp) {
+                // Do NOT send the brief; kill its process group and report failure.
+                agents.JsonlDriver.close(move md)
+                orch_store_status(sh, "Task ${task_id}: could not save worker PID journal; worker was not started", true)
+                orch_report_start_failure(mut srv, task_id, attempt, "could not save worker process record durably; worker was not started")
+                return false
+            }
+            let ctx_block = match agents.TaskGraph.get(srv.runner.graph, task_id) {
+                .Some(ti) => orch_upstream_context(srv.runner.graph, ti),
+                .None => "",
+            }
+            let prompt_text = "${brief}${ctx_block}\n\n${agents.lead_worker_brief_note(task_id)}"
+            let p_res: Result<(), agents.Error> = try { agents.JsonlDriver.prompt(mut md, prompt_text)? }
+            match p_res {
+                .Ok(_) => {
+                    slots.push_linear(OrchWorkerSlot {
+                        is_lead: false,
+                        task_id: task_id.clone(),
+                        attempt: attempt,
+                        agent: agent.clone(),
+                        model: model.clone(),
+                        read_only: read_only,
+                        cwd: cwd.clone(),
+                        tree_id: orch_tree_task_id(task_id),
+                        drv: md,
+                        activity: "",
+                        nudges: 0u64,
+                        stop_reason: "",
+                        retired: false,
+                        perms_seen: [],
+                        pgid: found_pgid,
+                        mem_bytes: 0u64,
+                        out_bytes: 0u64,
+                    })
+                    true
+                },
+                .Err(e) => {
+                    let _ = orch_pid_remove(srv.runner.dir_path(), task_id, attempt)
+                    agents.JsonlDriver.close(move md)
+                    orch_store_status(sh, "Task ${task_id}: could not send brief to ${agent}: ${e.detail}", true)
+                    orch_report_start_failure(mut srv, task_id, attempt, "could not send task brief: ${e.detail}")
+                    false
+                },
+            }
+        },
+    }
+}
+
+priv fn orch_find_outstanding_effect(srv: agents.LeadServer, eid: u64) -> Option<agents.PendingEffect> {
+    for pe in srv.outstanding_effects() {
+        if pe.effect_id == eid {
+            return .Some(pe.clone())
+        }
+    }
+    .None
+}
+
+priv fn orch_spawn_from_effect_cwd(
+    mut srv: agents.LeadServer,
+    mut slots: Vec<OrchWorkerSlot>,
+    mut spawned_keys: Set<str>,
+    eid: u64,
+    cwd: str,
+    cwd_err: str,
+    tm_opt: Option<agents.TreeManager>,
+    cat: OrchAgentCatalog,
+    store: Option<agents.AccountStore>,
+    cfg: OrchConfig,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let pe_opt = orch_find_outstanding_effect(srv, eid)
+    match pe_opt {
+        .None => {},
+        .Some(pe) => match pe.effect {
+            .StartWorker { task_id, attempt, agent, model, account, brief, worktree: _, read_only, perm_level: _, paths: _ } => {
+                let key = "start:${task_id}:${attempt}"
+                if orch_attempt_working(srv.runner.graph, task_id, attempt) && !orch_has_live_slot(slots, task_id, attempt) && !spawned_keys.contains(key.clone()) {
+                    if srv.attempt_token(task_id, attempt) is .None {
+                        let _ = srv.confirm_effect(eid) ?? false
+                        return
+                    }
+                    if !cwd_err.is_empty() || cwd.is_empty() {
+                        let why = if cwd_err.is_empty() { "worktree path unavailable" } else { cwd_err }
+                        orch_store_status(sh, "Task ${task_id}: could not prepare worktree: ${why}", true)
+                        orch_report_start_failure(mut srv, task_id, attempt, "could not make worktree: ${why}")
+                        let _ = srv.confirm_effect(eid) ?? false
+                        return
+                    }
+                    match orch_find_loaded(cat, agent) {
+                        .None => {
+                            orch_store_status(sh, "Task ${task_id}: agent '${agent}' is not a connected, enabled pipe connector", true)
+                            orch_report_start_failure(mut srv, task_id, attempt, "agent '${agent}' is not available or enabled")
+                        },
+                        .Some(loaded) => {
+                            let started = orch_spawn_worker_on_cwd(mut slots, mut srv, loaded, task_id, attempt, agent, model, account, brief, read_only, cwd, store, cfg, sh)
+                            if started {
+                                spawned_keys.insert(key)
+                            }
+                        },
+                    }
+                }
+                let _ = srv.confirm_effect(eid) ?? false
+            },
+            _ => {},
+        },
+    }
+}
+
+priv fn orch_run_outstanding_effects(
+    mut srv: agents.LeadServer,
+    mut slots: Vec<OrchWorkerSlot>,
+    mut spawned_keys: Set<str>,
+    mut retry_at: Vec<(u64, u64)>,
+    mut inflight_wt: Set<u64>,
+    git_job_ch: std.sync.Channel<OrchGitJob>,
+    tm_opt: Option<agents.TreeManager>,
+    store: Option<agents.AccountStore>,
+    cat: OrchAgentCatalog,
+    cfg: OrchConfig,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+    hold_starts: bool,
+) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+        let outstanding = srv.outstanding_effects()
+    for pe in outstanding {
+        let eid = pe.effect_id
+        match pe.effect {
+            .StartWorker { task_id, attempt, agent, model, account, brief, worktree: _, read_only, perm_level: _, paths: _ } => {
+                if hold_starts || inflight_wt.contains(eid) {
+                    continue
+                }
+                let key = "start:${task_id}:${attempt}"
+                if !orch_attempt_working(srv.runner.graph, task_id, attempt) || orch_has_live_slot(slots, task_id, attempt) || spawned_keys.contains(key.clone()) {
+                    let _ = srv.confirm_effect(eid) ?? false
+                    continue
+                }
+                if read_only {
+                    // Shared folder needs no worktree job: spawn right away.
+                    orch_spawn_from_effect_cwd(mut srv, mut slots, mut spawned_keys, eid, cfg.repo_root, "", tm_opt, cat, store, cfg, sh)
+                } else if tm_opt.is_none() {
+                    orch_store_status(sh, "Task ${task_id}: could not prepare worktree: not a git repository", true)
+                    orch_report_start_failure(mut srv, task_id, attempt, "could not make worktree: project folder is not a git repository")
+                    let _ = srv.confirm_effect(eid) ?? false
+                } else {
+                    // Slow git worktree creation runs on the background git pool.
+                    // Effect stays UNCONFIRMED (journaled) until worker is spawned.
+                    let sent = std.sync.Channel.try_send(git_job_ch, .Worktree { effect_id: eid, task_id: task_id.clone(), attempt: attempt, tree_id: orch_tree_task_id(task_id) })
+                    match sent {
+                        .Ok(_) => { let _ = inflight_wt.insert(eid) },
+                        .Err(_) => {},
+                    }
+                }
+            }
+            .StopWorker { task_id, attempt, reason } => {
+                for s in mut slots {
+                    if !s.is_lead && s.task_id == task_id && s.attempt == attempt {
+                        s.stop_reason = reason.clone()
+                        s.retired = true
+                        agents.JsonlDriver.stop(mut s.drv)
+                        let _ = orch_pid_remove(srv.runner.dir_path(), task_id, attempt)
+                    }
+                }
+                let _ = srv.confirm_effect(eid) ?? false
+            }
+            .SendToWorker { task_id, attempt, text } => {
+                let now_ms = orch_now_ms()
+                if orch_retry_ready(retry_at, eid, now_ms) {
+                    let delivered = orch_deliver_to_worker(mut slots, task_id, attempt, text, srv.runner.graph)
+                    if delivered || !orch_attempt_live_any(srv.runner.graph, task_id, attempt) {
+                        let _ = srv.confirm_effect(eid) ?? false
+                    } else {
+                        orch_retry_mark(mut retry_at, eid, now_ms + 500u64)
+                    }
+                }
+            }
+            .WakeWorker { task_id, attempt, text } => {
+                let now_ms = orch_now_ms()
+                if orch_retry_ready(retry_at, eid, now_ms) {
+                    let delivered = orch_deliver_to_worker(mut slots, task_id, attempt, text, srv.runner.graph)
+                    if delivered || !orch_attempt_live_any(srv.runner.graph, task_id, attempt) {
+                        let _ = srv.confirm_effect(eid) ?? false
+                    } else {
+                        orch_retry_mark(mut retry_at, eid, now_ms + 500u64)
+                    }
+                }
+            }
+            .PermissionReply { task_id, attempt, request_id, allow, why } => {
+                let found_wid = ""
+                for p in srv.runner.graph.perms {
+                    if p.id == request_id {
+                        found_wid = p.worker_id.clone()
+                    }
+                }
+                let worker_req_id = found_wid
+                if !worker_req_id.is_empty() {
+                    for s in mut slots {
+                        if !s.is_lead && !s.retired && s.task_id == task_id && s.attempt == attempt {
+                            let _ = agents.JsonlDriver.answer_approval(mut s.drv, worker_req_id, allow, why) ?? ()
+                        }
+                    }
+                }
+                let _ = srv.confirm_effect(eid) ?? false
+            }
+            .LeadMessage { notice: _ } => {
+                let _ = srv.confirm_effect(eid) ?? false
+            }
+        }
+    }
+}
+
+priv fn orch_retry_ready(retry_at: Vec<(u64, u64)>, eid: u64, now_ms: u64) -> bool {
+    for kv in retry_at {
+        if kv.0 == eid {
+            return now_ms >= kv.1
+        }
+    }
+    true
+}
+
+priv fn orch_retry_mark(mut retry_at: Vec<(u64, u64)>, eid: u64, next_ms: u64) {
+    for kv in mut retry_at {
+        if kv.0 == eid {
+            kv.1 = next_ms
+            return
+        }
+    }
+    retry_at.push((eid, next_ms))
+}
+
+priv fn orch_spawn_outside_lead(
+    mut slots: Vec<OrchWorkerSlot>,
+    mut srv: agents.LeadServer,
+    cat: OrchAgentCatalog,
+    store: Option<agents.AccountStore>,
+    cfg: OrchConfig,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match orch_find_loaded(cat, cfg.lead_agent) {
+        .None => {
+            orch_store_status(sh, "Lead agent '${cfg.lead_agent}' is not connected or enabled; continuing without an outside lead process.", true)
+            false
+        },
+        .Some(loaded) => {
+            let ad_res = orch_account_dir_for(store, loaded.connector, cfg.lead_account)
+            if !ad_res.1.is_empty() {
+                orch_store_status(sh, "Lead account error: ${ad_res.1}", true)
+                return false
+            }
+            // Outside lead program gets BLOODRUN_SOCK + lead token in its OWN
+            // process environment (for its own `bloodrun task` shell commands
+            // and its `bloodrun mcp agents` MCP child). Never given to workers.
+            let opts = agents.JsonlStartOptions {
+                key: "lead",
+                cwd: cfg.repo_root.clone(),
+                account_dir: ad_res.0.clone(),
+                model: cfg.lead_model.clone(),
+                extra_env: srv.lead_env(),
+                allow_secret_extra: true,
+                allow_risky: false,
+                idle_limit_ms: cfg.idle_limit_ms,
+                close_grace_ms: cfg.close_grace_ms,
+            }
+            match try { orch_open_driver_for(loaded, opts)? } {
+                .Ok(d) => {
+                    let md = d
+                    let pid = agents.JsonlDriver.pid(md)
+                    let ps = orch_ps_snapshot()
+                    let row_opt = orch_ps_find_pid(ps.1, pid.to_u64())
+                    let ok_row = false
+                    let r_pgid: u64 = 0u64
+                    let r_stamp = ""
+                    if row_opt is .Some(r) {
+                        ok_row = r.pgid == pid.to_u64() && !r.stamp.is_empty()
+                        r_pgid = r.pgid
+                        r_stamp = r.stamp.clone()
+                    }
+                    if !ps.0 || !ok_row || !orch_pid_add(srv.runner.dir_path(), "__lead__", 0u64, pid, r_pgid, r_stamp) {
+                        agents.JsonlDriver.close(move md)
+                        orch_store_status(sh, "Could not save outside lead PID record durably; lead not started", true)
+                        return false
+                    }
+                    let base_msg = if cfg.lead_prompt.trim().is_empty() {
+                        "You are leading a Bloodrun orchestration run. Use Bloodrun's task commands to give work to other agents when asked."
+                    } else { cfg.lead_prompt }
+                    let msg = "${base_msg}\n\n${agents.lead_start_hint()}"
+                    match try { agents.JsonlDriver.prompt(mut md, msg)? } {
+                        .Ok(_) => {
+                            slots.push_linear(OrchWorkerSlot {
+                                is_lead: true,
+                                task_id: "",
+                                attempt: 0u64,
+                                agent: cfg.lead_agent.clone(),
+                                model: cfg.lead_model.clone(),
+                                read_only: false,
+                                cwd: cfg.repo_root.clone(),
+                                tree_id: "",
+                                drv: md,
+                                activity: "",
+                                nudges: 0u64,
+                                stop_reason: "",
+                                retired: false,
+                                perms_seen: [],
+                                pgid: r_pgid,
+                                mem_bytes: 0u64,
+                                out_bytes: 0u64,
+                            })
+                            srv.set_lead_busy(true)
+                            true
+                        },
+                        .Err(e) => {
+                            let _ = orch_pid_remove(srv.runner.dir_path(), "__lead__", 0u64)
+                            agents.JsonlDriver.close(move md)
+                            orch_store_status(sh, "Lead start prompt failed: ${e.detail}", true)
+                            false
+                        },
+                    }
+                },
+                .Err(e) => {
+                    orch_store_status(sh, "Could not start lead '${cfg.lead_agent}': ${e.detail}", true)
+                    false
+                },
+            }
+        },
+    }
+}
+
+priv fn orch_handle_outside_lead_wake(mut s: OrchWorkerSlot, mut srv: agents.LeadServer) -> () needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if s.retired {
+        if !srv.lead_is_busy() {
+            match try { agents.JsonlDriver.resume(mut s.drv)? } {
+                .Ok(_) => {
+                    s.retired = false
+                    s.stop_reason = ""
+                },
+                .Err(_) => return,
+            }
+        } else {
+            return
+        }
+    }
+    let live = agents.JsonlDriver.is_live(mut s.drv)
+    if !live {
+        match try { agents.JsonlDriver.resume(mut s.drv)? } {
+            .Ok(_) => {},
+            .Err(_) => return,
+        }
+    }
+    if s.drv.busy {
+        srv.set_lead_busy(true)
+        return
+    }
+    srv.set_lead_busy(false)
+    match srv.next_lead_wake() {
+        .Some(w) => {
+            match try { agents.JsonlDriver.prompt(mut s.drv, w.text)? } {
+                .Ok(_) => {
+                    let _ = srv.lead_wake_delivered(w.batch_id, orch_now_ms()) ?? false
+                    srv.set_lead_busy(true)
+                },
+                .Err(_) => {
+                    let _ = srv.lead_wake_failed(w.batch_id)
+                },
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Runs one `agents` engine instance (one Bloodrun loop).
+priv fn orch_engine_main(
+    job_ch: std.sync.Channel<OrchJob>,
+    move tool_inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>,
+    cfg: OrchConfig,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.tasks.Tasks } {
+    let git_job_ch = std.sync.Channel.new<OrchGitJob>(0u64)
+    let git_done_ch = std.sync.Channel.new<OrchGitDone>(0u64)
+    let check_shell = std.sys.Env.var("BLOODRUN_TEST_SH") ?? "/bin/sh"
+    let gcfg1 = cfg.clone()
+    let gcfg2 = cfg.clone()
+    let gcfg3 = cfg.clone()
+    let gcfg4 = cfg.clone()
+    scope {
+        let gt1 = fork {
+            orch_git_pool_worker(git_job_ch, git_done_ch, sh, gcfg1, check_shell)
+        }
+        let gt2 = fork {
+            orch_git_pool_worker(git_job_ch, git_done_ch, sh, gcfg2, check_shell)
+        }
+        let gt3 = fork {
+            orch_git_pool_worker(git_job_ch, git_done_ch, sh, gcfg3, check_shell)
+        }
+        let gt4 = fork {
+            orch_git_pool_worker(git_job_ch, git_done_ch, sh, gcfg4, check_shell)
+        }
+        orch_engine_dispatch(job_ch, git_job_ch, git_done_ch, tool_inbox, cfg, sh)
+        std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s => s.closing = true })
+        std.sync.Channel.close(git_job_ch)
+        match std.tasks.Task.join(move gt1) { .Ok(_) => {}, .Err(_) => {} }
+        match std.tasks.Task.join(move gt2) { .Ok(_) => {}, .Err(_) => {} }
+        match std.tasks.Task.join(move gt3) { .Ok(_) => {}, .Err(_) => {} }
+        match std.tasks.Task.join(move gt4) { .Ok(_) => {}, .Err(_) => {} }
+    }
+    std.sync.Channel.release(move git_job_ch)
+    std.sync.Channel.release(move git_done_ch)
+    std.sync.Shared.with_mutex<OrchToolInbox, ()>(tool_inbox, { mut bx =>
+        bx.closed = true
+        bx.items = []
+    })
+    std.sync.Shared.release_mutex(move tool_inbox)
+}
+
+priv fn orch_engine_dispatch(
+    job_ch: std.sync.Channel<OrchJob>,
+    git_job_ch: std.sync.Channel<OrchGitJob>,
+    git_done_ch: std.sync.Channel<OrchGitDone>,
+    tool_inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>,
+    cfg: OrchConfig,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random } {
+    // 1. Make the graph directory exist (never touching sockets or worker state).
+    let mk_res: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(cfg.graph_dir)? }
+    if mk_res.is_err() {
+        orch_store_set_fatal(sh, "Could not create orchestration directory ${cfg.graph_dir}")
+        std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v => sh_v.closed_done = true })
+        return
+    }
+    let graph_dir_c = std.path.resolve(cfg.graph_dir) ?? cfg.graph_dir
+
+    // 2. Exclusive lock for the WHOLE engine lifetime, BEFORE any stale socket
+    // cleanup or old worker cleanup. `Fs.Lock` is a kernel flock/fcntl lock on
+    // an open descriptor: the kernel releases it automatically when the process
+    // exits or is SIGKILLed (never left stuck after a crash).
+    let lock_path = std.path.join(graph_dir_c, "orch-engine")
+    let lk_res: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try { std.sys.Fs.try_lock_path(lock_path, .Exclusive)? }
+    let lock_opt = match lk_res {
+        .Ok(o) => o,
+        .Err(e) => {
+            orch_store_set_fatal(sh, "Could not lock orchestration directory: ${std.sys.IoKind.message(e.kind)}")
+            std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v => sh_v.closed_done = true })
+            return
+        },
+    }
+    let lock_v = match lock_opt {
+        .Some(l) => l,
+        .None => {
+            // Second Bloodrun on the same graph folder: runs WITHOUT agents and
+            // says so in ONE line. Never touches sockets, pids, workers or lock.
+            std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+                sh_v.agents_enabled = false
+                sh_v.sock_path = ""
+                sh_v.lead_env = []
+                sh_v.status_msg = "Another Bloodrun is already running agents for this folder; agents are off in this window."
+                sh_v.status_is_error = false
+                sh_v.status_seq += 1u64
+                sh_v.lead_note = "agents off: another Bloodrun owns this folder"
+                sh_v.lead_seq += 1u64
+            })
+            orch_run_without_agents_loop(job_ch, sh)
+            return
+        },
+    }
+    // Hold the linear lock across the whole engine body and release it ONCE at
+    // the very end, AFTER `orch_engine_locked` has closed workers and server.
+    orch_engine_locked(job_ch, git_job_ch, git_done_ch, tool_inbox, cfg, sh, graph_dir_c, move lock_v)
+}
+
+priv fn orch_run_without_agents_loop(job_ch: std.sync.Channel<OrchJob>, sh: std.sync.Shared<std.sync.Mutex<OrchShared>>) -> () needs { std.sys.Clock } {
+    let done = false
+    loop {
+        if done || orch_shared_closing(sh) {
+            break
+        }
+        let mut_stop = false
+        for _ in 0..16u64 {
+            if mut_stop { break }
+            match std.sync.Channel.try_recv(job_ch) {
+                .Ok(j) => {
+                    match j {
+                        .Shutdown => mut_stop = true,
+                        _ => {},
+                    }
+                },
+                .Err(_) => { break },
+            }
+        }
+        if mut_stop { break }
+        std.time.sleep(std.time.millis(15))
+    }
+    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+        sh_v.closed_done = true
+    })
+}
+
+priv fn orch_engine_locked(
+    job_ch: std.sync.Channel<OrchJob>,
+    git_job_ch: std.sync.Channel<OrchGitJob>,
+    git_done_ch: std.sync.Channel<OrchGitDone>,
+    tool_inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>,
+    cfg: OrchConfig,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+    graph_dir_c: str,
+    move eng_lock: std.sys.Fs.Lock,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random } {
+    let now_ms = orch_now_ms()
+    let lead_agent_norm = if cfg.lead_agent.is_empty() { "none" } else { cfg.lead_agent }
+
+    // Saved graph read AFTER lock is held (never before another instance's lock check).
+    let prior: Option<agents.TaskGraph> = match try { agents.load_saved_graph(graph_dir_c)? } {
+        .Ok(o) => o,
+        .Err(_) => .None,
+    }
+    let has_prior = prior is .Some(_)
+    let sum_lines: Vec<str> = []
+    match prior {
+        .Some(pg) => {
+            for t in pg.tasks {
+                if !agents.lead_task_is_finished(t) || t.state == core.AgentState.Queued {
+                    sum_lines.push("${t.id}: ${t.title} (${agents.lead_state_str(t.state)})")
+                }
+            }
+            if !pg.pending_effects.is_empty() {
+                sum_lines.push("${pg.pending_effects.len()} unconfirmed effect(s) to reconcile")
+            }
+        },
+        .None => {},
+    }
+    let need_offer = has_prior && !sum_lines.is_empty()
+
+    let max_w = if cfg.max_workers > 0u64 { cfg.max_workers } else { 4u64 }
+    // Deterministic socket dir per graph folder (short path for UNIX_PATH_MAX).
+    let sock_dir = if cfg.sock_dir.is_empty() || cfg.sock_dir.len() + 12u64 > 80u64 {
+        "${std.path.resolve("/tmp") ?? "/tmp"}/brs-${agents.tree_hash_text(graph_dir_c)[0..16]}"
+    } else { cfg.sock_dir.clone() }
+
+    let ls_cfg = agents.LeadServerConfig {
+        dir: graph_dir_c.clone(),
+        sock_dir: sock_dir,
+        sock_path: "",
+        init: agents.GraphInit {
+            tasks: cfg.initial_tasks.clone(),
+            limits: agents.GraphLimits {
+                max_workers: max_w,
+                max_attempts: 2,
+                task_time_limit_ms: cfg.task_time_limit_ms,
+                total_time_limit_ms: cfg.total_time_limit_ms,
+                task_spend_limit_micros: cfg.task_spend_limit_micros,
+                lead_approve: false,
+                allow_worker_start: false,
+            },
+            now_ms: now_ms,
+            step_approval: cfg.step_approval,
+            lead_agent: lead_agent_norm.clone(),
+            lead_model: cfg.lead_model.clone(),
+            lead_account: cfg.lead_account.clone(),
+            lead_permission: cfg.lead_permission,
+        },
+        lead_token: "",
+        conn_timeout_ms: 10_000u64,
+        wait_timeout_ms: 300_000u64,
+        agents: [],
+    }
+    let srv_res: Result<agents.LeadServer, agents.TaskFail> = try { agents.LeadServer.start(ls_cfg)? }
+    match move srv_res {
+        .Ok(srv) => {
+            orch_engine_loop(move srv, job_ch, git_job_ch, git_done_ch, tool_inbox, cfg, sh, need_offer, sum_lines)
+        },
+        .Err(e) => {
+            orch_store_set_fatal(sh, "Could not open orchestration socket/graph: ${e.reason}")
+        },
+    }
+    // Socket/workers already closed inside `orch_engine_loop` (or never opened):
+    // now safe to release the graph folder's engine lock.
+    std.sys.Fs.Lock.release(move eng_lock)
+    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+        sh_v.closed_done = true
+        sh_v.closing = true
+        sh_v.lead_env = []
+        sh_v.lead_perms = []
+        sh_v.builtin_wake = .None
+    })
+}
+
+priv fn orch_engine_loop(
+    move srv: agents.LeadServer,
+    job_ch: std.sync.Channel<OrchJob>,
+    git_job_ch: std.sync.Channel<OrchGitJob>,
+    git_done_ch: std.sync.Channel<OrchGitDone>,
+    tool_inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>,
+    cfg: OrchConfig,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+    need_offer: bool,
+    summary: Vec<str>,
+) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Random } {
+    let is_outside_lead = !(cfg.lead_agent == "builtin" || cfg.lead_agent.is_empty() || cfg.lead_agent == "none")
+    let is_builtin_lead = cfg.lead_agent == "builtin"
+    let shell_for_check = std.sys.Env.var("BLOODRUN_TEST_SH") ?? "/bin/sh"
+    let t_opts = agents.TreeOptions {
+        policy: agents.TreePolicy { check_shell: shell_for_check, timeout_ms: 20_000 },
+        base_dir: cfg.worktree_base.clone(),
+        fault_after_step: 0,
+    }
+    let tm_opt: Option<agents.TreeManager> = match try { agents.TreeManager.open(cfg.repo_root, t_opts)? } {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None,
+    }
+
+    let cat = orch_load_catalog(cfg)
+    let agent_ids: Vec<str> = []
+    for li in cat.lead_infos {
+        if li.available && li.enabled {
+            agent_ids.push(li.id.clone())
+        }
+    }
+    srv.set_agents(cat.lead_infos)
+    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+        sh_v.accounts = cat.accounts.clone()
+        sh_v.agent_choices = agent_ids.clone()
+        sh_v.accounts_seq += 1u64
+        if !cat.notes.is_empty() {
+            sh_v.status_msg = cat.notes[0].clone()
+            sh_v.status_is_error = false
+            sh_v.status_seq += 1u64
+        }
+    })
+    if srv.startup_notice() is .Some(note_msg) {
+        orch_store_status(sh, note_msg, false)
+    }
+    let lead_env_pairs = srv.lead_env()
+    let sock_p0 = srv.socket_path()
+    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+        sh_v.sock_path = sock_p0
+        sh_v.lead_env = lead_env_pairs
+    })
+
+    let store_opt: Option<agents.AccountStore> = match cfg.accounts_root {
+        .Some(root) => .Some(agents.AccountStore.new(root)),
+        .None => match try { agents.AccountStore.from_env()? } {
+            .Ok(st) => .Some(st),
+            .Err(_) => .None,
+        },
+    }
+
+    let slots = Vec.new_linear<OrchWorkerSlot>()
+    let spawned_keys: Set<str> = Set.new()
+    let retry_at: Vec<(u64, u64)> = []
+    let inflight_wt: Set<u64> = Set.new()
+    let git_ui_busy: Set<str> = Set.new()
+    let tool_waits: Vec<OrchToolWaitEntry> = []
+
+    let last_tick_ms = orch_now_ms()
+    let builtin_busy = false
+    let recover_held = false
+    let lead_spawned = false
+
+    if need_offer {
+        // All recovery actions run ONLY because this engine holds the exclusive lock.
+        let _ = srv.recover_after_restart(last_tick_ms) ?? []
+        let _ = orch_kill_orphan_pgids(cfg.graph_dir)
+        orch_run_outstanding_effects(mut srv, mut slots, mut spawned_keys, mut retry_at, mut inflight_wt, git_job_ch, tm_opt, store_opt, cat, cfg, sh, true)
+        recover_held = !cfg.auto_continue
+        std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+            sh_v.continue_offer = !cfg.auto_continue
+            sh_v.continue_summary = summary.clone()
+            sh_v.status_msg = if cfg.auto_continue {
+                "Resuming interrupted run..."
+            } else {
+                "Found a previous run with ${summary.len()} item(s) to continue. Offer shown; choose Continue to resume."
+            }
+            sh_v.status_seq += 1u64
+        })
+    } else {
+        let _ = orch_kill_orphan_pgids(cfg.graph_dir)
+    }
+
+    let loop_done = false
+    let last_pub_seq: u64 = 0u64
+    let last_pub_ms: u64 = 0u64
+    let last_sweep_ms: u64 = 0u64
+    let last_agents_ms: u64 = 0u64
+    let last_mem_ms: u64 = 0u64
+    let last_slot_count: u64 = 0u64
+
+    loop {
+        if loop_done || orch_shared_closing(sh) {
+            break
+        }
+        let now_ms = orch_now_ms()
+
+        // 1. Drain UI jobs (bounded per tick). Never runs git on engine thread.
+        let break_drain = false
+        for _ji in 0..64u64 {
+            if break_drain { break }
+            match std.sync.Channel.try_recv(job_ch) {
+                .Ok(job) => {
+                    match job {
+                        .Shutdown => { loop_done = true; break_drain = true }
+                        .UserGraph { cmd } => {
+                            match try { srv.runner.apply(agents.GraphRequest {
+                                cmd: cmd, now_ms: now_ms, actor: agents.Actor.User, id: "",
+                            })? } {
+                                .Ok(_) => {},
+                                .Err(e) => orch_store_status(sh, e.reason, true),
+                            }
+                        }
+                        .ViewDiff { task_id } => {
+                            let key = "diff:${task_id}"
+                            if !git_ui_busy.contains(key.clone()) {
+                                let _ = git_ui_busy.insert(key)
+                                let title = match agents.TaskGraph.get(srv.runner.graph, task_id) {
+                                    .Some(t) => t.title.clone(),
+                                    .None => task_id.clone(),
+                                }
+                                let _ = std.sync.Channel.try_send(git_job_ch, .Diff { task_id: task_id.clone(), tree_id: orch_tree_task_id(task_id), title: title })
+                            }
+                        }
+                        .BringIn { task_id } => {
+                            match agents.TaskGraph.get(srv.runner.graph, task_id) {
+                                .None => orch_store_status(sh, "Task ${task_id} does not exist.", true),
+                                .Some(t) => {
+                                    if t.state != core.AgentState.Done {
+                                        orch_store_bring(sh, bloodrun_tui.AgentsBringResult {
+                                            task_id: task_id.clone(),
+                                            kind: bloodrun_tui.AgentsBringResultKind.Nothing,
+                                            summary: "Task is ${agents.lead_state_str(t.state)} (${t.detail}); only a finished task with changes can be brought in.",
+                                            files: [], output: "",
+                                            action_hint: "Wait for `task done` or finish/stop the task first.",
+                                        })
+                                    } else {
+                                        let bkey = "bring:${task_id}"
+                                        if !git_ui_busy.contains(bkey.clone()) {
+                                            let _ = git_ui_busy.insert(bkey)
+                                            let _ = std.sync.Channel.try_send(git_job_ch, .Bring { task_id: task_id.clone(), tree_id: orch_tree_task_id(task_id), check_cmd: cfg.check_command.clone() })
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                        .NewTask { text } => {
+                            let agent = orch_pick_new_task_agent(cfg, cat)
+                            if agent.is_empty() {
+                                orch_store_status(sh, "No available agent connector for a new task; check Your agents.", true)
+                            } else {
+                                let clean_txt = agents.lead_sanitize_worker_text(text)
+                                let first_line = if clean_txt.contains("\n") { clean_txt[0..(clean_txt.find("\n") ?? 0u64)].clone() } else { clean_txt }
+                                let title = agents.lead_cap_text(first_line, 80u64)
+                                let tid = "n${agents.lead_random_token()[0..16]}"
+                                let spec = agents.TaskSpec { id: tid.clone(), title: title, brief: text, agent: agent, model: cfg.default_model.clone(), read_only: false }
+                                match try { orch_add_task_specs(mut srv, [spec], agents.Actor.User, now_ms, "new-${agents.lead_random_token()}")? } {
+                                    .Ok(_) => {
+                                        recover_held = false
+                                        std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v => sh_v.continue_offer = false })
+                                    },
+                                    .Err(e) => orch_store_status(sh, "New task refused: ${e.reason}", true),
+                                }
+                            }
+                        }
+                        .ChooseRecipe { name } => {
+                            match try { orch_apply_recipe_choice(mut srv, name, cfg, cat, now_ms)? } {
+                                .Ok(_) => {
+                                    recover_held = false
+                                    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+                                        sh_v.continue_offer = false
+                                        sh_v.status_msg = "Started recipe '${name}'."
+                                        sh_v.status_seq += 1u64
+                                    })
+                                },
+                                .Err(e) => orch_store_status(sh, e.reason, true),
+                            }
+                        }
+                        .ContinueRun => {
+                            recover_held = false
+                            std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+                                sh_v.continue_offer = false
+                                sh_v.status_msg = "Continuing run."
+                                sh_v.status_seq += 1u64
+                            })
+                        }
+                        .DismissContinue => {
+                            recover_held = true
+                            std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+                                sh_v.continue_offer = false
+                                sh_v.status_msg = "Previous run left paused. Continue when you are ready."
+                                sh_v.status_seq += 1u64
+                            })
+                        }
+                        .SetLeadBusy { busy } => {
+                            builtin_busy = busy
+                            srv.set_lead_busy(busy)
+                        }
+                        .LeadWakeDelivered { batch_id } => {
+                            let _ = srv.lead_wake_delivered(batch_id, now_ms) ?? false
+                            if is_builtin_lead { builtin_busy = true }
+                        }
+                        .LeadWakeFailed { batch_id } => { let _ = srv.lead_wake_failed(batch_id) }
+                        .LeadPermAnswer { id, allow, why } => {
+                            for s in mut slots {
+                                if s.is_lead {
+                                    let _ = agents.JsonlDriver.answer_approval(mut s.drv, id, allow, why) ?? ()
+                                }
+                            }
+                        }
+                    }
+                }
+                .Err(_) => { break_drain = true }
+            }
+        }
+        if loop_done || orch_shared_closing(sh) {
+            break
+        }
+
+        // 2. In-memory `agents` tool inbox (never uses shell or token).
+        orch_service_tool_inbox(tool_inbox, mut srv, mut tool_waits, now_ms)
+
+        // 3. Drain background git results (bounded, non-blocking).
+        for _gi in 0..32u64 {
+            match std.sync.Channel.try_recv(git_done_ch) {
+                .Ok(gd) => match gd {
+                    .Worktree { effect_id, path, err } => {
+                        let _ = inflight_wt.remove(effect_id)
+                        orch_spawn_from_effect_cwd(mut srv, mut slots, mut spawned_keys, effect_id, path, err, tm_opt, cat, store_opt, cfg, sh)
+                    },
+                    .Diff { task_id, diff, note } => {
+                        let _ = git_ui_busy.remove("diff:${task_id}")
+                        orch_store_diff(sh, diff, note)
+                    },
+                    .Bring { task_id, result } => {
+                        let _ = git_ui_busy.remove("bring:${task_id}")
+                        orch_store_bring(sh, result)
+                    },
+                },
+                .Err(_) => break,
+            }
+        }
+
+        // 4. Start outside lead once user run is not held on continue-offer.
+        if is_outside_lead && !recover_held && !lead_spawned {
+            lead_spawned = true
+            let _ = orch_spawn_outside_lead(mut slots, mut srv, cat, store_opt, cfg, sh)
+        }
+
+        // 5. Step LeadServer when not held on continue offer.
+        if !recover_held {
+            let step_now = orch_next_tick_ms(last_tick_ms, orch_now_ms())
+            match try { srv.step(step_now)? } {
+                .Ok(_) => {},
+                .Err(e) => orch_store_status(sh, "socket step: ${e.reason}", true),
+            }
+            last_tick_ms = step_now
+        }
+
+        // 6. Carry out and confirm worker effects.
+        orch_run_outstanding_effects(mut srv, mut slots, mut spawned_keys, mut retry_at, mut inflight_wt, git_job_ch, tm_opt, store_opt, cat, cfg, sh, recover_held)
+
+        // 7. Poll workers and lead for output, usage, permissions, limits, exits.
+        for s in mut slots {
+            orch_poll_slot(mut s, mut srv, cfg, cfg.graph_dir, sh)
+        }
+        if now_ms - last_sweep_ms > 5_000u64 {
+            last_sweep_ms = now_ms
+            for s in mut slots {
+                if !s.retired && !s.drv.busy {
+                    let _ = agents.JsonlDriver.sweep_idle(mut s.drv)
+                }
+            }
+        }
+        let cur_n = slots.len()
+        let mem_interval = if cfg.limits_check_interval_ms < 100u64 { 100u64 } else { cfg.limits_check_interval_ms }
+        if last_mem_ms == 0u64 || now_ms - last_mem_ms >= mem_interval || cur_n != last_slot_count {
+            last_mem_ms = now_ms
+            last_slot_count = cur_n
+            let mlabels = orch_check_slot_memory(mut slots, mut srv, cfg)
+            std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+                sh_v.mem_labels = mlabels
+                sh_v.mem_seq += 1u64
+            })
+        }
+
+        // 8. Lead busy tracking and lead wake handover.
+        if !recover_held {
+            if is_outside_lead {
+                let lead_busy_now = false
+                let has_live_lead = false
+                for s in slots {
+                    if s.is_lead && !s.retired {
+                        has_live_lead = true
+                        if s.drv.busy { lead_busy_now = true }
+                    }
+                }
+                if has_live_lead {
+                    srv.set_lead_busy(lead_busy_now)
+                }
+                for s in mut slots {
+                    if s.is_lead {
+                        if srv.lead_is_busy() && !s.retired {
+                            continue
+                        }
+                        orch_handle_outside_lead_wake(mut s, mut srv)
+                    }
+                }
+            } else if is_builtin_lead {
+                srv.set_lead_busy(builtin_busy)
+                if !srv.lead_is_busy() {
+                    match srv.next_lead_wake() {
+                        .Some(w) => {
+                            let stored = std.sync.Shared.with_mutex<OrchShared, bool>(sh, { mut sh_v =>
+                                if sh_v.builtin_wake.is_none() {
+                                    sh_v.builtin_wake = .Some(w.clone())
+                                    true
+                                } else { false }
+                            })
+                            if !stored {
+                                let _ = srv.lead_wake_failed(w.batch_id)
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+
+        // 9. Refresh `bloodrun agents` busy flags periodically.
+        if now_ms - last_agents_ms > 2_000u64 {
+            last_agents_ms = now_ms
+            let infos: Vec<agents.LeadAgentInfo> = []
+            for li in cat.lead_infos {
+                let is_b = orch_agent_has_busy_slot(slots, li.id, li.busy)
+                infos.push(agents.LeadAgentInfo {
+                    id: li.id.clone(), name: li.name.clone(), enabled: li.enabled,
+                    accounts: li.accounts.clone(), models: li.models.clone(), busy: is_b,
+                    available: li.available, note: li.note.clone(),
+                })
+            }
+            srv.set_agents(infos)
+        }
+
+        // 10. Publish view snapshot.
+        let g_now = srv.runner.graph
+        if g_now.seq != last_pub_seq || now_ms - last_pub_ms >= 40u64 {
+            last_pub_seq = g_now.seq
+            last_pub_ms = now_ms
+            let lead_busy_flag = if is_outside_lead { orch_lead_busy_in_slots(slots) } else { builtin_busy }
+            let lead_note = if is_outside_lead {
+                if lead_busy_flag { "working" } else { "asleep until a task reports" }
+            } else if is_builtin_lead {
+                if lead_busy_flag { "working" } else { "asleep (waits for task)" }
+            } else {
+                "leadless run: you direct tasks from this screen"
+            }
+            orch_publish_view_state(sh, g_now, slots, lead_busy_flag, lead_note)
+        }
+
+        std.time.sleep(std.time.millis(8))
+    }
+
+    // Clean shutdown: stop all worker and lead process groups, remove pid
+    // journal and close `LeadServer` (which unlinks ONLY its own socket inode).
+    orch_close_all_slots(move slots)
+    match try { std.sys.Fs.remove(orch_pid_path(cfg.graph_dir))? } {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    agents.LeadServer.close(move srv)
+}
+
+priv fn orch_pick_new_task_agent(cfg: OrchConfig, cat: OrchAgentCatalog) -> str {
+    if !cfg.new_task_agent.is_empty() && orch_find_loaded(cat, cfg.new_task_agent).is_some() {
+        return cfg.new_task_agent.clone()
+    }
+    for li in cat.lead_infos {
+        if li.enabled && li.available {
+            return li.id.clone()
+        }
+    }
+    ""
+}
+
+priv fn orch_agent_has_busy_slot(slots: Vec<OrchWorkerSlot>, agent_id: str, fallback: bool) -> bool {
+    for s in slots {
+        if s.is_lead || s.retired {
+            continue
+        }
+        if s.agent == agent_id && s.drv.busy {
+            return true
+        }
+    }
+    fallback
+}
+
+priv fn orch_lead_busy_in_slots(slots: Vec<OrchWorkerSlot>) -> bool {
+    for s in slots {
+        if s.is_lead && !s.retired && s.drv.busy {
+            return true
+        }
+    }
+    false
+}
+
+priv fn orch_publish_view_state(
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+    g: agents.TaskGraph,
+    slots: Vec<OrchWorkerSlot>,
+    lead_busy: bool,
+    lead_note: str,
+) {
+    let acts: Vec<(str, str)> = []
+    for s in slots {
+        if !s.is_lead && !s.retired && !s.activity.is_empty() {
+            acts.push((s.task_id.clone(), s.activity.clone()))
+        }
+    }
+    let g_copy = g.clone()
+    std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+        sh_v.graph = .Some(g_copy)
+        sh_v.graph_seq += 1u64
+        sh_v.activities = acts
+        sh_v.lead_busy = lead_busy
+        sh_v.lead_note = lead_note.clone()
+        sh_v.lead_seq += 1u64
+    })
+}

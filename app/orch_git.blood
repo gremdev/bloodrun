@@ -1,0 +1,307 @@
+namespace app
+
+// Background git worker pool (off both the screen thread and the orchestration
+// engine thread). Worktree creation, diff snapshotting and bring-in with a
+// cancelable check command run here so worker polling, Stop, permission
+// answers and close never wait on a slow git command or check.
+
+pub enum OrchGitJob {
+    Worktree { effect_id: u64, task_id: str, attempt: u64, tree_id: str }
+    Diff { task_id: str, tree_id: str, title: str }
+    Bring { task_id: str, tree_id: str, check_cmd: str }
+}
+
+pub enum OrchGitDone {
+    Worktree { effect_id: u64, path: str, err: str }
+    Diff { task_id: str, diff: Option<bloodrun_tui.AgentsDiffState>, note: str }
+    Bring { task_id: str, result: bloodrun_tui.AgentsBringResult }
+}
+
+priv fn orch_git_closing(sh: std.sync.Shared<std.sync.Mutex<OrchShared>>) -> bool {
+    std.sync.Shared.with_mutex<OrchShared, bool>(sh, { s => s.closing })
+}
+
+/// One git pool worker: pulls jobs non-blockingly and pushes results on an
+/// unbounded channel. Exits within a few ms of `closing` becoming true (any
+/// running check child process group is aborted immediately).
+pub fn orch_git_pool_worker(
+    job_ch: std.sync.Channel<OrchGitJob>,
+    done_ch: std.sync.Channel<OrchGitDone>,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+    cfg: OrchConfig,
+    check_shell: str,
+) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let tm_opt = orch_open_tree_manager(cfg)
+    let done = false
+    loop {
+        if done || orch_git_closing(sh) {
+            break
+        }
+        match std.sync.Channel.try_recv(job_ch) {
+            .Ok(job) => {
+                match job {
+                    .Worktree { effect_id, task_id: _, attempt: _, tree_id } => {
+                        let res = orch_git_make_worktree_retry(tm_opt, tree_id, sh)
+                        let _ = std.sync.Channel.try_send(done_ch, .Worktree { effect_id: effect_id, path: res.0, err: res.1 })
+                    }
+                    .Diff { task_id, tree_id, title } => {
+                        let d_res = orch_run_diff(tm_opt, task_id, tree_id, title)
+                        let _ = std.sync.Channel.try_send(done_ch, .Diff { task_id: task_id.clone(), diff: d_res.0, note: d_res.1 })
+                    }
+                    .Bring { task_id, tree_id, check_cmd } => {
+                        let br = orch_run_bring_async(tm_opt, OrchBringCheckJob { task_id: task_id.clone(), tree_id: tree_id.clone(), check_cmd: check_cmd.clone(), check_shell: check_shell.clone() }, sh)
+                        let _ = std.sync.Channel.try_send(done_ch, .Bring { task_id: task_id.clone(), result: br })
+                    }
+                }
+            }
+            .Err(_) => {
+                std.time.sleep(std.time.millis(5))
+            }
+        }
+    }
+}
+
+/// Opens the TreeManager (or None outside a git repo) with a bounded per-git-command timeout.
+pub fn orch_open_tree_manager(cfg: OrchConfig) -> Option<agents.TreeManager> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let shell_for_check = std.sys.Env.var("BLOODRUN_TEST_SH") ?? "/bin/sh"
+    let t_opts = agents.TreeOptions {
+        policy: agents.TreePolicy { check_shell: shell_for_check, timeout_ms: 20_000 },
+        base_dir: cfg.worktree_base.clone(),
+        fault_after_step: 0,
+    }
+    match try { agents.TreeManager.open(cfg.repo_root, t_opts)? } {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None,
+    }
+}
+
+priv fn orch_git_make_worktree_retry(tm_opt: Option<agents.TreeManager>, tree_id: str, sh: std.sync.Shared<std.sync.Mutex<OrchShared>>) -> (str, str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match tm_opt {
+        .Some(m) => {
+            let tm = m.clone()
+            let mut_last_err = ""
+            for _try in 0..120u64 {
+                if orch_git_closing(sh) {
+                    return ("", "cancelled because Bloodrun is closing")
+                }
+                match try { tm.create_worktree(tree_id)? } {
+                    .Ok(wi) => return (wi.path.clone(), ""),
+                    .Err(te) => {
+                        mut_last_err = te.message.clone()
+                        if te.kind != agents.TreeErrorKind.Busy {
+                            return ("", te.message.clone())
+                        }
+                        std.time.sleep(std.time.millis(50))
+                    },
+                }
+            }
+            ("", if mut_last_err.is_empty() { "worktree busy timed out" } else { mut_last_err })
+        },
+        .None => ("", "project folder is not a git repository, so an own worktree cannot be made"),
+    }
+}
+
+/// Runs a project check command in `wt_path` with `own_group: true`, polling
+/// child exit and `closing` every 10 ms. On close or timeout, kills the whole
+/// check process group via `IoChild.abort` immediately (never waits 120 s).
+priv fn orch_check_cancelable(
+    wt_path: str,
+    check_cmd: str,
+    shell: str,
+    timeout_ms: u64,
+    env: Vec<str>,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+) -> (bool, bool, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(shell)
+    cmd.args = ["-c", check_cmd.clone()]
+    cmd.cwd = wt_path.clone()
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = 0u64
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.MergeStdout
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, opts)? }
+    let child0 = match move spawn_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            return (false, false, "", "could not start check command (${std.sys.IoKind.message(e.kind)})")
+        },
+    }
+    let mut_child = child0
+    let start_ns = std.perf.now_ns()
+    let eff_timeout = if timeout_ms == 0u64 { 120_000u64 } else { timeout_ms }
+    let deadline = start_ns + eff_timeout * 1_000_000u64
+    let buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let scratch = std.bytes.Bytes.with_capacity(16_384u64)
+    let exited_code: i32 = -1
+    let did_exit = false
+    let timed_out = false
+    let cancelled = false
+
+    loop {
+        if orch_git_closing(sh) {
+            cancelled = true
+            break
+        }
+        if std.perf.now_ns() >= deadline {
+            timed_out = true
+            break
+        }
+        let w: Result<std.Option<std.sys.Exit>, std.sys.IoError> = try { mut_child.try_wait()? }
+        match move w {
+            .Ok(.Some(ex)) => {
+                exited_code = agents.exit_code_of(ex)
+                did_exit = true
+                break
+            }
+            _ => {},
+        }
+        scratch.clear()
+        let r: Result<u64, std.sys.IoError> = try { mut_child.read_stdout_within(mut scratch, 10_000_000u64)? }
+        match move r {
+            .Ok(n) => {
+                if n == 0u64 {
+                    // Possible EOF: check exit once more without losing early exit.
+                    let w2: Result<std.Option<std.sys.Exit>, std.sys.IoError> = try { mut_child.try_wait()? }
+                    match move w2 {
+                        .Ok(.Some(ex2)) => {
+                            exited_code = agents.exit_code_of(ex2)
+                            did_exit = true
+                            break
+                        }
+                        _ => {},
+                    }
+                } else {
+                    let room = if buf.len() < 65_536u64 { 65_536u64 - buf.len() } else { 0u64 }
+                    let take = if n < room { n } else { room }
+                    if take > 0u64 {
+                        buf.push_bytes(scratch.view_of()[0..take])
+                    }
+                }
+            }
+            .Err(_) => {},
+        }
+    }
+    // Kill process group & reap leader (also cleans leftover children when leader exited).
+    let out_txt = std.text.from_utf8_lossy(buf.view_of())
+    std.sys.IoChild.abort(move mut_child)
+    if cancelled {
+        return (false, true, out_txt, "check cancelled because Bloodrun is closing")
+    }
+    if timed_out {
+        return (false, false, out_txt, "check command timed out after ${eff_timeout} ms in worktree")
+    }
+    let passed = did_exit && exited_code == 0
+    let detail = if passed { "check command passed" } else { "check command failed (exit ${exited_code}): ${out_txt}" }
+    (passed, false, out_txt, detail)
+}
+
+pub struct OrchBringCheckJob {
+    pub task_id: str
+    pub tree_id: str
+    pub check_cmd: str
+    pub check_shell: str
+}
+
+priv fn orch_run_bring_async(
+    tm_opt: Option<agents.TreeManager>,
+    job: OrchBringCheckJob,
+    sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
+) -> bloodrun_tui.AgentsBringResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let task_id = job.task_id.clone()
+    let tree_id = job.tree_id.clone()
+    let check_cmd = job.check_cmd.clone()
+    let check_shell = job.check_shell.clone()
+    let .Some(tm_m) = tm_opt else {
+        return bloodrun_tui.AgentsBringResult { task_id: task_id.clone(), kind: bloodrun_tui.AgentsBringResultKind.Nothing, summary: "Bring in unavailable: not a git worktree repository.", files: [], output: "", action_hint: "" }
+    }
+    let tm = tm_m.clone()
+    let wt_path = tm.worktree_path_for(tree_id)
+
+    // Snapshot worker's branch onto its branch BEFORE the check (same as bring_in).
+    let mut_snap_ok = false
+    let mut_snap_err = ""
+    for _s_try in 0..120u64 {
+        if orch_git_closing(sh) {
+            return bloodrun_tui.AgentsBringResult { task_id: task_id.clone(), kind: bloodrun_tui.AgentsBringResultKind.Nothing, summary: "Bring in cancelled because Bloodrun is closing.", files: [], output: "", action_hint: "" }
+        }
+        match try { tm.snapshot(tree_id)? } {
+            .Ok(_) => { mut_snap_ok = true; break },
+            .Err(te) => {
+                mut_snap_err = te.message.clone()
+                if te.kind != agents.TreeErrorKind.Busy { break }
+                std.time.sleep(std.time.millis(50))
+            },
+        }
+    }
+    if !mut_snap_ok {
+        return bloodrun_tui.AgentsBringResult {
+            task_id: task_id.clone(),
+            kind: bloodrun_tui.AgentsBringResultKind.MainChanged,
+            summary: "Bring in stopped before check (could not snapshot branch): ${mut_snap_err}",
+            files: [], output: "",
+            action_hint: "Resolve the worktree state and try bringing in again.",
+        }
+    }
+
+    if !check_cmd.trim().is_empty() {
+        if orch_git_closing(sh) {
+            return bloodrun_tui.AgentsBringResult { task_id: task_id.clone(), kind: bloodrun_tui.AgentsBringResultKind.Nothing, summary: "Bring in cancelled because Bloodrun is closing.", files: [], output: "", action_hint: "" }
+        }
+        let cr = orch_check_cancelable(wt_path, check_cmd, check_shell, 120_000, tm.ctx.env, sh)
+        if cr.1 {
+            return bloodrun_tui.AgentsBringResult { task_id: task_id.clone(), kind: bloodrun_tui.AgentsBringResultKind.Nothing, summary: cr.3.clone(), files: [], output: cr.2.clone(), action_hint: "" }
+        }
+        if !cr.0 {
+            return bloodrun_tui.AgentsBringResult {
+                task_id: task_id.clone(),
+                kind: bloodrun_tui.AgentsBringResultKind.CheckFailed,
+                summary: cr.3.clone(),
+                files: [],
+                output: cr.2.clone(),
+                action_hint: "Fix the failing check in the task worktree, then bring in again.",
+            }
+        }
+    }
+
+    let mut_final_rep: Option<agents.BringReport> = .None
+    for _b_try in 0..80u64 {
+        if orch_git_closing(sh) { break }
+        match try { tm.bring_in(tree_id, agents.BringOptions { check: .None, allow_branch_switch: false, allow_detached: false })? } {
+            .Ok(rep) => {
+                if rep.outcome == agents.BringOutcome.Busy {
+                    std.time.sleep(std.time.millis(100))
+                    continue
+                }
+                mut_final_rep = .Some(rep.clone())
+                break
+            },
+            .Err(te) => {
+                if te.kind != agents.TreeErrorKind.Busy { break }
+                std.time.sleep(std.time.millis(100))
+            },
+        }
+    }
+    let rep_res: Result<agents.BringReport, agents.TreeError> = match mut_final_rep {
+        .Some(r) => .Ok(r),
+        .None => .Err(agents.TreeError { kind: agents.TreeErrorKind.Busy, message: "repository stayed busy or bring-in was cancelled; nothing was merged" }),
+    }
+    match move rep_res {
+        .Ok(rep) => orch_bring_report_result(task_id, rep),
+        .Err(te) => bloodrun_tui.AgentsBringResult {
+            task_id: task_id.clone(),
+            kind: bloodrun_tui.AgentsBringResultKind.MainChanged,
+            summary: "Bring in stopped safely: ${te.message}",
+            files: [],
+            output: "",
+            action_hint: "Nothing was forced; check git state and try again.",
+        },
+    }
+}

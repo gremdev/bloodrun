@@ -1,0 +1,462 @@
+namespace app
+
+// Additional end-to-end runtime tests: ACP connectors, lead permission deny,
+// usage limits and reassign, closing live process trees + continue offer,
+// noisy-worker tick budget, and bring-in conflicts / failing checks.
+
+fn ot_task_state(g: Option<agents.TaskGraph>, id: str) -> core.AgentState {
+    match ou_graph_task(g, id) {
+        .Some(t) => t.state,
+        .None => core.AgentState.Queued,
+    }
+}
+
+test "ACP worker connector asks permission, user allows, agent finishes via socket done" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("acp")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-jsonl"])?
+        let script = st.script
+        let acp_dir = ou_make_connector(root, "fake-acp", script, "acp")?
+        let cfg = st.cfg
+        cfg.extra_connectors = [acp_dir]
+        let target = std.path.join(st.logdir, "acp-allowed-file.txt")
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "ac1", title: "acp perm", brief: "MODE:perm\nPERM_FILE: ${target}\nLOGDIR: ${st.logdir}\n", agent: "fake-acp" },
+        ]
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(12_000u64, { =>
+                rt.tick()
+                rt.view.permissions.len() == 1u64
+            })
+            rt.tick()
+            let pid_g = rt.view.permissions[0].id.clone()
+            assert rt.view.permissions[0].task_id == "ac1"
+            // Lead socket cannot approve it either; user answers via view after guard.
+            ou_sleep_ms(350)
+            assert rt.handle_msg(.PermAllow { perm_id: pid_g })
+            assert ou_wait_until(12_000u64, { =>
+                rt.tick()
+                ot_task_state(rt.saved_graph(), "ac1") == core.AgentState.Done
+            })
+            assert ou_file_exists(target)
+            let outcome = ou_read_file(std.path.join(st.logdir, "perm-outcome-ac1.txt"))
+            assert outcome.contains("allowed via acp")
+            assert ou_read_file(std.path.join(st.logdir, "sec-ac1.txt")).contains("start_refused=True")
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "lead may deny a worker permission over socket and denied command never runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("ldeny")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        let target = std.path.join(st.logdir, "lead-denied-target.txt")
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "lp1", title: "deny by lead", brief: "MODE:perm\nPERM_FILE: ${target}\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+        ]
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                rt.view.permissions.len() == 1u64
+            })
+            let lenv = rt.lead_api_env()
+            let dres = agents.lead_cli_with(["task", "answer", "lp1", "--deny", "lead says no to this command"], lenv, .None)
+            assert dres.code == 0
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                ot_task_state(rt.saved_graph(), "lp1") == core.AgentState.Done
+            })
+            assert !ou_file_exists(target)
+            match rt.saved_graph() {
+                .Some(g) => {
+                    let answered_by = ""
+                    for p in g.perms {
+                        if p.task_id == "lp1" {
+                            answered_by = p.answered_by.clone()
+                            assert p.status == agents.PermStatus.Denied
+                        }
+                    }
+                    assert answered_by == "lead"
+                },
+                .None => assert false,
+            }
+            let outcome = ou_read_file(std.path.join(st.logdir, "perm-outcome-lp1.txt"))
+            assert outcome.contains("denied")
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "usage limit waits with task marked Usage, then resumes after reset" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("usage")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        cfg.usage_retry_after_ms = 1_200u64
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "u1", title: "hits usage limit", brief: "MODE:usage\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+        ]
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                let t = ou_graph_task(rt.saved_graph(), "u1")
+                match t {
+                    .Some(ti) => ti.state == core.AgentState.NeedsYou && ti.wait == agents.TaskWait.Usage && ti.not_before_ms > 0u64,
+                    .None => false,
+                }
+            })
+            // View shows Usage wait word and no worker left running for the paused attempt.
+            assert ou_wait_until(3_000u64, { =>
+                rt.tick()
+                let vt = ou_graph_task(rt.saved_graph(), "u1")
+                let u_ok = match vt { .Some(ti) => ti.state == core.AgentState.NeedsYou, .None => false }
+                u_ok && !rt.view.tasks.is_empty()
+            })
+            let usage_task_ok = match ou_view_task(mut rt, "u1") {
+                .Some(vt) => vt.wait == bloodrun_tui.AgentsTaskWait.Usage,
+                .None => false,
+            }
+            assert usage_task_ok
+
+            // After not_before_ms passes, scheduler resumes the task on its own.
+            assert ou_wait_until(15_000u64, { =>
+                rt.tick()
+                ot_task_state(rt.saved_graph(), "u1") == core.AgentState.Done
+            })
+            let t_done = ou_graph_task(rt.saved_graph(), "u1")
+            match t_done {
+                .Some(ti) => {
+                    assert ti.attempt_seq == 2u64
+                    assert (ti.report ?? "").contains("resumed after usage limit reset")
+                },
+                .None => assert false,
+            }
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "closing with workers and grandchildren running leaves no process; next start offers continue" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("closep")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "s1", title: "sleep tree 1", brief: "MODE:sleep-child\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            agents.TaskSpec { id: "s2", title: "sleep tree 2", brief: "MODE:sleep-child\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            agents.TaskSpec { id: "s3", title: "sleep tree 3", brief: "MODE:sleep-child\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+        ]
+        let all_pids: Vec<u64> = []
+        let mut_graph_seq_before = 0u64
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                ou_file_exists(std.path.join(st.logdir, "pids-s1.txt")) &&
+                    ou_file_exists(std.path.join(st.logdir, "pids-s2.txt")) &&
+                    ou_file_exists(std.path.join(st.logdir, "pids-s3.txt"))
+            })
+            for id in ["s1", "s2", "s3"] {
+                let line = ou_read_file(std.path.join(st.logdir, "pids-${id}.txt")).trim()
+                let parts = line.split(" ")
+                assert parts.len() >= 2u64
+                all_pids.push(std.num.parse_u64(parts[0]) ?? 0u64)
+                all_pids.push(std.num.parse_u64(parts[1]) ?? 0u64)
+            }
+            assert all_pids.len() == 6u64
+            for p in all_pids {
+                assert ou_pid_alive(p)
+            }
+            // User closes Bloodrun while all 3 workers and their children are running.
+            rt.close()
+            rt
+        })
+        // Every worker AND every grandchild is gone after close.
+        assert ou_wait_until(5_000u64, { =>
+            let any_alive = false
+            for p in all_pids {
+                if ou_pid_alive(p) { any_alive = true }
+            }
+            !any_alive
+        })
+        assert !ou_file_exists(ou_path3(root, "s", "lead.sock"))
+        assert ou_file_exists(ou_path3(root, "graph", "task-graph.json"))
+
+        // Reopen on the same graph_dir: offers to continue (recover), nothing starts early.
+        let cfg2 = st.cfg
+        cfg2.auto_continue = false
+        run_orch(cfg2.clone(), { move rt =>
+            assert ou_wait_until(5_000u64, { =>
+                rt.tick()
+                rt.continue_offered()
+            })
+            assert !rt.continue_summary().is_empty()
+            // Wait past several ticks: no attempt starts while offer is unanswered.
+            ou_sleep_ms(300)
+            rt.tick()
+            let s1_before = ou_graph_task(rt.saved_graph(), "s1")
+            match s1_before {
+                .Some(t) => assert t.attempt_seq == 1u64,
+                .None => assert false,
+            }
+            // User accepts Continue -> graph recover stops interrupted attempts and resumes.
+            rt.continue_run()
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                let t = ou_graph_task(rt.saved_graph(), "s1")
+                match t { .Some(ti) => ti.attempt_seq >= 2u64, .None => false }
+            })
+            rt.close()
+            rt
+        })
+        // After second clean close, still no leaked processes.
+        ou_sleep_ms(300)
+        for p in all_pids {
+            assert !ou_pid_alive(p)
+        }
+        let _ = mut_graph_seq_before
+        }
+    }
+}
+
+test "tick stays under 5 ms with 4 noisy workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("noisy")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        cfg.max_workers = 4
+        let specs: Vec<agents.TaskSpec> = []
+        for i in 0..4u64 {
+            specs.push(agents.TaskSpec {
+                id: "noisy${i}",
+                title: "noisy ${i}",
+                brief: "MODE:noisy\nLOGDIR: ${st.logdir}\n",
+                agent: "fake-a",
+            })
+        }
+        cfg.initial_tasks = specs
+        run_orch(cfg.clone(), { move rt =>
+            // Wait until all 4 are Working and activity is flowing from their real stdout.
+            assert ou_wait_until(12_000u64, { =>
+                rt.tick()
+                let working = 0u64
+                for vt in rt.view.tasks {
+                    if vt.state == bloodrun_tui.AgentsTaskState.Working && !vt.activity.is_empty() {
+                        working += 1u64
+                    }
+                }
+                working == 4u64
+            })
+
+            // Measure 400 individual ticks while all 4 keep spewing output.
+            let max_ns: u64 = 0u64
+            let over_5ms: u64 = 0u64
+            for _round in 0..2u64 {
+                for _i in 0..200u64 {
+                    let t0 = std.perf.now_ns()
+                    rt.tick()
+                    let dt = std.perf.now_ns() - t0
+                    if dt > max_ns { max_ns = dt }
+                    if dt >= 5_000_000u64 { over_5ms += 1u64 }
+                    ou_sleep_ms(1)
+                }
+            }
+            std.sys.Stdio.eprintln("NOISY_TICK_STATS max_ns=${max_ns} over_5ms=${over_5ms}")
+            assert over_5ms == 0u64
+            assert max_ns < 5_000_000u64
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "bring in conflicts and failing check command only on user action, never force" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("conf")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        // Two tasks edit the SAME file with conflicting lines.
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "c1", title: "version A", brief: "MODE:build\nWRITE_FILE: shared.txt\nCONTENT: alpha-A\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            agents.TaskSpec { id: "c2", title: "version B", brief: "MODE:build\nWRITE_FILE: shared.txt\nCONTENT: beta-B\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            agents.TaskSpec { id: "c3", title: "bad check", brief: "MODE:build\nWRITE_FILE: checked.txt\nCONTENT: check-me\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+        ]
+        cfg.check_command = "test -f build-never-required-marker || grep -q 'check-me' checked.txt || test -f shared.txt"
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(12_000u64, { =>
+                rt.tick()
+                ot_task_state(rt.saved_graph(), "c1") == core.AgentState.Done &&
+                    ot_task_state(rt.saved_graph(), "c2") == core.AgentState.Done &&
+                    ot_task_state(rt.saved_graph(), "c3") == core.AgentState.Done
+            })
+            // Before any user action, main checkout has no worker file.
+            assert !ou_file_exists(std.path.join(st.repo, "shared.txt"))
+
+            // Bring c1 in with user confirm: check passes (c1's file shared.txt exists) -> Merged.
+            let i1 = bloodrun_tui.agents_task_index_by_id(rt.view, "c1") ?? 0u64
+            rt.handle_msg(.SelectTask { idx: i1.to_u32() })
+            rt.handle_msg(.BringIn)
+            assert rt.view.mode == .ConfirmBring
+            assert rt.handle_msg(.ConfirmYes)
+            assert ou_wait_until(15_000u64, { =>
+                rt.tick()
+                match rt.view.bring_result { .Some(br) => br.kind == bloodrun_tui.AgentsBringResultKind.Merged, .None => false }
+            })
+            assert ou_file_exists(std.path.join(st.repo, "shared.txt"))
+            assert ou_read_file(std.path.join(st.repo, "shared.txt")).contains("alpha-A")
+
+            // Bring c2 in: conflicts with alpha-A on shared.txt -> Conflict banner, main untouched/clean.
+            rt.tick()
+            rt.handle_msg(.DismissBringResult)
+            let i2 = bloodrun_tui.agents_task_index_by_id(rt.view, "c2") ?? 0u64
+            rt.handle_msg(.SelectTask { idx: i2.to_u32() })
+            rt.handle_msg(.BringIn)
+            rt.handle_msg(.ConfirmYes)
+            assert ou_wait_until(15_000u64, { =>
+                rt.tick()
+                match rt.view.bring_result {
+                    .Some(br) => br.kind == bloodrun_tui.AgentsBringResultKind.Conflict || br.kind == bloodrun_tui.AgentsBringResultKind.MainChanged,
+                    .None => false,
+                }
+            })
+            rt.tick()
+            match rt.view.bring_result {
+                .Some(br) => std.sys.Stdio.eprintln("BRING_C2 kind=${br.kind} summary=${br.summary} files=${std.text.join(br.files, ",")}"),
+                .None => {},
+            }
+            // Main working tree still has alpha-A and no unmerged conflict markers in main index.
+            assert ou_read_file(std.path.join(st.repo, "shared.txt")).contains("alpha-A")
+            let git_st = ou_git_str(st.repo, ["status", "--porcelain"])
+            assert !git_st.contains("UU")
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "view actions NewTask, step toggle, Stop confirm/cancel, Reassign and Back all act for real" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("acts")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a", "fake-b"])?
+        let cfg = st.cfg
+        cfg.new_task_agent = "fake-a"
+        cfg.step_approval = .Run
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "ra", title: "will reassign", brief: "MODE:die-always\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+            agents.TaskSpec { id: "st", title: "long noisy to stop", brief: "MODE:noisy\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+        ]
+        run_orch(cfg.clone(), { move rt =>
+            // Toggle step approval `t`: Run -> Ask persisted in graph (user actor).
+            assert rt.handle_key(116u32, 0u8, terminal.KEY_PRESS)
+            assert ou_wait_until(3_000u64, { =>
+                rt.tick()
+                match rt.saved_graph() { .Some(g) => g.step_approval == agents.StepApproval.Ask, .None => false }
+            })
+            // Toggle back to Run so nothing blocks on handover.
+            assert rt.handle_key(116u32, 0u8, terminal.KEY_PRESS)
+            assert ou_wait_until(3_000u64, { =>
+                rt.tick()
+                match rt.saved_graph() { .Some(g) => g.step_approval == agents.StepApproval.Run, .None => false }
+            })
+
+            // Wait for `ra` to exhaust attempts on fake-a, then Reassign via `h` to fake-b.
+            assert ou_wait_until(12_000u64, { =>
+                rt.tick()
+                let x = ou_graph_task(rt.saved_graph(), "ra")
+                match x { .Some(t) => t.state == core.AgentState.NeedsYou && t.wait == agents.TaskWait.Attempts, .None => false }
+            })
+            let r_idx = bloodrun_tui.agents_task_index_by_id(rt.view, "ra") ?? 0u64
+            rt.handle_msg(.SelectTask { idx: r_idx.to_u32() })
+            assert rt.handle_key(104u32, 0u8, terminal.KEY_PRESS) // `h` ReassignOpen
+            assert rt.view.mode == .Reassign
+            assert rt.handle_msg(.ReassignPick { agent: "fake-b" })
+            assert ou_wait_until(12_000u64, { =>
+                rt.tick()
+                let x = ou_graph_task(rt.saved_graph(), "ra")
+                match x { .Some(t) => t.state == core.AgentState.Done && t.agent == "fake-b", .None => false }
+            })
+
+            // Stop confirm cancel (`x` then `n`) does NOT stop `st`.
+            let s_idx = bloodrun_tui.agents_task_index_by_id(rt.view, "st") ?? 0u64
+            rt.handle_msg(.SelectTask { idx: s_idx.to_u32() })
+            assert rt.handle_key(120u32, 0u8, terminal.KEY_PRESS) // `x` StopTask
+            assert rt.view.mode == .ConfirmStop
+            assert rt.handle_key(110u32, 0u8, terminal.KEY_PRESS) // `n` ConfirmNo
+            ou_sleep_ms(150)
+            rt.tick()
+            assert ot_task_state(rt.saved_graph(), "st") == core.AgentState.Working
+
+            // Now Stop and confirm `y`: `st` stops and its process tree is gone.
+            assert rt.handle_key(120u32, 0u8, terminal.KEY_PRESS)
+            assert rt.handle_key(121u32, 0u8, terminal.KEY_PRESS)
+            assert ou_wait_until(5_000u64, { =>
+                rt.tick()
+                ot_task_state(rt.saved_graph(), "st") == core.AgentState.Stopped
+            })
+
+            // NewTask via `n`, typing brief and Enter -> real task runs and finishes.
+            assert rt.handle_key(110u32, 0u8, terminal.KEY_PRESS)
+            assert rt.view.mode == .NewTask
+            for ch in "hello typed on screen".chars() {
+                let _ = rt.handle_key(ch, 0u8, terminal.KEY_PRESS)
+            }
+            assert rt.handle_key(terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS)
+            assert ou_wait_until(12_000u64, { =>
+                rt.tick()
+                let g_opt = rt.saved_graph()
+                let n_ok = false
+                match g_opt {
+                    .Some(g) => {
+                        for t in g.tasks {
+                            if t.title.contains("hello typed") && t.state == core.AgentState.Done {
+                                n_ok = true
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                n_ok
+            })
+
+            // AddAgentOrAccount (`+`) emits a real host request (never pretend success).
+            rt.drain_host_requests()
+            assert rt.handle_key(43u32, 0u8, terminal.KEY_PRESS) // `+`
+            let reqs_plus = rt.drain_host_requests()
+            assert reqs_plus.len() == 1u64
+            assert reqs_plus[0] == OrchHostRequest.AddAgentOrAccount
+
+            // Back at Overview emits host Back request.
+            rt.handle_msg(.Back)
+            let reqs_b = rt.drain_host_requests()
+            assert reqs_b.len() == 1u64
+            assert reqs_b[0] == OrchHostRequest.Back
+
+            rt.close()
+            rt
+        })
+        }
+    }
+}

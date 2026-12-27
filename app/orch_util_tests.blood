@@ -1,0 +1,716 @@
+namespace app
+
+// Test fixtures only: fake agent scripts speaking real [CC] stream-json and ACP
+// protocols over pipes, and real Unix-socket orchestration commands. No model
+// or live agent is ever called. Tokens are never printed or written to files.
+
+fn ou_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}
+
+fn ou_wait_until(ms: u64, cond: () -> bool) -> bool needs { std.sys.Clock } {
+    let deadline = std.perf.now_ns() + ms * 1_000_000u64
+    loop {
+        if cond() {
+            return true
+        }
+        if std.perf.now_ns() >= deadline {
+            return cond()
+        }
+        ou_sleep_ms(20)
+    }
+}
+
+fn ou_write_exec(path: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, body)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    let _ = std.sys.set_file_mode(fd, 0x1ED) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn ou_new_root(prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let hex = agents.lead_random_token()
+    let root = "/tmp/bro-${prefix}-${hex[0..10]}"
+    std.sys.Fs.create_dir_mode(root, 0o700u32)?
+    root
+}
+
+fn ou_rm_tree(root: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(root) ?? ()
+}
+
+fn ou_git(repo: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    let all_args: Vec<str> = ["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "core.hooksPath=/dev/null"]
+    for a in args {
+        all_args.push(a.clone())
+    }
+    cmd.args = all_args
+    cmd.timeout_ns = 30_000_000_000u64
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status == std.sys.Exit.Code { code: 0 }
+    out.stdout.clone()
+}
+
+fn ou_make_git_repo(root: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let repo = std.path.join(root, "repo")
+    std.sys.Fs.make_dir_all(repo)?
+    let _ = ou_git(root, ["init", "-q", "-b", "main", repo.clone()])?
+    std.sys.write_text(std.path.join(repo, "README.md"), "base\n")?
+    let _ = ou_git(repo, ["add", "README.md"])?
+    let _ = ou_git(repo, ["commit", "-q", "-m", "init"])?
+    repo
+}
+
+fn ou_write_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    match try { std.sys.write_text(path, text)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn ou_read_file(path: str) -> str needs { std.sys.Fs } {
+    let r: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    match r { .Some(t) => t, .None => "" }
+}
+
+fn ou_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+fn ou_find_claude_map() -> str needs { std.sys.Fs } {
+    for cand in ["connectors/claude-code/map.lua", "../connectors/claude-code/map.lua", "../../connectors/claude-code/map.lua"] {
+        if std.sys.Fs.exists(cand) ?? false {
+            return std.path.resolve(cand) ?? cand.clone()
+        }
+    }
+    ""
+}
+
+/// Creates one fake connector bundle dir (`connector.toml` + real
+/// `claude-code/map.lua` for jsonl). Returns connector dir path.
+fn ou_make_connector(root: str, id: str, script_path: str, speaks: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "conn-${id}")
+    std.sys.Fs.make_dir_all(dir)?
+    let start_args = if speaks == "acp" { "[\"--fake-acp\"]" } else { "[\"--jsonl\"]" }
+    let resume_args = if speaks == "acp" { "[\"--fake-acp\"]" } else { "[\"--jsonl\", \"--resume\", \"{session}\"]" }
+    let model_sec = if speaks == "acp" { "" } else { "[model]\noption = [\"--model\", \"{model}\"]\n" }
+    let toml_text = "[connector]\nid = \"${id}\"\nprogram = \"${script_path}\"\nspeaks = \"${speaks}\"\nstart = ${start_args}\nresume = ${resume_args}\ntested = \"1.0.0\"\nenabled = true\n\n[account]\nfolder = \"\"\nstatus = [\"--fake-status\"]\n\n[env]\nFAKE_AGENT_ID = \"${id}\"\n\n${model_sec}"
+    std.sys.write_text(std.path.join(dir, "connector.toml"), toml_text)?
+    if speaks == "jsonl" {
+        let map_path = ou_find_claude_map()
+        assert map_path.len() > 0u64
+        std.sys.write_text(std.path.join(dir, "map.lua"), ou_read_file(map_path))?
+    }
+    dir
+}
+
+fn ou_install_fake_script(root: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let py = std.sys.which("python3", .BinaryOnly) ?? "/usr/bin/python3"
+    let path = std.path.join(root, "fake-worker")
+    let body = ou_fake_python()
+    let with_shebang = "#!${py}\n${body}"
+    ou_write_exec(path, with_shebang)?
+    path
+}
+
+fn ou_view_task(mut rt: OrchRuntime, task_id: str) -> Option<bloodrun_tui.AgentsViewTask> {
+    rt.tick()
+    for t in rt.view.tasks {
+        if t.id == task_id {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+fn ou_graph_task(g: Option<agents.TaskGraph>, task_id: str) -> Option<agents.TaskItem> {
+    match g {
+        .Some(gg) => agents.TaskGraph.get(gg, task_id),
+        .None => .None,
+    }
+}
+
+/// A killed child that nobody collected yet (state Z) counts as gone.
+fn ou_pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 {
+        return false
+    }
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-o", "stat=", "-p", "${pid}"]
+    cmd.timeout_ns = 3_000_000_000u64
+    match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(out) => out.status == (std.sys.Exit.Code { code: 0 }) && !out.stdout.trim().is_empty() && !out.stdout.trim().starts_with("Z"),
+        .Err(_) => false,
+    }
+}
+
+/// Orchestration token requests over the REAL socket protocol from Python
+/// worker/lead processes. No `$` characters appear in this script so it is a
+/// plain raw Blood string.
+fn ou_fake_python() -> str {
+    r#"
+import json, os, sys, socket, time, uuid, subprocess, signal
+
+signal.alarm(90)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def marker(brief, key):
+    pref = key + ":"
+    for line in brief.splitlines():
+        s = line.strip()
+        idx = s.find(pref)
+        if idx >= 0:
+            rest = s[idx + len(pref):].strip()
+            if key in ("LOGDIR", "PERM_FILE", "WRITE_FILE"):
+                toks = rest.split()
+                return toks[0] if toks else ""
+            return rest
+    return ""
+
+def log_dir_of(brief, cwd):
+    d = marker(brief, "LOGDIR")
+    if not d:
+        d = os.path.join(cwd, ".fake-logs")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+def task_id_of(brief):
+    tag = "Your task id is "
+    i = brief.find(tag)
+    if i < 0:
+        return ""
+    rest = brief[i + len(tag):]
+    parts = rest.split()
+    return "".join(ch for ch in parts[0] if ch.isalnum() or ch in "_-") if parts else ""
+
+def sock_call(op, **kw):
+    sockp = os.environ.get("BLOODRUN_SOCK", "")
+    tok = os.environ.get("BLOODRUN_TOKEN", "")
+    req = {
+        "token": tok, "op": op, "task_id": "", "request_id": uuid.uuid4().hex,
+        "agent": "", "account": "", "model": "", "title": "", "text": "",
+        "needs": [], "changed": [], "read_only": False, "failed": False,
+        "full": False, "deny": False, "perm_id": "", "timeout_ms": 0,
+    }
+    for k, v in kw.items():
+        req[k] = v
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(20)
+    try:
+        s.connect(sockp)
+        s.sendall((json.dumps(req) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        line = buf.split(b"\n")[0].decode()
+        return json.loads(line) if line else {"ok": False, "code": 99, "text": "empty"}
+    except Exception as ex:
+        return {"ok": False, "code": 98, "text": str(ex)}
+    finally:
+        s.close()
+
+def write_l(logdir, name, content):
+    try:
+        with open(os.path.join(logdir, name), "w") as f:
+            f.write(content)
+    except Exception:
+        pass
+
+def append_l(logdir, name, content):
+    try:
+        with open(os.path.join(logdir, name), "a") as f:
+            f.write(content)
+    except Exception:
+        pass
+
+def check_sec(brief, logdir, tid):
+    tok = os.environ.get("BLOODRUN_TOKEN", "")
+    argv_s = " ".join(sys.argv)
+    ok_len = len(tok)
+    leak_brief = (tok != "" and tok in brief) or (tok != "" and tok in argv_s)
+    r = sock_call("start", agent="fake-a", text="worker must not start tasks", task_id="hack" + str(os.getpid()))
+    start_refused = not r.get("ok", False)
+    rl = sock_call("list")
+    list_refused = not rl.get("ok", False)
+    write_l(logdir, "sec-" + tid + ".txt",
+            "token_len=%d token_in_args=%s start_refused=%s list_refused=%s\n" % (ok_len, str(leak_brief), str(start_refused), str(list_refused)))
+    return (ok_len == 32 and not leak_brief and start_refused and list_refused)
+
+def finish_done(tid, report, changed, logdir):
+    r = sock_call("done", task_id=tid, text=report, changed=changed)
+    ok = bool(r.get("ok", False))
+    write_l(logdir, "done-" + tid + ".txt", "ok=%s text=%s\n" % (str(ok), report))
+
+def do_simple_task(brief, cwd, logdir, tid):
+    if "Role: plan" in brief or "MODE:plan" in brief:
+        fn = "plan-" + tid + ".md"
+        with open(os.path.join(cwd, fn), "w") as f:
+            f.write("Plan for session fix (pid %d)\n" % os.getpid())
+        finish_done(tid, "Plan complete: two-step session expiry fix [pid %d]" % os.getpid(), [fn], logdir)
+        return "plan done"
+    if "Role: build" in brief or "MODE:build" in brief or "MODE:generic" in brief:
+        fn = marker(brief, "WRITE_FILE")
+        if not fn:
+            fn = "build-" + tid + ".txt"
+        body = marker(brief, "CONTENT")
+        if not body:
+            body = "built output from " + tid
+        with open(os.path.join(cwd, fn), "w") as f:
+            f.write(body + "\n")
+        up = "yes" if ("Context from earlier tasks" in brief and "Plan complete" in brief) else "no"
+        report = "Build done (%s); saw plan report=%s" % (tid, up)
+        finish_done(tid, report, [fn], logdir)
+        return report
+    if "Role: review" in brief or "MODE:review" in brief:
+        up = "yes" if ("Context from earlier tasks" in brief and "Build done" in brief) else "no"
+        report = "Review done (read-only, changes none); saw build report=%s" % up
+        write_l(logdir, "review-evidence-" + tid + ".txt", report + "\n")
+        finish_done(tid, report, [], logdir)
+        return report
+    # Default generic task
+    fn = "gen-" + tid + ".txt"
+    with open(os.path.join(cwd, fn), "w") as f:
+        f.write("generic " + brief[:80] + "\n")
+    finish_done(tid, "generic task finished " + tid + " on " + os.environ.get("FAKE_AGENT_ID", "?"), [fn], logdir)
+    return "generic done"
+
+def handle_user_brief(brief, cwd, logdir, tid, state):
+    state["logdir"] = logdir
+    tag = "MODE:"
+    mode = ""
+    for line in brief.splitlines():
+        s = line.strip()
+        if s.startswith(tag) and (" " not in s):
+            mode = s[len(tag):]
+            break
+        if s.startswith("MODE:") and mode == "":
+            rest = s[len("MODE:"):].split()[0]
+            mode = rest.strip()
+    if not mode:
+        if "Role: plan" in brief:
+            mode = "plan"
+        elif "Role: build" in brief:
+            mode = "build"
+        elif "Role: review" in brief:
+            mode = "review"
+        else:
+            mode = "generic"
+    if not tid:
+        write_l(logdir, "lead-pid.txt", str(os.getpid()))
+        write_l(logdir, "lead-hint-seen.txt", "yes" if "bloodrun guide orchestrate" in brief else "no")
+        # Lead process message: check for lead-mode instruction
+        lead_agent = marker(brief, "LEAD_AGENT")
+        lead_brief = marker(brief, "LEAD_BRIEF")
+        if lead_agent:
+            tid_new = marker(brief, "LEAD_TASK_ID")
+            if not tid_new:
+                tid_new = "leadspawn1"
+            txt = lead_brief if lead_brief else "MODE:build\nLOGDIR:" + logdir
+            r = sock_call("start", agent=lead_agent, task_id=tid_new, text=txt, title="from lead")
+            write_l(logdir, "lead-start-result.txt", json.dumps({"ok": r.get("ok"), "text": r.get("text", "")}))
+        emit({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": "lead ready"}]}})
+        emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "lsess-" + str(os.getpid()), "result": "lead turn done", "usage": {"input_tokens": 10, "output_tokens": 4}})
+        state["lead_mode"] = True
+        return
+    sec_ok = check_sec(brief, logdir, tid)
+    append_l(logdir, "all-spawns.log", "%s %d\n" % (tid, os.getpid()))
+    state["tid"] = tid
+    state["mode"] = mode
+    if mode in ("plan", "build", "review", "generic"):
+        rep = do_simple_task(brief, cwd, logdir, tid)
+        emit({"type": "assistant", "message": {"id": "m-" + tid, "content": [{"type": "text", "text": "completed " + tid}]}})
+        emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": rep, "usage": {"input_tokens": 15, "output_tokens": 8}})
+    elif mode == "perm":
+        pf = marker(brief, "PERM_FILE")
+        if not pf:
+            pf = os.path.join(logdir, "perm-default.txt")
+        rid = "permreq-" + str(os.getpid()) + "-" + tid
+        state["perm"] = (rid, pf, tid)
+        emit({"type": "control_request", "request_id": rid, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "touch " + pf}, "description": "create marker file " + pf}})
+    elif mode == "ask":
+        r = sock_call("ask", task_id=tid, text="Which release is this fix for?")
+        write_l(logdir, "ask-sent-" + tid + ".txt", json.dumps({"ok": r.get("ok"), "q": r.get("text", "")}))
+        state["waiting_answer"] = True
+        emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "asked", "usage": {"input_tokens": 5, "output_tokens": 2}})
+    elif mode == "die-once":
+        cf = os.path.join(logdir, "die-count-" + tid)
+        cnt = 0
+        if os.path.exists(cf):
+            try:
+                cnt = int(open(cf).read().strip())
+            except Exception:
+                cnt = 0
+        cnt += 1
+        write_l(logdir, "die-count-" + tid, str(cnt))
+        if cnt == 1:
+            write_l(logdir, "died-pid-" + tid + ".txt", str(os.getpid()))
+            emit({"type": "assistant", "message": {"id": "m-die", "content": [{"type": "text", "text": "crashing before report"}]}})
+            sys.stdout.flush()
+            os._exit(1)
+        fn = "recovered-" + tid + ".txt"
+        with open(os.path.join(cwd, fn), "w") as f:
+            f.write("recovered on attempt %d\n" % cnt)
+        finish_done(tid, "succeeded on attempt %d after crash" % cnt, [fn], logdir)
+        emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "ok", "usage": {"input_tokens": 8, "output_tokens": 3}})
+    elif mode == "die-always":
+        if os.environ.get("FAKE_AGENT_ID") != "fake-b" and not os.path.exists(os.path.join(logdir, "allow-live")):
+            write_l(logdir, "die-always-" + tid + "-" + str(os.getpid()), "dead")
+            os._exit(1)
+        fn = "alive-after-retry-" + tid + ".txt"
+        with open(os.path.join(cwd, fn), "w") as f:
+            f.write("user retried and it worked\n")
+        finish_done(tid, "succeeded after retry on " + os.environ.get("FAKE_AGENT_ID", "?"), [fn], logdir)
+        emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "ok", "usage": {"input_tokens": 5, "output_tokens": 2}})
+    elif mode == "usage":
+        uf = os.path.join(logdir, "usage-count-" + tid)
+        cnt = 0
+        if os.path.exists(uf):
+            try:
+                cnt = int(open(uf).read().strip())
+            except Exception:
+                cnt = 0
+        cnt += 1
+        write_l(logdir, "usage-count-" + tid, str(cnt))
+        if cnt == 1:
+            emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "rate limit reached for this account (usage limit)"})
+            sys.stdout.flush()
+            while True:
+                time.sleep(1)
+        else:
+            fn = "limit-recovered-" + tid + ".txt"
+            with open(os.path.join(cwd, fn), "w") as f:
+                f.write("resumed after usage limit reset\n")
+            finish_done(tid, "resumed after usage limit reset on run " + str(cnt), [fn], logdir)
+            emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "ok", "usage": {"input_tokens": 5, "output_tokens": 2}})
+    elif mode == "noisy":
+        for i in range(20000):
+            for j in range(12):
+                emit({"type": "assistant", "message": {"id": "mn-%d-%d" % (i, j), "content": [{"type": "text", "text": "noisy chunk line %d-%d for worker process stream output test payload" % (i, j)}]}})
+            time.sleep(0.004)
+    elif mode == "hold":
+        ap = os.path.join(logdir, "active-" + tid)
+        write_l(logdir, "active-" + tid, str(os.getpid()))
+        for _i in range(800):
+            if os.path.exists(os.path.join(logdir, "release")):
+                break
+            time.sleep(0.05)
+        try:
+            os.remove(ap)
+        except Exception:
+            pass
+        fn = "held-" + tid + ".txt"
+        with open(os.path.join(cwd, fn), "w") as f:
+            f.write("held work done by " + tid + "\n")
+        finish_done(tid, "held task finished " + tid, [fn], logdir)
+        emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "ok", "usage": {"input_tokens": 5, "output_tokens": 2}})
+    elif mode == "spend":
+        emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "usage emitted", "usage": {"input_tokens": 100, "output_tokens": 50}})
+        for _i in range(200):
+            time.sleep(0.05)
+    elif mode == "sleep-child":
+        p = subprocess.Popen(["sleep", "120"])
+        write_l(logdir, "pids-" + tid + ".txt", "%d %d\n" % (os.getpid(), p.pid))
+        while True:
+            time.sleep(1)
+    elif mode == "crash-child":
+        p = subprocess.Popen(["sleep", "120"])
+        write_l(logdir, "crash-pids-" + tid + "-" + str(os.getpid()) + ".txt", "%d %d\n" % (os.getpid(), p.pid))
+        append_l(logdir, "crash-all-pids.log", "%d %d\n" % (os.getpid(), p.pid))
+        for _i in range(1200):
+            if os.path.exists(os.path.join(logdir, "go-finish")):
+                fn = "crash-out-" + tid + ".txt"
+                with open(os.path.join(cwd, fn), "w") as f:
+                    f.write("finished after recovery by pid %d\n" % os.getpid())
+                finish_done(tid, "crash child finished cleanly by pid %d" % os.getpid(), [fn], logdir)
+                emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "done", "usage": {"input_tokens": 5, "output_tokens": 2}})
+                sys.exit(0)
+            time.sleep(0.05)
+        sys.exit(0)
+    elif mode == "rawburst":
+        lines = []
+        for i in range(500):
+            lines.append(json.dumps({"type": "txt", "text": "burst text line %d payload for control flood test" % i}))
+        lines.append(json.dumps({"type": "perm", "id": "burst-perm-%d" % os.getpid(), "tool": "Bash", "cmd": "burst command"}))
+        lines.append(json.dumps({"type": "usage", "fresh": 50, "output": 10}))
+        lines.append(json.dumps({"type": "fail", "message": "burst fatal failure after approval and usage"}))
+        sys.stdout.write("\n".join(lines) + "\n")
+        sys.stdout.flush()
+        while True:
+            time.sleep(1)
+    elif mode == "rawtail":
+        lines = []
+        for i in range(500):
+            lines.append(json.dumps({"type": "txt", "text": "tail text line %d payload for exit burst test" % i}))
+        lines.append(json.dumps({"type": "perm", "id": "tail-perm-%d" % os.getpid(), "tool": "Bash", "cmd": "tail command"}))
+        lines.append(json.dumps({"type": "usage", "fresh": 50, "output": 10}))
+        sys.stdout.write("\n".join(lines) + "\n")
+        sys.stdout.flush()
+        os._exit(0)
+    elif mode == "burst":
+        for i in range(500):
+            emit({"type": "assistant", "message": {"id": "mb-%d-%d" % (os.getpid(), i), "content": [{"type": "text", "text": "burst text line %d payload words for event flood test" % i}]}})
+        rid = "burst-perm-" + str(os.getpid())
+        state["burst_perm"] = rid
+        emit({"type": "control_request", "request_id": rid, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "burst command"}, "description": "burst approval"}})
+        emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-burst-" + str(os.getpid()), "result": "burst turn done", "usage": {"input_tokens": 20, "output_tokens": 10}})
+    elif mode == "listen":
+        write_l(logdir, "listening-" + tid + ".txt", "listening")
+        emit({"type": "assistant", "message": {"id": "ml", "content": [{"type": "text", "text": "listening for follow up"}]}})
+        emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "listening", "usage": {"input_tokens": 4, "output_tokens": 2}})
+    else:
+        rep = do_simple_task(brief, cwd, logdir, tid)
+        emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": rep})
+
+def user_text(m):
+    msg = m.get("message", {})
+    c = msg.get("content", [])
+    if isinstance(c, str):
+        return c
+    out = []
+    if isinstance(c, list):
+        for it in c:
+            if isinstance(it, dict) and it.get("type") == "text":
+                out.append(it.get("text", ""))
+    return "\n".join(out)
+
+def run_jsonl():
+    cwd = os.getcwd()
+    emit({"type": "system", "subtype": "init", "session_id": "sess-" + str(os.getpid())})
+    state = {"perm": None, "waiting_answer": False, "lead_mode": False, "burst_perm": None}
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            m = json.loads(line)
+        except Exception:
+            continue
+        typ = m.get("type")
+        if typ == "control_response":
+            if state.get("burst_perm"):
+                resp = m.get("response", {})
+                if resp.get("request_id") == state.get("burst_perm"):
+                    trid = "tail-perm-" + str(os.getpid())
+                    emit({"type": "control_request", "request_id": trid, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "tail cmd"}, "description": "tail approval before exit"}})
+                    sys.stdout.flush()
+                    os._exit(0)
+            perm = state.get("perm")
+            if perm:
+                rid, pf, tid = perm
+                resp = m.get("response", {})
+                if resp.get("request_id") == rid:
+                    behavior = resp.get("response", {}).get("behavior", "")
+                    logdir = state.get("logdir", cwd)
+                    outcome = "denied"
+                    if behavior == "allow":
+                        with open(pf, "w") as f:
+                            f.write("allowed command ran (pid %d)\n" % os.getpid())
+                        outcome = "allowed"
+                    write_l(logdir, "perm-outcome-" + tid + ".txt", outcome + " behavior=" + behavior + "\n")
+                    exists_s = "yes" if os.path.exists(pf) else "no"
+                    finish_done(tid, "Permission %s by user; target file exists=%s" % (outcome, exists_s), [], logdir)
+                    state["perm"] = None
+                    emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": outcome, "usage": {"input_tokens": 6, "output_tokens": 3}})
+        elif typ == "user":
+            txt = user_text(m)
+            if state.get("waiting_answer"):
+                logdir = state.get("logdir", cwd)
+                tid = state.get("tid", "")
+                write_l(logdir, "ask-answer-" + tid + ".txt", txt + "\n")
+                finish_done(tid, "worker woke with answer: " + txt, [], logdir)
+                state["waiting_answer"] = False
+                emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "answered", "usage": {"input_tokens": 5, "output_tokens": 3}})
+            elif state.get("lead_mode"):
+                logdir = state.get("logdir", cwd)
+                if "NOT from the user" in txt or "orchestration" in txt.lower():
+                    append_l(logdir, "lead-wakes.log", "===WAKE===\n" + txt + "\n")
+                emit({"type": "assistant", "message": {"id": "mw", "content": [{"type": "text", "text": "lead handled worker update"}]}})
+                emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "lead done", "usage": {"input_tokens": 10, "output_tokens": 4}})
+            elif state.get("mode") == "listen":
+                if "without reporting" not in txt:
+                    logdir = state.get("logdir", cwd)
+                    tid = state.get("tid", "")
+                    write_l(logdir, "send-received-" + tid + ".txt", txt + "\n")
+                    finish_done(tid, "worker received send message: " + txt, [], logdir)
+                    emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "got send", "usage": {"input_tokens": 5, "output_tokens": 2}})
+                else:
+                    # Answer the Bloodrun reminder with a normal turn end so the
+                    # worker turn is not left open, without reporting task done.
+                    emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "session_id": "s-" + str(os.getpid()), "result": "still listening", "usage": {"input_tokens": 2, "output_tokens": 1}})
+            else:
+                logdir = log_dir_of(txt, cwd)
+                tid = task_id_of(txt)
+                handle_user_brief(txt, cwd, logdir, tid, state)
+    sys.exit(0)
+
+def run_acp():
+    cwd = os.getcwd()
+    sid = "acp-sess-" + str(os.getpid())
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            m = json.loads(line)
+        except Exception:
+            continue
+        method = m.get("method")
+        mid = m.get("id")
+        if method == "initialize":
+            emit({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+        elif method == "session/new":
+            emit({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
+        elif method in ("session/resume", "session/load"):
+            emit({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": m.get("params", {}).get("sessionId", sid)}})
+        elif method in ("session/set_model", "session/set_config_option"):
+            emit({"jsonrpc": "2.0", "id": mid, "result": {}})
+        elif method == "session/prompt":
+            parts = m.get("params", {}).get("prompt", [])
+            txt = "\n".join([p.get("text", "") for p in parts if isinstance(p, dict)])
+            logdir = log_dir_of(txt, cwd)
+            tid = task_id_of(txt)
+            if tid:
+                check_sec(txt, logdir, tid)
+            if "MODE:perm" in txt:
+                pf = marker(txt, "PERM_FILE")
+                prid = "acp-perm-" + str(os.getpid())
+                emit({"jsonrpc": "2.0", "id": prid, "method": "session/request_permission", "params": {"sessionId": sid, "options": [{"optionId": "once", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}], "toolCall": {"toolCallId": "tc-" + str(os.getpid()), "name": "shell", "title": "touch " + pf}}})
+                allowed = False
+                for rline in sys.stdin:
+                    try:
+                        rm = json.loads(rline.strip())
+                    except Exception:
+                        continue
+                    if str(rm.get("id", "")) == prid:
+                        opt = rm.get("result", {}).get("outcome", {}).get("optionId", "")
+                        allowed = (opt == "once")
+                        break
+                outcome = "allowed" if allowed else "denied"
+                if allowed and pf:
+                    with open(pf, "w") as f:
+                        f.write("acp allowed\n")
+                if tid:
+                    write_l(logdir, "perm-outcome-" + tid + ".txt", outcome + " via acp\n")
+                    finish_done(tid, "ACP permission %s; file exists=%s" % (outcome, "yes" if pf and os.path.exists(pf) else "no"), [], logdir)
+                emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "perm handled"}}}})
+            else:
+                do_simple_task(txt, cwd, logdir, tid)
+                emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "acp working"}}}})
+            emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+    sys.exit(0)
+
+if __name__ == "__main__":
+    if "--fake-status" in sys.argv:
+        print("signed in as fake@example.com")
+        sys.exit(0)
+    if "--fake-acp" in sys.argv:
+        run_acp()
+    else:
+        run_jsonl()
+"#
+}
+
+pub struct OrchTestSetup {
+    pub root: str
+    pub repo: str
+    pub logdir: str
+    pub script: str
+    pub cfg: OrchConfig
+}
+
+fn ou_setup(root: str, agent_ids: Vec<str>) -> OrchTestSetup needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let repo = ou_make_git_repo(root)?
+    let script = ou_install_fake_script(root)?
+    let dirs: Vec<str> = []
+    for id in agent_ids {
+        dirs.push(ou_make_connector(root, id, script, "jsonl")?)
+    }
+    let no_user = std.path.join(root, "no-user-conns")
+    std.sys.Fs.make_dir_all(no_user)?
+    let acct_root = std.path.join(root, "accounts")
+    std.sys.Fs.make_dir_all(acct_root)?
+    let logdir = std.path.join(root, "logs")
+    std.sys.Fs.make_dir_all(logdir)?
+    let cfg = OrchConfig {
+        repo_root: repo.clone(),
+        graph_dir: std.path.join(root, "graph"),
+        sock_dir: std.path.join(root, "s"),
+        worktree_base: .Some(std.path.join(root, "wts")),
+        connectors_dir: .Some(no_user),
+        extra_connectors: dirs,
+        accounts_root: .Some(acct_root),
+        lead_agent: "none",
+        step_approval: .Run,
+        close_grace_ms: 300,
+        max_workers: 4,
+    }
+    OrchTestSetup { root: root.clone(), repo: repo, logdir: logdir, script: script, cfg: cfg }
+}
+
+fn ou_path3(a: str, b: str, c: str) -> str {
+    std.path.join(std.path.join(a, b), c)
+}
+
+fn ou_path4(a: str, b: str, c: str, d: str) -> str {
+    std.path.join(ou_path3(a, b, c), d)
+}
+
+fn ou_git_str(repo: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    match try { std.sys.Process.run_status(ou_git_cmd(repo, args))? } {
+        .Ok(o) => o.stdout.clone(),
+        .Err(_) => "",
+    }
+}
+
+fn ou_git_cmd(repo: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    let all_args: Vec<str> = ["-C", repo.clone(), "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "core.hooksPath=/dev/null"]
+    for a in args {
+        all_args.push(a.clone())
+    }
+    cmd.args = all_args
+    cmd.timeout_ns = 30_000_000_000u64
+    cmd
+}
+
+fn ot_list_files(dir: str, depth: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    if depth > 4u64 { return }
+    let ents = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in ents {
+        let p = std.path.join(dir, e.name)
+        std.sys.Stdio.eprintln("  file ${p} (dir=${e.kind == std.sys.FileKind.Dir})")
+        if e.kind == std.sys.FileKind.Dir {
+            if e.name != ".git" && e.name != "guards" {
+                ot_list_files(p, depth + 1u64)
+            }
+        } else if e.name.ends_with(".json") || e.name.ends_with(".txt") || e.name.ends_with(".log") || e.name.ends_with(".md") {
+            std.sys.Stdio.eprintln("    content: ${agents.lead_cap_text(ou_read_file(p), 1500u64)}")
+        }
+    }
+}
+
+fn ot_diag(mut rt: OrchRuntime, st: OrchTestSetup) needs { std.sys.Fs, std.sys.Stdio } {
+    rt.tick()
+    std.sys.Stdio.eprintln("DIAG root=${st.root} status_msg='${rt.view.status_msg}' tasks_view=${rt.view.tasks.len()}")
+    for vt in rt.view.tasks {
+        std.sys.Stdio.eprintln("  vtask ${vt.id} state=${vt.state} detail=${vt.wait_note} activity=${vt.activity} report=${agents.lead_cap_text(vt.report, 200u64)}")
+    }
+    ot_list_files(st.root, 0u64)
+}
+
+fn ot_question_id(g: Option<agents.TaskGraph>, id: str) -> str {
+    match ou_graph_task(g, id) {
+        .Some(t) => t.question_id.clone(),
+        .None => "",
+    }
+}

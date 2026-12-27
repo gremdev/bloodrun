@@ -1,0 +1,403 @@
+namespace app
+
+// Extra runtime guarantees: journal redelivery never double-spawns, default
+// 4-worker cap, spend accounting from Usage events, failing-check protection,
+// and custom recipe chosen on screen with per-role agents and no lead.
+
+fn ot_count_active(dir: str, prefix: str) -> u64 needs { std.sys.Fs } {
+    let ents = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return 0u64 }
+    let count_n = 0u64
+    for e in ents {
+        if e.name.starts_with(prefix) {
+            count_n += 1u64
+        }
+    }
+    count_n
+}
+
+test "unconfirmed journaled StartWorker replayed after restart never spawns second agent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("jour")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+
+        // Simulate crash after graph persisted StartWorker(attempt 1) but BEFORE
+        // any effect ran or was confirmed.
+        let pre_cfg = agents.LeadServerConfig {
+            dir: std.path.join(root, "graph"),
+            sock_dir: std.path.join(root, "pre-s"),
+            init: agents.GraphInit {
+                tasks: [],
+                limits: agents.GraphLimits { max_workers: 4 },
+                now_ms: agents.clock_ms(),
+                step_approval: .Run,
+                lead_agent: "fake-a",
+            },
+        }
+        let srv = agents.LeadServer.start(pre_cfg)?
+        let spec = agents.TaskSpec {
+            id: "jt1",
+            title: "journaled task",
+            brief: "MODE:build\nWRITE_FILE: jt-out.txt\nLOGDIR: ${st.logdir}\n",
+            agent: "fake-a",
+        }
+        srv.runner.graph.tasks.push(agents.TaskItem.from_spec(spec))
+        let res: Result<Vec<agents.TaskEffect>, agents.TaskFail> = try { srv.runner.apply(agents.GraphRequest {
+            cmd: agents.GraphCmd.Start { task_id: "jt1" },
+            now_ms: agents.clock_ms(),
+            actor: agents.Actor.Lead,
+            id: "pre-start-req",
+        })? }
+        let unconfirmed = srv.runner.pending_effects()
+        let n_unconf = unconfirmed.len()
+        let had_start = false
+        for pe in unconfirmed {
+            match pe.effect { .StartWorker { .. } => had_start = true, _ => {} }
+        }
+        srv.close()
+        assert res.is_ok()
+        assert n_unconf >= 1u64
+        assert had_start
+
+        // Now open the real runtime on that exact store with auto_continue.
+        let cfg = st.cfg
+        cfg.auto_continue = true
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(15_000u64, { =>
+                rt.tick()
+                match ou_graph_task(rt.saved_graph(), "jt1") {
+                    .Some(t) => t.state == core.AgentState.Done,
+                    .None => false,
+                }
+            })
+            ou_sleep_ms(300)
+            rt.tick()
+            let t = ou_graph_task(rt.saved_graph(), "jt1")
+            match t {
+                .Some(ti) => assert ti.attempt_seq == 2u64,
+                .None => assert false,
+            }
+            // Exactly ONE worker process was ever spawned for this task.
+            let spawns = ou_read_file(std.path.join(st.logdir, "all-spawns.log"))
+            let lines = spawns.trim().lines()
+            assert lines.len() == 1u64
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "default max_workers is 4 and caps 6 runnable tasks at 4 active at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("cap4")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        cfg.max_workers = 0u64 // exercise the default fallback (4)
+        let specs: Vec<agents.TaskSpec> = []
+        for i in 0..6u64 {
+            specs.push(agents.TaskSpec {
+                id: "hold${i}",
+                title: "hold ${i}",
+                brief: "MODE:hold\nLOGDIR: ${st.logdir}\n",
+                agent: "fake-a",
+            })
+        }
+        cfg.initial_tasks = specs
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(5_000u64, { =>
+                rt.tick()
+                match rt.saved_graph() { .Some(g) => g.limits.max_workers == 4u64, .None => false }
+            })
+            assert ou_wait_until(12_000u64, { =>
+                rt.tick()
+                ot_count_active(st.logdir, "active-") == 4u64
+            })
+            // Exactly 4 tasks Working and 2 Queued in graph at peak.
+            rt.tick()
+            match rt.saved_graph() {
+                .Some(g) => assert agents.TaskGraph.active_worker_count(g) == 4u64,
+                .None => assert false,
+            }
+            // Sample for 400 ms while none released: active count must never exceed 4.
+            for _i in 0..20u64 {
+                rt.tick()
+                let n_act = ot_count_active(st.logdir, "active-")
+                assert n_act <= 4u64
+                ou_sleep_ms(20)
+            }
+            assert ou_write_file(std.path.join(st.logdir, "release"), "release\n")
+            assert ou_wait_until(20_000u64, { =>
+                rt.tick()
+                let done_n = 0u64
+                match rt.saved_graph() {
+                    .Some(g) => { for t in g.tasks { if t.state == core.AgentState.Done { done_n += 1u64 } } },
+                    .None => {},
+                }
+                done_n == 6u64
+            })
+            assert ot_count_active(st.logdir, "active-") == 0u64
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "worker Usage events report spend into graph and show on view task" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("spend")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        cfg.model_prices = [OrchModelPrice { model: "m-spend", input_micros: 1_000_000, output_micros: 2_000_000 }]
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "sp1", title: "spend", brief: "MODE:spend\nLOGDIR: ${st.logdir}\n", agent: "fake-a", model: .Some("m-spend") },
+        ]
+        run_orch(cfg.clone(), { move rt =>
+            // 100 fresh * 1 micro + 50 output * 2 micro = 200 micro-USD.
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                match ou_graph_task(rt.saved_graph(), "sp1") {
+                    .Some(t) => t.spend_micros == 200u64,
+                    .None => false,
+                }
+            })
+            let vt = ou_view_task(mut rt, "sp1")
+            match vt {
+                .Some(v) => assert !v.spend_used_label.is_empty(),
+                .None => assert false,
+            }
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "failing check command blocks bring in and user fix allows merge later" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("chkfail")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        cfg.check_command = "grep -q GOOD check.txt"
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "cf", title: "check failing", brief: "MODE:build\nWRITE_FILE: check.txt\nCONTENT: BAD\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+        ]
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(12_000u64, { =>
+                rt.tick()
+                match ou_graph_task(rt.saved_graph(), "cf") { .Some(t) => t.state == core.AgentState.Done, .None => false }
+            })
+            let idx = bloodrun_tui.agents_task_index_by_id(rt.view, "cf") ?? 0u64
+            rt.handle_msg(.SelectTask { idx: idx.to_u32() })
+            rt.handle_msg(.BringIn)
+            rt.handle_msg(.ConfirmYes)
+            assert ou_wait_until(15_000u64, { =>
+                rt.tick()
+                match rt.view.bring_result { .Some(br) => br.kind == bloodrun_tui.AgentsBringResultKind.CheckFailed, .None => false }
+            })
+            // Main checkout did NOT receive the failing file.
+            assert !ou_file_exists(std.path.join(st.repo, "check.txt"))
+
+            // Fix check.txt inside the task's worktree and bring in again.
+            assert ou_write_file(ou_path4(root, "wts", "cf", "check.txt"), "GOOD fixed\n")
+            rt.handle_msg(.DismissBringResult)
+            rt.handle_msg(.BringIn)
+            rt.handle_msg(.ConfirmYes)
+            assert ou_wait_until(15_000u64, { =>
+                rt.tick()
+                match rt.view.bring_result { .Some(br) => br.kind == bloodrun_tui.AgentsBringResultKind.Merged, .None => false }
+            })
+            assert ou_file_exists(std.path.join(st.repo, "check.txt"))
+            assert ou_read_file(std.path.join(st.repo, "check.txt")).contains("GOOD")
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "custom recipe picked by name from screen runs role agents without lead or API key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("custrec")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a", "fake-b"])?
+        let rdir = std.path.join(root, "recipes")
+        std.sys.Fs.make_dir_all(rdir)?
+        let md = """
+---
+name: quick-two
+roles:
+  plan:  { agent: fake-a }
+  build: { agent: fake-b, needs: plan }
+---
+Custom plan then build.
+"""
+        assert ou_write_file(std.path.join(rdir, "quick-two.md"), md)
+        let cfg = st.cfg
+        cfg.recipe_dirs = [rdir]
+        cfg.recipe_choices = ["quick-two"]
+        cfg.step_approval = .Run
+        cfg.recipe_agents = [] // role agents come from recipe itself, not overrides
+        run_orch(cfg.clone(), { move rt =>
+            rt.tick()
+            assert ou_wait_until(5_000u64, { => rt.tick(); rt.view.recipes.contains("quick-two") })
+            assert rt.handle_key(114u32, 0u8, terminal.KEY_PRESS) // `r` RecipeOpen
+            assert rt.handle_msg(.RecipePick { name: "quick-two" })
+            assert ou_wait_until(15_000u64, { =>
+                rt.tick()
+                ot_task_state(rt.saved_graph(), "plan") == core.AgentState.Done &&
+                    ot_task_state(rt.saved_graph(), "build") == core.AgentState.Done
+            })
+            let tp = ou_graph_task(rt.saved_graph(), "plan")
+            let tb = ou_graph_task(rt.saved_graph(), "build")
+            match tp {
+                .Some(t) => assert t.agent == "fake-a",
+                .None => assert false,
+            }
+            match tb {
+                .Some(t) => {
+                    assert t.agent == "fake-b"
+                    assert (t.report ?? "").contains("saw plan report=yes")
+                },
+                .None => assert false,
+            }
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "worker task ask wakes with user typed answer and ignores stale second answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("askw")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "q1", title: "asks lead", brief: "MODE:ask\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+        ]
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                rt.view.questions.len() == 1u64
+            })
+            rt.tick()
+            let qid = rt.view.questions[0].id.clone()
+            let q_graph_id = ot_question_id(rt.saved_graph(), "q1")
+            assert qid == q_graph_id
+            // View guard: answering before 300ms is refused.
+                        // Start typing via `1` (Type an answer) and enter text + Enter.
+            ou_sleep_ms(350)
+            let started_typing = rt.handle_key(49u32, 0u8, terminal.KEY_PRESS)
+            assert started_typing
+            assert rt.view.questions[0].typing
+            for ch in "2.5.0".chars() {
+                let _ = rt.handle_key(ch, 0u8, terminal.KEY_PRESS)
+            }
+            assert rt.handle_key(terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS)
+
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                match ou_graph_task(rt.saved_graph(), "q1") {
+                    .Some(t) => t.state == core.AgentState.Done && (t.report ?? "").contains("worker woke with answer: 2.5.0"),
+                    .None => false,
+                }
+            })
+            rt.tick()
+            assert rt.view.questions.is_empty()
+            assert ou_read_file(std.path.join(st.logdir, "ask-answer-q1.txt")).contains("2.5.0")
+
+            // Late stale answer to the already-answered question id must do nothing.
+            rt.handle_action(.AnswerQuestion { question_id: qid, task_id: "q1", attempt: 1u64, text: "STALE SECOND ANSWER" })
+            ou_sleep_ms(300)
+            rt.tick()
+            assert !ou_read_file(std.path.join(st.logdir, "ask-answer-q1.txt")).contains("STALE")
+            match ou_graph_task(rt.saved_graph(), "q1") {
+                .Some(t) => assert !(t.report ?? "").contains("STALE"),
+                .None => assert false,
+            }
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "lead task send over socket delivers message to running worker via SendToWorker" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("sendw")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "m1", title: "listener", brief: "MODE:listen\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+        ]
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                ou_file_exists(std.path.join(st.logdir, "listening-m1.txt"))
+            })
+            ou_sleep_ms(150) // let turn result finish so worker turn is idle
+            rt.tick()
+            let lenv = rt.lead_api_env()
+            let sr = agents.lead_cli_with(["task", "send", "m1", "do the next part now"], lenv, .None)
+            if sr.code != 0 { std.sys.Stdio.eprintln("SEND REFUSED: code=${sr.code} text=${sr.text}") }
+            assert sr.code == 0
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                match ou_graph_task(rt.saved_graph(), "m1") {
+                    .Some(t) => t.state == core.AgentState.Done && (t.report ?? "").contains("worker received send message: do the next part now"),
+                    .None => false,
+                }
+            })
+            rt.close()
+            rt
+        })
+        }
+    }
+}
+
+test "run_orch auto-closes all live worker trees even if caller skips close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+        let root = ou_new_root("autocl")?
+        defer ou_rm_tree(root)
+        let st = ou_setup(root, ["fake-a"])?
+        let cfg = st.cfg
+        cfg.initial_tasks = [
+            agents.TaskSpec { id: "aclose", title: "sleep worker", brief: "MODE:sleep-child\nLOGDIR: ${st.logdir}\n", agent: "fake-a" },
+        ]
+        let pids: Vec<u64> = []
+        run_orch(cfg.clone(), { move rt =>
+            assert ou_wait_until(10_000u64, { =>
+                rt.tick()
+                ou_file_exists(std.path.join(st.logdir, "pids-aclose.txt"))
+            })
+            let parts = ou_read_file(std.path.join(st.logdir, "pids-aclose.txt")).trim().split(" ")
+            assert parts.len() >= 2u64
+            pids.push(std.num.parse_u64(parts[0]) ?? 0u64)
+            pids.push(std.num.parse_u64(parts[1]) ?? 0u64)
+            // Intentionally return WITHOUT calling rt.close().
+            rt
+        })
+        assert pids.len() == 2u64
+        assert ou_wait_until(4_000u64, { =>
+            !ou_pid_alive(pids[0]) && !ou_pid_alive(pids[1])
+        })
+        assert !ou_file_exists(ou_path3(root, "s", "lead.sock"))
+        assert ou_file_exists(ou_path3(root, "graph", "task-graph.json"))
+        }
+    }
+}

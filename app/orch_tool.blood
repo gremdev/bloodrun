@@ -1,0 +1,465 @@
+namespace app
+
+// The `agents` tool for Bloodrun's own lead loop: takes command-line words as
+// {"command":"task start ...", "text":"..."} and calls LeadServer in memory on
+// the orchestration engine thread with LeadRole.Lead. No shell is invoked and
+// no token ever exists in arguments, environment, output, logs or files.
+
+pub struct OrchToolItem {
+    pub id: str = ""
+    pub args_json: str = ""
+    pub claimed: bool = false
+    pub done: bool = false
+    pub text: str = ""
+    pub ok: bool = false
+}
+
+pub struct OrchToolInbox {
+    pub seq: u64 = 0
+    pub closed: bool = false
+    pub items: Vec<OrchToolItem> = []
+}
+
+/// Handle for `Loop` (lives in memory only). Contains a reference-counted
+/// `Shared` handle so the bridge remains safe to touch even after engine close
+/// (engine sets `closed = true` before releasing its own `Shared` handle).
+pub struct OrchToolBridge {
+    pub inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>
+}
+
+pub fn orch_tool_bridge_close(move b: OrchToolBridge) {
+    std.sync.Shared.release_mutex(move b.inbox)
+}
+
+pub fn orch_tool_name() -> str { "agents" }
+
+pub fn orch_tool_description() -> str {
+    "Run Bloodrun orchestration commands without a shell: agents, guide, task start/list/show/send/answer/stop/wait. Put command-line words (without the leading 'bloodrun') in `command` and brief/message/answer text in `text`. Example: command='task start --agent opencode', text='Fix the flaky test'. Approval and limit rules are the same as the CLI; only the user approves permissions or handovers."
+}
+
+pub fn orch_tool_schema() -> str {
+    r#"{"type":"object","properties":{"command":{"type":"string"},"text":{"type":"string"},"request_id":{"type":"string"}},"required":["command"],"additionalProperties":false}"#
+}
+
+@derive(std.Json)
+priv struct OrchToolArgsIn {
+    pub command: str = ""
+    pub text: str = ""
+    pub request_id: str = ""
+}
+
+pub struct OrchToolOutcome {
+    pub finished: bool = true
+    pub ok: bool = false
+    pub text: str = ""
+    pub task_id: str = ""
+    pub full: bool = false
+    pub wait_ms: u64 = 0
+    pub started_ms: u64 = 0
+}
+
+pub struct OrchToolWaitEntry {
+    item_id: str
+    task_id: str
+    full: bool
+    started_ms: u64
+    wait_ms: u64
+}
+
+priv fn ot_cf_all(p: agents.LeadParsedArgs, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for kv in p.values {
+        if kv.0 == name { out.push(kv.1.clone()) }
+    }
+    out
+}
+
+priv fn ot_split_commas(vals: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in vals {
+        for part in v.split(",") {
+            let t = part.trim()
+            if !t.is_empty() { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+priv fn ot_join_tail(pos: Vec<str>, from: u64) -> str {
+    let parts: Vec<str> = []
+    for i in from..pos.len() {
+        parts.push(pos[i].clone())
+    }
+    std.text.join(parts, " ")
+}
+
+/// Tokenizes command text without invoking a shell: handles whitespace,
+/// single/double quotes and backslash escapes. `.None` on unclosed quote.
+priv fn ot_tokenize(cmd: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let cur = ""
+    let in_cur = false
+    let quote_kind: u32 = 0u32 // 0 none, 39 single, 34 double
+    let escaped = false
+    for ch in cmd.chars() {
+        if escaped {
+            cur.push(std.text.from_scalar(ch))
+            escaped = false
+            continue
+        }
+        if ch == 92u32 && quote_kind != 39u32 {
+            escaped = true
+            continue
+        }
+        if quote_kind != 0u32 {
+            if ch == quote_kind {
+                quote_kind = 0u32
+            } else {
+                cur.push(std.text.from_scalar(ch))
+            }
+            continue
+        }
+        if ch == 39u32 || ch == 34u32 {
+            if ch == 39u32 {
+                quote_kind = 39u32
+            } else {
+                quote_kind = 34u32
+            }
+            in_cur = true
+            continue
+        }
+        if ch == 32u32 || ch == 9u32 || ch == 10u32 || ch == 13u32 {
+            if in_cur {
+                out.push(cur.clone())
+                cur = ""
+                in_cur = false
+            }
+            continue
+        }
+        cur.push(std.text.from_scalar(ch))
+        in_cur = true
+    }
+    if escaped || quote_kind != 0u32 {
+        return .None
+    }
+    if in_cur {
+        out.push(cur.clone())
+    }
+    .Some(out)
+}
+
+priv fn ot_err_text(msg: str) -> OrchToolOutcome {
+    OrchToolOutcome { finished: true, ok: false, text: msg.clone() }
+}
+
+priv fn ot_from_response(r: agents.LeadResponse) -> OrchToolOutcome {
+    OrchToolOutcome { finished: true, ok: r.code == 0 && r.ok, text: r.text.clone() }
+}
+
+/// Builds a `LeadRequest` from the exact same words/flags as the CLI, using the
+/// optional `text` field for the body when provided (avoids quoting).
+priv fn ot_build_request(a: OrchToolArgsIn, tokens: Vec<str>) -> (Option<agents.LeadRequest>, str) needs { std.sys.Random } {
+    let cmd0 = tokens[0].clone()
+    if cmd0 == "agents" {
+        let fa: Vec<str> = if tokens.len() > 1u64 { tokens[1..].to_vec() } else { Vec.new<str>() }
+        match agents.lead_parse_args(fa) {
+            .Ok(_) => {
+                return (.Some(agents.LeadRequest { token: "", op: "agents", request_id: a.request_id.clone() }), "")
+            },
+            .Err(e) => return (.None, "error: ${e}"),
+        }
+    }
+    if cmd0 != "task" || tokens.len() < 2u64 {
+        return (.None, "error: usage: agents tool command 'agents', 'guide [orchestrate]' or 'task <start|list|show|send|answer|stop|wait>' ...")
+    }
+    let sub = tokens[1].clone()
+    let flag_args: Vec<str> = if tokens.len() > 2u64 { tokens[2..].to_vec() } else { Vec.new<str>() }
+    let p = match agents.lead_parse_args(flag_args) {
+        .Ok(v) => v,
+        .Err(e) => return (.None, "error: ${e}"),
+    }
+    if !agents.lead_cf_get(p, "--file").is_empty() {
+        return (.None, "error: pass text in the agents tool `text` field (or inline words) instead of --file")
+    }
+    let req_id = {
+        let ex = agents.lead_cf_get(p, "--request-id")
+        if !ex.is_empty() { ex } else if !a.request_id.is_empty() { a.request_id.clone() } else { agents.lead_new_request_id() }
+    }
+    if !agents.lead_valid_request_id(req_id) {
+        return (.None, "error: invalid request_id")
+    }
+    let body_text = if !a.text.is_empty() { a.text.clone() } else if !agents.lead_cf_get(p, "--text").is_empty() { agents.lead_cf_get(p, "--text") } else if !agents.lead_cf_get(p, "--report").is_empty() { agents.lead_cf_get(p, "--report") } else { "" }
+
+    match sub {
+        "list" => {
+            if !p.pos.is_empty() { return (.None, "error: usage bloodrun task list [--json]") }
+            return (.Some(agents.LeadRequest { token: "", op: "list", request_id: req_id }), "")
+        }
+        "show" => {
+            if p.pos.len() != 1u64 { return (.None, "error: usage bloodrun task show TASK_ID [--full]") }
+            return (.Some(agents.LeadRequest { token: "", op: "show", task_id: p.pos[0].clone(), request_id: req_id, full: agents.lead_cf_has(p, "--full") }), "")
+        }
+        "wait" => {
+            if p.pos.len() != 1u64 { return (.None, "error: usage bloodrun task wait TASK_ID [--timeout SECONDS] [--full]") }
+            let tsec_raw = agents.lead_cf_get(p, "--timeout")
+            let timeout_ms: u64 = if tsec_raw.is_empty() { 60_000u64 } else {
+                let n_opt: Option<u64> = try std.num.parse_u64(tsec_raw)
+                match n_opt {
+                    .Some(n) => if n == 0u64 { 1000u64 } else if n > 1800u64 { agents.lead_max_wait_timeout_ms() } else { n * 1000u64 },
+                    .None => return (.None, "error: --timeout must be a whole number of seconds"),
+                }
+            }
+            return (.Some(agents.LeadRequest { token: "", op: "wait", task_id: p.pos[0].clone(), request_id: req_id, timeout_ms: timeout_ms, full: agents.lead_cf_has(p, "--full") }), "")
+        }
+        "start" => {
+            let agent = agents.lead_cf_get(p, "--agent")
+            if agent.is_empty() { return (.None, "error: task start needs --agent AGENT") }
+            let body = if !body_text.is_empty() { body_text } else { ot_join_tail(p.pos, 0u64) }
+            if body.trim().is_empty() { return (.None, "error: task start brief must not be empty (pass text field or words)") }
+            let task_id = {
+                let by_id = agents.lead_cf_get(p, "--id")
+                if !by_id.is_empty() { by_id } else { "t${agents.lead_random_token()[0..12]}" }
+            }
+            return (.Some(agents.LeadRequest {
+                token: "", op: "start", task_id: task_id, request_id: req_id, agent: agent,
+                account: agents.lead_cf_get(p, "--account"), model: agents.lead_cf_get(p, "--model"),
+                title: agents.lead_cf_get(p, "--title"), text: body,
+                needs: ot_split_commas(ot_cf_all(p, "--needs")), read_only: agents.lead_cf_has(p, "--read-only"),
+            }), "")
+        }
+        "send" => {
+            if p.pos.is_empty() { return (.None, "error: usage bloodrun task send TASK_ID (text field or message)") }
+            let body = if !body_text.is_empty() { body_text } else { ot_join_tail(p.pos, 1u64) }
+            return (.Some(agents.LeadRequest { token: "", op: "send", task_id: p.pos[0].clone(), request_id: req_id, text: body }), "")
+        }
+        "answer" => {
+            if p.pos.is_empty() { return (.None, "error: usage bloodrun task answer TASK_ID (text field or answer, or --deny)") }
+            let deny = agents.lead_cf_has(p, "--deny")
+            let body = if !agents.lead_cf_get(p, "--reason").is_empty() { agents.lead_cf_get(p, "--reason") } else if !body_text.is_empty() { body_text } else { ot_join_tail(p.pos, 1u64) }
+            return (.Some(agents.LeadRequest {
+                token: "", op: "answer", task_id: p.pos[0].clone(), request_id: req_id,
+                text: body, deny: deny, perm_id: agents.lead_cf_get(p, "--perm-id"),
+            }), "")
+        }
+        "stop" => {
+            if p.pos.len() != 1u64 { return (.None, "error: usage bloodrun task stop TASK_ID") }
+            let why = if !agents.lead_cf_get(p, "--reason").is_empty() { agents.lead_cf_get(p, "--reason") } else { body_text }
+            return (.Some(agents.LeadRequest { token: "", op: "stop", task_id: p.pos[0].clone(), request_id: req_id, text: why }), "")
+        }
+        "ask" | "done" => {
+            return (.Some(agents.LeadRequest { token: "", op: sub.clone(), task_id: "", request_id: req_id, text: body_text }), "")
+        }
+        _ => {
+            return (.None, "error: unknown task subcommand '${sub}' (allowed: start, list, show, send, answer, stop, wait)")
+        }
+    }
+}
+
+/// Executes one tool argument JSON ON THE ENGINE THREAD against `LeadServer`
+/// with `LeadRole.Lead` identity (in memory, through the server's own request
+/// handler so role rules, dedup, limits and answers match the CLI exactly).
+/// `task wait` returns `finished: false` for non-blocking parking on engine.
+priv fn orch_tool_exec_on_engine(mut srv: agents.LeadServer, args_json: str, now_ms: u64) -> OrchToolOutcome needs { std.sys.Fs, std.sys.Random } {
+    let parsed: Result<OrchToolArgsIn, std.json.Bad> = try { std.json.decode<OrchToolArgsIn>(args_json)? }
+    let a = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return ot_err_text("error: agents tool expects JSON like {\"command\":\"task list\"}"),
+    }
+    if a.command.trim().is_empty() {
+        return ot_err_text("error: agents tool requires a non-empty `command` string")
+    }
+    let toks = match ot_tokenize(a.command) {
+        .Some(v) => v,
+        .None => return ot_err_text("error: unclosed quote in agents tool `command`"),
+    }
+    if toks.is_empty() {
+        return ot_err_text("error: empty agents tool `command`")
+    }
+    if toks[0] == "guide" {
+        let topic = if toks.len() >= 2u64 { toks[1].clone() } else { "orchestrate" }
+        match agents.lead_guide(topic) {
+            .Some(g) => return OrchToolOutcome { finished: true, ok: true, text: g },
+            .None => return ot_err_text("error: unknown guide topic '${topic}' (available: orchestrate, mcp)"),
+        }
+    }
+    let req_pair = ot_build_request(a, toks)
+    if req_pair.0.is_none() {
+        return ot_err_text(req_pair.1)
+    }
+    match req_pair.0 {
+        .None => ot_err_text("error: invalid tool command"),
+        .Some(req0) => {
+            let req = req0
+            req.token = ""
+            if !req.request_id.is_empty() && !agents.lead_valid_request_id(req.request_id) {
+                return ot_err_text("error: invalid request id")
+            }
+            if req.op.is_empty() { req.request_id = "" }
+            if !req.request_id.is_empty() {
+                // non-mutating ops do not need a request id, but empty is accepted
+            }
+            let h = agents.ls_exec_request(mut srv, agents.LeadRole.Lead, req, now_ms)
+            if h.park_wait {
+                let w_ms = if h.wait_ms == 0u64 { 30_000u64 } else { h.wait_ms }
+                return OrchToolOutcome {
+                    finished: false, ok: false, text: "",
+                    task_id: req.task_id.clone(), full: req.full,
+                    wait_ms: w_ms, started_ms: now_ms,
+                }
+            }
+            ot_from_response(h.resp)
+        }
+    }
+}
+
+/// Non-blocking `task wait` check run by engine loop each tick; returns
+/// `(finished, ok, text)` identical to `LeadServer`'s parked wait answers.
+priv fn orch_tool_wait_poll(task_id: str, full: bool, started_ms: u64, wait_ms: u64, g: agents.TaskGraph, now_ms: u64) -> (bool, bool, str) {
+    match agents.TaskGraph.get(g, task_id) {
+        .None => (true, false, "error: task ${task_id} no longer exists"),
+        .Some(t) => {
+            if agents.lead_task_is_finished(t) {
+                let code: i64 = if t.state == core.AgentState.Done { 0i64 } else { 1i64 }
+                (true, code == 0, agents.lead_task_show_text(t, full))
+            } else if now_ms > started_ms && now_ms - started_ms >= wait_ms {
+                (true, false, "task ${task_id} not finished after ${wait_ms} ms wait (still ${agents.lead_state_str(t.state)})")
+            } else {
+                (false, false, "")
+            }
+        },
+    }
+}
+
+/// Engine-side per-tick service for the `agents` tool inbox: claims at most 8
+/// new items per tick, executes each in memory on the engine thread and writes
+/// answers back. `task wait` calls are parked in `tool_waits` and polled without
+/// ever blocking the engine loop. Runs on engine thread only.
+pub fn orch_service_tool_inbox(
+    inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>,
+    mut srv: agents.LeadServer,
+    mut waits: Vec<OrchToolWaitEntry>,
+    now_ms: u64,
+) -> () needs { std.sys.Fs, std.sys.Random } {
+    let to_run: Vec<(str, str)> = []
+    std.sync.Shared.with_mutex<OrchToolInbox, ()>(inbox, { mut bx =>
+        if !bx.closed {
+            for it in mut bx.items {
+                if to_run.len() >= 8u64 { break }
+                if !it.claimed && !it.done {
+                    it.claimed = true
+                    to_run.push((it.id.clone(), it.args_json.clone()))
+                }
+            }
+        }
+    })
+    for pair in to_run {
+        let out = orch_tool_exec_on_engine(mut srv, pair.1, now_ms)
+        if out.finished {
+            orch_write_tool_results(inbox, [(pair.0.clone(), out.ok, out.text)])
+        } else {
+            waits.push(OrchToolWaitEntry {
+                item_id: pair.0.clone(), task_id: out.task_id.clone(),
+                full: out.full, started_ms: out.started_ms, wait_ms: out.wait_ms,
+            })
+        }
+    }
+    if waits.len() > 0u64 {
+        let g_snap = srv.runner.graph.clone()
+        let kept_w: Vec<OrchToolWaitEntry> = []
+        let results: Vec<(str, bool, str)> = []
+        for w in waits {
+            let pr = orch_tool_wait_poll(w.task_id, w.full, w.started_ms, w.wait_ms, g_snap, now_ms)
+            if pr.0 {
+                results.push((w.item_id.clone(), pr.1, pr.2))
+            } else {
+                kept_w.push(w.clone())
+            }
+        }
+        waits = kept_w
+        orch_write_tool_results(inbox, results)
+    }
+}
+
+priv fn orch_write_tool_results(inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>, results: Vec<(str, bool, str)>) {
+    if results.is_empty() { return }
+    std.sync.Shared.with_mutex<OrchToolInbox, ()>(inbox, { mut bx =>
+        for it in mut bx.items {
+            for r in results {
+                if it.id == r.0 {
+                    it.done = true
+                    it.ok = r.1
+                    it.text = r.2.clone()
+                }
+            }
+        }
+    })
+}
+
+/// Caller side (e.g. `Loop`'s tool runner on `ui_worker_loop`): sends `args_json`
+/// to the engine in memory and waits for its reply without blocking engine.
+/// Never touches a shell, never creates a token, never writes any file.
+pub fn orch_tool_execute(bridge: OrchToolBridge, args_json: str, timeout_ms: u64) -> tools.ToolResult needs { std.sys.Clock, std.sys.Random } {
+    let res = orch_tool_call_inner(bridge, args_json, timeout_ms)
+    if res.0 {
+        tools.result_ok(res.1)
+    } else {
+        tools.result_error(res.1)
+    }
+}
+
+priv fn orch_tool_call_inner(bridge: OrchToolBridge, args_json: str, timeout_ms: u64) -> (bool, str) needs { std.sys.Clock, std.sys.Random } {
+    let id = "t${agents.lead_new_request_id()}"
+    let added = std.sync.Shared.with_mutex<OrchToolInbox, bool>(bridge.inbox, { mut bx =>
+        if bx.closed || bx.items.len() >= 128u64 {
+            false
+        } else {
+            bx.seq += 1u64
+            bx.items.push(OrchToolItem { id: id.clone(), args_json: args_json.clone() })
+            true
+        }
+    })
+    if !added {
+        return (false, "orchestration is not running or its tool queue is full")
+    }
+    let budget = if timeout_ms == 0u64 { 30_000u64 } else { timeout_ms }
+    let deadline = std.perf.now_ns() + budget * 1_000_000u64
+    loop {
+        let state: (bool, bool, bool, str) = std.sync.Shared.with_mutex<OrchToolInbox, (bool, bool, bool, str)>(bridge.inbox, { bx =>
+            let found_st: (bool, bool, bool, str) = (false, false, false, "")
+            for it in bx.items {
+                if it.id == id {
+                    found_st = (true, it.done, it.ok, it.text.clone())
+                }
+            }
+            found_st
+        })
+        if !state.0 || state.1 {
+            std.sync.Shared.with_mutex<OrchToolInbox, ()>(bridge.inbox, { mut bx =>
+                let kept: Vec<OrchToolItem> = []
+                for it in bx.items {
+                    if it.id != id {
+                        kept.push(it.clone())
+                    }
+                }
+                bx.items = kept
+            })
+            if !state.0 {
+                return (false, "orchestration closed before answering the tool call")
+            }
+            return (state.2, state.3)
+        }
+        if std.perf.now_ns() >= deadline {
+            std.sync.Shared.with_mutex<OrchToolInbox, ()>(bridge.inbox, { mut bx =>
+                let kept: Vec<OrchToolItem> = []
+                for it in bx.items {
+                    if it.id != id {
+                        kept.push(it.clone())
+                    }
+                }
+                bx.items = kept
+            })
+            return (false, "orchestration tool call timed out waiting for the engine")
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
