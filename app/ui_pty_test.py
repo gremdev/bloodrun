@@ -520,7 +520,12 @@ def make_env(td, port, with_provider=True, with_project_cfg=False):
     env["TERM"] = "xterm-256color"
     env["SSH_CONNECTION"] = "test"
     env["BLOODRUN_NOTIFY"] = "off"
-    for k in ("BLOODRUN_PROVIDER", "BLOODRUN_MODEL", "BLOODRUN_PROVIDER_URL", "BLOODRUN_PROVIDER_KEY"):
+    for k in (
+        "BLOODRUN_PROVIDER", "BLOODRUN_MODEL", "BLOODRUN_PROVIDER_URL", "BLOODRUN_PROVIDER_KEY",
+        "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY", "CUSTOM_API_KEY", "BRAVE_API_KEY", "EXA_API_KEY", "TAVILY_API_KEY",
+        "PARALLEL_API_KEY", "TINYFISH_API_KEY", "FIRECRAWL_API_KEY",
+    ):
         env.pop(k, None)
     return env, proj, data_dir
 
@@ -838,9 +843,14 @@ def test_first_run_and_api_key(srv):
         assert "[provider.custom]" in cfg
         assert 'wire = "anthropic-messages"' in cfg
         assert f'url = "{addr}"' in cfg
-        assert 'key = "env:CUSTOM_API_KEY"' in cfg
+        assert 'key = "saved:custom"' in cfg
         assert 'models = ["my-live-model"]' in cfg
         assert 'model = "my-live-model"' in cfg
+        keys_path = os.path.join(data_dir, "keys.json")
+        assert json.load(open(keys_path))["custom"] == "sk-test-secret-999"
+        assert (os.stat(keys_path).st_mode & 0o777) == 0o600
+        assert "Key saved in " in p.screen_text(), p.screen_text()
+        assert "keys.json, readable only by you." in " ".join(p.screen_text().split()), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(5.0)
         p.close()
@@ -866,8 +876,9 @@ def test_provider_list(srv):
         assert p.wait_screen("Enter API key for DeepSeek", 3.0), p.screen_text()
         scr = p.screen_text()
         assert "Address  http://127.0.0.1:" in scr, scr
-        assert "Hidden while you type. Kept only until you quit." in scr, scr
-        assert "To skip this step next time, set DEEPSEEK_API_KEY in your shell." in scr, scr
+        assert "Hidden while you type. Saved for next time, readable only by you." in scr, scr
+        assert "Paste a key or a reference (env:NAME, cmd:...)." in scr, scr
+        assert "DEEPSEEK_API_KEY" in scr, scr
         assert "Type the model ID" not in scr and "Enter URL" not in scr, scr
         p.send("sk-list-secret-1\r")
         assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
@@ -878,9 +889,12 @@ def test_provider_list(srv):
         cfg = open(os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")).read()
         assert "[provider.deepseek]" in cfg
         assert 'wire = "openai-chat"' in cfg
-        assert 'key = "env:DEEPSEEK_API_KEY"' in cfg
+        assert 'key = "saved:deepseek"' in cfg
         assert 'models = ["some-model"]' in cfg
         assert 'model = "some-model"' in cfg
+        keys_path = os.path.join(data_dir, "keys.json")
+        assert json.load(open(keys_path))["deepseek"] == "sk-list-secret-1"
+        assert (os.stat(keys_path).st_mode & 0o777) == 0o600
         assert "sk-list-secret-1" not in cfg
         assert_key_absent("sk-list-secret-1", td, p, p.buf.decode("utf-8", "replace"))
         p.send("/quit\r")
@@ -1997,6 +2011,8 @@ def assert_key_absent(key, td, proc, raw_output):
     assert key not in raw_output, "fake key appeared in terminal output"
     for root_d, _, files in os.walk(td):
         for fn in files:
+            if fn == "keys.json":
+                continue
             try:
                 content = open(os.path.join(root_d, fn), "r", errors="ignore").read()
                 assert key not in content, f"fake key leaked to {os.path.join(root_d, fn)}"
@@ -2045,7 +2061,7 @@ def test_first_run_pick_all_and_some(srv):
         srv.set_script([("fast", reply("ALL_OK"))])
         p = _start_listed_setup(srv, env, proj, "1", "sk-all-secret-1")
         assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
-        p.send("a")
+        p.send("\x01")
         assert p.wait_screen("[x]", 2.0), p.screen_text()
         p.send("\r")  # several picked -> choose start
         assert p.wait_screen("Choose the model to start with", 4.0), p.screen_text()
@@ -2057,7 +2073,7 @@ def test_first_run_pick_all_and_some(srv):
         assert 'all_models = true' in cfg
         assert 'models = [' not in cfg
         assert 'model = "m-one"' in cfg
-        assert 'key = "env:DEEPSEEK_API_KEY"' in cfg
+        assert 'key = "saved:deepseek"' in cfg
         assert "sk-all-secret-1" not in cfg
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
@@ -2186,7 +2202,7 @@ def test_models_change_later_and_switcher(srv):
         srv.set_script([("fast", reply("FIRST_OK")), ("fast", reply("SECOND_OK"))])
         p = _start_listed_setup(srv, env, proj, "1", "sk-later-secret-4")
         assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
-        p.send("a\r")
+        p.send("\x01\r")
         assert p.wait_screen("Choose the model to start with", 4.0), p.screen_text()
         p.send("\r")
         assert p.wait_screen("Ready: m-one at 127.0.0.1", 6.0), p.screen_text()
@@ -2257,26 +2273,31 @@ def test_next_start_uses_saved_provider(srv):
         p.close()
         assert rc == 0
         saved_cfg = open(_cfg_path(env)).read()
-        assert 'key = "env:ANTHROPIC_API_KEY"' in saved_cfg
-        # Next start with the env key found opens straight into the session.
+        assert 'key = "saved:anthropic"' in saved_cfg
+        keys_path = os.path.join(data_dir, "keys.json")
+        assert json.load(open(keys_path))["anthropic"] == "sk-setup-key-5"
+        # Next start without any key variable opens straight into the session
+        # with the saved key from the keys file.
         env2 = dict(env)
-        env2["ANTHROPIC_API_KEY"] = "sk-from-env-5"
-        srv.set_script([("fast", reply("ENV_KEY_OK"))])
+        env2.pop("ANTHROPIC_API_KEY", None)
+        srv.set_script([("fast", reply("SAVED_KEY_OK"))])
         p2 = PtyProc([], env2, cwd=proj)
         assert p2.read_until("m-next", 5.0), p2.screen_text()
         assert "Pick how to run models" not in p2.screen_text(), f"setup shown though key found:\n{p2.screen_text()}"
         m = p2.mark()
         p2.send("hello\r")
-        assert p2.read_until("ENV_KEY_OK", 8.0, start_pos=m), p2.screen_text()
-        assert "sk-from-env-5" in srv.seen[-1][0] or "sk-from-env-5" in srv.get_seen[-1][1], "env key not used"
+        assert p2.read_until("SAVED_KEY_OK", 8.0, start_pos=m), p2.screen_text()
+        assert "sk-setup-key-5" in srv.seen[-1][0] or "sk-setup-key-5" in srv.get_seen[-1][1], "saved key not used"
         p2.send("/quit\r")
         rc2 = p2.wait_exit(4.0)
         p2.close()
         assert rc2 == 0
         print("PASS 29-next-start-key-found")
 
-        # Next start without the env var opens the session, says in one line that
-        # the saved key is missing, and /connect fixes it.
+        # An env: reference whose variable is missing still opens the session
+        # with one clear line, and /connect fixes it.
+        cfg_path = _cfg_path(env)
+        open(cfg_path, "w").write(saved_cfg.replace('key = "saved:anthropic"', 'key = "env:ANTHROPIC_API_KEY"'))
         env3 = dict(env)
         env3.pop("ANTHROPIC_API_KEY", None)
         srv.set_script([("fast", reply("RESUME_KEY_OK"))])
@@ -2291,8 +2312,9 @@ def test_next_start_uses_saved_provider(srv):
         assert p3.wait_screen("Enter API key for Anthropic", 5.0), p3.screen_text()
         scr = p3.screen_text()
         assert "Address  http://127.0.0.1:" in scr, scr
-        assert "Hidden while you type. Kept only until you quit." in scr, scr
-        assert "To skip this step next time, set ANTHROPIC_API_KEY in your shell." in scr, scr
+        assert "Hidden while you type. Saved for next time, readable only by you." in scr, scr
+        assert "Paste a key or a reference (env:NAME, cmd:...)." in scr, scr
+        assert "ANTHROPIC_API_KEY" in scr, scr
         assert "export " not in scr, scr
         assert "Pick how to run models" not in scr, scr
         p3.send("sk-typed-resume-7\r")
@@ -2303,7 +2325,9 @@ def test_next_start_uses_saved_provider(srv):
         p3.send("hello\r")
         assert p3.read_until("RESUME_KEY_OK", 8.0, start_pos=m3), p3.screen_text()
         cfg3 = open(_cfg_path(env)).read()
+        assert 'key = "saved:anthropic"' in cfg3
         assert "sk-typed-resume-7" not in cfg3
+        assert json.load(open(keys_path))["anthropic"] == "sk-typed-resume-7"
         p3.send("/quit\r")
         rc3 = p3.wait_exit(4.0)
         p3.close()
@@ -2379,7 +2403,7 @@ def test_all_models_switcher_survives_restart_and_refresh(srv):
         srv.set_script([("fast", reply("ALL_LIST_OK"))])
         p = _start_listed_setup(srv, env, proj, "1", "sk-all-list-secret-1")
         assert p.wait_screen("Pick models at 127.0.0.1", 6.0), p.screen_text()
-        p.send("a\r")
+        p.send("\x01\r")
         assert p.wait_screen("Choose the model to start with", 4.0), p.screen_text()
         p.send("\r")
         assert p.wait_screen("Ready: m-one at 127.0.0.1", 6.0), p.screen_text()
@@ -5185,8 +5209,13 @@ def test_web_search_and_fetch_rows(srv):
             assert "brave-secret" not in p.screen_text(), p.screen_text()
             p.send("\r")
             assert p.wait_screen("Web search uses Brave", 4.0), p.screen_text()
+            assert p.wait_screen("Key saved in", 3.0), p.screen_text()
+            assert "keys.json, readable only by you." in " ".join(p.screen_text().split()), p.screen_text()
             cfg = open(os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")).read()
-            assert 'search = "brave"' in cfg and "env:BRAVE_API_KEY" in cfg and "brave-secret" not in cfg, cfg
+            assert 'search = "brave"' in cfg and 'key = "saved:web-brave"' in cfg and "brave-secret" not in cfg, cfg
+            keys_path = os.path.join(data_dir, "keys.json")
+            assert json.load(open(keys_path))["web-brave"] == "brave-secret-123"
+            assert (os.stat(keys_path).st_mode & 0o777) == 0o600
             p.send("/quit\r")
             rc = p.wait_exit(5.0)
             p.close()
@@ -5198,6 +5227,146 @@ def test_web_search_and_fetch_rows(srv):
         except Exception:
             fixture.kill()
     print("PASS 42-web-search-and-fetch-rows")
+
+
+def test_saved_key_survives_restart(srv):
+    """A typed key is saved privately, survives quit, and never reaches config or chat history."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        # Default data folder under the temporary HOME, so the confirmation shows ~.
+        env.pop("BLOODRUN_DATA_HOME", None)
+        env.pop("XDG_DATA_HOME", None)
+        env.pop("ANTHROPIC_API_KEY", None)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        fake = "sk-saved-terminal-fake-42"
+        srv.set_models(["m-saved"])
+        srv.set_script([("fast", reply("SAVED_RESTART_OK"))])
+        p = _start_listed_setup(srv, env, proj, "2", fake)
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: m-saved at 127.0.0.1", 6.0), p.screen_text()
+        assert p.wait_screen("Key saved in ~/.local/share/bloodrun/keys.json, readable only by you.", 4.0), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert 'key = "saved:anthropic"' in cfg
+        assert fake not in cfg
+        keys_path = os.path.join(env["HOME"], ".local", "share", "bloodrun", "keys.json")
+        assert os.path.exists(keys_path)
+        assert (os.stat(keys_path).st_mode & 0o777) == 0o600
+        assert (os.stat(os.path.dirname(keys_path)).st_mode & 0o777) == 0o700
+        assert json.load(open(keys_path))["anthropic"] == fake
+        assert fake not in p.text()
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+
+        env2 = dict(env)
+        env2.pop("ANTHROPIC_API_KEY", None)
+        env2.pop("BLOODRUN_PROVIDER_URL", None)
+        srv.set_script([("fast", reply("SAVED_RESTART_OK"))])
+        p2 = PtyProc([], env2, cwd=proj, cols=80, rows=24)
+        assert p2.read_until("m-saved", 5.0), p2.screen_text()
+        assert "Pick how to run models" not in p2.screen_text(), p2.screen_text()
+        m = p2.mark()
+        p2.send("hello again\r")
+        assert p2.read_until("SAVED_RESTART_OK", 8.0, start_pos=m), p2.screen_text()
+        auth = srv.seen[-1][0]
+        assert fake in auth, f"saved key was not sent in the request header: {auth!r}"
+        cfg2 = open(_cfg_path(env)).read()
+        assert fake not in cfg2
+        chat_files = sorted(glob.glob(os.path.join(env["HOME"], ".local", "share", "bloodrun", "sessions", "*.jsonl")))
+        assert chat_files, "no chat history file found"
+        for cf in chat_files:
+            assert fake not in open(cf, errors="ignore").read(), f"key leaked into chat file {cf}"
+        assert fake not in p2.screen_text() and fake not in p2.text()
+        p2.send("/quit\r")
+        assert p2.wait_exit(4.0) == 0
+        p2.close()
+        print("PASS saved-key-survives-restart")
+
+
+def test_env_key_fallback_typed_ref_and_damaged_keys(srv):
+    # Nothing typed and the provider's environment variable is set: keep env:NAME.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        env["ANTHROPIC_API_KEY"] = "sk-from-env-fake-77"
+        srv.set_models(["m-env"])
+        srv.set_script([("fast", reply("ENV_FALLBACK_OK"))])
+        p = PtyProc([], env, cwd=proj)
+        open_connect(p)
+        p.send("1")
+        assert p.wait_screen("Which provider is your API key for?", 4.0), p.screen_text()
+        p.send("2")
+        assert p.wait_screen("Enter API key for Anthropic", 4.0), p.screen_text()
+        p.send("\r")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: m-env at 127.0.0.1", 6.0), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert 'key = "env:ANTHROPIC_API_KEY"' in cfg
+        assert not os.path.exists(os.path.join(data_dir, "keys.json"))
+        m = p.mark()
+        p.send("hi\r")
+        assert p.read_until("ENV_FALLBACK_OK", 8.0, start_pos=m), p.screen_text()
+        assert "sk-from-env-fake-77" in srv.seen[-1][0]
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+        print("PASS env-key-used-when-nothing-typed")
+
+    # Typing env:NAME stores the reference and writes no key.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        env["ANTHROPIC_API_KEY"] = "sk-env-ref-fake-88"
+        srv.set_models(["m-ref"])
+        srv.set_script([("fast", reply("TYPED_REF_OK"))])
+        p = _start_listed_setup(srv, env, proj, "2", "env:ANTHROPIC_API_KEY")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: m-ref at 127.0.0.1", 6.0), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert 'key = "env:ANTHROPIC_API_KEY"' in cfg
+        assert not os.path.exists(os.path.join(data_dir, "keys.json"))
+        m = p.mark()
+        p.send("hi\r")
+        assert p.read_until("TYPED_REF_OK", 8.0, start_pos=m), p.screen_text()
+        assert "sk-env-ref-fake-88" in srv.seen[-1][0]
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+        print("PASS typed-env-reference-writes-no-key")
+
+    # A damaged keys file is never overwritten and the key works for this run only.
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        keys_path = os.path.join(data_dir, "keys.json")
+        damaged = "{broken file\n"
+        open(keys_path, "w").write(damaged)
+        os.chmod(keys_path, 0o600)
+        fake = "sk-damaged-run-fake-99"
+        srv.set_models(["m-damaged"])
+        srv.set_script([("fast", reply("DAMAGED_RUN_OK"))])
+        p = _start_listed_setup(srv, env, proj, "2", fake)
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: m-damaged at 127.0.0.1", 6.0), p.screen_text()
+        assert p.wait_screen("Could not save the key", 4.0), p.screen_text()
+        flat = " ".join(p.screen_text().split())
+        assert "Using it for this run only." in flat, p.screen_text()
+        assert open(keys_path).read() == damaged
+        cfg = open(_cfg_path(env)).read()
+        assert 'key = "env:ANTHROPIC_API_KEY"' in cfg
+        assert fake not in cfg
+        m = p.mark()
+        p.send("hi\r")
+        assert p.read_until("DAMAGED_RUN_OK", 8.0, start_pos=m), p.screen_text()
+        assert fake in srv.seen[-1][0]
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+        print("PASS damaged-keys-file-run-only")
 
 
 def test_question_tool_flow_and_copy(srv):
@@ -5503,7 +5672,7 @@ def test_help_manual_and_model_reads_docs(srv):
         p.send("\x1b[6~")
         p.drain(0.15)
         p.send("\x1b[6~")
-        assert p.wait_screen("Model limits", 4.0), f"PageDown did not scroll:\n{p.screen_text()}"
+        assert p.wait_screen("Choosing at the command line", 4.0), f"PageDown did not scroll:\n{p.screen_text()}"
         # Esc goes back to the list, then closes to the session.
         p.send("\x1b")
         assert p.wait_screen("19 of 19", 3.0), p.screen_text()
@@ -5743,6 +5912,8 @@ def main():
         ("test_own_commands_arguments_and_palette", test_own_commands_arguments_and_palette),
         ("test_plugins_screen_empty_broken_mouse_and_untrusted", test_plugins_screen_empty_broken_mouse_and_untrusted),
         ("test_web_search_and_fetch_rows", test_web_search_and_fetch_rows),
+        ("test_saved_key_survives_restart", test_saved_key_survives_restart),
+        ("test_env_key_fallback_typed_ref_and_damaged_keys", test_env_key_fallback_typed_ref_and_damaged_keys),
         ("test_question_tool_flow_and_copy", test_question_tool_flow_and_copy),
         ("test_one_shot_reads_piped_text", test_one_shot_reads_piped_text),
         ("test_question_wide_headless_and_old_session", test_question_wide_headless_and_old_session),
