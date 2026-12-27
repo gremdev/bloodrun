@@ -1,23 +1,28 @@
 namespace plugin
 
-/// Steps used to measure how fast this machine executes a Lua loop. The probe
+/// Steps used in each short probe of this machine's Lua loop rate. The probe
 /// includes VM setup and compilation, so the estimated step rate is slightly
-/// conservative and the call limit lands under the wall-clock ceiling.
+/// conservative. Taking the best of several probes keeps one stalled probe from
+/// poisoning the limit for the lifetime of the host.
 priv const PROBE_STEPS: u64 = 50_000
+priv const PROBE_COUNT: u64 = 5
 
 priv const PROBE_SOURCE: str = "local n = 0; while true do n = n + 1 end"
 
-/// Soft wall-clock budget for a call. The public ceiling is 50 ms; staying
-/// below it leaves room for compilation, conversion and GC between phases.
+/// Step budget for a call, equivalent to 20 ms at the measured best probe rate.
+/// This is not a wall-clock deadline, so scheduler delays cannot trip it.
 priv const SOFT_CALL_NS: u64 = 20_000_000
 
-/// Compilation gets at most this much of a call's budget.
+/// Compilation gets a separate step budget equivalent to 10 ms at that rate.
 priv const COMPILE_NS: u64 = 10_000_000
 
 /// Largest Lua source file loaded from disk.
 priv const MAX_SCRIPT_BYTES: u64 = 1024 * 1024
 
-priv const MIN_STEPS: u64 = 1_000
+/// The wrapped Claude Code connector (10,097 bytes) measured 10,780 steps to
+/// compile, 2,669 to initialize and 1,488 to map its largest 2,389-byte sample
+/// line. This floor leaves at least 9.3x headroom over those measurements.
+priv const MIN_STEPS: u64 = 100_000
 priv const MAX_STEPS: u64 = 50_000_000
 
 /// A compiled Lua chunk, reusable across calls on the same or another `Host`.
@@ -49,16 +54,39 @@ priv fn steps_for_ns(rate: u64, ns: u64) -> u64 {
     }
 }
 
-priv fn calibrate() -> u64 {
-    // Warm up the loop and limit path before timing the probe.
-    let _warm = try lua.eval(PROBE_SOURCE, limits_for(10_000))
-    let lim = limits_for(PROBE_STEPS)
-    let t0 = std.perf.now_ns()
-    let _ignored = try lua.eval(PROBE_SOURCE, lim)
-    let elapsed = std.perf.now_ns() - t0
-    let ns = if elapsed == 0 { 1 } else { elapsed }
+/// Convert one probe duration to steps/ms. A zero-duration probe is treated as
+/// one nanosecond; the step cap, rather than a divide-by-zero or a low floor,
+/// handles the resulting very high rate.
+priv fn probe_rate(elapsed_ns: u64) -> u64 {
+    let ns = if elapsed_ns == 0 { 1 } else { elapsed_ns }
     let rate = std.u64.saturating_mul(PROBE_STEPS, 1_000_000) / ns
     if rate == 0 { 1 } else { rate }
+}
+
+/// Pure calibration math: the best probe wins, so a stalled probe cannot lower
+/// the rate measured by a healthy probe.
+priv fn best_probe_rate(probes: [u64]) -> u64 {
+    let best = 1u64
+    for elapsed_ns in probes {
+        let rate = probe_rate(elapsed_ns)
+        if rate > best {
+            best = rate
+        }
+    }
+    best
+}
+
+priv fn calibrate() -> u64 {
+    // Warm up the loop and limit path before timing the probes.
+    let _warm = try lua.eval(PROBE_SOURCE, limits_for(10_000))
+    let lim = limits_for(PROBE_STEPS)
+    let probes: Vec<u64> = Vec.with_capacity(PROBE_COUNT)
+    for _ in 0..PROBE_COUNT {
+        let t0 = std.perf.now_ns()
+        let _ignored = try lua.eval(PROBE_SOURCE, lim)
+        probes.push(std.perf.now_ns() - t0)
+    }
+    best_probe_rate(probes.view_of())
 }
 
 priv fn classify_limit(message: str) -> Error {
@@ -111,17 +139,12 @@ pub fn Host.eval(mut host: Host, src: str) -> Value fails { Error } {
 /// Compile and run source in the host, returning every result.
 pub fn Host.eval_all(mut host: Host, src: str) -> Vec<Value> fails { Error } {
     host.output = []
-    let t0 = std.perf.now_ns()
     let compile_steps = steps_for_ns(host.steps_per_ms, COMPILE_NS)
     let chunk = match try lua.compile(src, limits_for(compile_steps)) {
         .Ok(c) => c,
         .Err(e) => fail from_lua_error(e),
     }
-    let elapsed = std.perf.now_ns() - t0
-    if elapsed >= SOFT_CALL_NS {
-        fail Error.Timeout { message: "compilation used the whole time budget" }
-    }
-    let run_steps = steps_for_ns(host.steps_per_ms, SOFT_CALL_NS - elapsed)
+    let run_steps = steps_for_ns(host.steps_per_ms, SOFT_CALL_NS)
     host.execute(chunk, run_steps)?
 }
 
