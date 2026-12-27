@@ -1,0 +1,1104 @@
+namespace bloodrun_tui
+
+// ---------------------------------------------------------------------------
+// Formatting helpers (pure, zero allocations where possible, unknown stays "unknown")
+// ---------------------------------------------------------------------------
+
+/// Lowercase one ASCII byte.
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Fast ASCII case-insensitive substring match for palette and 2,000-model filtering.
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    let n_len = needle.len()
+    if n_len == 0u64 {
+        return true
+    }
+    let h_len = hay.len()
+    if n_len > h_len {
+        return false
+    }
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    let limit = h_len - n_len + 1u64
+    let i = 0u64
+    while i < limit {
+        let matched = true
+        let j = 0u64
+        while j < n_len {
+            if ascii_lower(hb[i + j]) != ascii_lower(nb[j]) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Human label for a `core.LimitSource`.
+pub fn limit_source_word(src: core.LimitSource) -> str {
+    match src {
+        .Setting => "setting",
+        .Learned => "learned",
+        .Server => "server",
+        .Catalog => "catalog",
+        .Unknown => "unknown",
+    }
+}
+
+/// Format a model's context size together with its source.
+/// Unknown stays "unknown", never a guess.
+pub fn format_limit_with_source(limits: core.Limits, age_ms: u64, stale: bool) -> str {
+    if !core.limits_known(limits) {
+        return "context unknown"
+    }
+    let w = limits.window ?? 0u64
+    let src = limit_source_word(limits.source)
+    let out = "${core.fmt_tokens(w)} ($src)"
+    if stale {
+        out.push(" ")
+        out.push(core.age_label(age_ms))
+        out.push(" old")
+    }
+    out
+}
+
+/// Format a dollar amount with two decimals (e.g. "$0.14").
+pub fn format_dollars(amount: f64) -> str {
+    if amount <= 0.0 {
+        return "$0.00"
+    }
+    let cents = (amount * 100.0 + 0.5).to_u64()
+    let dollars = cents / 100u64
+    let rem = cents % 100u64
+    let out = "$"
+    std.text.push_u64(mut out, dollars)
+    out.push(if rem < 10u64 { ".0" } else { "." })
+    std.text.push_u64(mut out, rem)
+    out
+}
+
+/// Format per-million-token price, keeping `None` as "price unknown".
+pub fn format_price_summary(price: Option<core.Price>) -> str {
+    match price {
+        .Some(p) => {
+            let in_s = format_dollars(p.input)
+            let out_s = format_dollars(p.output)
+            "${in_s}/${out_s} per 1M"
+        },
+        .None => "price unknown",
+    }
+}
+
+/// Format what a model can do (modalities + tools). `None` stays "unknown".
+pub fn format_capabilities(modalities: Option<Vec<core.Modality>>, tools: Option<bool>) -> str {
+    let parts: Vec<str> = []
+    match modalities {
+        .Some(mods) => {
+            for m in mods {
+                match m {
+                    .Text => parts.push("text"),
+                    .Image => parts.push("image"),
+                    .Pdf => parts.push("pdf"),
+                    .Audio => parts.push("audio"),
+                    .Video => parts.push("video"),
+                }
+            }
+        },
+        .None => parts.push("modalities unknown"),
+    }
+    match tools {
+        .Some(true) => parts.push("tools"),
+        .Some(false) => parts.push("no tools"),
+        .None => parts.push("tools unknown"),
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Estimate extra dollars when switching away from a model with `cached_tokens` in cache.
+pub fn estimate_cache_break_cost(price: Option<core.Price>, cached_tokens: u64) -> Option<f64> {
+    if cached_tokens == 0u64 {
+        return .Some(0.0)
+    }
+    match price {
+        .Some(p) => {
+            let fresh_rate = if p.cache_write > 0.0 { p.cache_write } else { p.input }
+            let extra_per_m = if fresh_rate > p.cache_read { fresh_rate - p.cache_read } else { 0.0 }
+            .Some(cached_tokens.to_f64() * extra_per_m / 1_000_000.0)
+        },
+        .None => .None,
+    }
+}
+
+/// Human label for an agent install status on Screen 4.
+pub fn agent_install_status_word(st: AgentInstallStatus) -> str {
+    match st {
+        .SignedIn => "signed in",
+        .NotSignedIn => "not signed in",
+        .NotInstalled => "not installed",
+    }
+}
+
+/// Default single next step for an agent based on its status.
+pub fn agent_default_next_step(a: FirstRunAgent) -> str {
+    if !a.next_step_label.is_empty() {
+        return clean_text(a.next_step_label)
+    }
+    match a.status {
+        .SignedIn => "use",
+        .NotSignedIn => "sign in",
+        .NotInstalled => "install",
+    }
+}
+
+/// Keep a scroll offset so `selected` is inside `[scroll_y, scroll_y + visible_rows)`.
+pub fn clamp_scroll(selected: u64, scroll_y: u64, total: u64, visible_rows: u64) -> u64 {
+    if total == 0u64 || visible_rows == 0u64 {
+        return 0u64
+    }
+    let sy = scroll_y
+    if selected < sy {
+        sy = selected
+    } else if selected >= sy + visible_rows {
+        sy = selected - visible_rows + 1u64
+    }
+    let max_sy = if total > visible_rows { total - visible_rows } else { 0u64 }
+    if sy > max_sy { max_sy } else { sy }
+}
+
+/// Pop the last character from `s` safely on UTF-8 boundaries.
+fn pop_last_char(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 {
+        return ""
+    }
+    let prev = prev_grapheme(s, n)
+    s[0u64..prev].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Screen navigation
+// ---------------------------------------------------------------------------
+
+pub fn open_palette(mut s: SessionState, from_slash: bool) {
+    s.active_screen = .Palette
+    s.palette_screen.query = ""
+    s.palette_screen.selected = 0u64
+    s.palette_screen.scroll_y = 0u64
+    s.palette_screen.opened_from_slash = from_slash
+    filter_palette(mut s.palette_screen)
+    clear_approval_selection(mut s)
+    s.input_dirty = true
+}
+
+pub fn open_model_switch(mut s: SessionState) {
+    s.active_screen = .ModelSwitch
+    s.model_screen.query = ""
+    s.model_screen.selected = 0u64
+    s.model_screen.scroll_y = 0u64
+    s.model_screen.confirm = .None
+    filter_models(mut s.model_screen)
+    clear_approval_selection(mut s)
+    s.input_dirty = true
+}
+
+pub fn open_context_screen(mut s: SessionState) {
+    s.active_screen = .Context
+    s.context_screen.editing_focus = false
+    s.context_screen.editing_limit = false
+    s.context_screen.limit_error = ""
+    clear_approval_selection(mut s)
+    s.input_dirty = true
+}
+
+pub fn open_first_run(mut s: SessionState) {
+    s.active_screen = .FirstRun
+    s.first_run_screen.step = .Menu
+    s.first_run_screen.key_error = ""
+    s.first_run_screen.api_key_mask_len = 0u64
+    clear_approval_selection(mut s)
+    s.input_dirty = true
+}
+
+pub fn close_screen(mut s: SessionState, now_ns: u64) {
+    if s.active_screen == .Session {
+        return
+    }
+    s.active_screen = .Session
+    s.first_run_screen.api_key_mask_len = 0u64
+    s.first_run_screen.key_error = ""
+    // Reset approval guard timer when returning to session so a stray key never approves.
+    if s.pending_approval is .Some(req) {
+        s.pending_approval = .Some(ApprovalRequest { shown_at_ns: now_ns, selected_key: "", selected_by_arrow: false, ..req })
+    }
+    s.actions.push(.CloseScreen)
+    s.input_dirty = true
+}
+
+// ---------------------------------------------------------------------------
+// Palette logic
+// ---------------------------------------------------------------------------
+
+pub fn filter_palette(mut p: PaletteState) {
+    p.filtered.clear()
+    let q = p.query.trim()
+    for i in 0u64..p.commands.len() {
+        let cmd = p.commands[i]
+        if q.is_empty()
+            || contains_ci(cmd.label, q)
+            || contains_ci(cmd.group, q)
+            || contains_ci(cmd.detail, q)
+            || contains_ci(cmd.key_hint, q)
+            || contains_ci(cmd.slash, q)
+            || contains_ci(cmd.id, q)
+        {
+            p.filtered.push(i)
+        }
+    }
+    if p.filtered.is_empty() {
+        p.selected = 0u64
+        p.scroll_y = 0u64
+    } else if p.selected >= p.filtered.len() {
+        p.selected = p.filtered.len() - 1u64
+    }
+}
+
+pub fn palette_visible_rows(s: SessionState) -> u64 {
+    let overhead: u16 = if s.pending_approval.is_some() { 11u16 } else { 7u16 }
+    if s.rows > overhead { (s.rows - overhead).to_u64() } else { 3u64 }
+}
+
+pub fn activate_palette_item(mut s: SessionState, filtered_ix: u64, now_ns: u64) -> bool {
+    if filtered_ix >= s.palette_screen.filtered.len() {
+        return false
+    }
+    let cmd_ix = s.palette_screen.filtered[filtered_ix]
+    if cmd_ix >= s.palette_screen.commands.len() {
+        return false
+    }
+    let cmd = s.palette_screen.commands[cmd_ix].clone()
+    // Clear composer if palette was opened from '/' in an empty box
+    if s.palette_screen.opened_from_slash && s.composer.text == "/" {
+        composer_clear(mut s.composer)
+        sync_input_from_composer(mut s)
+        refresh_viewport_h(mut s)
+    }
+    // Route built-in navigation commands directly inside the TUI state;
+    // always emit RunCommand so callers / plugins also observe it.
+    s.actions.push(.RunCommand { id: cmd.id.clone(), slash: cmd.slash.clone() })
+    if cmd.id == "model" {
+        open_model_switch(mut s)
+    } else if cmd.id == "context" {
+        open_context_screen(mut s)
+    } else if cmd.id == "first-run" {
+        open_first_run(mut s)
+    } else if cmd.id == "agents" {
+        s.active_screen = .Session
+        toggle_agents_panel(mut s)
+    } else if cmd.id == "compact" {
+        s.active_screen = .Session
+        s.actions.push(.CompactNow { focus: "" })
+    } else if cmd.id == "rewind" {
+        s.active_screen = .Session
+        s.actions.push(.UndoLastMessage)
+    } else if cmd.id == "quit" {
+        s.active_screen = .Session
+        s.quit = true
+        s.actions.push(.Quit)
+    } else {
+        close_screen(mut s, now_ns)
+    }
+    s.input_dirty = true
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Model switch logic
+// ---------------------------------------------------------------------------
+
+pub fn filter_models(mut ms: ModelSwitchState) {
+    ms.filtered.clear()
+    let q = ms.query.trim()
+    for i in 0u64..ms.models.len() {
+        let m = ms.models[i]
+        if q.is_empty()
+            || contains_ci(m.id, q)
+            || contains_ci(m.name, q)
+            || contains_ci(m.provider, q)
+        {
+            ms.filtered.push(i)
+        }
+    }
+    if ms.filtered.is_empty() {
+        ms.selected = 0u64
+        ms.scroll_y = 0u64
+    } else if ms.selected >= ms.filtered.len() {
+        ms.selected = ms.filtered.len() - 1u64
+    }
+}
+
+pub fn model_visible_rows(s: SessionState) -> u64 {
+    let overhead: u16 = if s.pending_approval.is_some() { 13u16 } else { 9u16 }
+    let r = if s.rows > overhead { (s.rows - overhead).to_u64() } else { 3u64 }
+    // Each model card takes 2 rows in wide mode, 1 row in compact/narrow.
+    if s.cols < NARROW_PANEL_COLS || is_compact(s) { r } else {
+        let pairs = r / 2u64
+        if pairs > 0u64 { pairs } else { 1u64 }
+    }
+}
+
+pub fn select_model_entry(mut s: SessionState, filtered_ix: u64, now_ns: u64) -> bool {
+    if filtered_ix >= s.model_screen.filtered.len() {
+        return false
+    }
+    let m_ix = s.model_screen.filtered[filtered_ix]
+    if m_ix >= s.model_screen.models.len() {
+        return false
+    }
+    let m = s.model_screen.models[m_ix].clone()
+    let same = m.provider == s.model_screen.current_provider && m.id == s.model_screen.current_model
+    if same {
+        close_screen(mut s, now_ns)
+        return true
+    }
+    let breaks_cache = s.model_screen.cached_tokens > 0u64
+    let cache_cost = estimate_cache_break_cost(s.model_screen.current_price, s.model_screen.cached_tokens)
+    let over_threshold = match cache_cost {
+        .Some(c) => breaks_cache && c > s.model_screen.warn_threshold,
+        .None => breaks_cache,
+    }
+    let needs_summary = !core.fits(s.model_screen.used_tokens, m.limits, s.model_screen.reply_reserve)
+    if over_threshold || needs_summary {
+        s.model_screen.confirm = .Some(ModelConfirm {
+            model_ix: m_ix,
+            breaks_cache,
+            cache_cost,
+            over_threshold,
+            needs_summary,
+        })
+        s.input_dirty = true
+        return true
+    }
+    commit_model_switch(mut s, m_ix, false, now_ns)
+}
+
+pub fn confirm_model_switch(mut s: SessionState, now_ns: u64) -> bool {
+    let .Some(conf) = s.model_screen.confirm else {
+        return false
+    }
+    s.model_screen.confirm = .None
+    commit_model_switch(mut s, conf.model_ix, conf.needs_summary, now_ns)
+}
+
+fn commit_model_switch(mut s: SessionState, m_ix: u64, summarize_first: bool, now_ns: u64) -> bool {
+    if m_ix >= s.model_screen.models.len() {
+        return false
+    }
+    let m = s.model_screen.models[m_ix].clone()
+    let prov = clean_text(m.provider)
+    let mid = clean_text(m.id)
+    let label = if !m.name.is_empty() { clean_text(m.name) } else { mid.clone() }
+    for i in 0u64..s.model_screen.models.len() {
+        s.model_screen.models[i].active = i == m_ix
+    }
+    s.model_screen.current_provider = prov.clone()
+    s.model_screen.current_model = mid.clone()
+    s.model_screen.current_price = m.price
+    s.model_label = label
+    s.limits = m.limits
+    s.actions.push(.SelectModel { provider: prov, model: mid, summarize_first })
+    s.active_screen = .Session
+    if s.pending_approval is .Some(req) {
+        s.pending_approval = .Some(ApprovalRequest { shown_at_ns: now_ns, selected_key: "", selected_by_arrow: false, ..req })
+    }
+    s.input_dirty = true
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Context and cache logic
+// ---------------------------------------------------------------------------
+
+pub fn context_total_used(cs: ContextScreenState) -> u64 {
+    cs.breakdown.system_tokens
+        + cs.breakdown.tools_tokens
+        + cs.breakdown.files_tokens
+        + cs.breakdown.conversation_tokens
+}
+
+pub fn context_free_tokens(cs: ContextScreenState) -> Option<u64> {
+    if !core.limits_known(cs.limits) {
+        return .None
+    }
+    let w = cs.limits.window ?? 0u64
+    let used = context_total_used(cs)
+    .Some(if w > used { w - used } else { 0u64 })
+}
+
+pub fn context_limit_source_text(cs: ContextScreenState) -> str {
+    if !core.limits_known(cs.limits) {
+        return "limit unknown"
+    }
+    let base = if !cs.limit_source_label.is_empty() {
+        clean_text(cs.limit_source_label)
+    } else {
+        match cs.limits.source {
+            .Setting => "from your setting",
+            .Learned => "learned from provider error",
+            .Server => "reported by provider",
+            .Catalog => "from model catalog",
+            .Unknown => "limit unknown",
+        }
+    }
+    if cs.limit_stale {
+        let out = base.clone()
+        out.push(" (")
+        out.push(core.age_label(cs.limit_age_ms))
+        out.push(" old)")
+        out
+    } else {
+        base
+    }
+}
+
+pub fn context_compact_at_str(cs: ContextScreenState) -> str {
+    if cs.compact_pct >= 100u64 {
+        "max"
+    } else {
+        "${cs.compact_pct}%"
+    }
+}
+
+pub fn adjust_compact_pct(mut s: SessionState, delta: i64) {
+    let cur = s.context_screen.compact_pct.to_i64()
+    let next = cur + delta
+    let clamped: u64 = if next < 40i64 {
+        40u64
+    } else if next > 100i64 {
+        100u64
+    } else {
+        next.to_u64()
+    }
+    s.context_screen.compact_pct = clamped
+    s.actions.push(.SetCompactPercent { pct: clamped })
+    s.input_dirty = true
+}
+
+pub fn submit_context_limit(mut s: SessionState) -> bool {
+    let raw = s.context_screen.limit_input.trim()
+    let parsed: Option<u64> = try {
+        let n = std.num.parse_u64(raw)?
+        if n > 0u64 { .Some(n) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(tok) => {
+            s.context_screen.limits = core.Limits {
+                window: .Some(tok),
+                input: s.context_screen.limits.input,
+                output: s.context_screen.limits.output,
+                source: .Setting,
+                checked_at: 0u64,
+            }
+            s.limits = s.context_screen.limits
+            s.context_screen.limit_source_label = "from your setting"
+            s.context_screen.limit_stale = false
+            s.context_screen.editing_limit = false
+            s.context_screen.limit_input = ""
+            s.context_screen.limit_error = ""
+            s.actions.push(.SetContextLimit { tokens: tok })
+            s.input_dirty = true
+            true
+        },
+        .None => {
+            s.context_screen.limit_error = "Enter a positive token count"
+            s.input_dirty = true
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// First-run secret key helpers (key NEVER lives in screen state or undo)
+// ---------------------------------------------------------------------------
+
+/// Append one typed character to the caller-owned transient key buffer.
+/// Screen state stores only the masked bullet count.
+pub fn first_run_secret_push(mut s: SessionState, mut secret_buf: str, raw: str) {
+    let safe = clean_text(raw)
+    if safe.is_empty() {
+        return
+    }
+    secret_buf.push(safe)
+    s.first_run_screen.api_key_mask_len = secret_buf.len()
+    s.first_run_screen.key_error = ""
+    s.input_dirty = true
+}
+
+/// Remove the last character from the caller-owned transient key buffer.
+pub fn first_run_secret_backspace(mut s: SessionState, mut secret_buf: str) {
+    secret_buf = pop_last_char(secret_buf)
+    s.first_run_screen.api_key_mask_len = secret_buf.len()
+    s.input_dirty = true
+}
+
+/// Hand the caller-owned key buffer off in a `FirstRunApiKey` action and immediately clear it.
+pub fn first_run_secret_submit(mut s: SessionState, mut secret_buf: str, now_ns: u64) -> bool {
+    let trimmed = secret_buf.trim()
+    if trimmed.is_empty() {
+        s.first_run_screen.key_error = "Paste an API key first"
+        s.input_dirty = true
+        return false
+    }
+    let handed = trimmed.clone()
+    // Wipe caller buffer immediately and reset mask length.
+    secret_buf = ""
+    s.first_run_screen.api_key_mask_len = 0u64
+    s.first_run_screen.key_error = ""
+    s.first_run_screen.step = .Menu
+    s.actions.push(.FirstRunApiKey {
+        provider: clean_text(s.first_run_screen.api_key_provider),
+        key: handed,
+    })
+    close_screen(mut s, now_ns)
+    true
+}
+
+/// Clear the caller-owned transient key buffer without storing or logging it.
+pub fn first_run_secret_clear(mut s: SessionState, mut secret_buf: str) {
+    secret_buf = ""
+    s.first_run_screen.api_key_mask_len = 0u64
+    s.first_run_screen.key_error = ""
+    s.input_dirty = true
+}
+
+// ---------------------------------------------------------------------------
+// Unified key & click routing for active overlay screens
+// ---------------------------------------------------------------------------
+
+/// Handle a key event while one of the new screens is open.
+/// Returns `true` if the screen consumed the event (always `true` when active,
+/// so a key meant for the screen NEVER answers a pending approval behind it).
+pub fn handle_screen_key(mut s: SessionState, code: u32, mods: u8, kind: u8, now_ns: u64) -> bool {
+    if s.active_screen == .Session {
+        return false
+    }
+    if kind == terminal.KEY_RELEASE {
+        return true
+    }
+    let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let has_alt = (mods & terminal.MOD_ALT) != 0u8
+    let has_super = (mods & terminal.MOD_SUPER) != 0u8
+
+    // Never leave approval letter selection armed while in another screen.
+    clear_approval_selection(mut s)
+
+    match s.active_screen {
+        .Palette => {
+            if code == terminal.KEY_ESCAPE {
+                close_screen(mut s, now_ns)
+                return true
+            }
+            if has_ctrl && (code == 107u32 || code == 75u32) {
+                close_screen(mut s, now_ns)
+                return true
+            }
+            if code == terminal.KEY_UP {
+                if s.palette_screen.selected > 0u64 {
+                    s.palette_screen.selected -= 1u64
+                }
+                let vr = palette_visible_rows(s)
+                s.palette_screen.scroll_y = clamp_scroll(s.palette_screen.selected, s.palette_screen.scroll_y, s.palette_screen.filtered.len(), vr)
+                s.input_dirty = true
+                return true
+            }
+            if code == terminal.KEY_DOWN {
+                let n = s.palette_screen.filtered.len()
+                if s.palette_screen.selected + 1u64 < n {
+                    s.palette_screen.selected += 1u64
+                }
+                let vr = palette_visible_rows(s)
+                s.palette_screen.scroll_y = clamp_scroll(s.palette_screen.selected, s.palette_screen.scroll_y, n, vr)
+                s.input_dirty = true
+                return true
+            }
+            if code == terminal.KEY_ENTER {
+                let _ = activate_palette_item(mut s, s.palette_screen.selected, now_ns)
+                return true
+            }
+            if code == terminal.KEY_BACKSPACE {
+                s.palette_screen.query = pop_last_char(s.palette_screen.query)
+                s.palette_screen.selected = 0u64
+                s.palette_screen.scroll_y = 0u64
+                filter_palette(mut s.palette_screen)
+                s.input_dirty = true
+                return true
+            }
+            if is_text_code(code) && !has_ctrl && !has_alt && !has_super {
+                let ch = std.text.from_scalar(code)
+                s.palette_screen.query.push(ch)
+                s.palette_screen.selected = 0u64
+                s.palette_screen.scroll_y = 0u64
+                filter_palette(mut s.palette_screen)
+                s.input_dirty = true
+                return true
+            }
+            true
+        },
+        .ModelSwitch => {
+            if s.model_screen.confirm.is_some() {
+                if code == terminal.KEY_ESCAPE || code == 110u32 || code == 78u32 {
+                    s.model_screen.confirm = .None
+                    s.input_dirty = true
+                    return true
+                }
+                if code == terminal.KEY_ENTER || code == 121u32 || code == 89u32 {
+                    let _ = confirm_model_switch(mut s, now_ns)
+                    return true
+                }
+                return true
+            }
+            if code == terminal.KEY_ESCAPE {
+                close_screen(mut s, now_ns)
+                return true
+            }
+            if has_ctrl && (code == 108u32 || code == 76u32) {
+                close_screen(mut s, now_ns)
+                return true
+            }
+            if code == terminal.KEY_UP {
+                if s.model_screen.selected > 0u64 {
+                    s.model_screen.selected -= 1u64
+                }
+                let vr = model_visible_rows(s)
+                s.model_screen.scroll_y = clamp_scroll(s.model_screen.selected, s.model_screen.scroll_y, s.model_screen.filtered.len(), vr)
+                s.input_dirty = true
+                return true
+            }
+            if code == terminal.KEY_DOWN {
+                let n = s.model_screen.filtered.len()
+                if s.model_screen.selected + 1u64 < n {
+                    s.model_screen.selected += 1u64
+                }
+                let vr = model_visible_rows(s)
+                s.model_screen.scroll_y = clamp_scroll(s.model_screen.selected, s.model_screen.scroll_y, n, vr)
+                s.input_dirty = true
+                return true
+            }
+            if code == terminal.KEY_PAGE_UP {
+                let vr = model_visible_rows(s)
+                if s.model_screen.selected > vr {
+                    s.model_screen.selected -= vr
+                } else {
+                    s.model_screen.selected = 0u64
+                }
+                s.model_screen.scroll_y = clamp_scroll(s.model_screen.selected, s.model_screen.scroll_y, s.model_screen.filtered.len(), vr)
+                s.input_dirty = true
+                return true
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                let vr = model_visible_rows(s)
+                let n = s.model_screen.filtered.len()
+                let next = s.model_screen.selected + vr
+                s.model_screen.selected = if next < n { next } else if n > 0u64 { n - 1u64 } else { 0u64 }
+                s.model_screen.scroll_y = clamp_scroll(s.model_screen.selected, s.model_screen.scroll_y, n, vr)
+                s.input_dirty = true
+                return true
+            }
+            if code == terminal.KEY_ENTER {
+                let _ = select_model_entry(mut s, s.model_screen.selected, now_ns)
+                return true
+            }
+            if code == terminal.KEY_BACKSPACE {
+                s.model_screen.query = pop_last_char(s.model_screen.query)
+                s.model_screen.selected = 0u64
+                s.model_screen.scroll_y = 0u64
+                filter_models(mut s.model_screen)
+                s.input_dirty = true
+                return true
+            }
+            if is_text_code(code) && !has_ctrl && !has_alt && !has_super {
+                let ch = std.text.from_scalar(code)
+                s.model_screen.query.push(ch)
+                s.model_screen.selected = 0u64
+                s.model_screen.scroll_y = 0u64
+                filter_models(mut s.model_screen)
+                s.input_dirty = true
+                return true
+            }
+            true
+        },
+        .Context => {
+            if s.context_screen.editing_limit {
+                if code == terminal.KEY_ESCAPE {
+                    s.context_screen.editing_limit = false
+                    s.context_screen.limit_error = ""
+                    s.input_dirty = true
+                    return true
+                }
+                if code == terminal.KEY_ENTER {
+                    let _ = submit_context_limit(mut s)
+                    return true
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    s.context_screen.limit_input = pop_last_char(s.context_screen.limit_input)
+                    s.input_dirty = true
+                    return true
+                }
+                if code >= 48u32 && code <= 57u32 && !has_ctrl && !has_alt && !has_super {
+                    s.context_screen.limit_input.push(std.text.from_scalar(code))
+                    s.context_screen.limit_error = ""
+                    s.input_dirty = true
+                    return true
+                }
+                return true
+            }
+            if s.context_screen.editing_focus {
+                if code == terminal.KEY_ESCAPE {
+                    s.context_screen.editing_focus = false
+                    s.input_dirty = true
+                    return true
+                }
+                if code == terminal.KEY_ENTER {
+                    let f = clean_text(s.context_screen.compact_focus.trim())
+                    s.context_screen.editing_focus = false
+                    s.actions.push(.CompactNow { focus: f })
+                    close_screen(mut s, now_ns)
+                    return true
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    s.context_screen.compact_focus = pop_last_char(s.context_screen.compact_focus)
+                    s.input_dirty = true
+                    return true
+                }
+                if is_text_code(code) && !has_ctrl && !has_alt && !has_super {
+                    s.context_screen.compact_focus.push(std.text.from_scalar(code))
+                    s.input_dirty = true
+                    return true
+                }
+                return true
+            }
+            if code == terminal.KEY_ESCAPE {
+                close_screen(mut s, now_ns)
+                return true
+            }
+            if code == terminal.KEY_LEFT || code == 45u32 { // Left or '-'
+                adjust_compact_pct(mut s, -5i64)
+                return true
+            }
+            if code == terminal.KEY_RIGHT || code == 43u32 || code == 61u32 { // Right, '+', '='
+                adjust_compact_pct(mut s, 5i64)
+                return true
+            }
+            if !has_ctrl && !has_alt && !has_super {
+                if code == 109u32 || code == 77u32 { // 'm' = Use the limit (max)
+                    s.context_screen.compact_pct = 100u64
+                    s.actions.push(.SetCompactPercent { pct: 100u64 })
+                    s.input_dirty = true
+                    return true
+                }
+                if code == 97u32 || code == 65u32 { // 'a' = toggle auto compact
+                    s.context_screen.auto_compact = !s.context_screen.auto_compact
+                    s.actions.push(.SetAutoCompact { enabled: s.context_screen.auto_compact })
+                    s.input_dirty = true
+                    return true
+                }
+                if code == 99u32 || code == 67u32 { // 'c' = Compact now
+                    let f = clean_text(s.context_screen.compact_focus.trim())
+                    s.actions.push(.CompactNow { focus: f })
+                    s.input_dirty = true
+                    return true
+                }
+                if code == 102u32 || code == 70u32 { // 'f' = Edit compact focus
+                    s.context_screen.editing_focus = true
+                    s.input_dirty = true
+                    return true
+                }
+                if code == 108u32 || code == 76u32 { // 'l' = Set limit
+                    s.context_screen.editing_limit = true
+                    s.context_screen.limit_error = ""
+                    s.input_dirty = true
+                    return true
+                }
+            }
+            true
+        },
+        .FirstRun => {
+            if s.first_run_screen.step == .CustomUrlInput {
+                if code == terminal.KEY_ESCAPE {
+                    s.first_run_screen.step = .Menu
+                    s.input_dirty = true
+                    return true
+                }
+                if code == terminal.KEY_TAB {
+                    s.first_run_screen.custom_openai_format = !s.first_run_screen.custom_openai_format
+                    s.input_dirty = true
+                    return true
+                }
+                if code == terminal.KEY_ENTER {
+                    let u = clean_text(s.first_run_screen.custom_url.trim())
+                    if !u.is_empty() {
+                        s.actions.push(.FirstRunCustomUrl {
+                            url: u,
+                            openai_format: s.first_run_screen.custom_openai_format,
+                        })
+                        s.first_run_screen.step = .Menu
+                        close_screen(mut s, now_ns)
+                    }
+                    return true
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    s.first_run_screen.custom_url = pop_last_char(s.first_run_screen.custom_url)
+                    s.input_dirty = true
+                    return true
+                }
+                if is_text_code(code) && !has_ctrl && !has_alt && !has_super {
+                    s.first_run_screen.custom_url.push(std.text.from_scalar(code))
+                    s.input_dirty = true
+                    return true
+                }
+                return true
+            }
+            if s.first_run_screen.step == .ApiKeyInput {
+                // Raw key handling is routed through `first_run_secret_*` with caller's buffer.
+                if code == terminal.KEY_ESCAPE {
+                    s.first_run_screen.step = .Menu
+                    s.first_run_screen.api_key_mask_len = 0u64
+                    s.first_run_screen.key_error = ""
+                    s.input_dirty = true
+                    return true
+                }
+                return true
+            }
+            if s.first_run_screen.step == .TrustDetails {
+                if code == terminal.KEY_ESCAPE {
+                    s.first_run_screen.step = .Menu
+                    s.input_dirty = true
+                    return true
+                }
+                if code == 121u32 || code == 89u32 { // 'y'
+                    let _ = handle_screen_msg(mut s, .FirstRunTrustYes, now_ns)
+                    return true
+                }
+                if code == 110u32 || code == 78u32 { // 'n'
+                    let _ = handle_screen_msg(mut s, .FirstRunTrustNo, now_ns)
+                    return true
+                }
+                return true
+            }
+            // Menu step
+            if code == terminal.KEY_ESCAPE {
+                s.actions.push(.SkipFirstRun)
+                close_screen(mut s, now_ns)
+                return true
+            }
+            if !has_ctrl && !has_alt && !has_super {
+                if code == 49u32 { // '1'
+                    return handle_screen_msg(mut s, .FirstRunPickOption { idx: 0u32 }, now_ns)
+                }
+                if code == 50u32 { // '2'
+                    return handle_screen_msg(mut s, .FirstRunPickOption { idx: 1u32 }, now_ns)
+                }
+                if code == 51u32 { // '3'
+                    return handle_screen_msg(mut s, .FirstRunPickOption { idx: 2u32 }, now_ns)
+                }
+                if code == 52u32 { // '4'
+                    return handle_screen_msg(mut s, .FirstRunPickOption { idx: 3u32 }, now_ns)
+                }
+                if s.first_run_screen.trust is .Some(t) && !t.decided {
+                    if code == 121u32 || code == 89u32 { // 'y'
+                        return handle_screen_msg(mut s, .FirstRunTrustYes, now_ns)
+                    }
+                    if code == 110u32 || code == 78u32 { // 'n'
+                        return handle_screen_msg(mut s, .FirstRunTrustNo, now_ns)
+                    }
+                    if code == 115u32 || code == 83u32 { // 's'
+                        return handle_screen_msg(mut s, .FirstRunTrustShow, now_ns)
+                    }
+                }
+            }
+            if code == terminal.KEY_UP && s.first_run_screen.selected > 0u64 {
+                s.first_run_screen.selected -= 1u64
+                s.input_dirty = true
+                return true
+            }
+            if code == terminal.KEY_DOWN && s.first_run_screen.selected < 3u64 {
+                s.first_run_screen.selected += 1u64
+                s.input_dirty = true
+                return true
+            }
+            if code == terminal.KEY_ENTER {
+                return handle_screen_msg(mut s, .FirstRunPickOption { idx: s.first_run_screen.selected.to_u32() }, now_ns)
+            }
+            true
+        },
+        .Session => false,
+    }
+}
+
+/// Handle a click message targeting any of the new screens.
+pub fn handle_screen_msg(mut s: SessionState, msg: UiMsg, now_ns: u64) -> bool {
+    match msg {
+        .CloseScreen => {
+            close_screen(mut s, now_ns)
+            true
+        },
+        .PaletteSelect { idx } => activate_palette_item(mut s, idx.to_u64(), now_ns),
+        .ModelSelect { idx } => select_model_entry(mut s, idx.to_u64(), now_ns),
+        .ModelConfirmYes => confirm_model_switch(mut s, now_ns),
+        .ModelConfirmCancel => {
+            s.model_screen.confirm = .None
+            s.input_dirty = true
+            true
+        },
+        .ContextCompactMinus => {
+            adjust_compact_pct(mut s, -5i64)
+            true
+        },
+        .ContextCompactPlus => {
+            adjust_compact_pct(mut s, 5i64)
+            true
+        },
+        .ContextCompactMax => {
+            s.context_screen.compact_pct = 100u64
+            s.actions.push(.SetCompactPercent { pct: 100u64 })
+            s.input_dirty = true
+            true
+        },
+        .ContextToggleAuto => {
+            s.context_screen.auto_compact = !s.context_screen.auto_compact
+            s.actions.push(.SetAutoCompact { enabled: s.context_screen.auto_compact })
+            s.input_dirty = true
+            true
+        },
+        .ContextCompactNow => {
+            let f = clean_text(s.context_screen.compact_focus.trim())
+            s.actions.push(.CompactNow { focus: f })
+            s.input_dirty = true
+            true
+        },
+        .ContextEditFocus => {
+            s.context_screen.editing_focus = !s.context_screen.editing_focus
+            s.input_dirty = true
+            true
+        },
+        .ContextOpenSetLimit => {
+            s.context_screen.editing_limit = true
+            s.context_screen.limit_error = ""
+            s.input_dirty = true
+            true
+        },
+        .ContextCancelLimit => {
+            s.context_screen.editing_limit = false
+            s.context_screen.limit_error = ""
+            s.input_dirty = true
+            true
+        },
+        .ContextSubmitLimit => submit_context_limit(mut s),
+        .FirstRunPickOption { idx } => {
+            s.first_run_screen.selected = idx.to_u64()
+            if idx == 0u32 {
+                s.first_run_screen.step = .ApiKeyInput
+                s.first_run_screen.api_key_mask_len = 0u64
+                s.first_run_screen.key_error = ""
+            } else if idx == 1u32 {
+                s.actions.push(.FirstRunLocal)
+                close_screen(mut s, now_ns)
+            } else if idx == 2u32 {
+                if !s.first_run_screen.agents.is_empty() {
+                    let a = s.first_run_screen.agents[0]
+                    s.actions.push(.FirstRunAgentAction { id: a.id.clone(), status: a.status })
+                }
+            } else if idx == 3u32 {
+                s.first_run_screen.step = .CustomUrlInput
+            }
+            s.input_dirty = true
+            true
+        },
+        .FirstRunAgentClick { idx } => {
+            let i = idx.to_u64()
+            if i < s.first_run_screen.agents.len() {
+                let a = s.first_run_screen.agents[i]
+                s.actions.push(.FirstRunAgentAction { id: a.id.clone(), status: a.status })
+                s.input_dirty = true
+                true
+            } else {
+                false
+            }
+        },
+        .FirstRunTrustYes => {
+            if s.first_run_screen.trust is .Some(t) {
+                let folder = clean_text(t.folder)
+                s.first_run_screen.trust = .Some(FirstRunTrust { decided: true, trusted: true, ..t })
+                s.first_run_screen.step = .Menu
+                s.actions.push(.FirstRunTrustDecision { folder, trusted: true })
+                s.input_dirty = true
+                return true
+            }
+            false
+        },
+        .FirstRunTrustNo => {
+            if s.first_run_screen.trust is .Some(t) {
+                let folder = clean_text(t.folder)
+                s.first_run_screen.trust = .Some(FirstRunTrust { decided: true, trusted: false, ..t })
+                s.first_run_screen.step = .Menu
+                s.actions.push(.FirstRunTrustDecision { folder, trusted: false })
+                s.input_dirty = true
+                return true
+            }
+            false
+        },
+        .FirstRunTrustShow => {
+            if s.first_run_screen.trust.is_some() {
+                s.first_run_screen.step = .TrustDetails
+                s.input_dirty = true
+                return true
+            }
+            false
+        },
+        .FirstRunBack => {
+            s.first_run_screen.step = .Menu
+            s.first_run_screen.api_key_mask_len = 0u64
+            s.first_run_screen.key_error = ""
+            s.input_dirty = true
+            true
+        },
+        .FirstRunToggleFormat => {
+            s.first_run_screen.custom_openai_format = !s.first_run_screen.custom_openai_format
+            s.input_dirty = true
+            true
+        },
+        .FirstRunSubmitKey => {
+            // Caller handles the secret buffer directly via `first_run_secret_submit`.
+            true
+        },
+        .FirstRunSubmitUrl => {
+            let u = clean_text(s.first_run_screen.custom_url.trim())
+            if !u.is_empty() {
+                s.actions.push(.FirstRunCustomUrl {
+                    url: u,
+                    openai_format: s.first_run_screen.custom_openai_format,
+                })
+                s.first_run_screen.step = .Menu
+                close_screen(mut s, now_ns)
+                true
+            } else {
+                false
+            }
+        },
+        .FirstRunSkip => {
+            s.actions.push(.SkipFirstRun)
+            close_screen(mut s, now_ns)
+            true
+        },
+        _ => false,
+    }
+}
