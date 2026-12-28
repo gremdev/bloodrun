@@ -3930,9 +3930,13 @@ def test_empty_state_connect_and_slash_commands(srv):
         p.send("\x0b")
         assert p.wait_screen("Type a command", 3.0), p.screen_text()
         pal = p.screen_text()
-        assert "Connect a provider" in pal and "/connect" in pal, pal
         assert "Thinking level" in pal and "/thinking" in pal, pal
         assert "Switch model" in pal and "/model" in pal, pal
+        # Further down the list: typing finds it.
+        p.send("connect")
+        assert p.wait_screen("/connect", 3.0) and "Connect a provider" in p.screen_text(), p.screen_text()
+        p.send("\x7f" * 7)
+        assert p.wait_screen("Type a command", 3.0), p.screen_text()
         p.send("\x1b")
         assert p.wait_gone_screen("Type a command", 3.0), p.screen_text()
         # Typing works; sending with no model keeps the text and opens connect.
@@ -6207,7 +6211,7 @@ def test_help_manual_and_model_reads_docs(srv):
         assert wait_seen(srv, base + 2, 5.0, p), "manual read requests did not arrive"
         first = srv.seen[base][1]
         second = srv.seen[base + 1][1]
-        assert "built-in manual" in first and "docs tool" in first, f"system prompt lacks manual line: {first[:1200]}"
+        assert "built-in manual" in first and "docs:index" in first, f"system prompt lacks manual line: {first[:1200]}"
         assert "# MCP" in second and "mcp_servers" in second, f"docs page not sent to model: {second[-1500:]}"
         print("PASS help-list-page-filter-scroll-manual-alias-and-model-docs")
         p.send("/quit\r")
@@ -6351,7 +6355,7 @@ def test_config_warnings_start_headless_and_headless_docs(srv):
         assert wait_seen(srv, base + 2, 5.0), "headless manual requests missing"
         first = srv.seen[base][1]
         second = srv.seen[base + 1][1]
-        assert "built-in manual" in first and "docs tool" in first, f"headless prompt lacks manual line: {first[:1200]}"
+        assert "built-in manual" in first and "docs:index" in first, f"headless prompt lacks manual line: {first[:1200]}"
         assert "# MCP" in second and "mcp_servers" in second, f"headless docs page not sent: {second[-1500:]}"
         print("PASS config-warnings-screen-and-headless-cap-lines-check-and-headless-manual-read")
 
