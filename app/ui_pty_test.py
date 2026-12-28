@@ -1204,6 +1204,69 @@ def test_reading_needs_no_question(srv):
         print("PASS 29-reading-needs-no-question")
 
 
+def test_chat_tabs(srv):
+    """A new chat leaves the earlier one open as a tab; tabs switch and close by click."""
+    def click(p, needle, off=0):
+        at = p.screen.find(needle)
+        assert at and at[0] == 0, f"{needle!r} is not in the top line:\n{p.screen_text()}"
+        p.mouse_click(at[1] + off, at[0])
+
+    def top(p):
+        return p.screen.lines()[0]
+
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([
+            ("fast", reply("FIRST_REPLY", usage=(1000, 50))),
+            ("fast", reply("SECOND_REPLY", usage=(1000, 50))),
+            ("fast", reply("BACK_REPLY", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=30)
+        assert p.wait_screen("m1", 5.0), p.screen_text()
+        p.send("alpha topic\r")
+        assert p.wait_screen("FIRST_REPLY", 10.0), p.screen_text()
+        p.drain(0.3)
+        click(p, "+")
+        assert p.wait_gone_screen("FIRST_REPLY", 5.0), p.screen_text()
+        assert p.wait_screen("new session", 5.0), p.screen_text()
+        assert "alpha topic" in top(p), p.screen_text()
+        # An empty chat is not kept as a tab, and text typed in it is not lost.
+        p.send("typed early")
+        p.drain(0.2)
+        click(p, "alpha topic")
+        assert p.wait_screen("FIRST_REPLY", 5.0), p.screen_text()
+        assert p.wait_gone_screen("new session", 3.0), p.screen_text()
+        assert "typed early" in p.screen_text(), p.screen_text()
+        p.send("\x7f" * 11)
+        click(p, "+")
+        assert p.wait_gone_screen("FIRST_REPLY", 5.0), p.screen_text()
+        p.drain(0.2)
+        p.send("beta topic\r")
+        assert p.wait_screen("SECOND_REPLY", 10.0), p.screen_text()
+        p.drain(0.3)
+        assert "alpha topic" in top(p) and "beta topic" in top(p), p.screen_text()
+        print("CHAT TABS 120x30:\n" + p.screen_text())
+        click(p, "alpha topic")
+        assert p.wait_screen("FIRST_REPLY", 5.0), p.screen_text()
+        assert "SECOND_REPLY" not in p.screen_text() and "beta topic" in top(p), p.screen_text()
+        p.send("more\r")
+        assert p.wait_screen("BACK_REPLY", 10.0), p.screen_text()
+        body = srv.seen[base + 2][1]
+        assert "alpha topic" in body and "beta topic" not in body, body
+        p.drain(0.3)
+        # The mark next to the open tab closes it; the chat stays in the history.
+        click(p, " x ", 1)
+        assert p.wait_screen("SECOND_REPLY", 5.0), p.screen_text()
+        p.drain(0.3)
+        assert "alpha topic" not in top(p) and "beta topic" in top(p), p.screen_text()
+        p.send("\x12")
+        assert p.wait_screen("Chat history", 5.0), p.screen_text()
+        assert p.wait_screen("alpha topic", 3.0), p.screen_text()
+        p.close()
+    print("PASS chat-tabs")
+
+
 def test_resize_leaves_nothing_behind(srv):
     """Old lines the terminal moves about after a new size are wiped, and the screen is whole again."""
     with tempfile.TemporaryDirectory() as td:
@@ -6063,6 +6126,7 @@ def main():
         ("test_api_key_cleanup", test_api_key_cleanup),
         ("test_reading_needs_no_question", test_reading_needs_no_question),
         ("test_resize_leaves_nothing_behind", test_resize_leaves_nothing_behind),
+        ("test_chat_tabs", test_chat_tabs),
         ("test_cancelled_shown_after_reopening", test_cancelled_shown_after_reopening),
         ("test_hidden_banner_compact", test_hidden_banner_compact),
         ("test_queued_saved_and_restored", test_queued_saved_and_restored),
