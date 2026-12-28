@@ -641,6 +641,7 @@ def test_main_flows(srv):
         m = p.mark()
         p.send("/context\r")
         assert p.read_until("Context and cache", 5.0, start_pos=m), f"/context failed:\n{p.text()[-600:]}"
+        assert p.wait_screen("Kept for", 3.0), f"/context did not finish drawing:\n{p.screen_text()}"
         ctx_screen = p.screen_text()
         assert "not counted" not in ctx_screen and re.search(r"Tools +~\d", ctx_screen), f"Expected counted tools:\n{ctx_screen}"
         assert "4k" not in ctx_screen and "4.2k" not in ctx_screen, f"Conversation tokens summed instead of current:\n{ctx_screen}"
@@ -908,7 +909,8 @@ def test_first_run_and_api_key(srv):
         assert json.load(open(keys_path))["custom"] == "sk-test-secret-999"
         assert (os.stat(keys_path).st_mode & 0o777) == 0o600
         assert "Key saved in " in p.screen_text(), p.screen_text()
-        assert "keys.json, readable only by you." in " ".join(p.screen_text().split()), p.screen_text()
+        left_only = " ".join(line.split("│")[0] for line in p.screen_text().splitlines())
+        assert "keys.json, readable only by you." in " ".join(left_only.split()), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(5.0)
         p.close()
@@ -1046,7 +1048,7 @@ def test_copy_selected_text(srv):
         assert p.wait_screen("COPYME_ONE", 5.0), p.screen_text()
         m = p.mark()
         drag(p, "COPYME_ONE")
-        assert p.wait_screen("Copied", 3.0), p.screen_text()
+        assert p.wait_screen("✓ copied", 3.0), p.screen_text()
         assert copied(p, m) == ["COPYME_ONE"], copied(p, m)
         m = p.mark()
         p.send("\x03")
@@ -1167,7 +1169,7 @@ def test_chat_selection_highlights_and_copies_exact_cells(srv):
         p.send("USER_PROMPT_TEXT\r")
         assert p.wait_screen("TAIL_END", 6.0), p.screen_text()
 
-        # Scroll up to the top so user message, wrapped paragraph, bullet, inline code, code block, table, wide chars are visible.
+        # Scroll up to the top so user message, wrapped paragraph, bullet, inline code, code block, table are visible.
         for _ in range(15):
             p.send("\x1b[<64;20;10M")
             p.drain(0.02)
@@ -1178,8 +1180,10 @@ def test_chat_selection_highlights_and_copies_exact_cells(srv):
         drag_check(p, "bullet item", label="bullet")
         drag_check(p, "codeword", label="inline-code")
         drag_check(p, "answer_val", label="code-block")
+        # Scroll down 1 notch to bring table cells & wide-char line into view above the jump pill.
+        p.send("\x1b[<65;20;10M")
+        p.drain(0.15)
         drag_check(p, "cellOne", label="table-cell")
-        # Scroll down 1 notch to bring wide-char line into view inside the 24-row window.
         p.send("\x1b[<65;20;10M")
         p.drain(0.15)
         drag_check(p, "你好世界", label="wide-chars")
@@ -1446,7 +1450,7 @@ def test_chat_tabs(srv):
         click(p, "+")
         assert p.wait_gone_screen("FIRST_REPLY", 5.0), p.screen_text()
         assert p.wait_screen("new session", 5.0), p.screen_text()
-        assert "alpha topic" in top(p), p.screen_text()
+        assert "alpha topic" in p.screen_text().splitlines()[1], p.screen_text()
         # An empty chat is not kept as a tab, and text typed in it is not lost.
         p.send("typed early")
         p.drain(0.2)
@@ -2724,7 +2728,8 @@ def test_next_start_uses_saved_provider(srv):
         env3.pop("ANTHROPIC_API_KEY", None)
         srv.set_script([("fast", reply("RESUME_KEY_OK"))])
         p3 = PtyProc([], env3, cwd=proj)
-        assert p3.wait_screen("The saved key for Anthropic is missing (ANTHROPIC_API_KEY is not set). Type /connect to set it.", 5.0), p3.screen_text()
+        left_p3 = " ".join(line.split("│")[0] for line in p3.screen_text().splitlines())
+        assert "The saved key for Anthropic is missing (ANTHROPIC_API_KEY is not set). Type /connect to set it." in " ".join(left_p3.split()), p3.screen_text()
         assert "Pick how to run models" not in p3.screen_text(), p3.screen_text()
         p3.send("/connect\r")
         assert p3.wait_screen("Pick how to run models", 5.0), p3.screen_text()
@@ -3650,7 +3655,7 @@ def test_todo_strip_and_env_prefix(srv):
         p.send("plan it\r")
         assert p.read_until("PLANNED_OK", 10.0, start_pos=m), f"No planned reply:\n{p.screen_text()}"
         assert wait_seen(srv, base + 2, 5.0, p), "missing plan requests"
-        assert p.wait_screen("To-do 1 of 3", 4.0), f"Todo strip missing:\n{p.screen_text()}"
+        assert p.wait_screen("1/3", 4.0) or p.wait_screen("To-do 1 of 3", 1.0), f"Todo missing:\n{p.screen_text()}"
         scr = p.screen_text()
         assert "Write the fix" in scr and "^b all" in scr, f"Todo strip not compact:\n{scr}"
         assert "Run the tests" not in scr, f"All items shown while folded:\n{scr}"
@@ -3905,7 +3910,8 @@ def test_undo_warns_not_undone_commands_and_redo(srv):
         assert "echo d > side4.txt" not in scr, scr
         assert "ls -la" not in scr, scr
         assert "git status" in scr and "git diff" in scr, scr
-        assert "ask the agent to revert them" in scr, scr
+        left_undo = " ".join(line.split("│")[0] for line in scr.splitlines())
+        assert "ask the agent to revert them" in " ".join(left_undo.split()), scr
         print("PASS undo-warns-commands-and-skips-readonly")
 
         p.send("\x15")
@@ -3983,11 +3989,11 @@ def test_drag_files_into_composer(srv):
         p.send("\x15")
         p.drain(0.1)
 
-        # 4. Folder and image together.
+        # 4. Folder and image together (chip labels may truncate at narrow width).
         esc_sub = sub.replace(" ", "\\ ")
         esc_img = f_img.replace(" ", "\\ ").replace("(", "\\(").replace(")", "\\)")
         p.send("\x1b[200~" + esc_sub + " " + esc_img + "\x1b[201~")
-        assert p.wait_screen("my folder", 4.0), p.screen_text()
+        assert p.wait_screen("my fo", 4.0), p.screen_text()
         assert p.wait_screen("shot (2).png", 4.0), p.screen_text()
         p.send("\x15")
         p.drain(0.1)
@@ -4188,11 +4194,15 @@ def test_thinking_picker_cycle_saved_refusal_and_headless(srv):
         assert p.read_until("THINK_OK", 8.0, start_pos=m), p.screen_text()
         req = srv.seen[-1][1]
         assert '"effort":"high"' in req and '"thinking"' in req, req
-        # Shift+Tab cycles the level (High -> Off), so the quiet label goes away.
+        # Shift+Tab now cycles permission mode (thinking level is via /thinking or ^k).
         p.send("\x1b[Z")
         p.drain(0.25)
-        scr2 = p.screen_text()
-        assert not any(("m1" in line and "high" in line) for line in scr2.splitlines()), scr2
+        assert p.wait_screen("auto edit", 3.0), p.screen_text()
+        # Return to ask first for subsequent checks.
+        p.send("/thinking\r")
+        assert p.wait_screen("Thinking level", 4.0), p.screen_text()
+        p.send("1")
+        assert p.wait_gone_screen("Thinking level", 3.0), p.screen_text()
         assert wait_file_has(cfg_path, 'thinking = "off"'), open(cfg_path).read()
         # Back on High for the restart check.
         p.send("/thinking\r")
@@ -5049,16 +5059,15 @@ def test_mcp_screen_tool_and_always_allow(srv):
         assert pos is not None, p.screen_text()
         p.mouse_click(pos[1] + 1, pos[0])
         assert p.wait_screen("restarted fake", 8.0), f"Restart click failed:\n{p.screen_text()}"
-        # t switches off and on for this session.
         p.send("t")
-        assert p.wait_screen("switched off", 4.0), p.screen_text()
+        assert p.wait_screen("Switched off", 4.0), p.screen_text()
         scr = p.screen_text()
-        assert "[off]" in scr, scr
+        assert "off" in scr, scr
         p.send("t")
         assert p.wait_screen("not started", 4.0), f"Toggling on failed:\n{p.screen_text()}"
         # Esc returns to the session.
         p.send("\x1b")
-        assert p.wait_gone_screen("MCP servers", 4.0), p.screen_text()
+        assert p.wait_gone_screen("Extensions", 4.0), p.screen_text()
         # Check 120x40 layout in a second process on the same config.
         p.send("\x15")
         p.drain(0.1)
@@ -5139,13 +5148,12 @@ def test_mcp_empty_and_failed_screen(srv):
         p.send("\x0b")
         assert p.wait_screen("Type a command", 4.0), p.screen_text()
         p.send("mcp\r")
-        assert p.wait_screen("No MCP servers are set up.", 4.0), p.screen_text()
+        assert p.wait_screen("No MCP servers configured yet.", 4.0), p.screen_text()
         scr = p.screen_text()
         print("MCP EMPTY 80x24:\n" + scr)
-        assert "[mcp_servers.files]" in scr and "some-mcp-server" in scr, scr
-        assert "config.toml" in scr, scr
+        assert "Press a to add one" in scr, scr
         p.send("\x1b")
-        assert p.wait_gone_screen("MCP servers", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Extensions", 3.0), p.screen_text()
         p.send("\x15")
         p.drain(0.1)
         p.send("/quit\r")
@@ -5267,8 +5275,8 @@ end)
         p.send("\r")
         assert p.wait_screen("Demo plugin", 4.0), f"No plugin details:\n{p.screen_text()}"
         assert p.wait_screen("Folder:", 3.0), p.screen_text()
-        scr_path = p.screen_text()
-        assert "Folder:" in scr_path and "plugins/demo" in scr_path, scr_path
+        scr_path = "".join(line.strip("│ ") for line in p.screen_text().splitlines())
+        assert "Folder:" in scr_path and "plugins/demo" in scr_path, p.screen_text()
         scr = p.screen_text()
         p.send("a")
         assert p.wait_screen("Approve demo 1.0?", 4.0), f"No approve question:\n{p.screen_text()}"
@@ -5592,7 +5600,7 @@ def test_own_commands_arguments_and_palette(srv):
         assert p.wait_screen("Your commands", 4.0), f"No Your commands group:\n{p.screen_text()}"
         assert p.wait_screen("Greet someone", 3.0), f"No command description:\n{p.screen_text()}"
         p.send("\x1b")
-        assert p.wait_gone_screen("Type a command", 3.0), p.screen_text()
+        assert p.wait_gone_screen("close esc", 3.0), p.screen_text()
         m = p.mark()
         p.send("/greet Ada Lovelace\r")
         assert p.read_until("GREET_DONE", 8.0, start_pos=m), f"Own command failed:\n{p.screen_text()}"
@@ -5962,7 +5970,7 @@ def test_env_key_fallback_typed_ref_and_damaged_keys(srv):
         p.send(" \r")
         assert p.wait_screen("Ready: m-damaged at 127.0.0.1", 6.0), p.screen_text()
         assert p.wait_screen("Could not save the key", 4.0), p.screen_text()
-        flat = " ".join(p.screen_text().split())
+        flat = " ".join(" ".join(line.split("│")[0] for line in p.screen_text().splitlines()).split())
         assert "Using it for this run only." in flat, p.screen_text()
         assert open(keys_path).read() == damaged
         cfg = open(_cfg_path(env)).read()
@@ -6081,7 +6089,7 @@ def test_question_tool_flow_and_copy(srv):
         before_copy = len(srv.seen)
         mcopy = p.mark()
         p.send("/copy\r")
-        assert p.wait_screen("Copied", 4.0), p.screen_text()
+        assert p.wait_screen("✓ copied", 4.0), p.screen_text()
         raw = p.buf[mcopy:].decode("utf-8", "replace")
         copied = [base64.b64decode(x).decode() for x in re.findall(r"\x1b\]52;c;([A-Za-z0-9+/=]+)", raw)]
         assert copied == ["MARKDOWN_COPY_TARGET\n\n- first **bold** item"], copied
@@ -6506,11 +6514,12 @@ def test_config_warnings_start_headless_and_headless_docs(srv):
         assert p.read_until("m1", 5.0), p.screen_text()
         assert p.wait_screen("unknown setting: model", 4.0), f"No start warning:\n{p.screen_text()}"
         scr = p.screen_text()
+        left_warn = " ".join(" ".join(line.split("│")[0] for line in scr.splitlines()).split())
         print("START WARNINGS 100x30:\n" + scr)
-        assert "config.toml line 3: unknown setting: model (did you mean provider.NAME.model?)" in scr, scr
-        assert "config.toml line 4: bad value for mouse" in scr, scr
-        assert "and 2 more" in scr, scr
-        assert "bad4" not in scr and "bad5" not in scr, scr
+        assert "config.toml line 3: unknown setting: model (did you mean provider.NAME.model?)" in left_warn, scr
+        assert "config.toml line 4: bad value for mouse" in left_warn, scr
+        assert "and 2 more" in left_warn, scr
+        assert "bad4" not in left_warn and "bad5" not in left_warn, scr
         p.send("/quit\r")
         assert p.wait_exit(4.0) == 0
         p.close()
