@@ -1230,6 +1230,34 @@ def test_resize_leaves_nothing_behind(srv):
         print("PASS resize-leaves-nothing-behind")
 
 
+def test_cancelled_shown_after_reopening(srv):
+    """A stopped answer still says so when the chat is opened again, and the model is told."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port)
+        srv.set_script([("fast", reply(calls=[("c1", "shell", {"command": "touch never.txt"})]))])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("stop me\r")
+        assert p.wait_screen("Run this command?", 8.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_screen("cancelled before it finished", 5.0), p.screen_text()
+        p.send("/quit\r")
+        p.wait_exit(5.0)
+        p.close()
+        base = len(srv.seen)
+        srv.set_script([("fast", reply("WENT_ON"))])
+        p = PtyProc(["--model", "local/m1", "-c"], env, cwd=proj)
+        assert p.wait_screen("cancelled before it finished", 8.0), p.screen_text()
+        assert p.screen_text().count("cancelled before it finished") == 1, p.screen_text()
+        p.send("go on\r")
+        assert p.wait_screen("WENT_ON", 8.0), p.screen_text()
+        assert "cancelled before it finished" in srv.seen[base][1], srv.seen[base][1][-1500:]
+        p.send("/quit\r")
+        p.wait_exit(4.0)
+        p.close()
+        print("PASS cancelled-shown-after-reopening")
+
+
 def test_question_always_edit_and_precheck(srv):
     """"Always" covers the same command later, a changed command is what runs, and an edit that cannot work never asks."""
     with tempfile.TemporaryDirectory() as td:
@@ -5974,6 +6002,7 @@ def main():
         ("test_api_key_cleanup", test_api_key_cleanup),
         ("test_reading_needs_no_question", test_reading_needs_no_question),
         ("test_resize_leaves_nothing_behind", test_resize_leaves_nothing_behind),
+        ("test_cancelled_shown_after_reopening", test_cancelled_shown_after_reopening),
         ("test_hidden_banner_compact", test_hidden_banner_compact),
         ("test_queued_saved_and_restored", test_queued_saved_and_restored),
         ("test_queue_list_edit_remove_send", test_queue_list_edit_remove_send),
