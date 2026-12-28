@@ -46,6 +46,8 @@ pub enum UndoOutcome {
         action: str,
         message: str,
         shell_note: str,
+        not_undone: Vec<str>,
+        in_git: bool,
         restored_text: str,
         files: Vec<str>,
         entries: Vec<core.Entry>,
@@ -200,15 +202,192 @@ priv fn count_users(entries: [core.Entry]) -> u64 {
     n
 }
 
-priv fn has_shell_call(entries: [core.Entry]) -> bool {
+priv fn is_builtin_tool_name(name: str) -> bool {
+    for b in builtin_tool_names() {
+        if b == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_git_folder(project: str) -> bool needs { std.sys.Fs } {
+    if project.is_empty() {
+        return false
+    }
+    let cur = project.clone()
+    let guard = 0u64
+    while !cur.is_empty() && guard < 64u64 {
+        if std.sys.Fs.exists(std.path.join(cur.clone(), ".git")) ?? false {
+            return true
+        }
+        match try std.path.parent(cur.clone()) {
+            .Ok(p) => {
+                if p == cur {
+                    break
+                }
+                cur = p
+            },
+            .Err(_) => break,
+        }
+        guard += 1u64
+    }
+    false
+}
+
+priv fn clean_one_line(text: str) -> str {
+    let safe = bloodrun_tui.clean_text(text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " "))
+    let out = std.bytes.Bytes.with_capacity(safe.len())
+    let prev_space = false
+    for i in 0u64..safe.len() {
+        let b = safe.byte(i)
+        if b == 32u8 {
+            if !prev_space && !out.is_empty() {
+                out.push_byte(32u8)
+            }
+            prev_space = true
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "" }
+    s.trim().clone()
+}
+
+priv fn truncate_line(text: str, max_w: u64) -> str {
+    let limit = if max_w < 8u64 { 8u64 } else { max_w }
+    if text.len() <= limit {
+        return text.clone()
+    }
+    let keep = limit - 3u64
+    let cut = text.floor_char_boundary(keep)
+    "${text[0u64..cut]}..."
+}
+
+priv fn push_unique(mut out: Vec<str>, item: str) {
+    if item.is_empty() {
+        return
+    }
+    for existing in out {
+        if existing == item {
+            return
+        }
+    }
+    out.push(item.clone())
+}
+
+priv fn json_path_arg(args_json: str) -> Option<str> {
+    let raw: Vec<u8> = std.bytes.of_str(args_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let k = match try cur.kind() {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if k != std.json.Kind.Object {
+        return .None
+    }
+    match try cur.opt_str("path") {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+priv fn snap_has_path(files: [session.UndoFile], path: str) -> bool {
+    for f in files {
+        if f.path == path {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tool_result_text_of(blocks: [core.Block]) -> str {
+    let out = ""
+    for b in blocks {
+        if b is core.Block.ToolResult { id: _, blocks: inner, error: _ } {
+            for ib in inner {
+                if ib is core.Block.Text { text } {
+                    out.push(text.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn mcp_call_is_read_only(lp: Loop, server: str, tool: str) -> bool {
+    match lp.mcp {
+        .Some(h) => h.tool_read_only_hint(server, tool),
+        .None => false,
+    }
+}
+
+priv fn collect_not_undone(lp: Loop, entries: [core.Entry], project: str, snap_files: [session.UndoFile]) -> Vec<str> {
+    let results: Map<str, str> = Map.new()
+    let errors: Map<str, bool> = Map.new()
+    for e in entries {
+        if e.kind is core.EntryKind.Tool { call, blocks, error } {
+            let _ = results.insert(call.clone(), tool_result_text_of(blocks.view_of()))
+            let _ = errors.insert(call.clone(), error)
+        }
+    }
+    let out: Vec<str> = []
     for e in entries {
         match e.kind {
             core.EntryKind.Assistant { blocks } => {
                 for b in blocks {
                     match b {
-                        core.Block.ToolUse { id: _, name, args: _ } => {
+                        core.Block.ToolUse { id, name, args } => {
+                            let rtext = results.lookup(id.clone()) ?? ""
+                            // One stopped halfway may have changed something: it stays on the list.
+                            if rtext.starts_with("denied:") || rtext.starts_with("cancelled before") || rtext.starts_with("cancelled after") || rtext.starts_with("cancelled while") {
+                                continue
+                            }
+                            let is_err = errors.lookup(id.clone()) ?? false
+                            let repaired = tools.repair_args(name.clone(), args.clone())
                             if name == "shell" {
-                                return true
+                                match tools.shell_command_from_args(repaired) {
+                                    .Some(cmd) => {
+                                        if !perm.readonly_candidate(lp.toolbox.settings.clone(), lp.toolbox.context.clone(), cmd.clone()) {
+                                            push_unique(mut out, clean_one_line(cmd))
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            } else if name == tools.MCP_TOOL_NAME {
+                                match tools.parse_mcp_args(repaired) {
+                                    .Ok(call) => {
+                                        if call.action == "call" && !mcp_call_is_read_only(lp, call.server.clone(), call.tool.clone()) {
+                                            let label = if call.server.is_empty() { "mcp ${call.tool}" } else { "mcp ${call.server}.${call.tool}" }
+                                            push_unique(mut out, clean_one_line(label))
+                                        }
+                                    },
+                                    .Err(_) => {},
+                                }
+                            } else if name == "write" || name == "edit" {
+                                if is_err {
+                                    continue
+                                }
+                                match json_path_arg(repaired) {
+                                    .Some(p) => {
+                                        let full = if p.starts_with("/") {
+                                            perm.normalize_path(p.clone())
+                                        } else if !project.is_empty() {
+                                            perm.normalize_path(std.path.join(project.clone(), p.clone()))
+                                        } else {
+                                            p.clone()
+                                        }
+                                        if !project.is_empty() && !tools.path_in_project(full.clone(), project.clone()) && !snap_has_path(snap_files, full.clone()) {
+                                            push_unique(mut out, clean_one_line("${name} ${full} (outside project)"))
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            } else if !is_builtin_tool_name(name.clone()) {
+                                if !lp.plugins.tool_is_contained(name.clone()) {
+                                    push_unique(mut out, clean_one_line("plugin ${name}"))
+                                }
                             }
                         },
                         _ => {},
@@ -218,7 +397,41 @@ priv fn has_shell_call(entries: [core.Entry]) -> bool {
             _ => {},
         }
     }
-    false
+    out
+}
+
+/// Format the warning lines shown after undo or redo when commands or tools
+/// were not undone or not run again. Returns an empty list when nothing was left out.
+pub fn format_undo_warning(items: [str], action: str, in_git: bool, width: u64) -> Vec<str> {
+    if items.is_empty() {
+        return []
+    }
+    let out: Vec<str> = []
+    if action == "redo" {
+        out.push("Not run again by redo:")
+    } else {
+        out.push("Not undone (may have changed files):")
+    }
+    let item_w = if width > 4u64 { width - 2u64 } else { 20u64 }
+    let shown = if items.len() > 3u64 { 3u64 } else { items.len() }
+    for i in 0u64..shown {
+        out.push("  ${truncate_line(items[i].clone(), item_w)}")
+    }
+    if items.len() > 3u64 {
+        out.push("  and ${items.len() - 3u64} more")
+    }
+    if action == "redo" {
+        if in_git {
+            out.push("Check with git status or git diff, or ask the agent to run them again.")
+        } else {
+            out.push("Ask the agent to run them again.")
+        }
+    } else if in_git {
+        out.push("Check with git status or git diff, or ask the agent to revert them.")
+    } else {
+        out.push("Ask the agent to revert them.")
+    }
+    out
 }
 
 priv fn plural(n: u64, word: str) -> str {
@@ -259,14 +472,15 @@ priv fn file_segment(files: Vec<str>, project: str) -> str {
         return ""
     }
     let base = " and ${plural(n, "file")}"
-    if n <= 4u64 {
-        let names: Vec<str> = []
-        for f in files {
-            names.push(display_path(f.clone(), project.clone()))
-        }
-        return "${base}: ${std.text.join(names, ", ")}"
+    let shown = if n > 4u64 { 4u64 } else { n }
+    let names: Vec<str> = []
+    for i in 0u64..shown {
+        names.push(display_path(files[i].clone(), project.clone()))
     }
-    base
+    if n > 4u64 {
+        return "${base}: ${std.text.join(names, ", ")}, and ${n - 4u64} more"
+    }
+    "${base}: ${std.text.join(names, ", ")}"
 }
 
 priv fn read_bytes_bounded(path: str, limit: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
@@ -637,16 +851,17 @@ priv fn undo_step(
     } else {
         "Took back ${mut_message}${file_segment(names.clone(), project.clone())}"
     }
-    let shell_note = if has_shell_call(removed.view_of()) {
-        "Files changed by shell commands are not covered."
-    } else {
-        ""
-    }
+    let not_undone = collect_not_undone(lp, removed.view_of(), project.clone(), snap.files.view_of())
+    let in_git = if not_undone.is_empty() { false } else { is_git_folder(project.clone()) }
+    let warn_lines = format_undo_warning(not_undone.view_of(), "undo", in_git, 76u64)
+    let shell_note = if warn_lines.is_empty() { "" } else { std.text.join(warn_lines, "\n") }
     let text = user_text_of(active[ix].clone(), lp.attach_registry)
     .Done {
         action: "undo".clone(),
         message: base,
         shell_note,
+        not_undone,
+        in_git,
         restored_text: text,
         files: names,
         entries,
@@ -753,15 +968,16 @@ priv fn redo_step(
     } else {
         "Brought back ${msg_text}${file_segment(names.clone(), project.clone())}"
     }
-    let shell_note = if has_shell_call(frame.entries.view_of()) {
-        "Files changed by shell commands are not covered."
-    } else {
-        ""
-    }
+    let not_undone = collect_not_undone(lp, frame.entries.view_of(), project.clone(), org_snap.files.view_of())
+    let in_git = if not_undone.is_empty() { false } else { is_git_folder(project.clone()) }
+    let warn_lines = format_undo_warning(not_undone.view_of(), "redo", in_git, 76u64)
+    let shell_note = if warn_lines.is_empty() { "" } else { std.text.join(warn_lines, "\n") }
     .Done {
         action: "redo".clone(),
         message: base,
         shell_note,
+        not_undone,
+        in_git,
         restored_text: "",
         files: names,
         entries,

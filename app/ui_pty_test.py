@@ -3649,6 +3649,86 @@ def test_undo_redo(srv):
         assert rc2 == 0
 
 
+def test_undo_warns_not_undone_commands_and_redo(srv):
+    """Undo warns on non-read-only commands (skipping read-only) and /redo warns commands are not rerun."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        os.makedirs(os.path.join(proj, ".git"), exist_ok=True)
+        note = os.path.join(proj, "note.txt")
+        _write(note, "one\n")
+        srv.set_script([
+            ("fast", reply(calls=[
+                ("w1", "edit", {"path": "note.txt", "edits": [{"old": "one", "new": "two"}]}),
+                ("ro", "shell", {"command": "ls -la"}),
+                ("s1", "shell", {"command": "echo a > side1.txt"}),
+                ("s2", "shell", {"command": "echo b > side2.txt"}),
+                ("s3", "shell", {"command": "echo c > side3.txt"}),
+                ("s4", "shell", {"command": "echo d > side4.txt"}),
+            ])),
+            ("fast", reply("SIDE_EFFECTS_DONE")),
+        ])
+        p = PtyProc(["--model", "local/m1", "--mode", "full-auto"], env, cwd=proj, cols=100, rows=30)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        m = p.mark()
+        p.send("change with shell\r")
+        assert p.wait_screen("SIDE_EFFECTS_DONE", 10.0), p.screen_text()
+        assert open(note).read() == "two\n"
+        assert os.path.exists(os.path.join(proj, "side1.txt"))
+
+        m = p.mark()
+        p.send("/undo\r")
+        assert p.wait_screen("Not undone (may have changed files):", 8.0), p.screen_text()
+        p.drain(0.2)
+        scr = p.screen_text()
+        assert open(note).read() == "one\n"
+        assert os.path.exists(os.path.join(proj, "side1.txt"))
+        assert "echo a > side1.txt" in scr, scr
+        assert "echo b > side2.txt" in scr, scr
+        assert "echo c > side3.txt" in scr, scr
+        assert "and 1 more" in scr, scr
+        assert "echo d > side4.txt" not in scr, scr
+        assert "ls -la" not in scr, scr
+        assert "git status" in scr and "git diff" in scr, scr
+        assert "ask the agent to revert them" in scr, scr
+        print("PASS undo-warns-commands-and-skips-readonly")
+
+        p.send("\x15")
+        p.drain(0.1)
+        m = p.mark()
+        p.send("/redo\r")
+        assert p.wait_screen("Not run again by redo:", 8.0), p.screen_text()
+        p.drain(0.2)
+        scr_r = p.screen_text()
+        assert "and 1 more" in scr_r, scr_r
+        assert "ask the agent to run them again" in scr_r, scr_r
+        print("PASS redo-warns-not-run-again")
+
+        # Read-only shell turn shows no warning at all.
+        srv.set_script([
+            ("fast", reply(calls=[
+                ("ro2", "shell", {"command": "ls -la"}),
+            ])),
+            ("fast", reply("READONLY_DONE")),
+        ])
+        m = p.mark()
+        p.send("just list files\r")
+        assert p.read_until("READONLY_DONE", 10.0, start_pos=m), p.screen_text()
+        m = p.mark()
+        p.send("/undo\r")
+        assert p.read_until("Took back 1 message", 8.0, start_pos=m), p.screen_text()
+        p.drain(0.2)
+        after_ro = strip_ansi(p.buf[m:])
+        assert "Not undone" not in after_ro, after_ro
+        print("PASS undo-readonly-turn-has-no-warning")
+
+        p.send("\x15")
+        p.drain(0.1)
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+
+
 def test_drag_files_into_composer(srv):
     """Dragged paths (escaped, quoted, file://, unbracketed burst, special chars, outside project) become attachments."""
     with tempfile.TemporaryDirectory() as td:
@@ -6281,6 +6361,7 @@ def main():
         ("test_question_always_edit_and_precheck", test_question_always_edit_and_precheck),
         ("test_todo_strip_and_env_prefix", test_todo_strip_and_env_prefix),
         ("test_undo_redo", test_undo_redo),
+        ("test_undo_warns_not_undone_commands_and_redo", test_undo_warns_not_undone_commands_and_redo),
         ("test_undo_during_running_turn", test_undo_during_running_turn),
         ("test_empty_state_connect_and_slash_commands", test_empty_state_connect_and_slash_commands),
         ("test_thinking_picker_cycle_saved_refusal_and_headless", test_thinking_picker_cycle_saved_refusal_and_headless),
