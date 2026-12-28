@@ -1179,10 +1179,15 @@ def test_chat_selection_highlights_and_copies_exact_cells(srv):
         drag_check(p, "codeword", label="inline-code")
         drag_check(p, "answer_val", label="code-block")
         drag_check(p, "cellOne", label="table-cell")
+        # Scroll down 1 notch to bring wide-char line into view inside the 24-row window.
+        p.send("\x1b[<65;20;10M")
+        p.drain(0.15)
         drag_check(p, "你好世界", label="wide-chars")
 
-        # Scroll down 1 line inside the wrapped paragraph so the top paragraph is half scrolled off.
-        # Verify dragging on the visible second line of the paragraph and on the bullet below matches!
+        # Scroll back up and down 1 line inside the wrapped paragraph so the top paragraph is half scrolled off.
+        for _ in range(5):
+            p.send("\x1b[<64;20;10M")
+            p.drain(0.02)
         p.send("\x1b[<65;20;10M")
         p.drain(0.15)
         drag_check(p, "bullet item", label="half-scrolled-bullet")
@@ -4912,6 +4917,9 @@ def test_at_bang_paste_and_attachments(srv):
         sid = os.path.basename(files[0])[:-6]
         p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj)
         assert p2.read_until("m1", 5.0), p2.screen_text()
+        for _ in range(5):
+            p2.send("\x1b[<64;20;10M")
+            p2.drain(0.02)
         assert p2.wait_screen("[attachment 2] look", 5.0), f"marker missing after reopen:\n{p2.screen_text()}"
         assert "[attachment 2: widget.txt]" not in p2.screen_text()
         p2.send("/quit\r")
@@ -6088,6 +6096,9 @@ def test_question_tool_flow_and_copy(srv):
         assert rc == 0
         p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj, cols=100, rows=32)
         assert p2.read_until("m1", 5.0), p2.screen_text()
+        for _ in range(5):
+            p2.send("\x1b[<64;20;10M")
+            p2.drain(0.02)
         assert p2.wait_screen("-> DuckDB", 5.0), p2.screen_text()
         scr_re = p2.screen_text()
         assert "asked Name it" in scr_re and "asked Use Esc?" in scr_re, scr_re
