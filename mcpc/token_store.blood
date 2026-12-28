@@ -1,0 +1,521 @@
+namespace mcpc
+
+// OAuth tokens for remote MCP servers, kept in one private JSON file in the
+// data folder (`mcp_tokens.json`, mode 0600, folder 0700). Entries are keyed
+// by the canonical resource URL of the server they were issued for, so a
+// token is only ever offered back to that server. Token values never appear
+// in an error message or in Show output.
+
+pub const MCP_TOKENS_FILE_NAME: str = "mcp_tokens.json"
+const MCP_TOKENS_MAX_BYTES: u64 = 256u64 * 1024u64
+const MCP_TOKENS_MAX_ENTRIES: u64 = 64u64
+
+/// One stored sign-in for one MCP server.
+pub struct StoredToken {
+    pub resource: str = ""
+    pub issuer: str = ""
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    pub authorization_endpoint: str = ""
+    pub token_endpoint: str = ""
+    pub registration_endpoint: str = ""
+    pub revocation_endpoint: str = ""
+    pub scope: str = ""
+    pub token_type: str = "Bearer"
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_at_ms: u64 = 0
+    pub updated_at_ms: u64 = 0
+}
+
+/// The data folder path for the token file, or None when HOME is not set.
+pub fn token_file_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match config.saved_keys_dir() {
+        .Some(d) => .Some(std.path.join(d, MCP_TOKENS_FILE_NAME)),
+        .None => .None,
+    }
+}
+
+fn token_parent(path: str) -> str {
+    match try std.path.parent(path.clone()) {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hi: u8 = (b >> 4u8) & 15u8
+    let lo: u8 = b & 15u8
+    out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+    out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+}
+
+priv fn push_json_string(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(34u8)
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, name: str, value: str, first: bool) {
+    if !first {
+        out.push_byte(44u8)
+    }
+    push_json_string(mut out, name)
+    out.push_byte(58u8)
+    push_json_string(mut out, value)
+}
+
+priv fn encode_tokens(entries: Map<str, StoredToken>) -> str {
+    let keys: Vec<str> = []
+    for k in entries.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":1,\"entries\":{")
+    let first_entry = true
+    for key in keys {
+        if !first_entry {
+            out.push_byte(44u8)
+        }
+        first_entry = false
+        push_json_string(mut out, key.clone())
+        out.push_byte(58u8)
+        let t = entries.lookup(key.clone()) ?? StoredToken {}
+        out.push_byte(123u8)
+        push_field(mut out, "resource", t.resource.clone(), true)
+        push_field(mut out, "issuer", t.issuer.clone(), false)
+        push_field(mut out, "client_id", t.client_id.clone(), false)
+        push_field(mut out, "client_secret", t.client_secret.clone(), false)
+        push_field(mut out, "authorization_endpoint", t.authorization_endpoint.clone(), false)
+        push_field(mut out, "token_endpoint", t.token_endpoint.clone(), false)
+        push_field(mut out, "registration_endpoint", t.registration_endpoint.clone(), false)
+        push_field(mut out, "revocation_endpoint", t.revocation_endpoint.clone(), false)
+        push_field(mut out, "scope", t.scope.clone(), false)
+        push_field(mut out, "token_type", t.token_type.clone(), false)
+        push_field(mut out, "access_token", t.access_token.clone(), false)
+        push_field(mut out, "refresh_token", t.refresh_token.clone(), false)
+        out.push_str(",\"expires_at_ms\":${t.expires_at_ms}")
+        out.push_str(",\"updated_at_ms\":${t.updated_at_ms}")
+        out.push_byte(125u8)
+    }
+    out.push_str("}}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn doc_str(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn doc_u64(node: std.json.DocNode, key: str) -> u64 {
+    match node.get(key) {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn parse_tokens(text: str) -> Result<Map<str, StoredToken>, str> {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text.clone())
+    let doc: std.json.Doc = match move doc_res {
+        .Ok(d) => d,
+        .Err(_) => return .Err("token file is damaged (not valid JSON); left unchanged. Fix or remove it, then try again.".clone()),
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        return .Err("token file is damaged (expected one JSON object); left unchanged.".clone())
+    }
+    let entries: Map<str, StoredToken> = Map.new()
+    match root.get("entries") {
+        .Some(ent) => {
+            if !ent.is_object() {
+                return .Err("token file is damaged (entries must be an object); left unchanged.".clone())
+            }
+            let it = ent.fields()
+            loop {
+                let f = it.next(ent) ?? break
+                if entries.len() >= MCP_TOKENS_MAX_ENTRIES {
+                    return .Err("token file has too many entries; left unchanged.".clone())
+                }
+                let key = f.key_str()
+                let v = f.value
+                if !v.is_object() {
+                    return .Err("token file is damaged (each entry must be an object); left unchanged.".clone())
+                }
+                let access = doc_str(v, "access_token")
+                let refresh = doc_str(v, "refresh_token")
+                let resource = doc_str(v, "resource")
+                if access.len() > 32768u64 || refresh.len() > 32768u64 || resource.len() > 2048u64 || doc_str(v, "client_secret").len() > 4096u64 {
+                    return .Err("token file is damaged (a value is over the size limit); left unchanged.".clone())
+                }
+                entries.insert(key, StoredToken {
+                    resource: resource.clone(),
+                    issuer: doc_str(v, "issuer"),
+                    client_id: doc_str(v, "client_id"),
+                    client_secret: doc_str(v, "client_secret"),
+                    authorization_endpoint: doc_str(v, "authorization_endpoint"),
+                    token_endpoint: doc_str(v, "token_endpoint"),
+                    registration_endpoint: doc_str(v, "registration_endpoint"),
+                    revocation_endpoint: doc_str(v, "revocation_endpoint"),
+                    scope: doc_str(v, "scope"),
+                    token_type: if doc_str(v, "token_type").is_empty() { "Bearer".clone() } else { doc_str(v, "token_type") },
+                    access_token: access.clone(),
+                    refresh_token: refresh.clone(),
+                    expires_at_ms: doc_u64(v, "expires_at_ms"),
+                    updated_at_ms: doc_u64(v, "updated_at_ms"),
+                })
+            }
+        },
+        .None => {},
+    }
+    .Ok(entries)
+}
+
+/// Read the token file at `path`. Missing gives an empty map. Tokens stay in
+/// the map; errors never contain token text.
+pub fn read_tokens_at(path: str) -> Result<Map<str, StoredToken>, str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err("no token file path is available".clone())
+    }
+    let st = match try std.sys.Fs.lstat(path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                return .Ok(Map.new<str, StoredToken>())
+            }
+            return .Err("could not check token file ${path}: ${std.sys.IoKind.message(e.kind)}".clone())
+        },
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        return .Err("token file ${path} is a symbolic link; refusing to use it. Use a real file instead.".clone())
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Err("token file ${path} is not a plain file; refusing to use it.".clone())
+    }
+    if st.mode != 0u16 && (st.mode & 0o077u16) != 0u16 {
+        return .Err("token file ${path} is readable by group or others; make it private first: chmod 600 ${path}".clone())
+    }
+    let bytes = match try std.sys.Fs.read_regular_bounded_nofollow(path.clone(), MCP_TOKENS_MAX_BYTES) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.Denied {
+                return .Err("token file ${path} is owned by someone else or not readable by you; refusing to use it.".clone())
+            }
+            if e.kind == std.sys.IoKind.Invalid {
+                return .Err("token file ${path} is a symbolic link; refusing to use it. Use a real file instead.".clone())
+            }
+            return .Err("token file ${path} cannot be read: ${std.sys.IoKind.message(e.kind)}".clone())
+        },
+    }
+    let text = match try bytes.to_str() {
+        .Ok(t) => t,
+        .Err(_) => return .Err("token file ${path} is damaged (not UTF-8 text); left unchanged.".clone()),
+    }
+    match parse_tokens(text) {
+        .Ok(m) => .Ok(m),
+        .Err(msg) => .Err("token file ${path}: ${msg}".clone()),
+    }
+}
+
+/// Look up the stored sign-in for one canonical resource URL at `path`.
+pub fn load_token_at(path: str, resource: str) -> Result<Option<StoredToken>, str> needs { std.sys.Fs } {
+    let key: str = oauth_canonical_resource(resource)
+    match read_tokens_at(path.clone()) {
+        .Ok(m) => match m.lookup(key) {
+            .Some(t) => .Ok(.Some(t)),
+            .None => .Ok(.None),
+        },
+        .Err(msg) => .Err(msg),
+    }
+}
+
+pub fn load_token(resource: str) -> Result<Option<StoredToken>, str> needs { std.sys.Fs, std.sys.Env } {
+    match token_file_path() {
+        .Some(p) => load_token_at(p, resource),
+        .None => .Ok(.None),
+    }
+}
+
+priv fn tighten_dir(dir: str, lst: std.sys.Stat) -> Result<(), str> needs { std.sys.Fs } {
+    if lst.mode == 0u16 || (lst.mode & 0o077u16) == 0u16 {
+        return .Ok(())
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(dir.clone(), std.sys.OpenHow.ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(v) => v,
+        .Err(e) => return .Err("could not open token folder ${dir}: ${std.sys.IoKind.message(e.kind)}".clone()),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fst = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("could not check token folder ${dir}: ${std.sys.IoKind.message(e.kind)}".clone()),
+    }
+    if fst.kind != std.sys.FileKind.Dir || fst.inode != lst.inode || fst.dev != lst.dev {
+        return .Err("token folder changed while opening: ${dir}".clone())
+    }
+    if fst.mode != 0u16 && (fst.mode & 0o077u16) != 0u16 {
+        match try std.sys.set_file_mode(fd, 0o700u32) {
+            .Ok(_) => {},
+            .Err(e) => return .Err("could not make token folder private: ${std.sys.IoKind.message(e.kind)}".clone()),
+        }
+    }
+    .Ok(())
+}
+
+priv fn ensure_token_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return .Err("cannot find the token folder; not changed".clone())
+    }
+    let attempts: u64 = 0u64
+    while attempts < 3u64 {
+        attempts += 1u64
+        match try std.sys.Fs.lstat(dir.clone()) {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    return .Err("token folder ${dir} is a symbolic link; refusing to use it".clone())
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    return .Err("token folder path ${dir} is not a folder".clone())
+                }
+                return tighten_dir(dir.clone(), st)
+            },
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.NotFound {
+                    return .Err("could not check token folder ${dir}: ${std.sys.IoKind.message(e.kind)}".clone())
+                }
+            },
+        }
+        let parent = token_parent(dir.clone())
+        if !parent.is_empty() && parent != "/" && parent != "." {
+            match try std.sys.Fs.make_dir_all(parent) {
+                .Ok(_) => {},
+                .Err(e) => return .Err("could not create folder ${parent}: ${std.sys.IoKind.message(e.kind)}".clone()),
+            }
+        }
+        match try std.sys.Fs.create_dir_mode(dir.clone(), 0o700u32) {
+            .Ok(_) => {},
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.Exists {
+                    return .Err("could not create token folder ${dir}: ${std.sys.IoKind.message(e.kind)}".clone())
+                }
+            },
+        }
+    }
+    .Err("could not create token folder ${dir}".clone())
+}
+
+priv fn ensure_lock_sentinel(sentinel: str) -> Result<(), str> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(sentinel.clone()) {
+        .Ok(st) => {
+            if st.kind == std.sys.FileKind.Symlink {
+                return .Err("token lock ${sentinel} is a symbolic link; refusing to use it".clone())
+            }
+            if st.kind != std.sys.FileKind.File {
+                return .Err("token lock ${sentinel} is not a plain file".clone())
+            }
+            .Ok(())
+        },
+        .Err(e) => {
+            if e.kind != std.sys.IoKind.NotFound {
+                return .Err("could not check token lock ${sentinel}: ${std.sys.IoKind.message(e.kind)}".clone())
+            }
+            match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(sentinel.clone()), std.sys.OpenHow.CreateNew, 0o600u32) {
+                .Ok(fd) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    .Ok(())
+                },
+                .Err(e) => {
+                    if e.kind == std.sys.IoKind.Exists {
+                        .Ok(())
+                    } else {
+                        .Err("could not create token lock ${sentinel}: ${std.sys.IoKind.message(e.kind)}".clone())
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn write_tokens_atomic(path: str, entries: Map<str, StoredToken>) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = token_parent(path.clone())
+    if dir.is_empty() {
+        return .Err("cannot find the folder for token file ${path}; not saved".clone())
+    }
+    let text = encode_tokens(entries)
+    let bytes = std.bytes.of_str(text)
+    let (pid, nonce) = std.sys.Fs.temp_seed(path.clone())
+    let attempt: u64 = 0u64
+    while attempt < 64u64 {
+        let temp = "${path}.tmp.${pid}.${nonce}.${attempt}"
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp.clone()), std.sys.OpenHow.CreateNew, 0o600u32)
+        match move opened {
+            .Ok(fd) => {
+                let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+                let mode_res: Result<(), std.sys.IoError> = match move write_res {
+                    .Ok(_) => {
+                        let r: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, 0o600u32)
+                        r
+                    }
+                    .Err(e) => .Err(e),
+                }
+                let sync_res: Result<(), std.sys.IoError> = match move mode_res {
+                    .Ok(_) => {
+                        let r: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)
+                        r
+                    }
+                    .Err(e) => .Err(e),
+                }
+                std.sys.Fs.close_quiet(move fd)
+                match move sync_res {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        std.sys.Fs.remove(temp.clone()) ?? ()
+                        return .Err("could not write token file ${path}: ${std.sys.IoKind.message(e.kind)}; not saved".clone())
+                    },
+                }
+                match try std.sys.Fs.lstat(path.clone()) {
+                    .Ok(st) => {
+                        if st.kind == std.sys.FileKind.Symlink {
+                            std.sys.Fs.remove(temp.clone()) ?? ()
+                            return .Err("token file ${path} is a symbolic link; refusing to write through it".clone())
+                        }
+                        if st.kind != std.sys.FileKind.File {
+                            std.sys.Fs.remove(temp.clone()) ?? ()
+                            return .Err("token file ${path} is not a plain file; refusing to replace it".clone())
+                        }
+                    },
+                    .Err(e) => {
+                        if e.kind != std.sys.IoKind.NotFound {
+                            std.sys.Fs.remove(temp.clone()) ?? ()
+                            return .Err("could not re-check token file ${path}: ${std.sys.IoKind.message(e.kind)}; not saved".clone())
+                        }
+                    },
+                }
+                match try std.sys.Fs.rename(temp.clone(), path.clone()) {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        std.sys.Fs.remove(temp.clone()) ?? ()
+                        return .Err("could not replace token file ${path}: ${std.sys.IoKind.message(e.kind)}; not saved".clone())
+                    },
+                }
+                if !dir.is_empty() && dir != "/" && dir != "." {
+                    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir.clone())) ?? ()
+                }
+                return .Ok(())
+            },
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.Exists {
+                    return .Err("could not create a temporary file for token file ${path}: ${std.sys.IoKind.message(e.kind)}; not saved".clone())
+                }
+            },
+        }
+        attempt += 1u64
+    }
+    .Err("could not create a temporary file for token file ${path}; not saved".clone())
+}
+
+priv fn update_tokens_at(path: str, resource: str, entry: Option<StoredToken>, remove: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let dir = token_parent(path.clone())
+    if dir.is_empty() {
+        return .Err("cannot find the folder for the token file; not saved".clone())
+    }
+    match ensure_token_dir(dir.clone()) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    let sentinel = std.path.join(dir.clone(), ".${MCP_TOKENS_FILE_NAME}.lock")
+    match ensure_lock_sentinel(sentinel) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    let lock: std.sys.Fs.Lock = match try std.sys.Fs.lock_path(path.clone(), .Exclusive) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("could not lock token file ${path}: ${std.sys.IoKind.message(e.kind)}; not saved".clone()),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let entries: Map<str, StoredToken> = match read_tokens_at(path.clone()) {
+        .Ok(m) => m,
+        .Err(msg) => return .Err(msg),
+    }
+    let key: str = oauth_canonical_resource(resource)
+    if remove {
+        let _ = entries.remove(key)
+    } else {
+        match entry {
+            .Some(t) => {
+                if entries.len() >= MCP_TOKENS_MAX_ENTRIES && entries.lookup(key).is_none() {
+                    return .Err("too many saved MCP sign-ins (limit ${MCP_TOKENS_MAX_ENTRIES}); sign out of one first".clone())
+                }
+                entries.insert(key.clone(), t.clone())
+            },
+            .None => {},
+        }
+    }
+    write_tokens_atomic(path.clone(), entries)
+}
+
+/// Save or replace the sign-in for one resource URL at `path`.
+pub fn save_token_at(path: str, resource: str, token: StoredToken) -> Result<(), str> needs { std.sys.Fs } {
+    update_tokens_at(path, resource, .Some(token.clone()), false)
+}
+
+/// Remove the sign-in for one resource URL at `path`.
+pub fn remove_token_at(path: str, resource: str) -> Result<(), str> needs { std.sys.Fs } {
+    let key: str = oauth_canonical_resource(resource)
+    match read_tokens_at(path.clone()) {
+        .Ok(m) => {
+            if m.lookup(key).is_none() {
+                return .Ok(())
+            }
+        },
+        .Err(msg) => return .Err(msg),
+    }
+    update_tokens_at(path, resource, .None, true)
+}
+
+pub fn save_token(resource: str, token: StoredToken) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    match token_file_path() {
+        .Some(p) => save_token_at(p, resource, token),
+        .None => .Err("cannot find the data folder for ${MCP_TOKENS_FILE_NAME} (HOME is not set); not saved".clone()),
+    }
+}
+
+pub fn remove_token(resource: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    match token_file_path() {
+        .Some(p) => remove_token_at(p, resource),
+        .None => .Ok(()),
+    }
+}
+
+/// True when a stored sign-in can be used now or renewed without the user.
+pub fn token_usable(t: StoredToken, now_ms: u64) -> bool {
+    if !t.access_token.is_empty() && (t.expires_at_ms == 0u64 || std.u64.saturating_add(now_ms, 30_000u64) < t.expires_at_ms) {
+        return true
+    }
+    !t.refresh_token.is_empty()
+}

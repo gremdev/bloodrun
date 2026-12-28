@@ -12,6 +12,9 @@ pub struct AttachmentRecord {
     pub text: str
     pub unsupported: bool
     pub unsupported_reason: str
+    pub pdf_text: str = ""
+    pub pdf_status: str = ""
+    pub pdf_error: str = ""
 }
 
 /// Shared map from marker text to its metadata (attachments and long pastes).
@@ -124,6 +127,97 @@ priv fn run_read_checked(
     }
 }
 
+priv fn full_attachment_path(path: str, project_root: str) -> str {
+    if path.starts_with("/") || project_root.is_empty() {
+        path.clone()
+    } else {
+        std.path.join(project_root.clone(), path.clone())
+    }
+}
+
+/// Arguments JSON for a read-style permission decision on one path.
+pub fn read_path_args(path: str) -> str {
+    std.json.encode(ReadReq { path: path.clone(), offset: 1u64, limit: 2000u64 })
+}
+
+/// Drop an unsent attachment from the shared registry.
+pub fn remove_attachment_record(reg: AttachRegistry, number: u32) {
+    let key = "[attachment ${number}]"
+    let shared = reg.inner.share()
+    std.sync.Shared.with_mutex<Map<str, AttachmentRecord>, ()>(shared, { mut m =>
+        let _ = m.remove(key.clone())
+    })
+    std.sync.Shared.release_mutex(move shared)
+}
+
+priv fn pdf_text_message(path: str, text: str) -> str {
+    "[PDF text sent instead of the file: the model takes no PDF. Source: ${path}]\n${text}"
+}
+
+priv fn pdf_scan_message(path: str) -> str {
+    "This PDF has no text on its pages (it looks like a scan); nothing was sent. File: ${path}"
+}
+
+priv fn pdf_error_message(path: str, why: str) -> str {
+    "PDF text could not be extracted (${why}); nothing was sent. File: ${path}"
+}
+
+priv fn extract_pdf_validated(path: str, project_root: str) -> Result<bloodrun_tui.PdfExtract, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let real = match tools.checked_regular_path(project_root.clone(), path.clone(), tools.MEDIA_MAX_BYTES) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(msg),
+    }
+    .Ok(bloodrun_tui.extract_pdf_text(real, bloodrun_tui.PDF_TEXT_MAX_BYTES))
+}
+
+priv fn pdf_extract_message(path: str, project_root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let ex = match extract_pdf_validated(path.clone(), project_root.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return pdf_error_message(path, msg),
+    }
+    if !ex.ok {
+        return pdf_error_message(path, ex.error.clone())
+    }
+    if ex.scan {
+        return pdf_scan_message(path)
+    }
+    pdf_text_message(path, ex.text.clone())
+}
+
+/// Check the read permission for an attachment without reading its bytes.
+/// Returns an empty string when allowed, else the denial text to show.
+priv fn read_permission_denied(mut tb: tools.Toolbox, path: str, id_seed: str) -> str needs { std.sys.Fs, std.sys.Env, Approver } {
+    let args_json = read_args(path.clone(), 1u64, 2000u64)
+    let dec: core.Decision = tb.decide("read", args_json.clone())
+    match dec {
+        core.Decision.Deny { why } => {
+            return "denied: ${why}"
+        },
+        core.Decision.Allow => {
+            return ""
+        },
+        core.Decision.Ask { why } => {
+            let req = ApprovalRequest {
+                id: "attachment-${id_seed}",
+                name: "read",
+                args: args_json.clone(),
+                why: why.clone(),
+                free_modes: [],
+            }
+            match Approver.ask(req) {
+                .Allow | .AllowAlways => "",
+                .ModeChanged => {
+                    if Approver.mode() is .Some(m) {
+                        tb.context.mode = m
+                    }
+                    read_permission_denied(mut tb, path, "${id_seed}-again")
+                },
+                .Deny | .AllowChanged { .. } => "permission required: ${why}",
+            }
+        },
+    }
+}
+
 priv fn append_read_result(
     mut blocks: Vec<core.Block>,
     res: tools.ToolResult,
@@ -132,28 +226,37 @@ priv fn append_read_result(
     offset: u64,
     limit: u64,
     accepts_images: bool,
+    accepts_pdf: bool,
     store_root: str,
     project_root: str,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let has_media = false
+    let media_is_pdf = false
     for b in res.blocks {
-        if b is core.Block.Media { kind: _, mime: _, blob: _ } {
+        if b is core.Block.Media { kind, mime: _, blob: _ } {
             has_media = true
+            if kind is core.Modality.Pdf {
+                media_is_pdf = true
+            }
             break
         }
     }
     blocks.push(core.Block.Text { text: label.clone() })
     if has_media {
-        if !accepts_images {
+        if media_is_pdf && !accepts_pdf {
+            blocks.push(core.Block.Text { text: pdf_extract_message(path.clone(), project_root.clone()) })
+            return
+        }
+        if !media_is_pdf && !accepts_images {
             let note = "This model cannot see images; the image was not sent. File: ${path}"
             blocks.push(core.Block.Text { text: note })
             return
         }
-        // Store the file's image bytes once by content hash so the wire media source can find them.
+        // Store the file's media bytes once by content hash so the wire media source can find them.
         let stored_hash = ""
         if !store_root.is_empty() && !path.is_empty() {
-            let full = if path.starts_with("/") || project_root.is_empty() { path.clone() } else { std.path.join(project_root.clone(), path.clone()) }
-            let got = try std.sys.Fs.read_regular_bounded_nofollow(full, tools.MEDIA_MAX_BYTES)
+            let full = full_attachment_path(path.clone(), project_root.clone())
+            let got: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Fs.read_regular_bounded_nofollow(full, tools.MEDIA_MAX_BYTES)
             match move got {
                 .Ok(bytes) => {
                     let store = session.Store.new(store_root.clone())
@@ -186,10 +289,44 @@ priv fn append_attachment(
     mut blocks: Vec<core.Block>,
     rec: AttachmentRecord,
     accepts_images: bool,
+    accepts_pdf: bool,
     store_root: str,
     project_root: str,
-) needs { std.sys.Fs, std.sys.Env, tools.VirtualFiles, Approver } {
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, tools.VirtualFiles, Approver } {
     let label = "[attachment ${rec.number}: ${rec.name}]"
+    if rec.kind == "pdf" {
+        if rec.path.is_empty() {
+            blocks.push(core.Block.Text { text: label })
+            blocks.push(core.Block.Text { text: "missing path" })
+            return
+        }
+        if accepts_pdf {
+            let res = run_read_checked(mut tb, rec.path.clone(), 1u64, 2000u64, "${rec.number}")
+            append_read_result(mut blocks, res, label, rec.path.clone(), 1u64, 2000u64, accepts_images, true, store_root.clone(), project_root.clone())
+            return
+        }
+        // Reading the file still follows the usual read permission rules.
+        let denied = read_permission_denied(mut tb, rec.path.clone(), "${rec.number}")
+        if !denied.is_empty() {
+            blocks.push(core.Block.Text { text: label })
+            blocks.push(core.Block.Text { text: denied.clone() })
+            return
+        }
+        let body = ""
+        if rec.pdf_status == "text" && !rec.pdf_text.is_empty() {
+            body = pdf_text_message(rec.path.clone(), rec.pdf_text.clone())
+        } else if rec.pdf_status == "scan" {
+            body = pdf_scan_message(rec.path.clone())
+        } else if rec.pdf_status == "error" {
+            let why = if rec.pdf_error.is_empty() { "cannot read PDF".clone() } else { rec.pdf_error.clone() }
+            body = pdf_error_message(rec.path.clone(), why)
+        } else {
+            body = pdf_extract_message(rec.path.clone(), project_root.clone())
+        }
+        blocks.push(core.Block.Text { text: label })
+        blocks.push(core.Block.Text { text: body })
+        return
+    }
     if rec.kind == "image" && !rec.unsupported {
         if !rec.blob.is_empty() {
             blocks.push(core.Block.Text { text: label })
@@ -198,7 +335,7 @@ priv fn append_attachment(
         }
         if !rec.path.is_empty() {
             let res = run_read_checked(mut tb, rec.path.clone(), 1u64, 2000u64, "${rec.number}")
-            append_read_result(mut blocks, res, label, rec.path.clone(), 1u64, 2000u64, accepts_images, store_root.clone(), project_root.clone())
+            append_read_result(mut blocks, res, label, rec.path.clone(), 1u64, 2000u64, accepts_images, accepts_pdf, store_root.clone(), project_root.clone())
             return
         }
         blocks.push(core.Block.Text { text: label })
@@ -224,7 +361,7 @@ priv fn append_attachment(
             return
         }
         let res = run_read_checked(mut tb, rec.path.clone(), 1u64, 2000u64, "${rec.number}")
-        append_read_result(mut blocks, res, label, rec.path.clone(), 1u64, 2000u64, accepts_images, store_root.clone(), project_root.clone())
+        append_read_result(mut blocks, res, label, rec.path.clone(), 1u64, 2000u64, accepts_images, accepts_pdf, store_root.clone(), project_root.clone())
         return
     }
     blocks.push(core.Block.Text { text: label })
@@ -308,7 +445,8 @@ pub fn build_user_blocks(
     registry: AttachRegistry,
     text: str,
     accepts_images: bool,
-) -> Vec<core.Block> needs { std.sys.Fs, std.sys.Env, tools.VirtualFiles, Approver } {
+    accepts_pdf: bool = true,
+) -> Vec<core.Block> needs { std.sys.Fs, std.sys.Process, std.sys.Env, tools.VirtualFiles, Approver } {
     let blocks: Vec<core.Block> = []
     let store_root = registry.root.clone()
     let project_root = tb.context.project.clone()
@@ -328,7 +466,7 @@ pub fn build_user_blocks(
                                 blocks.push(core.Block.Text { text: marker.clone() })
                                 blocks.push(core.Block.Text { text: pasted })
                             } else if bloodrun_tui.attachment_number(marker.clone()) > 0u32 {
-                                append_attachment(mut tb, mut blocks, rec, accepts_images, store_root.clone(), project_root.clone())
+                                append_attachment(mut tb, mut blocks, rec, accepts_images, accepts_pdf, store_root.clone(), project_root.clone())
                             } else {
                                 let verb = rec.text.clone()
                                 blocks.push(core.Block.Text { text: verb })
@@ -357,7 +495,7 @@ pub fn build_user_blocks(
         }
         let label = "[file: ${path}]"
         let res = run_read_checked(mut tb, path.clone(), offset, limit, "mention-${path}")
-        append_read_result(mut blocks, res, label, path.clone(), offset, limit, accepts_images, store_root.clone(), project_root.clone())
+        append_read_result(mut blocks, res, label, path.clone(), offset, limit, accepts_images, accepts_pdf, store_root.clone(), project_root.clone())
     }
     blocks
 }
@@ -370,10 +508,67 @@ pub fn store_image_blob(store: session.Store, bytes: [u8]) -> Option<str> needs 
     }
 }
 
+/// For a `read` tool result that carries PDF media on a model without PDF
+/// input, replace the media with the extracted page text (and say so). Other
+/// results pass through unchanged. The path is read from the read arguments.
+pub fn convert_pdf_media_for_text_model(project_root: str, args_json: str, move r: tools.ToolResult) -> tools.ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let has_pdf = false
+    for b in r.blocks {
+        match b {
+            core.Block.Media { kind, mime: _, blob: _ } => {
+                if kind is core.Modality.Pdf {
+                    has_pdf = true
+                }
+            },
+            _ => {},
+        }
+    }
+    if !has_pdf {
+        return r
+    }
+    let path = tools.arg_text(args_json.clone(), "path") ?? ""
+    if path.is_empty() {
+        return r
+    }
+    let body = ""
+    let ok = true
+    let status = r.status
+    match extract_pdf_validated(path.clone(), project_root.clone()) {
+        .Err(msg) => {
+            body = "PDF text could not be extracted: ${msg}; nothing was sent"
+            ok = false
+            status = tools.Status.Error
+        },
+        .Ok(ex) => {
+            if !ex.ok {
+                body = "PDF text could not be extracted: ${ex.error}; nothing was sent"
+                ok = false
+                status = tools.Status.Error
+            } else if ex.scan {
+                body = "PDF has no text on its pages; it looks like a scan; nothing was sent"
+            } else {
+                body = "PDF text sent instead of the file; the model takes no PDF\n${ex.text}"
+            }
+        },
+    }
+    let blocks: Vec<core.Block> = [core.Block.Text { text: body.clone() }]
+    tools.ToolResult { ok: ok, status: status, text: body.clone(), blocks }
+}
+
 /// True when the model lists image input.
 pub fn model_takes_images(m: core.Model) -> bool {
     for x in m.r#in {
         if x is core.Modality.Image {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the model lists PDF input.
+pub fn model_takes_pdf(m: core.Model) -> bool {
+    for x in m.r#in {
+        if x is core.Modality.Pdf {
             return true
         }
     }
@@ -405,6 +600,9 @@ pub fn register_from_state(state: bloodrun_tui.SessionState, reg: AttachRegistry
             text: "",
             unsupported: a.unsupported,
             unsupported_reason: a.unsupported_reason.clone(),
+            pdf_text: a.pdf_text.clone(),
+            pdf_status: a.pdf_status.clone(),
+            pdf_error: a.pdf_error.clone(),
         })
     }
     for p in state.pastes {
@@ -497,7 +695,7 @@ priv fn is_bare_slash_command(tok: str, extra_cmds: [str]) -> bool {
 
 /// Turn pasted plain file paths into attachments before the normal paste path runs.
 /// Returns true when every token named an existing file or folder.
-pub fn paste_paths_only(mut state: bloodrun_tui.SessionState, raw: str) -> bool needs { std.sys.Fs } {
+pub fn paste_paths_only(mut state: bloodrun_tui.SessionState, raw: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if state.pane_visible || state.active_screen != .Session {
         return false
     }
@@ -510,8 +708,15 @@ pub fn paste_paths_only(mut state: bloodrun_tui.SessionState, raw: str) -> bool 
     if tokens.is_empty() {
         return false
     }
+    let has_text_before = bloodrun_tui.composer_line_has_text_before_cursor(state)
+    for t in tokens {
+        let cls = bloodrun_tui.classify_pasted_path(state, t.clone())
+        if !bloodrun_tui.pasted_path_should_attach(cls.kind.clone(), cls.size, has_text_before) {
+            return false
+        }
+    }
     let _ = bloodrun_tui.disarm_quit(mut state)
-    state.full_auto_offer = false
+    bloodrun_tui.cancel_full_auto(mut state)
     let _ = bloodrun_tui.take_typed_selection(mut state)
     bloodrun_tui.sync_composer_from_input(mut state)
     if state.picker.open {
@@ -534,7 +739,7 @@ pub fn paste_paths_only(mut state: bloodrun_tui.SessionState, raw: str) -> bool 
 /// Turn a fast-typed burst without bracketed paste into attachments when every
 /// token is an absolute path, home path, or file URL that exists on disk.
 /// Never intercepts bare slash commands or ordinary text.
-pub fn drag_burst_paths_only(mut state: bloodrun_tui.SessionState, raw: str, extra_cmds: [str]) -> bool needs { std.sys.Fs } {
+pub fn drag_burst_paths_only(mut state: bloodrun_tui.SessionState, raw: str, extra_cmds: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if state.pane_visible || state.active_screen != .Session || state.picker.open {
         return false
     }
@@ -563,7 +768,7 @@ pub fn drag_burst_paths_only(mut state: bloodrun_tui.SessionState, raw: str, ext
 /// Files stay as their markers. A marker this run does not know any more is
 /// replaced: a long paste by its text, an attachment by its file name.
 pub fn typed_text(blocks: [core.Block], registry: Option<AttachRegistry>) -> str {
-    let out = bloodrun_tui.display_user_blocks(blocks)
+    let out = bloodrun_tui.user_blocks_with_markers(blocks)
     for i in 0u64..blocks.len() {
         if blocks[i] is core.Block.Text { text: label } {
             let marker = label.trim().clone()

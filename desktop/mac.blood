@@ -1,0 +1,596 @@
+namespace desktop
+
+// macOS backend: a small Swift helper app does the AX, CGEvent,
+// ScreenCaptureKit and Vision work. It is started on demand through
+// LaunchServices and answers JSON lines over a private Unix socket (0600,
+// peer uid checked). The helper stops itself after five idle minutes.
+
+const MAX_RESPONSE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+pub fn mac_platform() -> bool {
+    std.os.target() is .MacOs
+}
+
+fn helper_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var("BLOODRUN_DATA_HOME") ?? ""
+    if base.is_empty() {
+        let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+        if !xdg.is_empty() {
+            base = std.path.join(xdg.clone(), "bloodrun")
+        } else {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if !home.is_empty() {
+                base = std.path.join(std.path.join(std.path.join(home.clone(), ".local"), "share"), "bloodrun")
+            } else {
+                // Never fall back to a shared folder without a private owner.
+                return ""
+            }
+        }
+    }
+    let dir = std.path.join(base.clone(), "helper")
+    let st: std.sys.Stat = try { std.sys.Fs.stat(dir.clone())? } catch { std.sys.IoError { .. } => {
+        match try std.sys.Fs.make_dir_all(base.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match try std.sys.Fs.create_dir_mode(dir.clone(), 448u32) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        try { std.sys.Fs.stat(dir.clone())? } catch { std.sys.IoError { .. } => return "" }
+    } }
+    let bits = st.mode.to_u64() & 511u64
+    if bits != 448u64 {
+        // The helper folder must be exactly 0700; refuse anything else.
+        return ""
+    }
+    dir
+}
+
+fn helper_socket_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = helper_dir()
+    if dir.is_empty() {
+        return ""
+    }
+    std.path.join(dir, "helper.sock")
+}
+
+fn helper_app_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let explicit = std.sys.Env.var("BLOODRUN_HELPER_APP") ?? ""
+    if !explicit.is_empty() {
+        return explicit
+    }
+    let candidates: Vec<str> = []
+    match try std.sys.Process.self_path() {
+        .Ok(p) => {
+            let dir = std.path.parent(p.clone()) ?? ""
+            if !dir.is_empty() {
+                candidates.push(std.path.join(dir.clone(), "Bloodrun Helper.app"))
+                let up = std.path.parent(dir.clone()) ?? ""
+                if !up.is_empty() {
+                    candidates.push(std.path.join(up.clone(), "desktop/helper/build/Bloodrun Helper.app"))
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        candidates.push(std.path.join(std.path.join(home.clone(), "Applications"), "Bloodrun Helper.app"))
+    }
+    candidates.push("/Applications/Bloodrun Helper.app")
+    for c in candidates {
+        if std.sys.Fs.exists(c.clone()) ?? false {
+            return c.clone()
+        }
+    }
+    ""
+}
+
+fn launch_helper() -> Result<(), Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sock = helper_socket_path()
+    if sock.is_empty() {
+        return .Err(Error { why: "Bloodrun has no private data folder for Bloodrun Helper (set HOME, XDG_DATA_HOME or BLOODRUN_DATA_HOME)" })
+    }
+    let app = helper_app_path()
+    if app.is_empty() {
+        return .Err(Error { why: "Bloodrun Helper.app was not found; build it with desktop/build_helper.sh (sign it if macOS asks), then set BLOODRUN_HELPER_APP to its full path or copy it to ~/Applications" })
+    }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = ["-n", "-g", "-a", app.clone(), "--args", "--socket", sock.clone()]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 5_000_000_000u64
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    match move spawned {
+        .Ok(child) => {
+            match try child.close_exit() {
+                .Ok(std.sys.Exit.Code { code: 0u8 }) => {},
+                .Ok(std.sys.Exit.Code { code }) => return .Err(Error { why: "could not start Bloodrun Helper (${app}): /usr/bin/open exited with code ${code}; check that BLOODRUN_HELPER_APP points to Bloodrun Helper.app" }),
+                .Ok(std.sys.Exit.Signal { number }) => return .Err(Error { why: "could not start Bloodrun Helper (${app}): /usr/bin/open was killed by signal ${number}" }),
+                .Ok(std.sys.Exit.Unknown) => return .Err(Error { why: "could not start Bloodrun Helper (${app}): /usr/bin/open exit status is unknown" }),
+                .Err(e) => return .Err(Error { why: "could not start Bloodrun Helper (${app}): ${io_why(e)}" }),
+            }
+        },
+        .Err(e) => return .Err(Error { why: "could not start Bloodrun Helper (${app}): ${io_why(e)}" }),
+    }
+    .Ok(())
+}
+
+fn io_why(e: std.sys.IoError) -> str {
+    if e.path.is_empty() {
+        std.sys.IoKind.message(e.kind)
+    } else {
+        "${e.path}: ${std.sys.IoKind.message(e.kind)}"
+    }
+}
+
+fn check_socket_private(path: str) -> Option<Error> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path.clone())? } catch { std.sys.IoError { .. } => return .Some(Error { why: "helper socket is missing" }) }
+    let bits = st.mode.to_u64() & 511u64
+    if (bits & 63u64) != 0u64 {
+        return .Some(Error { why: "helper socket is not private (expected mode 0600)" })
+    }
+    .None
+}
+
+fn connect_once(path: str) -> Result<std.os.Fd, std.sys.IoError> needs { std.sys.Unix } {
+    try std.sys.Unix.connect(path.clone())
+}
+
+fn ensure_helper() -> Result<std.os.Fd, Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix } {
+    let sock = helper_socket_path()
+    if sock.is_empty() {
+        return .Err(Error { why: "Bloodrun has no private data folder for Bloodrun Helper (set HOME, XDG_DATA_HOME or BLOODRUN_DATA_HOME)" })
+    }
+    let first = connect_once(sock.clone())
+    match move first {
+        .Ok(fd) => return .Ok(fd),
+        .Err(_) => {},
+    }
+    let _ = helper_dir()
+    let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(sock.clone())
+    match move removed {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    match launch_helper() {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let deadline: u64 = std.perf.now_ns() + 5_000_000_000u64
+    while std.perf.now_ns() < deadline {
+        if std.tasks.scope_cancelled() {
+            return .Err(Error { why: "computer: cancelled".clone() })
+        }
+        let again = connect_once(sock.clone())
+        match move again {
+            .Ok(fd) => return .Ok(fd),
+            .Err(_) => {},
+        }
+        std.time.sleep(std.time.millis(40))
+    }
+    let app = helper_app_path()
+    let where = if app.is_empty() { "Bloodrun Helper.app".clone() } else { app.clone() }
+    .Err(Error { why: "Bloodrun Helper (${where}) did not open its socket in time; check it is built/signed (desktop/build_helper.sh) and allowed in System Settings > Privacy & Security if macOS prompts" })
+}
+
+fn check_peer(fd: std.os.Fd) -> Option<Error> needs { std.sys.Unix } {
+    let mine = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => return .Some(Error { why: "could not read the current user id to check the helper socket" }),
+    }
+    match try std.sys.Unix.peer(fd) {
+        .Ok(peer) => {
+            if peer.uid() != mine {
+                return .Some(Error { why: "helper socket peer is not this user" })
+            }
+            .None
+        },
+        .Err(_) => .Some(Error { why: "could not check the helper socket peer" }),
+    }
+}
+
+/// One JSON line request for the helper. The trailing newline ends the line.
+pub fn helper_request_line(op: str, body_fields: str) -> str {
+    "{\"op\":${std.json.encode(op)}${body_fields}}\n"
+}
+
+/// Plain timeout text naming the helper request that hit the deadline.
+pub fn helper_timeout_error(op: str, secs: u64) -> Error {
+    let name = op.trim().clone()
+    let what = if name.is_empty() { "request".clone() } else { name }
+    Error { why: "Bloodrun Helper ${what} timed out after ${secs} s".clone() }
+}
+
+fn request_terminal() -> str needs { std.sys.Env } {
+    let explicit = std.sys.Env.var("TERM_PROGRAM_BUNDLE") ?? ""
+    let cf = std.sys.Env.var("__CFBundleIdentifier") ?? ""
+    let term = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    let lc = std.sys.Env.var("LC_TERMINAL") ?? ""
+    let list = own_terminal_bundles(explicit, cf, term, lc)
+    if list.len() > 0u64 {
+        return list[0].clone()
+    }
+    "".clone()
+}
+
+fn helper_request(op: str, body_fields: str) -> Result<str, Error> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+} {
+    if std.tasks.scope_cancelled() {
+        return .Err(Error { why: "computer: cancelled".clone() })
+    }
+    let fd = match ensure_helper() {
+        .Ok(f) => f,
+        .Err(e) => return .Err(e),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let sock = helper_socket_path()
+    if check_socket_private(sock.clone()) is .Some(e) {
+        return .Err(e)
+    }
+    if check_peer(fd) is .Some(e) {
+        return .Err(e)
+    }
+    let term = request_terminal()
+    let term_field = if term.is_empty() { "" } else { ",\"terminal\":${std.json.encode(term)}" }
+    let req = helper_request_line(op, "${body_fields}${term_field}")
+    let sent = try std.sys.Net.send(fd, std.bytes.of_str(req))
+    match move sent {
+        .Ok(_) => {},
+        .Err(e) => return .Err(Error { why: "could not talk to Bloodrun Helper: ${io_why(e)}" }),
+    }
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let deadline: u64 = std.perf.now_ns() + ACTION_TIMEOUT_SECS * 1_000_000_000u64
+    while true {
+        if std.tasks.scope_cancelled() {
+            return .Err(Error { why: "computer: cancelled".clone() })
+        }
+        if std.perf.now_ns() >= deadline {
+            return .Err(helper_timeout_error(op, ACTION_TIMEOUT_SECS))
+        }
+        let chunk = std.bytes.Bytes.with_capacity(65536u64)
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 65536u64)
+        match move got {
+            .Ok(0u64) => {
+                if buf.len() == 0u64 {
+                    return .Err(Error { why: "Bloodrun Helper closed the connection" })
+                }
+                break
+            },
+            .Ok(n) => {
+                buf.push_bytes(chunk.view_of()[0..n])
+                if buf.len() > MAX_RESPONSE_BYTES {
+                    return .Err(Error { why: "Bloodrun Helper answer is too large" })
+                }
+                let new_bytes = chunk.view_of()[0..n]
+                if std.bytes.find_byte_opt(new_bytes, 10u8) is .Some(_) {
+                    break
+                }
+            },
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    std.time.sleep(std.time.millis(2))
+                    continue
+                }
+                return .Err(Error { why: "could not read from Bloodrun Helper: ${io_why(e)}" })
+            },
+        }
+    }
+    let raw = match try buf.to_str() {
+        .Ok(v) => v,
+        .Err(_) => return .Err(Error { why: "Bloodrun Helper answered with invalid text" }),
+    }
+    let line = raw.trim().clone()
+    if line.is_empty() {
+        return .Err(Error { why: "Bloodrun Helper answered with nothing" })
+    }
+    .Ok(line)
+}
+
+fn mj_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if i < values.len() && keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn mj_str(v: std.json.Value, key: str) -> str {
+    match mj_field(v, key) {
+        .Some(std.json.Value.Str { value }) => value.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn mj_bool(v: std.json.Value, key: str) -> bool {
+    match mj_field(v, key) {
+        .Some(std.json.Value.Bool { value }) => value,
+        _ => false,
+    }
+}
+
+fn mj_u64(v: std.json.Value, key: str) -> u64 {
+    match mj_field(v, key) {
+        .Some(std.json.Value.Number { value }) => {
+            let t = value.text.trim().clone()
+            std.num.parse_u64(t) ?? 0u64
+        },
+        _ => 0u64,
+    }
+}
+
+fn mj_i64(v: std.json.Value, key: str) -> i64 {
+    match mj_field(v, key) {
+        .Some(std.json.Value.Number { value }) => {
+            let t = value.text.trim().clone()
+            std.num.parse_i64(t) ?? 0i64
+        },
+        _ => 0i64,
+    }
+}
+
+fn mj_f64(v: std.json.Value, key: str) -> f64 {
+    match mj_field(v, key) {
+        .Some(std.json.Value.Number { value }) => {
+            let t = value.text.trim().clone()
+            std.num.parse_f64(t) ?? 0.0
+        },
+        _ => 0.0,
+    }
+}
+
+fn parse_reply(line: str) -> Result<std.json.Value, Error> {
+    let parsed = match try std.json.Value.parse(line.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(Error { why: "Bloodrun Helper sent invalid JSON" }),
+    };
+    if mj_bool(parsed.clone(), "ok") {
+        return .Ok(parsed)
+    }
+    let why = mj_str(parsed, "error")
+    .Err(Error { why: if why.is_empty() { "Bloodrun Helper failed".clone() } else { why } })
+}
+
+fn mac_permissions() -> Result<Permissions, Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let line = helper_request("status", "")?
+    let v = parse_reply(line)?
+    .Ok(Permissions {
+        accessibility: mj_bool(v.clone(), "ax"),
+        screen: mj_bool(v, "screen"),
+    })
+}
+
+fn mac_require_permissions() -> Result<(), Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let p = mac_permissions()?
+    match permission_error_for(p, helper_app_path()) {
+        .Some(e) => .Err(e),
+        .None => .Ok(()),
+    }
+}
+
+fn field_str(k: str, v: str) -> str {
+    if v.is_empty() {
+        "".clone()
+    } else {
+        ",\"${k}\":${std.json.encode(v)}".clone()
+    }
+}
+
+fn field_num(k: str, v: i64) -> str {
+    ",\"${k}\":${v}".clone()
+}
+
+fn parse_display(v: std.json.Value) -> Display {
+    match mj_field(v, "display") {
+        .Some(d) => Display {
+            x: mj_f64(d.clone(), "x"),
+            y: mj_f64(d.clone(), "y"),
+            w: mj_f64(d.clone(), "w"),
+            h: mj_f64(d.clone(), "h"),
+            pixel_w: mj_u64(d.clone(), "pixel_w"),
+            pixel_h: mj_u64(d, "pixel_h"),
+        },
+        .None => Display.empty(),
+    }
+}
+
+fn parse_item(v: std.json.Value) -> Item {
+    Item {
+        n: mj_u64(v.clone(), "n"),
+        role: mj_str(v.clone(), "role"),
+        name: mj_str(v.clone(), "name"),
+        value: mj_str(v.clone(), "value"),
+        secure: mj_bool(v.clone(), "secure"),
+        ocr: mj_bool(v.clone(), "ocr"),
+        x: mj_f64(v.clone(), "x"),
+        y: mj_f64(v.clone(), "y"),
+        w: mj_f64(v.clone(), "w"),
+        h: mj_f64(v, "h"),
+    }
+}
+
+fn parse_snapshot(v: std.json.Value) -> Snapshot {
+    let s = Snapshot.empty()
+    s.app = mj_str(v.clone(), "app")
+    s.bundle = mj_str(v.clone(), "bundle")
+    s.window = mj_str(v.clone(), "window")
+    s.display = parse_display(v.clone())
+    s.truncated = mj_bool(v.clone(), "truncated")
+    s.total = mj_u64(v.clone(), "total")
+    s.from_ocr = mj_bool(v.clone(), "from_ocr")
+    match mj_field(v, "items") {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0..items.len() {
+                let it = items[i].clone()
+                if it is std.json.Value.Object { .. } {
+                    let iti = parse_item(it)
+                    if iti.secure {
+                        iti.value = ""
+                    }
+                    s.items.push(iti)
+                }
+            }
+        },
+        _ => {},
+    }
+    s
+}
+
+fn mac_apps() -> Result<Vec<App>, Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let line = helper_request("apps", "")?
+    let v = parse_reply(line)?
+    let out: Vec<App> = []
+    match mj_field(v, "apps") {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0..items.len() {
+                let it = items[i].clone()
+                if it is std.json.Value.Object { .. } {
+                    out.push(App {
+                        name: mj_str(it.clone(), "name"),
+                        bundle: mj_str(it.clone(), "bundle"),
+                        front: mj_bool(it, "front"),
+                    })
+                }
+            }
+        },
+        _ => {},
+    }
+    .Ok(out)
+}
+
+fn mac_resolve_app(name: str) -> Result<Resolved, Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let line = helper_request("resolve", field_str("app", name))?
+    let v = parse_reply(line)?
+    .Ok(Resolved { name: mj_str(v.clone(), "name"), bundle: mj_str(v, "bundle") })
+}
+
+fn mac_look(bundle: str) -> Result<Snapshot, Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let line = helper_request("look", field_str("app", bundle))?
+    let v = parse_reply(line)?
+    .Ok(parse_snapshot(v))
+}
+
+fn mac_shot(bundle: str) -> Result<ShotView, Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let line = helper_request("shot", field_str("app", bundle))?
+    let v = parse_reply(line)?
+    let mime = mj_str(v.clone(), "mime")
+    let data = mj_str(v.clone(), "data")
+    let shot = Shot {
+        mime: if mime.is_empty() { "image/png".clone() } else { mime },
+        width: mj_u64(v.clone(), "width"),
+        height: mj_u64(v.clone(), "height"),
+        data,
+    }
+    .Ok(ShotView {
+        app: mj_str(v.clone(), "app"),
+        window: mj_str(v.clone(), "window"),
+        display: parse_display(v),
+        shot,
+    })
+}
+
+fn mac_ocr(bundle: str) -> Result<Snapshot, Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let line = helper_request("ocr", field_str("app", bundle))?
+    let v = parse_reply(line)?
+    .Ok(parse_snapshot(v))
+}
+
+fn mac_act(op: str, bundle: str, extra: str) -> Result<(), Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let fields = "${field_str("app", bundle)}${extra}"
+    let line = helper_request(op, fields)?
+    let _ = parse_reply(line)?
+    .Ok(())
+}
+
+fn mac_click(bundle: str, n: u64) -> Result<(), Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    mac_act("click", bundle, field_num("n", n.to_i64()))
+}
+
+fn mac_drag(bundle: str, from: u64, to: u64) -> Result<(), Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    mac_act("drag", bundle, "${field_num("from", from.to_i64())}${field_num("to", to.to_i64())}")
+}
+
+fn mac_type(bundle: str, text: str) -> Result<(), Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    mac_act("type", bundle, field_str("text", text))
+}
+
+fn mac_key(bundle: str, k: str) -> Result<(), Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    mac_act("key", bundle, field_str("key", k))
+}
+
+fn mac_scroll(bundle: str, n: u64, dx: i64, dy: i64) -> Result<(), Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    mac_act("scroll", bundle, "${field_num("n", n.to_i64())}${field_num("dx", dx)}${field_num("dy", dy)}")
+}
+
+fn mac_resume() -> Result<(), Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let line = helper_request("resume", "")?
+    let _ = parse_reply(line)?
+    .Ok(())
+}
+
+pub layer Backend.Mac: Backend needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    fn name() -> str {
+        "macos".clone()
+    }
+    fn permissions() -> Result<Permissions, Error> {
+        mac_permissions()
+    }
+    fn apps() -> Result<Vec<App>, Error> {
+        mac_apps()
+    }
+    fn resolve_app(name: str) -> Result<Resolved, Error> {
+        mac_resolve_app(name)
+    }
+    fn look(bundle: str) -> Result<Snapshot, Error> {
+        mac_look(bundle)
+    }
+    fn shot(bundle: str) -> Result<ShotView, Error> {
+        mac_shot(bundle)
+    }
+    fn ocr(bundle: str) -> Result<Snapshot, Error> {
+        mac_ocr(bundle)
+    }
+    fn click(bundle: str, n: u64) -> Result<(), Error> {
+        mac_click(bundle, n)
+    }
+    fn drag(bundle: str, from: u64, to: u64) -> Result<(), Error> {
+        mac_drag(bundle, from, to)
+    }
+    fn type_text(bundle: str, text: str) -> Result<(), Error> {
+        mac_type(bundle, text)
+    }
+    fn key(bundle: str, k: str) -> Result<(), Error> {
+        mac_key(bundle, k)
+    }
+    fn scroll(bundle: str, n: u64, dx: i64, dy: i64) -> Result<(), Error> {
+        mac_scroll(bundle, n, dx, dy)
+    }
+    fn resume() -> Result<(), Error> {
+        mac_resume()
+    }
+}

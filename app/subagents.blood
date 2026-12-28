@@ -1,0 +1,1506 @@
+namespace app
+
+// Built-in subagents: another turn of Bloodrun's own loop in the same
+// process with a fresh context, its own tools and the same permissions.
+
+pub const AGENT_TOOL_NAME: str = "agent"
+pub const SUBAGENT_MAX_AT_ONCE: u64 = 4u64
+pub const SUBAGENT_MAX_STEPS: u64 = 30u64
+pub const SUBAGENT_TIME_LIMIT_MS: u64 = 600_000u64
+pub const SUBAGENT_FINAL_CHARS: u64 = 8000u64
+pub const SUBAGENT_MAX_STORED: u64 = 50u64
+pub const SUBAGENT_STEPS_KEEP: u64 = 120u64
+pub const SUBAGENT_STEP_CHARS: u64 = 320u64
+
+pub const AGENT_DESCRIPTION: str = "Run subagents (start/wait/message/stop/list) for subagents, helpers or parallel work instead of bloodrun -p or other agent programs with shell, unless the user names an outside program."
+
+pub const AGENT_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["start","wait","message","stop","list"]},"task":{},"kind":{},"model":{},"id":{},"text":{},"timeout_ms":{"type":"integer"}},"required":["action"]}"#
+
+pub fn agent_definition() -> tools.ToolDef {
+    tools.ToolDef { name: AGENT_TOOL_NAME, description: AGENT_DESCRIPTION, parameters: AGENT_SCHEMA }
+}
+
+/// One built-in or user-defined subagent kind.
+@derive(Eq, Show)
+pub struct SubagentDef {
+    pub name: str,
+    pub description: str,
+    pub tools: Vec<str> = []
+    pub model: str = ""
+    pub body: str = ""
+    pub read_only: bool = false,
+    pub builtin: bool = true,
+    pub tools_specified: bool = false,
+}
+
+pub fn builtin_subagent_defs() -> Vec<SubagentDef> {
+    [
+        SubagentDef {
+            name: "explore",
+            description: "Look around the project and report what you find (read and search only).",
+            tools: ["read", "shell", "search", "web_search", "web_fetch"],
+            builtin: true,
+        },
+        SubagentDef {
+            name: "work",
+            description: "Do a separate piece of work with the usual tools.",
+            builtin: true,
+        },
+    ]
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        return t[1u64..t.len() - 1u64].trim().clone()
+    }
+    t.clone()
+}
+
+priv fn valid_def_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 32u64 {
+        return false
+    }
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_tool_list(raw: str) -> Vec<str> {
+    let t = trim_quotes(raw.trim().clone())
+    if t.starts_with("[") && t.ends_with("]") && t.len() >= 2u64 {
+        t = t[1u64..t.len() - 1u64].trim()
+    }
+    let out: Vec<str> = []
+    for part in t.split(",") {
+        let one = trim_quotes(part.clone())
+        if !one.is_empty() {
+            out.push(one)
+        }
+    }
+    if out.len() <= 1u64 && out.len() > 0u64 && (out[0].find(" ") ?? out[0].len()) < out[0].len() {
+        out.clear()
+        for part in out_word_split(t) {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn out_word_split(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.trim().split(" ") {
+        let one = trim_quotes(part.clone())
+        if !one.is_empty() {
+            out.push(one)
+        }
+    }
+    out
+}
+
+/// Parse one Markdown subagent file (front matter with name, description,
+/// tools, model, then the body instructions).
+pub fn parse_subagent_markdown(path_name: str, text: str) -> Result<SubagentDef, str> {
+    let lines = text.split("\n")
+    let raw_name = path_name.trim().clone()
+    let name = if raw_name.ends_with(".md") { raw_name[0u64..raw_name.len() - 3u64].clone() } else { raw_name.clone() }
+    let def = SubagentDef { name, description: "", tools: [], model: "", body: "", read_only: false, builtin: false }
+    let i: u64 = 0u64
+    let has_front = lines.len() > 0u64 && lines[0].trim() == "---"
+    if has_front {
+        i = 1u64
+        while i < lines.len() && lines[i].trim() != "---" {
+            let line = lines[i].clone()
+            let at = line.find(":") ?? line.len()
+            if at < line.len() {
+                let key = line[0u64..at].trim().clone()
+                let val_raw = line[at + 1u64..line.len()].clone()
+                let val = trim_quotes(val_raw)
+                if key == "name" && !val.is_empty() {
+                    def.name = val
+                } else if key == "description" {
+                    def.description = val
+                } else if key == "tools" {
+                    def.tools = parse_tool_list(val_raw)
+                    def.tools_specified = true
+                } else if key == "model" {
+                    def.model = val
+                } else if key == "mode" || key == "permissions" {
+                    let low = std.text.lower(val.clone())
+                    if low == "plan-only" || low == "plan" || low == "read-only" || low == "readonly" {
+                        def.read_only = true
+                    }
+                } else if key == "readonly" {
+                    let low = std.text.lower(val.clone())
+                    if low == "true" || low == "yes" || low == "1" {
+                        def.read_only = true
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if i < lines.len() && lines[i].trim() == "---" {
+            i += 1u64
+        }
+    } else {
+        // Simple header lines before the body when there is no front matter.
+        while i < lines.len() {
+            let line = lines[i].clone()
+            let t = line.trim()
+            if t.starts_with("#") {
+                if def.description.is_empty() {
+                    let d = t.clone()
+                    while d.starts_with("#") {
+                        d = d[1u64..d.len()].clone()
+                    }
+                    def.description = d.trim().clone()
+                }
+                i += 1u64
+                continue
+            }
+            let at = line.find(":") ?? line.len()
+            if at >= line.len() {
+                break
+            }
+            let key = line[0u64..at].trim().clone()
+            let val = trim_quotes(line[at + 1u64..line.len()].clone())
+            if key == "name" {
+                def.name = val
+            } else if key == "description" {
+                def.description = val
+            } else if key == "tools" {
+                def.tools = parse_tool_list(val)
+                def.tools_specified = true
+            } else if key == "model" {
+                def.model = val
+            } else {
+                break
+            }
+            i += 1u64
+        }
+    }
+    let body: str = ""
+    let first = true
+    while i < lines.len() {
+        if !first {
+            body.push("\n")
+        }
+        first = false
+        body.push(lines[i].clone())
+        i += 1u64
+    }
+    def.body = body.trim().clone()
+    if !valid_def_name(def.name.clone()) {
+        return .Err("invalid subagent name \"${def.name}\"")
+    }
+    if def.description.is_empty() {
+        def.description = "Custom subagent."
+    }
+    .Ok(def)
+}
+
+priv fn read_dir_defs(dir: str, skip_builtin: bool, mut out: Vec<SubagentDef>, mut warnings: Vec<str>) needs { std.sys.Fs } {
+    if dir.is_empty() || !(std.sys.Fs.exists(dir.clone()) ?? false) {
+        return
+    }
+    let entries = match try std.sys.Fs.list(dir.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(".md") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for fname in names {
+        let p = std.path.join(dir.clone(), fname.clone())
+        let raw: str = try { std.sys.Fs.read_text(p.clone())? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        if raw.is_empty() {
+            continue
+        }
+        match parse_subagent_markdown(fname.clone(), raw) {
+            .Ok(d) => {
+                let clash = false
+                for ex in out {
+                    if ex.name == d.name {
+                        clash = true
+                    }
+                }
+                if skip_builtin && (d.name == "explore" || d.name == "work") {
+                    warnings.push("subagent ${fname}: ${d.name} is built in and was not replaced")
+                    continue
+                }
+                if clash {
+                    warnings.push("subagent ${fname}: ${d.name} is defined more than once; kept the first")
+                    continue
+                }
+                out.push(d)
+            },
+            .Err(msg) => warnings.push("subagent ${fname}: ${msg}"),
+        }
+    }
+}
+
+/// Load built-in and custom subagent files. Project files load only when the
+/// folder is trusted. Only names and descriptions are used in prompts.
+pub fn load_subagent_defs(cwd: str, trusted: bool) -> (Vec<SubagentDef>, Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let out = builtin_subagent_defs()
+    let warnings: Vec<str> = []
+    match config.user_config_dir() {
+        .Some(dir) => read_dir_defs(std.path.join(dir, "agents"), true, mut out, mut warnings),
+        .None => {},
+    }
+    if trusted && !cwd.is_empty() {
+        read_dir_defs(std.path.join(cwd.clone(), ".bloodrun/agents"), true, mut out, mut warnings)
+    }
+    (out, warnings)
+}
+
+/// Only names and descriptions enter the main system prompt, fixed at chat start.
+pub fn subagent_prompt_block(defs: Vec<SubagentDef>) -> str {
+    if defs.is_empty() {
+        return ""
+    }
+    let has_custom = for d in defs.clone() {
+        if !d.builtin { break true }
+    } else { false }
+    if !has_custom {
+        return "Subagents: explore (read-only), work".clone()
+    }
+    let out = "Subagents (kind):\n"
+    for d in defs {
+        out.push("- ")
+        out.push(d.name.clone())
+        out.push(": ")
+        out.push(d.description.trim().clone())
+        out.push("\n")
+    }
+    out.trim_end().clone()
+}
+
+pub fn find_subagent_def(defs: Vec<SubagentDef>, name: str) -> Option<SubagentDef> {
+    for d in defs {
+        if d.name == name {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AgentToolArgs {
+    pub action: str = "",
+    pub task: str = "",
+    pub kind: str = "",
+    pub model: str = "",
+    pub id: str = "",
+    pub text: str = "",
+    pub timeout_ms: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SubagentEntry {
+    pub id: str = "",
+    pub name: str = "",
+    pub kind: str = "",
+    pub model: str = "",
+    pub task: str = "",
+    pub state: core.AgentState = .Queued,
+    pub activity: str = "",
+    pub steps: Vec<str> = [],
+    pub final_text: str = "",
+    pub final_file: str = "",
+    pub error: str = "",
+    pub queued_ms: u64 = 0u64,
+    pub started_ms: u64 = 0u64,
+    pub finished_ms: u64 = 0u64,
+    pub thread_done: bool = false,
+    pub session_id: str = "",
+    pub fresh: u64 = 0u64,
+    pub cache_read: u64 = 0u64,
+    pub cache_write: u64 = 0u64,
+    pub output: u64 = 0u64,
+    pub reasoning: u64 = 0u64,
+    pub cost: f64 = 0.0,
+    pub cost_known: bool = false,
+}
+
+/// Shared state behind the agent tool. Plain data only; cancellation handles
+/// live in the linear turn slots owned by the main loop.
+pub struct SubagentShared {
+    pub entries: Vec<SubagentEntry>,
+    pub inboxes: Vec<(str, Vec<str>)> = [],
+    pub next_id: u64 = 1u64,
+    pub active: u64 = 0u64,
+    pub shutting_down: bool = false,
+    pub root: str = "",
+    pub parent_sid: str = "",
+    pub total_fresh: u64 = 0u64,
+    pub total_cache_read: u64 = 0u64,
+    pub total_cache_write: u64 = 0u64,
+    pub total_output: u64 = 0u64,
+    pub total_reasoning: u64 = 0u64,
+    pub total_cost: f64 = 0.0,
+    pub total_cost_known: bool = false,
+}
+
+pub fn new_subagent_shared(root: str, parent_sid: str) -> std.sync.Shared<std.sync.Mutex<SubagentShared>> {
+    std.sync.Shared.new_mutex<SubagentShared>(SubagentShared {
+        entries: [],
+        inboxes: [],
+        next_id: 1u64,
+        active: 0u64,
+        shutting_down: false,
+        root: root.clone(),
+        parent_sid: parent_sid.clone(),
+        total_fresh: 0u64,
+        total_cache_read: 0u64,
+        total_cache_write: 0u64,
+        total_output: 0u64,
+        total_reasoning: 0u64,
+        total_cost: 0.0,
+        total_cost_known: false,
+    })
+}
+
+pub fn subagent_file_path(root: str, parent_sid: str) -> str {
+    std.path.join(std.path.join(root.clone(), "subagents"), "${parent_sid}.json")
+}
+
+pub fn subagent_final_path(root: str, parent_sid: str, id: str) -> str {
+    std.path.join(std.path.join(std.path.join(root.clone(), "subagents"), parent_sid.clone()), "${id}.md")
+}
+
+priv fn ensure_private_dir(path: str) needs { std.sys.Fs } {
+    if path.is_empty() || path == "/" || path == "." {
+        return
+    }
+    if std.sys.Fs.exists(path.clone()) ?? false {
+        return
+    }
+    let parent = match try std.path.parent(path.clone()) {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    if !parent.is_empty() && parent != path {
+        ensure_private_dir(parent)
+    }
+    let _ = std.sys.Fs.create_dir_mode(path.clone(), 0o700u32) ?? ()
+}
+
+priv fn write_private_atomic(path: str, text: str) needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path.clone())
+    let temp = "${path}.tmp.${pid}.${nonce}"
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp.clone()), std.sys.OpenHow.CreateNew, 0o600u32)
+    match move opened {
+        .Ok(fd) => {
+            let bytes = std.bytes.of_str(text.clone())
+            let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes.view_of())
+            std.sys.Fs.close_quiet(move fd)
+            match move wr {
+                .Ok(_) => {
+                    match try std.sys.Fs.rename(temp.clone(), path.clone()) {
+                        .Ok(_) => {},
+                        .Err(_) => {
+                            std.sys.Fs.remove(temp.clone()) ?? ()
+                        },
+                    }
+                },
+                .Err(_) => {
+                    std.sys.Fs.remove(temp.clone()) ?? ()
+                },
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+/// Read the saved rows of one chat. Unfinished rows come back as stopped.
+pub fn load_subagent_entries(root: str, parent_sid: str) -> Vec<SubagentEntry> needs { std.sys.Fs } {
+    let path = subagent_file_path(root.clone(), parent_sid.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return []
+    }
+    let raw: str = try { std.sys.Fs.read_text(path.clone())? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    if raw.is_empty() {
+        return []
+    }
+    let list: Vec<SubagentEntry> = match try std.json.decode<Vec<SubagentEntry>>(raw) {
+        .Ok(v) => v,
+        .Err(_) => return [],
+    }
+    let out: Vec<SubagentEntry> = []
+    for e in list {
+        let rec = e.clone()
+        if rec.state == core.AgentState.Queued || rec.state == core.AgentState.Working || rec.state == core.AgentState.NeedsYou {
+            rec.state = core.AgentState.Stopped
+            rec.activity = "stopped".clone()
+            rec.thread_done = true
+        }
+        if out.len() < SUBAGENT_MAX_STORED {
+            out.push(rec)
+        }
+    }
+    out
+}
+
+priv fn persist_locked(s: SubagentShared) needs { std.sys.Fs } {
+    if s.root.is_empty() || s.parent_sid.is_empty() {
+        return
+    }
+    let dir = std.path.join(s.root.clone(), "subagents")
+    ensure_private_dir(dir.clone())
+    let text = std.json.encode(s.entries)
+    write_private_atomic(subagent_file_path(s.root.clone(), s.parent_sid.clone()), text)
+}
+
+/// Load saved rows into a loop's shared state (reopening a chat).
+pub fn subagents_load_into(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>) needs { std.sys.Fs } {
+    let hold = sh.share()
+    std.sync.Shared.with_mutex<SubagentShared, ()>(hold, { mut s =>
+        let loaded = load_subagent_entries(s.root.clone(), s.parent_sid.clone())
+        s.entries = loaded
+        let maxn = 0u64
+        for e in s.entries {
+            if e.id.starts_with("sa-") {
+                let n_opt: Option<u64> = try std.num.parse_u64(e.id[3u64..e.id.len()].clone())
+                if n_opt is .Some(n) {
+                    if n >= maxn {
+                        maxn = n + 1u64
+                    }
+                }
+            }
+        }
+        if maxn > s.next_id {
+            s.next_id = maxn
+        }
+        s.total_fresh = 0u64
+        s.total_cache_read = 0u64
+        s.total_cache_write = 0u64
+        s.total_output = 0u64
+        s.total_reasoning = 0u64
+        s.total_cost = 0.0
+        s.total_cost_known = false
+        for e in s.entries.clone() {
+            s.total_fresh += e.fresh
+            s.total_cache_read += e.cache_read
+            s.total_cache_write += e.cache_write
+            s.total_output += e.output
+            s.total_reasoning += e.reasoning
+            if e.cost_known {
+                s.total_cost += e.cost
+                s.total_cost_known = true
+            }
+        }
+    })
+    std.sync.Shared.release_mutex(move hold)
+}
+
+pub fn subagent_snapshot(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>) -> Vec<SubagentEntry> {
+    let hold = sh.share()
+    let out = std.sync.Shared.with_mutex<SubagentShared, Vec<SubagentEntry>>(hold, { mut s =>
+        s.entries.clone()
+    })
+    std.sync.Shared.release_mutex(move hold)
+    out
+}
+
+pub fn subagent_now_ms() -> u64 {
+    let ns = std.perf.now_ns()
+    if ns <= 0u64 { 0u64 } else { ns / 1_000_000u64 }
+}
+
+pub fn cap_text_chars(text: str, max_chars: u64) -> str {
+    if text.len() <= max_chars {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(max_chars)
+    "${text[0u64..cut]}..."
+}
+
+pub fn subagent_emit(move psink: std.sync.Sink<LoopEvent>, sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>) {
+    let items = subagent_snapshot(sh)
+    let _ = psink.try_send(LoopEvent.Subagent { items })
+    std.sync.Sink.release(move psink)
+}
+
+pub fn subagent_find(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>, id: str) -> Option<SubagentEntry> {
+    let hold = sh.share()
+    let out = std.sync.Shared.with_mutex<SubagentShared, Option<SubagentEntry>>(hold, { mut s =>
+        for e in s.entries {
+            if e.id == id {
+                return .Some(e.clone())
+            }
+        }
+        .None
+    })
+    std.sync.Shared.release_mutex(move hold)
+    out
+}
+
+priv fn trim_step_line(text: str) -> str {
+    let flat = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    cap_text_chars(flat.trim().clone(), SUBAGENT_STEP_CHARS)
+}
+
+pub fn subagent_add_step(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>, id: str, line: str, activity: str) needs { std.sys.Fs } {
+    let hold = sh.share()
+    std.sync.Shared.with_mutex<SubagentShared, ()>(hold, { mut s =>
+        for i in 0u64..s.entries.len() {
+            if s.entries[i].id == id {
+                let e = s.entries[i].clone()
+                if !line.is_empty() {
+                    e.steps.push(trim_step_line(line.clone()))
+                    while e.steps.len() > SUBAGENT_STEPS_KEEP {
+                        let _gone = try { e.steps.remove(0u64)? } catch { std.NotFound { .. } => "".clone() }
+                    }
+                }
+                if !activity.is_empty() {
+                    e.activity = trim_step_line(activity.clone())
+                }
+                s.entries[i] = e
+            }
+        }
+        persist_locked(s)
+    })
+    std.sync.Shared.release_mutex(move hold)
+}
+
+pub fn subagent_set_activity(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>, id: str, activity: str) {
+    let hold = sh.share()
+    std.sync.Shared.with_mutex<SubagentShared, ()>(hold, { mut s =>
+        for i in 0u64..s.entries.len() {
+            if s.entries[i].id == id {
+                s.entries[i].activity = cap_text_chars(activity.clone(), SUBAGENT_STEP_CHARS)
+            }
+        }
+    })
+    std.sync.Shared.release_mutex(move hold)
+}
+
+/// Turn one subagent row into the tree/workers row the screen draws.
+pub fn subagent_card(e: SubagentEntry, now_ms: u64) -> bloodrun_tui.SubagentCardItem {
+    let elapsed = if e.started_ms > 0u64 {
+        let end = if e.finished_ms > 0u64 { e.finished_ms } else if e.state == .Working { now_ms } else { e.started_ms }
+        if end > e.started_ms { end - e.started_ms } else { 0u64 }
+    } else { 0u64 }
+    bloodrun_tui.SubagentCardItem {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        engine: e.model.clone(),
+        state: e.state,
+        elapsed_ms: elapsed,
+        action: if !e.activity.is_empty() { e.activity.clone() } else if e.state == .Done { "done".clone() } else { "" },
+        task_idx: 0u32,
+    }
+}
+
+pub fn subagent_view_task(e: SubagentEntry, now_ms: u64) -> bloodrun_tui.AgentsViewTask {
+    let elapsed = if e.started_ms > 0u64 {
+        let end = if e.finished_ms > 0u64 { e.finished_ms } else if e.state == .Working { now_ms } else { e.started_ms }
+        if end > e.started_ms { end - e.started_ms } else { 0u64 }
+    } else { 0u64 }
+    let title = if e.task.trim().is_empty() { e.name.clone() } else { "${e.name}: ${cap_text_chars(trim_step_line(e.task.clone()), 110u64)}" }
+    let report = ""
+    let last_line = ""
+    for raw in e.steps {
+        let line = raw.trim().clone()
+        // Drop noisy raw read/search/shell result dumps from the Agents detail pane;
+        // keep concise tool-call lines and collapse identical consecutive lines.
+        if line.is_empty() || line.starts_with("← read:") || line.starts_with("← search:") || line.starts_with("← shell:") {
+            continue
+        }
+        if line == last_line {
+            continue
+        }
+        last_line = line.clone()
+        if !report.is_empty() {
+            report.push("\n")
+        }
+        report.push(line)
+    }
+    if e.state == .Done && !e.final_text.is_empty() {
+        if !report.is_empty() { report.push("\n\n") }
+        report.push(e.final_text.clone())
+    }
+    if !e.error.is_empty() {
+        if !report.is_empty() { report.push("\n\n") }
+        report.push("error: ${e.error}")
+    }
+    let spent = if e.cost_known { bloodrun_tui.format_cost(.Some(e.cost)) } else { "" }
+    let st = match e.state {
+        .Queued => bloodrun_tui.AgentsTaskState.Queued,
+        .Working => bloodrun_tui.AgentsTaskState.Working,
+        .NeedsYou => bloodrun_tui.AgentsTaskState.NeedsYou,
+        .Done => bloodrun_tui.AgentsTaskState.Done,
+        .Failed => bloodrun_tui.AgentsTaskState.Failed,
+        .Stopped => bloodrun_tui.AgentsTaskState.Stopped,
+    }
+    bloodrun_tui.AgentsViewTask {
+        id: e.id.clone(),
+        title,
+        state: st,
+        wait: bloodrun_tui.AgentsTaskWait.None,
+        wait_note: "",
+        agent: e.kind.clone(),
+        account: "built-in".clone(),
+        model: e.model.clone(),
+        elapsed_label: orch_fmt_ms(elapsed),
+        needs: [],
+        brief: e.task.clone(),
+        activity: cap_text_chars(trim_step_line(e.activity.clone()), 240u64),
+        report: cap_text_chars(report, 8000u64),
+        changed_files: [],
+        time_used_label: orch_fmt_ms(elapsed),
+        time_limit_label: orch_fmt_ms(SUBAGENT_TIME_LIMIT_MS),
+        spend_used_label: spent,
+        spend_limit_label: "",
+        memory_label: "",
+        worktree_note: "same workspace",
+        check_command: "",
+        stop_cascade: [],
+    }
+}
+
+pub fn subagent_list_text(entries: Vec<SubagentEntry>) -> str {
+    if entries.is_empty() {
+        return "no subagents".clone()
+    }
+    let out = ""
+    for e in entries {
+        let st = match e.state {
+            .Queued => "queued",
+            .Working => "working",
+            .NeedsYou => "needs you",
+            .Done => "done",
+            .Failed => "failed",
+            .Stopped => "stopped",
+        }
+        let task = cap_text_chars(trim_step_line(e.task.clone()), 80u64)
+        out.push("${e.id}  ${e.kind}  ${st}  model=${e.model}  task=${task}\n")
+    }
+    out.trim_end().clone()
+}
+
+pub fn subagent_wait_block(e: SubagentEntry) -> str {
+    let st = match e.state {
+        .Queued => "queued",
+        .Working => "working",
+        .NeedsYou => "needs you",
+        .Done => "done",
+        .Failed => "failed",
+        .Stopped => "stopped",
+    }
+    let body = if !e.error.is_empty() {
+        "error: ${e.error}"
+    } else if e.state == .Stopped {
+        "stopped before it finished".clone()
+    } else if !e.final_text.is_empty() {
+        e.final_text.clone()
+    } else {
+        e.activity.clone()
+    }
+    let capped = if body.len() > SUBAGENT_FINAL_CHARS {
+        let cut = body.floor_char_boundary(SUBAGENT_FINAL_CHARS)
+        "${body[0u64..cut]}\n[truncated; full text in ${e.final_file}]"
+    } else {
+        body
+    }
+    let path_line = if !e.final_file.is_empty() { "\nfull answer: ${e.final_file}" } else { "" }
+    "${e.id} ${e.name} ${st} (${cap_text_chars(trim_step_line(e.task.clone()), 80u64)})\n${capped}${path_line}"
+}
+
+// --- Subagent runtime ------------------------------------------------------
+
+/// The job handed to one background subagent worker.
+pub struct SubagentJob {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub task: str,
+    pub system_extra: str,
+    pub tools: Vec<wire.Tool>,
+    pub read_only: bool,
+    pub root: str,
+    pub parent_sid: str,
+    pub cwd: str,
+    pub provider_name: str,
+    pub model_id: str,
+    pub model_label: str,
+    pub prov: provider.Provider,
+    pub model: core.Model,
+    pub price: Option<core.Price>,
+    pub settings: config.Settings,
+    pub start_mode: config.Mode,
+    pub cache: provider.LimitCache,
+    pub base_ctx: context.Session,
+    pub originals: Option<tools.Originals>,
+    pub compact_auto: bool,
+    pub compact_model: str,
+    pub check_reminder: bool,
+    pub mcp_servers: Vec<mcpc.Server>,
+    pub plugins_present: bool,
+    pub plugin_trusted: bool,
+    pub skill_opts: Option<context.SkillOptions>,
+    pub memory_opts: Option<context.MemoryOptions>,
+    pub skill_snapshot: Option<context.Catalog>,
+    pub memory_snapshot: Option<context.Memory>,
+    pub resource_warnings: Vec<str>,
+    pub summary_provider: Option<provider.Provider>,
+    pub summary_model: Option<core.Model>,
+    pub summary_price: Option<core.Price>,
+}
+
+pub enum SubagentCommand {
+    Job { job: SubagentJob }
+    Done { worker: u64 }
+    Shutdown
+}
+
+priv enum WorkerMsg {
+    Run { job: SubagentJob }
+    Stop
+}
+
+pub fn subagent_filter_tools(base: Vec<wire.Tool>, allowed: Vec<str>) -> Vec<wire.Tool> {
+    let out: Vec<wire.Tool> = []
+    for t in base {
+        if allowed.contains(t.name.clone()) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn subagent_explore_allowed() -> Vec<str> {
+    ["read", "shell", "search", "web_search", "web_fetch"]
+}
+
+pub fn subagent_validate_custom_tools(requested: Vec<str>, base_allowed: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in requested {
+        if base_allowed.contains(t.clone()) && !out.contains(t.clone()) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+priv fn subagent_drain_inbox(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>, id: str) -> Vec<str> {
+    let hold = sh.share()
+    let out = std.sync.Shared.with_mutex<SubagentShared, Vec<str>>(hold, { mut s =>
+        let take: Vec<str> = []
+        for i in 0u64..s.inboxes.len() {
+            if s.inboxes[i].0 == id {
+                take = s.inboxes[i].1.clone()
+                s.inboxes[i].1 = []
+            }
+        }
+        take
+    })
+    std.sync.Shared.release_mutex(move hold)
+    out
+}
+
+priv fn subagent_consumer(
+    rx: std.sync.Channel<LoopEvent>,
+    move sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>,
+    id: str,
+    move psink: std.sync.Sink<LoopEvent>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let calls: Vec<(str, str)> = []
+    let saw_delta = false
+    loop {
+        match std.sync.Channel.recv_timeout(rx, 50_000_000u64) {
+            .Ok(ev) => {
+                match ev {
+                    LoopEvent.Core(inner) => {
+                        match inner {
+                            core.Event.ToolStart { id: cid, name } => {
+                                calls.push((cid.clone(), name.clone()))
+                                subagent_add_step(sh, id.clone(), "→ ${name}", "running ${name}")
+                                subagent_emit(psink.share(), sh)
+                            },
+                            core.Event.TextDelta { text } => {
+                                if !text.trim().is_empty() && !saw_delta {
+                                    saw_delta = true
+                                    subagent_set_activity(sh, id.clone(), "writing answer")
+                                    subagent_emit(psink.share(), sh)
+                                }
+                            },
+                            core.Event.Failed { message } => {
+                                subagent_add_step(sh, id.clone(), "error: ${cap_text_chars(message.clone(), 200u64)}", "failed")
+                                subagent_emit(psink.share(), sh)
+                            },
+                            _ => {},
+                        }
+                    },
+                    LoopEvent.ToolOutput { id: cid, text, error } => {
+                        let name = "tool".clone()
+                        for c in calls.clone() {
+                            if c.0 == cid {
+                                name = c.1.clone()
+                            }
+                        }
+                        let first = trim_step_line(text.clone())
+                        let line = if error { "✗ ${name}: ${first}" } else { "← ${name}: ${first}" }
+                        subagent_add_step(sh, id.clone(), line, if error { "tool failed" } else { "thinking" })
+                        subagent_emit(psink.share(), sh)
+                    },
+                    LoopEvent.Notice { text } => {
+                        if !text.trim().is_empty() {
+                            subagent_add_step(sh, id.clone(), "note: ${text}", "thinking")
+                            subagent_emit(psink.share(), sh)
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            .Err(std.sync.RecvTimeoutError.Timeout) => {},
+            .Err(std.sync.RecvTimeoutError.Closed) => break,
+        }
+    }
+    std.sync.Sink.release(move psink)
+    std.sync.Shared.release_mutex(move sh)
+}
+
+/// Wait until this job is one of the first four queued rows, then start it.
+priv fn subagent_acquire_slot(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>, id: str) -> bool needs { std.sys.Clock } {
+    loop {
+        let hold = sh.share()
+        let got = std.sync.Shared.with_mutex<SubagentShared, bool>(hold, { mut s =>
+            if s.shutting_down {
+                return false
+            }
+            let is_first = false
+            for e in s.entries {
+                if e.id == id {
+                    if e.state == .Stopped {
+                        return false
+                    }
+                    if e.state == .Queued {
+                        is_first = true
+                    }
+                    break
+                }
+                if e.state == .Queued && !e.thread_done {
+                    return false
+                }
+            }
+            if !is_first || s.active >= SUBAGENT_MAX_AT_ONCE {
+                return false
+            }
+            for i in 0u64..s.entries.len() {
+                if s.entries[i].id == id {
+                    s.entries[i].state = .Working
+                    s.entries[i].started_ms = subagent_now_ms()
+                    s.entries[i].activity = "starting".clone()
+                }
+            }
+            s.active += 1u64
+            true
+        })
+        std.sync.Shared.release_mutex(move hold)
+        if got {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn subagent_release_slot(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>) {
+    let hold = sh.share()
+    std.sync.Shared.with_mutex<SubagentShared, ()>(hold, { mut s =>
+        if s.active > 0u64 {
+            s.active -= 1u64
+        }
+    })
+    std.sync.Shared.release_mutex(move hold)
+}
+
+priv fn subagent_child_failed(
+    sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>,
+    id: str,
+    msg: str,
+    move psink: std.sync.Sink<LoopEvent>,
+    release_active: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let hold = sh.share()
+    std.sync.Shared.with_mutex<SubagentShared, ()>(hold, { mut s =>
+        for i in 0u64..s.entries.len() {
+            if s.entries[i].id == id {
+                let e = s.entries[i].clone()
+                if e.state != .Stopped {
+                    e.state = .Failed
+                }
+                e.error = msg.clone()
+                e.activity = "failed".clone()
+                e.finished_ms = subagent_now_ms()
+                e.thread_done = true
+                s.entries[i] = e
+            }
+        }
+        if release_active && s.active > 0u64 {
+            s.active -= 1u64
+        }
+        persist_locked(s)
+    })
+    std.sync.Shared.release_mutex(move hold)
+    subagent_emit(psink, sh)
+}
+
+priv fn subagent_worker(
+    jobs: std.sync.Channel<WorkerMsg>,
+    move done_sink: std.sync.Sink<SubagentCommand>,
+    move psink: std.sync.Sink<LoopEvent>,
+    worker_idx: u64,
+    move sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    Approver,
+    std.tasks.Tasks,
+} {
+    loop {
+        match try std.sync.Channel.recv(jobs) {
+            .Ok(WorkerMsg.Stop) => break,
+            .Ok(WorkerMsg.Run { job }) => {
+                subagent_run_one_job(move job, sh.share(), psink.share())
+                let _ = done_sink.try_send(SubagentCommand.Done { worker: worker_idx })
+            },
+            .Err(_) => break,
+        }
+    }
+    std.sync.Sink.release(move done_sink)
+    std.sync.Sink.release(move psink)
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv fn subagent_run_one_job(
+    move job: SubagentJob,
+    move sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>,
+    move psink: std.sync.Sink<LoopEvent>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    Approver,
+    std.tasks.Tasks,
+} {
+    if !subagent_acquire_slot(sh, job.id.clone()) {
+        let hold = sh.share()
+        std.sync.Shared.with_mutex<SubagentShared, ()>(hold, { mut s =>
+            for i in 0u64..s.entries.len() {
+                if s.entries[i].id == job.id {
+                    let e = s.entries[i].clone()
+                    if e.state != .Done && e.state != .Failed {
+                        e.state = .Stopped
+                    }
+                    e.activity = "stopped".clone()
+                    e.finished_ms = subagent_now_ms()
+                    e.thread_done = true
+                    s.entries[i] = e
+                }
+            }
+            persist_locked(s)
+        })
+        std.sync.Shared.release_mutex(move hold)
+        subagent_emit(psink, sh)
+        std.sync.Shared.release_mutex(move sh)
+        return
+    }
+    subagent_emit(psink.share(), sh)
+    let store = session.Store.new(job.root.clone())
+    let child_sid = "sa-${job.parent_sid}-${job.id}"
+    let created: Result<session.Session, session.Error> = try { session.Store.create_subagent(store, child_sid.clone(), job.name.clone(), job.cwd.clone())? }
+    let sess = match move created {
+        .Ok(s) => s,
+        .Err(_) => {
+            subagent_release_slot(sh)
+            subagent_child_failed(sh, job.id.clone(), "could not create the subagent history file".clone(), move psink, false)
+            std.sync.Shared.release_mutex(move sh)
+            return
+        },
+    }
+    let settings = job.settings.clone()
+    settings.mode = if job.read_only { config.Mode.PlanOnly } else { job.start_mode }
+    let plugin_host = if job.plugins_present {
+        let h = load_plugin_host(job.cwd.clone(), job.plugin_trusted)
+        let _ = h.start_session(job.cwd.clone())
+        h
+    } else {
+        PluginHost.empty()
+    }
+    let plugin_present = plugin_host.present()
+    let settings_used = if plugin_present { settings_with_plugin_rules(settings.clone(), plugin_host) } else { settings.clone() }
+    let cache_key = "sa-${job.parent_sid}-${job.kind}-${job.model_label}"
+    let child_ctx = job.base_ctx.child_session(job.model.clone(), job.tools.clone(), cache_key, job.system_extra.clone())
+    let pctx = perm.Context { mode: settings_used.mode, project: job.cwd.clone() }
+    let tb = tools.Toolbox.new(settings_used.clone(), pctx, std.path.join(job.root.clone(), "spill"))
+    tb.originals = job.originals.clone()
+    let queued = Queued.new()
+    let sub_ch = std.sync.Channel.new<LoopEvent>(64u64)
+    let sub_sink = sub_ch.sink()
+    let cfg = LoopConfig {
+        max_steps: SUBAGENT_MAX_STEPS,
+        json: false,
+        compact_auto: job.compact_auto,
+        compact_model: job.compact_model.clone(),
+        check_reminder: job.check_reminder,
+        time_limit_ms: SUBAGENT_TIME_LIMIT_MS,
+    }
+    let sub_lp = Loop.new(
+        job.prov.clone(),
+        job.model.clone(),
+        sess,
+        child_ctx,
+        tb,
+        cfg,
+        queued.share(),
+        sub_sink,
+        .Some(sub_ch),
+    )
+    let rx = Loop.evt_ch_take(mut sub_lp)
+    sub_lp.limit_cache = .Some(job.cache.clone())
+    sub_lp.model_price = job.price
+    sub_lp.history_path = std.path.join(std.path.join(job.root.clone(), "sessions"), "${child_sid}.jsonl")
+    sub_lp.skill_catalog = match job.skill_snapshot { .Some(c) => c.clone(), .None => context.Catalog { skills: [], listing: "", shown: 0u64, omitted: 0u64, warnings: [] } }
+    sub_lp.skill_opts = job.skill_opts.clone()
+    sub_lp.skill_snapshot = job.skill_snapshot.clone()
+    sub_lp.memory_opts = job.memory_opts.clone()
+    sub_lp.memory_snapshot = job.memory_snapshot.clone()
+    sub_lp.resource_warnings = job.resource_warnings.clone()
+    sub_lp.plugins = plugin_host
+    sub_lp.agent_name = job.name.clone()
+    sub_lp.agent_id = job.id.clone()
+    sub_lp.read_only_force = job.read_only
+    sub_lp.project_trusted = job.plugin_trusted
+    if !job.mcp_servers.is_empty() {
+        let mh = McpHost.new(job.mcp_servers.clone(), std.path.join(job.root.clone(), "spill"))
+        match std.mem.replace(mut sub_lp.mcp, .Some(move mh)) {
+            .Some(old_m) => McpHost.close(move old_m),
+            .None => {},
+        }
+    }
+    sub_lp.summary_provider = job.summary_provider.clone()
+    sub_lp.summary_model = job.summary_model.clone()
+    sub_lp.summary_price = job.summary_price
+
+    let result: TurnResult = TurnResult { outcome: .Done, text: "", final_reason: .None, usage: .None, steps: 0 }
+    let prompt = job.task.clone()
+    let stop_watch = std.sync.Shared.new_mutex<bool>(false)
+    {
+        scope {
+            let consumer = fork {
+                subagent_consumer(rx, sh.share(), job.id.clone(), psink.share())
+            }
+            let inbox_watch = fork {
+                let q_w = queued.share()
+                let sw = stop_watch.share()
+                subagent_inbox_watcher(q_w, sw, sh.share(), job.id.clone())
+            }
+            scope {
+                let tok = std.tasks.scope_token()
+                let watcher = fork {
+                    loop {
+                        if subagent_stop_requested(sh, job.id.clone()) {
+                            std.tasks.CancelToken.cancel(tok)
+                            break
+                        }
+                        let sw0 = stop_watch.share()
+                        let over = std.sync.Shared.with_mutex<bool, bool>(sw0, { mut b => b })
+                        std.sync.Shared.release_mutex(move sw0)
+                        if over {
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(25))
+                    }
+                }
+                provide { desktop.Backend.Disabled } {
+                    result = Loop.run_turn(mut sub_lp, prompt.clone())
+                }
+                let sw1 = stop_watch.share()
+                std.sync.Shared.with_mutex<bool, ()>(sw1, { mut b => b = true })
+                std.sync.Shared.release_mutex(move sw1)
+                match std.tasks.Task.join(move watcher) { .Ok(_) => {}, .Err(_) => {} }
+            }
+            match std.tasks.Task.join(move inbox_watch) { .Ok(_) => {}, .Err(_) => {} }
+            close_loop_session(move sub_lp)
+            match std.tasks.Task.join(move consumer) { .Ok(_) => {}, .Err(_) => {} }
+            std.sync.Channel.release(move rx)
+        }
+        std.sync.Shared.release_mutex(move stop_watch)
+        Queued.release(move queued)
+    }
+    session.remove_subagent_session(job.root.clone(), child_sid.clone())
+    subagent_release_slot(sh)
+    let state = core.AgentState.Done
+    let err_text = ""
+    match result.outcome {
+        TurnOutcome.Done => { state = core.AgentState.Done },
+        TurnOutcome.Cancelled => {
+            state = core.AgentState.Stopped
+            err_text = "stopped before it finished".clone()
+        },
+        TurnOutcome.StepLimit => {
+            state = core.AgentState.Failed
+            err_text = "step limit reached (${SUBAGENT_MAX_STEPS} steps)".clone()
+        },
+        TurnOutcome.Failed { message } => {
+            state = core.AgentState.Failed
+            err_text = message.clone()
+        },
+    }
+    let final_full = if !result.text.is_empty() { result.text.clone() } else if !err_text.is_empty() { err_text.clone() } else { "" }
+    let final_path = subagent_final_path(job.root.clone(), job.parent_sid.clone(), job.id.clone())
+    let final_file_used = ""
+    if state == core.AgentState.Done || state == core.AgentState.Failed {
+        let dir = std.path.join(std.path.join(job.root.clone(), "subagents"), job.parent_sid.clone())
+        ensure_private_dir(dir.clone())
+        write_private_atomic(final_path.clone(), final_full.clone())
+        final_file_used = final_path.clone()
+    }
+    let preview = cap_text_chars(final_full.clone(), 10000u64)
+    let usage = match result.session_usage { .Some(u) => u, .None => core.Usage { fresh: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 } }
+    let cost_known = result.session_cost is .Some(_)
+    let cost = result.session_cost ?? 0.0
+    let hold = sh.share()
+    std.sync.Shared.with_mutex<SubagentShared, ()>(hold, { mut s =>
+        s.total_fresh += usage.fresh
+        s.total_cache_read += usage.cache_read
+        s.total_cache_write += usage.cache_write
+        s.total_output += usage.output
+        s.total_reasoning += usage.reasoning
+        if cost_known {
+            s.total_cost += cost
+            s.total_cost_known = true
+        }
+        for i in 0u64..s.entries.len() {
+            if s.entries[i].id == job.id {
+                let e = s.entries[i].clone()
+                if e.state == .Stopped {
+                    state = .Stopped
+                }
+                e.state = state
+                e.error = err_text.clone()
+                e.final_text = preview.clone()
+                e.final_file = final_file_used.clone()
+                e.activity = match state {
+                    .Done => "done".clone(),
+                    .Failed => "failed".clone(),
+                    .Stopped => "stopped".clone(),
+                    _ => "done".clone(),
+                }
+                e.fresh = usage.fresh
+                e.cache_read = usage.cache_read
+                e.cache_write = usage.cache_write
+                e.output = usage.output
+                e.reasoning = usage.reasoning
+                e.cost = cost
+                e.cost_known = cost_known
+                e.finished_ms = subagent_now_ms()
+                e.thread_done = true
+                s.entries[i] = e
+            }
+        }
+        persist_locked(s)
+    })
+    std.sync.Shared.release_mutex(move hold)
+    subagent_emit(psink, sh)
+    std.sync.Shared.release_mutex(move sh)
+}
+
+priv fn subagent_inbox_watcher(
+    move q: Queued,
+    move stop: std.sync.Shared<std.sync.Mutex<bool>>,
+    move sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>,
+    id: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        let s_hold = stop.share()
+        let over = std.sync.Shared.with_mutex<bool, bool>(s_hold, { mut b => b })
+        std.sync.Shared.release_mutex(move s_hold)
+        if over {
+            break
+        }
+        let msgs = subagent_drain_inbox(sh, id.clone())
+        for m in msgs {
+            q.enqueue(m.clone())
+        }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.sync.Shared.release_mutex(move stop)
+    std.sync.Shared.release_mutex(move sh)
+    Queued.release(move q)
+}
+
+priv fn subagent_stop_requested(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>, id: str) -> bool {
+    let hold = sh.share()
+    let out = std.sync.Shared.with_mutex<SubagentShared, bool>(hold, { mut s =>
+        if s.shutting_down {
+            return true
+        }
+        for e in s.entries {
+            if e.id == id {
+                return e.state == .Stopped
+            }
+        }
+        false
+    })
+    std.sync.Shared.release_mutex(move hold)
+    out
+}
+
+/// One coordinator thread per main turn: starts 4 workers only when the first
+/// subagent job arrives, hands out jobs in order, and joins the workers.
+priv fn subagent_coordinator(
+    rx: std.sync.Channel<SubagentCommand>,
+    move sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>,
+    move psink: std.sync.Sink<LoopEvent>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    Approver,
+    std.tasks.Tasks,
+} {
+    // Wait for the first command; no worker exists before that.
+    let first = match try std.sync.Channel.recv(rx) {
+        .Ok(c) => c,
+        .Err(_) => {
+            std.sync.Sink.release(move psink)
+            std.sync.Shared.release_mutex(move sh)
+            return
+        },
+    }
+    match first {
+        SubagentCommand.Shutdown => {
+            std.sync.Sink.release(move psink)
+            std.sync.Shared.release_mutex(move sh)
+            return
+        },
+        SubagentCommand.Done { worker: _ } => {
+            std.sync.Sink.release(move psink)
+            std.sync.Shared.release_mutex(move sh)
+            return
+        },
+        SubagentCommand.Job { job } => {
+            let first_job = job
+            scope {
+                let done_sink = rx.sink()
+                let jc0 = std.sync.Channel.new<WorkerMsg>(0u64)
+                let jc1 = std.sync.Channel.new<WorkerMsg>(0u64)
+                let jc2 = std.sync.Channel.new<WorkerMsg>(0u64)
+                let jc3 = std.sync.Channel.new<WorkerMsg>(0u64)
+                let js0 = jc0.sink()
+                let js1 = jc1.sink()
+                let js2 = jc2.sink()
+                let js3 = jc3.sink()
+                let w0 = fork { subagent_worker(jc0, done_sink.share(), psink.share(), 0u64, sh.share()) }
+                let w1 = fork { subagent_worker(jc1, done_sink.share(), psink.share(), 1u64, sh.share()) }
+                let w2 = fork { subagent_worker(jc2, done_sink.share(), psink.share(), 2u64, sh.share()) }
+                let w3 = fork { subagent_worker(jc3, done_sink.share(), psink.share(), 3u64, sh.share()) }
+                let pending: Vec<SubagentJob> = [first_job]
+                let busy: Vec<bool> = [false, false, false, false]
+                loop {
+                    // Give waiting jobs to free workers in order.
+                    loop {
+                        let free = false
+                        let slot: u64 = 0u64
+                        for i in 0u64..4u64 {
+                            if !busy[i] {
+                                free = true
+                                slot = i
+                                break
+                            }
+                        }
+                        if !free || pending.is_empty() {
+                            break
+                        }
+                        let j = pending[0u64].clone()
+                        let _gone = try { pending.remove(0u64)? } catch { std.NotFound { .. } => j.clone() }
+                        busy[slot] = true
+                        if slot == 0u64 { let _ = js0.try_send(WorkerMsg.Run { job: j.clone() }) }
+                        else if slot == 1u64 { let _ = js1.try_send(WorkerMsg.Run { job: j.clone() }) }
+                        else if slot == 2u64 { let _ = js2.try_send(WorkerMsg.Run { job: j.clone() }) }
+                        else { let _ = js3.try_send(WorkerMsg.Run { job: j.clone() }) }
+                    }
+                    match try std.sync.Channel.recv(rx) {
+                        .Ok(SubagentCommand.Job { job }) => {
+                            pending.push(job)
+                        },
+                        .Ok(SubagentCommand.Done { worker }) => {
+                            if worker < 4u64 {
+                                busy[worker] = false
+                            }
+                        },
+                        .Ok(SubagentCommand.Shutdown) => {
+                            break
+                        },
+                        .Err(_) => {
+                            break
+                        },
+                    }
+                }
+                // Jobs still waiting in the queue never reach a worker: mark them done.
+                let hold_p = sh.share()
+                std.sync.Shared.with_mutex<SubagentShared, ()>(hold_p, { mut s =>
+                    for pj in pending {
+                        for i in 0u64..s.entries.len() {
+                            if s.entries[i].id == pj.id {
+                                let e = s.entries[i].clone()
+                                if e.state == .Queued {
+                                    e.state = .Stopped
+                                    e.activity = "stopped".clone()
+                                    e.finished_ms = subagent_now_ms()
+                                    e.thread_done = true
+                                    s.entries[i] = e
+                                }
+                            }
+                        }
+                    }
+                    persist_locked(s)
+                })
+                std.sync.Shared.release_mutex(move hold_p)
+                subagent_emit(psink.share(), sh)
+                let _ = js0.try_send(WorkerMsg.Stop)
+                let _ = js1.try_send(WorkerMsg.Stop)
+                let _ = js2.try_send(WorkerMsg.Stop)
+                let _ = js3.try_send(WorkerMsg.Stop)
+                std.sync.Sink.release(move js0)
+                std.sync.Sink.release(move js1)
+                std.sync.Sink.release(move js2)
+                std.sync.Sink.release(move js3)
+                match std.tasks.Task.join(move w0) { .Ok(_) => {}, .Err(_) => {} }
+                match std.tasks.Task.join(move w1) { .Ok(_) => {}, .Err(_) => {} }
+                match std.tasks.Task.join(move w2) { .Ok(_) => {}, .Err(_) => {} }
+                match std.tasks.Task.join(move w3) { .Ok(_) => {}, .Err(_) => {} }
+                std.sync.Channel.release(move jc0)
+                std.sync.Channel.release(move jc1)
+                std.sync.Channel.release(move jc2)
+                std.sync.Channel.release(move jc3)
+                std.sync.Sink.release(move done_sink)
+            }
+            std.sync.Sink.release(move psink)
+            std.sync.Shared.release_mutex(move sh)
+        },
+    }
+}
+
+/// Turn a subagent message into its queued box for its own Loop.
+pub fn subagent_send_message(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>, id: str, text: str) -> bool {
+    let hold = sh.share()
+    let found = std.sync.Shared.with_mutex<SubagentShared, bool>(hold, { mut s =>
+        let out = false
+        for i in 0u64..s.inboxes.len() {
+            if s.inboxes[i].0 == id {
+                s.inboxes[i].1.push(text.clone())
+                out = true
+            }
+        }
+        if !out {
+            s.inboxes.push((id.clone(), [text.clone()]))
+            out = true
+        }
+        out
+    })
+    std.sync.Shared.release_mutex(move hold)
+    found
+}
+
+/// A new main turn can start subagents again.
+pub fn subagents_begin_turn(mut lp: Loop) {
+    let hold = lp.subagent_shared.share()
+    std.sync.Shared.with_mutex<SubagentShared, ()>(hold, { mut s =>
+        s.shutting_down = false
+    })
+    std.sync.Shared.release_mutex(move hold)
+}
+
+/// Cumulative totals of every finished subagent, kept even after old rows
+/// are evicted from the display list.
+pub fn subagent_totals(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>) -> (core.Usage, f64, bool) {
+    let hold = sh.share()
+    let out = std.sync.Shared.with_mutex<SubagentShared, (core.Usage, f64, bool)>(hold, { mut s =>
+        (core.Usage {
+            fresh: s.total_fresh,
+            cache_read: s.total_cache_read,
+            cache_write: s.total_cache_write,
+            output: s.total_output,
+            reasoning: s.total_reasoning,
+        }, s.total_cost, s.total_cost_known)
+    })
+    std.sync.Shared.release_mutex(move hold)
+    out
+}
+
+/// Stop unfinished rows at turn end, cancel their workers and persist.
+pub fn subagents_stop_unfinished(mut lp: Loop) needs { std.sys.Fs, std.sys.Clock } {
+    let hold = lp.subagent_shared.share()
+    std.sync.Shared.with_mutex<SubagentShared, ()>(hold, { mut s =>
+        s.shutting_down = true
+        for i in 0u64..s.entries.len() {
+            if s.entries[i].state == .Queued || s.entries[i].state == .Working || s.entries[i].state == .NeedsYou {
+                let was_queued = s.entries[i].state == .Queued
+                s.entries[i].state = .Stopped
+                s.entries[i].activity = "stopped".clone()
+                s.entries[i].finished_ms = subagent_now_ms()
+                if was_queued {
+                    s.entries[i].thread_done = true
+                }
+            }
+        }
+        persist_locked(s)
+    })
+    std.sync.Shared.release_mutex(move hold)
+}
+
+/// Set the applied baseline to the totals already saved for this chat, so
+/// reopening a chat never adds old subagent spend a second time.
+pub fn subagents_set_usage_baseline(mut lp: Loop) {
+    let (tot, cost, _) = subagent_totals(lp.subagent_shared)
+    lp.subagent_usage_applied = tot
+    lp.subagent_cost_applied = cost
+}
+
+/// Sync finished subagent tokens and cost into the main loop's chat totals.
+pub fn subagents_sync_totals(mut lp: Loop) {
+    let (tot, cost, any_cost) = subagent_totals(lp.subagent_shared)
+    let prev = lp.subagent_usage_applied
+    if tot.fresh > prev.fresh { lp.session_usage.fresh += tot.fresh - prev.fresh }
+    if tot.cache_read > prev.cache_read { lp.session_usage.cache_read += tot.cache_read - prev.cache_read }
+    if tot.cache_write > prev.cache_write { lp.session_usage.cache_write += tot.cache_write - prev.cache_write }
+    if tot.output > prev.output { lp.session_usage.output += tot.output - prev.output }
+    if tot.reasoning > prev.reasoning { lp.session_usage.reasoning += tot.reasoning - prev.reasoning }
+    if any_cost {
+        let prev_c = lp.subagent_cost_applied
+        if cost > prev_c {
+            let delta = cost - prev_c
+            lp.session_cost = .Some((lp.session_cost ?? 0.0) + delta)
+            lp.turn_cost = .Some((lp.turn_cost ?? 0.0) + delta)
+            lp.subagent_cost_applied = cost
+        }
+    }
+    lp.subagent_usage_applied = tot
+}
+

@@ -38,14 +38,20 @@ pub const CANCELLED_NOTE: str = "cancelled before it finished"
 pub enum LoopEvent {
     Core(core.Event)
     ToolOutput { id: str, text: str, error: bool }
+    /// The conversation got long and is being summarized now.
+    Compacting
     Compacted { before_tokens: u64, after_tokens: u64 }
     Notice { text: str }
     /// A message typed during the turn reached the agent.
     Steered { text: str }
     /// The agent's to-do list changed.
     Todo { items: Vec<core.TodoItem> }
+    /// The background commands that are running now.
+    Jobs { items: Vec<tools.RunningJob> }
     /// About how many tokens the fixed start of each request takes.
     Sizes { system: u64, tools: u64, notes: u64 }
+    /// A snapshot of the built-in subagents for the live screen.
+    Subagent { items: Vec<SubagentEntry> }
 }
 
 /// One approval question for a tool call: the toolbox's decision and reason,
@@ -63,6 +69,10 @@ pub struct ApprovalRequest {
     pub can_always: bool = false
     /// Permission rule to save when the user chooses "Always allow" (empty when none).
     pub allow_rule: str = ""
+    /// Name of the subagent asking, when the call is not from the main agent.
+    pub agent: str = ""
+    /// Set when this ask is the other-agent guard for this program.
+    pub agent_program: str = ""
 }
 
 /// What came back from a question.
@@ -130,7 +140,9 @@ pub struct LoopConfig {
     pub json: bool = false
     pub compact_auto: bool = true
     pub compact_model: str = "same"
-    pub check_reminder: bool = true,
+    pub check_reminder: bool = true
+    /// Stop the turn after this many milliseconds; 0 means no limit.
+    pub time_limit_ms: u64 = 0u64,
 }
 
 /// The result of a compaction request (`Loop.compact` / auto compaction).
@@ -321,8 +333,24 @@ pub struct Loop {
     priv step_count: u64
     priv unsent: Vec<LoopEvent>
     priv compact_blocked: Option<str>
+    /// The background commands the screen knows about.
+    priv jobs_told: Vec<tools.RunningJob>
     /// The caller of `Loop.compact` shows its outcome itself.
     pub quiet_compact: bool
+    /// Shared table of the built-in subagents of this chat.
+    pub subagent_shared: std.sync.Shared<std.sync.Mutex<SubagentShared>>
+    /// Coordinator inbox for this turn, set while a turn runs.
+    pub subagent_cmds: Option<std.sync.Sink<SubagentCommand>>
+    pub subagent_defs: Vec<SubagentDef>
+    priv subagent_usage_applied: core.Usage
+    priv subagent_cost_applied: f64
+    /// Set on a subagent's own loop: who it is and whether it may only look.
+    pub agent_name: str
+    pub agent_id: str
+    pub read_only_force: bool
+    pub project_trusted: bool
+    /// Other agent programs the user allowed for this chat only.
+    pub agent_chat_allowed: Vec<str>
 }
 
 /// Build a loop ready to run turns against `prov`/`model` in session `sess`.
@@ -338,6 +366,8 @@ pub fn Loop.new(
     move evt_ch: Option<std.sync.Channel<LoopEvent>>,
 ) -> Loop {
     let model_price = model.price
+    let sub_root = session.Session.store_root(sess)
+    let sub_sid = sess.meta.id.clone()
     Loop {
         prov: prov.clone(),
         model: model.clone(),
@@ -382,7 +412,18 @@ pub fn Loop.new(
         step_count: 0,
         unsent: [],
         compact_blocked: .None,
+        jobs_told: [],
         quiet_compact: false,
+        subagent_shared: new_subagent_shared(sub_root, sub_sid),
+        subagent_cmds: .None,
+        subagent_defs: builtin_subagent_defs(),
+        subagent_usage_applied: core.Usage { fresh: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 },
+        subagent_cost_applied: 0.0,
+        agent_name: "",
+        agent_id: "",
+        read_only_force: false,
+        project_trusted: false,
+        agent_chat_allowed: Vec.new(),
     }
 }
 
@@ -879,6 +920,9 @@ priv fn run_compaction(
             cost: .None,
         }
     }
+    if !lp.quiet_compact {
+        emit(mut lp, LoopEvent.Compacting)
+    }
     // The live conversation is what a same-model summary request reuses from
     // the prompt cache; the appended prompt is fresh. The other model has no
     // cache for this conversation, so it pays full input for all of it.
@@ -1156,19 +1200,20 @@ pub fn Loop.compact_now(mut lp: Loop, focus: str) -> CompactOutcome needs {
     Loop.compact(mut lp, focus)
 }
 
-priv fn user_blocks(mut lp: Loop, text: str) -> Vec<core.Block> needs { std.sys.Fs, std.sys.Env, tools.VirtualFiles, Approver } {
+priv fn user_blocks(mut lp: Loop, text: str) -> Vec<core.Block> needs { std.sys.Fs, std.sys.Process, std.sys.Env, tools.VirtualFiles, Approver } {
+    lp.toolbox.pdf_text_only = !model_takes_pdf(lp.model.clone())
     match lp.attach_registry {
-        .Some(reg) => build_user_blocks(mut lp.toolbox, reg, text, model_takes_images(lp.model)),
+        .Some(reg) => build_user_blocks(mut lp.toolbox, reg, text, model_takes_images(lp.model), model_takes_pdf(lp.model)),
         .None => [core.Block.Text { text: text.clone() }],
     }
 }
 
-priv fn save_queued(mut lp: Loop, queued: [QueuedMessage]) -> Result<(), session.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, tools.VirtualFiles, Approver } {
+priv fn save_queued(mut lp: Loop, queued: [QueuedMessage]) -> Result<(), session.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, tools.VirtualFiles, Approver } {
     for m in queued {
         let blocks = user_blocks(mut lp, m.text.clone())
         match add_entry(mut lp, core.EntryKind.User { blocks }) {
             .Ok(ue) => {
-                begin_turn_files(mut lp, ue.id.clone())
+                if lp.agent_id.is_empty() { begin_turn_files(mut lp, ue.id.clone()) }
             },
             .Err(e) => return .Err(e.clone()),
         }
@@ -1326,6 +1371,41 @@ priv fn block_plain_text(block: core.Block) -> str {
     }
 }
 
+
+priv fn log_provider_failure(lp: Loop, pe: provider.Error) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !lp.toolbox.settings.log_enabled {
+        return
+    }
+    match pe {
+        provider.Error.Cancelled => {},
+        provider.Error.Transport { cause } => {
+            let shown = provider_shown_name(lp.toolbox.settings.clone(), lp.prov.name.clone())
+            core.log_network_error(APP_VERSION, shown, "", transport.Error.message(cause), true)
+        },
+        other => {
+            let shown = provider_shown_name(lp.toolbox.settings.clone(), lp.prov.name.clone())
+            let (status, rid) = provider.status_and_id(other.clone())
+            core.log_provider_error(APP_VERSION, shown, status, rid, provider.Error.message(other), true)
+        },
+    }
+}
+
+priv fn log_tool_failure(lp: Loop, name: str, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !lp.toolbox.settings.log_enabled {
+        return
+    }
+    if text.starts_with("denied:") || text.starts_with("cancelled") || text.starts_with("permission required") {
+        return
+    }
+    let low = std.text.lower(text)
+    let kind = if low.contains("timed out") { "timeout".clone() }
+        else if low.contains("not found") || low.contains("no such file") { "not_found".clone() }
+        else if low.contains("invalid") || low.contains("malformed") { "bad_input".clone() }
+        else if low.contains("permission") || low.contains("refused") { "refused".clone() }
+        else { "error".clone() }
+    core.log_tool_error(APP_VERSION, name.clone(), kind, true)
+}
+
 priv fn tool_outcome(id: str, r: tools.ToolResult) -> (core.Block, bool) {
     if r.status == tools.Status.Ask || r.status == tools.Status.Deny {
         return (tool_result_block(id, "denied: ${r.text}", true), true)
@@ -1375,6 +1455,12 @@ pub fn session_rule(tb: tools.Toolbox, name: str, args: str) -> str needs { std.
     if name == "web_search" || name == "web_fetch" {
         return tools.web_allow_rule(name, args)
     }
+    if name == "computer" {
+        if tools.computer_needs_confirm(tb.clone(), args.clone()) is .Some(_) {
+            return ""
+        }
+        return tools.computer_allow_rule(args)
+    }
     if name != "shell" {
         return ""
     }
@@ -1421,6 +1507,57 @@ priv fn edit_problem(lp: Loop, name: str, args: str, why: str) -> Option<str> ne
     .None
 }
 
+/// The user's own text in this chat, never file contents or tool output.
+priv fn user_messages_in_chat(lp: Loop) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    match fresh_entries(lp) {
+        .Ok(entries) => {
+            for e in entries {
+                match e.kind {
+                    core.EntryKind.User { blocks } => {
+                        out.push(bloodrun_tui.display_user_blocks(blocks.view_of()))
+                    },
+                    _ => {},
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+    out
+}
+
+priv fn agent_guard_denied_text(headless: bool, has_agent_tool: bool, program: str) -> str {
+    let line = if has_agent_tool {
+        "The user did not allow other agent programs. Do the work yourself or use the agent tool."
+    } else {
+        "The user did not allow other agent programs. Do the work yourself."
+    }
+    if headless {
+        "cannot start another agent program (${program}) in -p mode: there is no screen to ask for approval. ${line}"
+    } else {
+        line
+    }
+}
+
+pub const BALANCE_TOOL_NOTE: str = "A balance ran out. Stop and ask the user before using another service."
+
+priv fn contains_balance_text(text: str) -> bool {
+    let low: str = std.text.lower(text.clone())
+    low.contains("provider balance is too low")
+        || low.contains("balance or credit is used up")
+        || low.contains("balance is used up")
+        || low.contains("insufficient balance")
+        || low.contains("insufficient credit")
+        || low.contains("credit balance is too low")
+}
+
+/// A plain turn-ending message for a provider that says its balance is used up.
+pub fn provider_balance_turn_message(settings: config.Settings, provider_id: str) -> str {
+    let shown: str = provider_shown_name(settings, provider_id.clone())
+    let name: str = if shown.is_empty() { provider_id.clone() } else { shown }
+    "Provider \"${name}\" says its balance or credit is used up. Nothing else was started. Use /model to choose another provider or model, or top up the account and send \"continue\". Bloodrun did not change the provider or model."
+}
+
 priv fn run_plugin_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, Approver } {
     let base_dec = perm.decide_other(lp.toolbox.settings.clone(), lp.toolbox.context.clone(), name.clone(), name.clone())
     // A plugin's own function has no files, network or programs: only a rule of
@@ -1441,7 +1578,7 @@ priv fn run_plugin_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Bl
             return (tool_result_block(id, t, true), true)
         },
         core.Decision.Ask { why } => {
-            let req = ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why.clone(), free_modes: [], can_always: can_always && !from_plugin }
+            let req = ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why.clone(), free_modes: [], can_always: can_always && !from_plugin, agent: lp.agent_name.clone() }
             let verdict = Approver.ask(req)
             if verdict == .ModeChanged {
                 return run_plugin_tool(mut lp, id, name, args)
@@ -1481,13 +1618,25 @@ priv fn run_plugin_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Bl
     (tool_result_block(id, text, !ok), !ok)
 }
 
-priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, tools.VirtualFiles, Approver } {
+priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, tools.VirtualFiles, Approver, std.tasks.Tasks, desktop.Backend } {
     // A mode the user just chose counts from this call on, not from the next turn.
-    if Approver.mode() is .Some(m) {
+    if lp.read_only_force {
+        lp.toolbox.context.mode = config.Mode.PlanOnly
+    } else if Approver.mode() is .Some(m) {
         lp.toolbox.context.mode = m
     }
     // What is asked about, shown and run is the same, repaired form.
     let args: str = tools.repair_args(name, args)
+    if name == AGENT_TOOL_NAME {
+        if !lp.agent_id.is_empty() {
+            let t = "subagents cannot start subagents".clone()
+            emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: t.clone(), error: true })
+            return (tool_result_block(id, t, true), true)
+        }
+        let r = run_agent_tool(mut lp, id.clone(), args.clone())
+        emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: r.text.clone(), error: !r.ok })
+        return tool_outcome(id, r)
+    }
     if name == tools.MCP_TOOL_NAME {
         // Plugins can refuse or ask about these calls like any other.
         let hook_ask = ""
@@ -1527,7 +1676,7 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
                 return (tool_result_block(id, t, true), true)
             },
             core.Decision.Ask { why } => {
-                let verdict = Approver.ask(ApprovalRequest { id: id.clone(), name: "question".clone(), args: args.clone(), why: why.clone(), free_modes: [] })
+                let verdict = Approver.ask(ApprovalRequest { id: id.clone(), name: "question".clone(), args: args.clone(), why: why.clone(), free_modes: [], agent: lp.agent_name.clone() })
                 if verdict == .ModeChanged {
                     return run_one_tool(mut lp, id, name, args)
                 }
@@ -1573,7 +1722,7 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
                 return (tool_result_block(id, t, true), true)
             },
             core.Decision.Ask { why } => {
-                let verdict = Approver.ask(ApprovalRequest { id: id.clone(), name: "todo".clone(), args: args.clone(), why: why.clone(), free_modes: [] })
+                let verdict = Approver.ask(ApprovalRequest { id: id.clone(), name: "todo".clone(), args: args.clone(), why: why.clone(), free_modes: [], agent: lp.agent_name.clone() })
                 if verdict == .ModeChanged {
                     return run_one_tool(mut lp, id, name, args)
                 }
@@ -1640,7 +1789,7 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
                 // Only full auto needs no question for this tool; with plugins
                 // loaded, a hook may tighten the decision, so wait for an answer.
                 let fms: Vec<config.Mode> = if lp.plugins.present() { Vec.new() } else { [config.Mode.FullAuto] }
-                let verdict = Approver.ask(ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why, free_modes: fms })
+                let verdict = Approver.ask(ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why, free_modes: fms, agent: lp.agent_name.clone() })
                 verdict == .Allow || verdict == .ModeChanged
             },
         }
@@ -1660,15 +1809,88 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
     if is_plugin_tool {
         return run_plugin_tool(mut lp, id, name, args)
     }
+    let agent_guard_program: str = ""
+    if name == "shell" {
+        let guard_cmd: str = tools.shell_command_from_args(args.clone()) ?? ""
+        if !guard_cmd.is_empty() {
+            lp.toolbox.agent_user_messages = user_messages_in_chat(lp)
+            lp.toolbox.agent_chat_allowed = lp.agent_chat_allowed.clone()
+            match perm.agent_program_to_ask(guard_cmd, lp.toolbox.agent_user_messages.clone(), lp.toolbox.agent_chat_allowed.clone()) {
+                .Some(prog) => agent_guard_program = prog,
+                .None => {},
+            }
+        }
+    }
     let base_decision: core.Decision = lp.toolbox.decide(name, args)
     let decision: core.Decision = lp.plugins.decide_permission(name.clone(), args.clone(), base_decision)
+    if !agent_guard_program.is_empty() && decision is core.Decision.Allow {
+        decision = core.Decision.Ask { why: perm.agent_ask_reason(agent_guard_program.clone()) }
+    }
     emit_plugin_notices(mut lp)
+    if lp.read_only_force && name == "shell" && decision is core.Decision.Ask { .. } {
+        let t = "denied: this subagent may only run read-only commands"
+        emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: t.clone(), error: true })
+        return (tool_result_block(id, t, true), true)
+    }
     match decision {
         core.Decision.Deny { why } => {
             emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: "denied: ${why}", error: true })
             return (tool_result_block(id, "denied: ${why}", true), true)
         },
         core.Decision.Ask { why } => {
+            if !agent_guard_program.is_empty() {
+                if !Approver.has_user() {
+                    let text = agent_guard_denied_text(true, lp.orch_tool.is_some(), agent_guard_program.clone())
+                    emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: text.clone(), error: true })
+                    return (tool_result_block(id, text, true), true)
+                }
+                let guard_why: str = perm.agent_ask_reason(agent_guard_program.clone())
+                let guard_req = ApprovalRequest {
+                    id: id.clone(),
+                    name: name.clone(),
+                    args: args.clone(),
+                    why: guard_why.clone(),
+                    free_modes: [],
+                    can_always: true,
+                    allow_rule: "",
+                    agent_program: agent_guard_program.clone(),
+                }
+                let guard_verdict = Approver.ask(guard_req)
+                if guard_verdict != .Allow && guard_verdict != .AllowAlways {
+                    let text = agent_guard_denied_text(false, lp.orch_tool.is_some(), agent_guard_program.clone())
+                    emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: text.clone(), error: true })
+                    return (tool_result_block(id, text, true), true)
+                }
+                let guard_always = guard_verdict == .AllowAlways
+                let guard_approval = tools.Approval.new(name.clone(), args.clone(), guard_why.clone())
+                let args_for_pdf = args.clone()
+                let r = lp.toolbox.execute_with_approval(name, args, move guard_approval)
+                if guard_always {
+                    let low: str = perm.lower_ascii_str(agent_guard_program.clone())
+                    let seen = false
+                    for a in lp.agent_chat_allowed.clone() {
+                        if perm.lower_ascii_str(a.clone()) == low {
+                            seen = true
+                        }
+                    }
+                    if !seen {
+                        lp.agent_chat_allowed.push(agent_guard_program.clone())
+                    }
+                    lp.toolbox.agent_chat_allowed = lp.agent_chat_allowed.clone()
+                }
+                if r.status == tools.Status.Ask {
+                    let text = "not run: the reason to ask changed after the answer (${r.text})"
+                    emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: text.clone(), error: true })
+                    return (tool_result_block(id, text, true), true)
+                }
+                let out_r = if name == "read" && !model_takes_pdf(lp.model) {
+                    convert_pdf_media_for_text_model(lp.toolbox.context.project.clone(), args_for_pdf, r)
+                } else {
+                    r
+                }
+                emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: out_r.text.clone(), error: !out_r.ok })
+                return tool_outcome(id, out_r)
+            }
             if edit_problem(lp, name, args, why.clone()) is .Some(problem) {
                 emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: problem.clone(), error: true })
                 return (tool_result_block(id, problem, true), true)
@@ -1683,7 +1905,12 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
                     frees_edits = true
                 }
             }
-            let req = ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why.clone(), free_modes: modes, can_always: !rule.is_empty() || frees_edits, allow_rule: if name.starts_with("web_") { rule.clone() } else { "" } }
+            if name == "computer" && Approver.headless() {
+                let t = "denied: computer use needs your approval, and -p cannot ask. Add an allow rule (for example computer(look:Safari)) or run with --mode full-auto."
+                emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: t.clone(), error: true })
+                return (tool_result_block(id, t, true), true)
+            }
+            let req = ApprovalRequest { id: id.clone(), name: name.clone(), args: args.clone(), why: why.clone(), free_modes: modes, can_always: !rule.is_empty() || frees_edits, allow_rule: if name.starts_with("web_") || name == "computer" { rule.clone() } else { "" }, agent: lp.agent_name.clone() }
             let verdict = Approver.ask(req)
             if verdict is .AllowChanged { command } {
                 return run_changed_command(mut lp, id, command)
@@ -1705,26 +1932,52 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
                     lp.toolbox.context.mode = m
                 }
             }
-            let approval = tools.Approval.new(name.clone(), args.clone(), why.clone())
-            let r = lp.toolbox.execute_with_approval(name, args, move approval)
+            if name == "computer" && (verdict == .Allow || verdict == .AllowAlways) && tools.computer_needs_confirm(lp.toolbox.clone(), args.clone()) is .None {
+                let cr = tools.computer_chat_rule(args.clone())
+                if !cr.is_empty() && !lp.toolbox.computer_chat_allows.contains(cr.clone()) {
+                    lp.toolbox.computer_chat_allows.push(cr)
+                }
+            }
+            let args_for_pdf = args.clone()
+            let r: tools.ToolResult = if name == "computer" {
+                tools.run_computer_approved(mut lp.toolbox, args, why.clone())
+            } else {
+                let approval = tools.Approval.new(name.clone(), args.clone(), why.clone())
+                lp.toolbox.execute_with_approval(name, args, move approval)
+            }
             if r.status == tools.Status.Ask {
-                let text = "denied: permission changed (${r.text}); not run"
+                let text = "not run: the reason to ask changed after the answer (${r.text})"
                 emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: text.clone(), error: true })
                 return (tool_result_block(id, text, true), true)
             }
-            emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: r.text.clone(), error: !r.ok })
-            return tool_outcome(id, r)
+            let out_r = if name == "read" && !model_takes_pdf(lp.model) {
+                convert_pdf_media_for_text_model(lp.toolbox.context.project.clone(), args_for_pdf, r)
+            } else {
+                r
+            }
+            emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: out_r.text.clone(), error: !out_r.ok })
+            return tool_outcome(id, out_r)
         },
         core.Decision.Allow => {},
     }
-    let r = lp.toolbox.execute(name, args)
-    emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: r.text.clone(), error: !r.ok })
-    tool_outcome(id, r)
+    let args_for_pdf = args.clone()
+    let r: tools.ToolResult = if name == "computer" {
+        tools.run_computer(mut lp.toolbox, args)
+    } else {
+        lp.toolbox.execute(name, args)
+    }
+    let out_r = if name == "read" && !model_takes_pdf(lp.model.clone()) {
+        convert_pdf_media_for_text_model(lp.toolbox.context.project.clone(), args_for_pdf, r)
+    } else {
+        r
+    }
+    emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: out_r.text.clone(), error: !out_r.ok })
+    tool_outcome(id, out_r)
 }
 
 /// Run the command the user wrote in place of the asked one. Their Enter was
 /// the yes; a rule that forbids it still wins.
-priv fn run_changed_command(mut lp: Loop, id: str, command: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, tools.VirtualFiles, Approver } {
+priv fn run_changed_command(mut lp: Loop, id: str, command: str) -> (core.Block, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, tools.VirtualFiles, Approver, std.tasks.Tasks, desktop.Backend } {
     let args = "{\"command\":${std.json.encode(command)}}"
     let decision = lp.plugins.decide_permission("shell", args.clone(), lp.toolbox.decide("shell", args))
     emit_plugin_notices(mut lp)
@@ -1750,6 +2003,8 @@ priv fn run_tools_phase(mut lp: Loop, reply_blocks: [core.Block], calls: Vec<(st
     std.sys.Env,
     tools.VirtualFiles,
     Approver,
+    std.tasks.Tasks,
+    desktop.Backend,
 } {
     if std.tasks.scope_cancelled() {
         match settle_pending(mut lp, reply_blocks, "cancelled before this tool call ran") {
@@ -1784,8 +2039,24 @@ priv fn run_tools_phase(mut lp: Loop, reply_blocks: [core.Block], calls: Vec<(st
             }
         }
         let (blk, err) = run_one_tool(mut lp, cid.clone(), name.clone(), args.clone())
+        if err {
+            log_tool_failure(lp, name.clone(), block_plain_text(blk.clone()))
+        }
+        if name == "shell" {
+            let jobs = lp.toolbox.running_jobs()
+            if jobs != lp.jobs_told {
+                lp.jobs_told = jobs.clone()
+                emit(mut lp, LoopEvent.Jobs { items: jobs })
+            }
+        }
         let result_text = block_plain_text(blk.clone())
-        let saved_blk = blk.clone()
+        let mut_saved_blk = blk.clone()
+        if name == "shell" && contains_balance_text(result_text.clone()) && !result_text.contains(BALANCE_TOOL_NOTE) {
+            mut_saved_blk = append_tool_result_text(blk.clone(), BALANCE_TOOL_NOTE.clone())
+            result_text.push("\n")
+            result_text.push(BALANCE_TOOL_NOTE.clone())
+        }
+        let saved_blk = mut_saved_blk.clone()
         if lp.plugins.present() {
             let payload = tool_result_payload(name.clone(), args.clone(), result_text.clone(), err)
             let hr = lp.plugins.run_hook("tool_result".clone(), payload)
@@ -2020,6 +2291,7 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
                 }
             },
             .Err(pe) => {
+                log_provider_failure(lp, pe.clone())
                 if req_thinking is .Some(lvl) {
                     if thinking_refusal_message(pe.clone(), lvl.name()) is .Some(msg) {
                         lp.ctx.set_thinking_level(.None)
@@ -2245,9 +2517,98 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
     wire.MediaSource,
     tools.VirtualFiles,
     Approver,
+    desktop.Backend,
     std.tasks.Tasks,
 } {
+    if !lp.agent_id.is_empty() {
+        return Loop.run_turn_body(mut lp, text)
+    }
+    let has_agent_tool = for t in lp.ctx.prefix_of().tools {
+        if t.name == AGENT_TOOL_NAME { break true }
+    } else { false }
+    if !has_agent_tool {
+        return Loop.run_turn_body(mut lp, text)
+    }
+    subagents_begin_turn(mut lp)
+    let cmd_ch = std.sync.Channel.new<SubagentCommand>(0u64)
+    let cmd_sink = cmd_ch.sink()
+    let cmd_for_loop = cmd_sink.share()
+    match std.mem.replace(mut lp.subagent_cmds, .Some(move cmd_for_loop)) {
+        .Some(old_s) => std.sync.Sink.release(move old_s),
+        .None => {},
+    }
+    let coord_sh_outer = lp.subagent_shared.share()
+    let coord_psink_outer = lp.sink.share()
+    let result: TurnResult = TurnResult { outcome: .Done, text: "", final_reason: .None, usage: .None, steps: 0 }
+    let env_map = std.sys.Env.snapshot()
+    provide { std.sys.Env.Fixed(move env_map) } {
+        scope {
+            let coord = fork {
+                subagent_coordinator(cmd_ch, coord_sh_outer.share(), coord_psink_outer.share())
+            }
+            result = Loop.run_turn_body(mut lp, text.clone())
+            subagents_stop_unfinished(mut lp)
+            let sink_opt = std.mem.replace(mut lp.subagent_cmds, .None)
+            match sink_opt {
+                .Some(s) => {
+                    let _ = s.try_send(SubagentCommand.Shutdown)
+                    std.sync.Sink.release(move s)
+                },
+                .None => {},
+            }
+            match std.tasks.Task.join(move coord) { .Ok(_) => {}, .Err(_) => {} }
+        }
+    }
+    std.sync.Channel.release(move cmd_ch)
+    std.sync.Shared.release_mutex(move coord_sh_outer)
+    std.sync.Sink.release(move coord_psink_outer)
+    std.sync.Sink.release(move cmd_sink)
+    let sub_before = lp.subagent_usage_applied
+    subagents_sync_totals(mut lp)
+    let sub_after = lp.subagent_usage_applied
+    let sub_delta = core.Usage {
+        fresh: sub_after.fresh - sub_before.fresh,
+        cache_read: sub_after.cache_read - sub_before.cache_read,
+        cache_write: sub_after.cache_write - sub_before.cache_write,
+        output: sub_after.output - sub_before.output,
+        reasoning: sub_after.reasoning - sub_before.reasoning,
+    }
+    let sub_tokens = sub_delta.fresh + sub_delta.cache_read + sub_delta.cache_write + sub_delta.output
+    let combined_usage: Option<core.Usage> = if sub_tokens > 0u64 || result.usage is .Some(_) {
+        let base_u = match result.usage {
+            .Some(u) => u,
+            .None => core.Usage { fresh: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 },
+        }
+        .Some(add_usage(base_u, sub_delta))
+    } else {
+        .None
+    }
+    let fixed = result
+    if combined_usage is .Some(cu) {
+        fixed.usage = .Some(cu)
+    }
+    fixed.session_usage = .Some(lp.session_usage)
+    fixed.session_cost = lp.session_cost
+    fixed.turn_cost = lp.turn_cost
+    fixed
+}
+
+priv fn Loop.run_turn_body(mut lp: Loop, text: str) -> TurnResult needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    Approver,
+    std.tasks.Tasks,
+    desktop.Backend,
+} {
+    lp.toolbox.pdf_text_only = !model_takes_pdf(lp.model.clone())
     lp.answer_text = ""
+    let turn_start_ms = subagent_now_ms()
+    tools.computer_reset_turn(mut lp.toolbox)
     lp.last_reason = .None
     lp.last_usage = .None
     lp.step_count = 0
@@ -2290,7 +2651,7 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
     let blocks = user_blocks(mut lp, text.clone())
     match add_entry(mut lp, core.EntryKind.User { blocks }) {
         .Ok(ue) => {
-            begin_turn_files(mut lp, ue.id.clone())
+            if lp.agent_id.is_empty() { begin_turn_files(mut lp, ue.id.clone()) }
         },
         .Err(se) => {
             let msg = "could not save the user message: ${session.Error.message(se)}"
@@ -2311,6 +2672,11 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
     let failed_message: str = ""
 
     while step < max_steps {
+        if lp.cfg.time_limit_ms > 0u64 && subagent_now_ms() > turn_start_ms && (subagent_now_ms() - turn_start_ms) > lp.cfg.time_limit_ms {
+            failed_message = "time limit reached (${lp.cfg.time_limit_ms / 1000u64}s)".clone()
+            outcome = .Failed { message: failed_message.clone() }
+            break
+        }
         step += 1
         lp.step_count = step
 
@@ -2377,7 +2743,11 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
                     outcome = .Cancelled
                 },
                 other => {
-                    failed_message = provider.Error.message(other)
+                    if provider.is_balance_error(other.clone()) {
+                        failed_message = provider_balance_turn_message(lp.toolbox.settings.clone(), lp.prov.name.clone())
+                    } else {
+                        failed_message = provider.Error.message(other)
+                    }
                     outcome = .Failed { message: failed_message.clone() }
                 },
             }
@@ -2385,12 +2755,19 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
         }
 
         if reply_failed is .Some(fm) {
+            if lp.toolbox.settings.log_enabled {
+                let shown = provider_shown_name(lp.toolbox.settings.clone(), lp.prov.name.clone())
+                core.log_provider_error(APP_VERSION, shown, 0u64, "", fm.clone(), true)
+            }
             let shown_fm: str = fm.clone()
             if lp.ctx.requested_thinking() is .Some(lvl) {
                 if thinking_refusal_text(fm.clone(), lvl.name()) is .Some(msg) {
                     lp.ctx.set_thinking_level(.None)
                     shown_fm = msg
                 }
+            }
+            if contains_balance_text(shown_fm.clone()) {
+                shown_fm = provider_balance_turn_message(lp.toolbox.settings.clone(), lp.prov.name.clone())
             }
             failed_message = shown_fm.clone()
             if norm_blocks.len() > 0 {
@@ -2559,6 +2936,9 @@ pub fn Loop.run_turn(mut lp: Loop, text: str) -> TurnResult needs {
             emit_core(mut lp, core.Event.Failed { message: "step limit reached (${max_steps} steps per turn); say \"continue\" to keep going".clone() })
         },
         TurnOutcome.Failed { message } => {
+            if lp.toolbox.settings.log_enabled && message.contains("could not save") {
+                core.log_event("ERROR", APP_VERSION, "SAVE", message.clone(), true)
+            }
             emit_core(mut lp, core.Event.Failed { message: message.clone() })
         },
     }
@@ -2604,6 +2984,7 @@ pub fn Loop.drain_queued(mut lp: Loop) -> TurnResult needs {
     wire.MediaSource,
     tools.VirtualFiles,
     Approver,
+    desktop.Backend,
     std.tasks.Tasks,
 } {
     let q = lp.queued
@@ -2667,7 +3048,7 @@ priv fn ro_headless_block_text(block: core.Block) -> str {
 }
 
 test "a one-shot run looks around in the read-only sandbox, never at secrets" {
-    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless } {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, Approver.Headless, desktop.Backend.Platform } {
         if std.os.target() != std.os.Os.MacOs || !(std.sys.Fs.exists("/usr/bin/sandbox-exec") catch { std.sys.IoError { .. } => false }) {
             std.sys.Stdio.eprintln("SKIP readonly headless sandbox: macOS and /usr/bin/sandbox-exec are required")
             return

@@ -13,6 +13,8 @@ pub struct McpHost {
     pub failures: Vec<(str, str)>,
     pub spill_dir: str,
     pub session_rules: Vec<str>,
+    pub token_path: str,
+    pub log_enabled: bool = true,
 }
 
 /// Sort servers by name, a fixed order used in the tool description and the
@@ -90,10 +92,10 @@ fn read_maybe(path: str) -> str needs { std.sys.Fs } {
 }
 
 /// Where the user config lives, for the `/mcp` empty-state screen.
-pub fn mcp_settings_path() -> str needs { std.sys.Env } {
+pub fn mcp_settings_path() -> str needs { std.sys.Env, std.sys.Fs } {
     match config.user_config_path() {
         .Some(p) => p,
-        .None => "~/.config/bloodrun/config.toml".clone(),
+        .None => "~/.bloodrun/config.toml".clone(),
     }
 }
 
@@ -111,13 +113,15 @@ pub fn load_mcp_for_setup(cwd: str, allow_project: bool) -> (Vec<mcpc.Server>, V
 
 /// Rows for servers before any process has been started (and in the UI
 /// before a session exists). Fixed name order, all "not started".
-pub fn unstarted_rows(servers: Vec<mcpc.Server>) -> Vec<bloodrun_tui.McpServerRow> {
+pub fn unstarted_rows(servers: Vec<mcpc.Server>) -> Vec<bloodrun_tui.McpServerRow> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<bloodrun_tui.McpServerRow> = []
     for s in sorted_servers(servers) {
         let origin: str = match s.origin {
             mcpc.Origin.User => "user".clone(),
             mcpc.Origin.Project => "project".clone(),
         }
+        let remote: bool = !s.url.is_empty()
+        let signed_in: bool = remote && mcpc.has_saved_sign_in(mcpc.token_file_path() ?? "", s.url.clone())
         out.push(bloodrun_tui.McpServerRow {
             name: s.name.clone(),
             command: mcp_command_text(s.clone()),
@@ -128,6 +132,9 @@ pub fn unstarted_rows(servers: Vec<mcpc.Server>) -> Vec<bloodrun_tui.McpServerRo
             error_text: "",
             tools: [],
             disabled: false,
+            remote: remote,
+            needs_sign_in: false,
+            signed_in: signed_in,
         })
     }
     out
@@ -145,7 +152,7 @@ pub fn McpHost.tool_read_only_hint(h: McpHost, server: str, tool: str) -> bool {
     }
 }
 
-pub fn McpHost.new(servers: Vec<mcpc.Server>, spill_dir: str) -> McpHost {
+pub fn McpHost.new(servers: Vec<mcpc.Server>, spill_dir: str) -> McpHost needs { std.sys.Env, std.sys.Fs } {
     let sorted: Vec<mcpc.Server> = sorted_servers(servers)
     let min_idle: u64 = 0u64
     for s in sorted.clone() {
@@ -167,11 +174,13 @@ pub fn McpHost.new(servers: Vec<mcpc.Server>, spill_dir: str) -> McpHost {
         failures: [],
         spill_dir: spill_dir.clone(),
         session_rules: [],
+        token_path: mcpc.token_file_path() ?? "",
+        log_enabled: true,
     }
 }
 
 pub fn McpHost.close(move h: McpHost) needs { std.sys.Process } {
-    let McpHost { client, servers: _, disabled: _, failures: _, spill_dir: _, session_rules: _ } = move h
+    let McpHost { client, servers: _, disabled: _, failures: _, spill_dir: _, session_rules: _, token_path: _, log_enabled: _ } = move h
     mcpc.Client.close(move client)
 }
 
@@ -320,6 +329,9 @@ priv fn redact_tail(text: str, env: Vec<(str, str)>) -> str {
 
 priv fn failure_text(h: McpHost, server_name: str, f: mcpc.Fail, tail: str) -> str {
     let out: str = mcpc.Fail.message(f)
+    if f is mcpc.Fail.NeedsSignIn { .. } {
+        return out.trim().clone()
+    }
     match find_server(h, server_name.clone()) {
         .Some(s) => {
             let cmd: str = mcp_command_text(s.clone())
@@ -349,20 +361,28 @@ priv fn record_failure(mut h: McpHost, name: str, f: mcpc.Fail) {
 
 /// Ensure tools are listed for one server; returns Err(clear message).
 /// Records or clears the server's failure state for the /mcp screen.
-pub fn McpHost.ensure_tools(mut h: McpHost, name: str) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn McpHost.ensure_tools(mut h: McpHost, name: str) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     match mcpc.Client.load_tools_for(mut h.client, name.clone()) {
         .Ok(n) => {
             clear_failure(mut h, name)
             .Ok(n)
         },
         .Err(f) => {
+            if h.log_enabled {
+                core.log_event("ERROR", core.APP_VERSION_TEXT, "MCP", "server=${name} start failed: ${mcpc.Fail.message(f.clone())}", true)
+            }
+            if f is mcpc.Fail.NeedsSignIn { .. } {
+                let msg: str = mcpc.Fail.message(f.clone())
+                set_failure(mut h, name.clone(), msg.clone())
+                return .Err(h.failure_of(name))
+            }
             record_failure(mut h, name.clone(), f)
             .Err(h.failure_of(name))
         },
     }
 }
 
-pub fn McpHost.restart(mut h: McpHost, name: str) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn McpHost.restart(mut h: McpHost, name: str) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     match server_name_for(h, name.clone()) {
         .None => .Err("mcp: no server named \"${mcpc.clean_text(name.clone(), 80u64)}\""),
         .Some(actual) => {
@@ -373,6 +393,9 @@ pub fn McpHost.restart(mut h: McpHost, name: str) -> Result<u64, str> needs { st
             match mcpc.Client.restart_for(mut h.client, actual.clone()) {
                 .Ok(n) => .Ok(n),
                 .Err(f) => {
+                    if h.log_enabled {
+                        core.log_event("ERROR", core.APP_VERSION_TEXT, "MCP", "server=${actual} restart failed: ${mcpc.Fail.message(f.clone())}", true)
+                    }
                     record_failure(mut h, actual.clone(), f)
                     .Err(h.failure_of(actual))
                 },
@@ -403,7 +426,7 @@ pub fn McpHost.sweep(mut h: McpHost) -> Vec<str> needs { std.sys.Process, std.sy
     mcpc.Client.sweep_server_idle(mut h.client)
 }
 
-pub fn McpHost.ui_rows(mut h: McpHost) -> Vec<bloodrun_tui.McpServerRow> needs { std.sys.Process } {
+pub fn McpHost.ui_rows(mut h: McpHost) -> Vec<bloodrun_tui.McpServerRow> needs { std.sys.Process, std.sys.Fs } {
     let out: Vec<bloodrun_tui.McpServerRow> = []
     for s in h.servers.clone() {
         let disabled: bool = h.is_disabled(s.name.clone())
@@ -423,8 +446,13 @@ pub fn McpHost.ui_rows(mut h: McpHost) -> Vec<bloodrun_tui.McpServerRow> needs {
                 })
             }
         }
+        let remote: bool = !s.url.is_empty()
+        let needs_sign_in: bool = !disabled && mcpc.Client.needs_sign_in(h.client, s.name.clone())
+        let signed_in: bool = remote && mcpc.has_saved_sign_in(h.token_path.clone(), s.url.clone())
         let state: str = if disabled {
             "off".clone()
+        } else if needs_sign_in {
+            "needs sign-in".clone()
         } else if ready {
             "running".clone()
         } else if !fail_msg.is_empty() {
@@ -436,6 +464,11 @@ pub fn McpHost.ui_rows(mut h: McpHost) -> Vec<bloodrun_tui.McpServerRow> needs {
             mcpc.Origin.User => "user".clone(),
             mcpc.Origin.Project => "project".clone(),
         }
+        let shown_error: str = if needs_sign_in {
+            mcpc.clean_text(mcpc.Client.sign_in_detail(h.client, s.name.clone()), 300u64)
+        } else {
+            fail_msg
+        }
         out.push(bloodrun_tui.McpServerRow {
             name: s.name.clone(),
             command: mcp_command_text(s.clone()),
@@ -443,9 +476,12 @@ pub fn McpHost.ui_rows(mut h: McpHost) -> Vec<bloodrun_tui.McpServerRow> needs {
             state: state,
             tool_count: if loaded { tools.len() } else { 0u64 },
             tools_known: loaded,
-            error_text: fail_msg,
+            error_text: shown_error,
             tools: rows,
             disabled: disabled,
+            remote: remote,
+            needs_sign_in: needs_sign_in,
+            signed_in: signed_in,
         })
     }
     out
@@ -518,7 +554,7 @@ priv fn unknown_tool_result(tools_list: Vec<mcpc.ToolInfo>, server_name: str, wa
     tools.result_error(msg)
 }
 
-priv fn ensure_with_notice(mut h: McpHost, server_name: str, on_notice: (move str) -> ()) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+priv fn ensure_with_notice(mut h: McpHost, server_name: str, on_notice: (move str) -> ()) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     if !mcpc.Client.ready_now(mut h.client, server_name.clone()) {
         on_notice("Starting the ${server_name} server…")
     }
@@ -804,18 +840,67 @@ pub fn run_mcp_tool(
     tr2
 }
 
+/// The URL and configured client id of one remote server, for the sign-in
+/// worker. Local servers have no URL and answer None.
+pub fn mcp_signin_target(servers: Vec<mcpc.Server>, name: str) -> Option<(str, str)> {
+    let want: str = name.trim().clone()
+    for s in servers.clone() {
+        if s.name == want || s.name == mcpc.clean_name(want.clone()) {
+            if s.url.is_empty() {
+                return .None
+            }
+            return .Some((s.url.clone(), s.client_id.clone()))
+        }
+    }
+    .None
+}
+
+/// Sign out one remote server: revoke at its issuer (best effort), remove
+/// its saved token, and forget any cached session. Never starts a sign-in.
+pub fn McpHost.sign_out(mut h: McpHost, name: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match find_server(h, name.clone()) {
+        .None => (false, "mcp: no server named \"${mcpc.clean_text(name.clone(), 80u64)}\""),
+        .Some(s) => {
+            if s.url.is_empty() {
+                return (false, "mcp: server ${s.name} is a local server and has no sign-in")
+            }
+            let (ok, note) = mcpc.sign_out_server(h.token_path.clone(), s.url.clone())
+            mcpc.Client.stop_and_reset(mut h.client, s.name.clone())
+            mcpc.Client.clear_sign_in_state(mut h.client, s.name.clone())
+            clear_failure(mut h, s.name.clone())
+            (ok, note)
+        },
+    }
+}
+
+/// After a sign-in finished: forget the "needs sign-in" state and list tools.
+pub fn McpHost.after_sign_in(mut h: McpHost, name: str) -> Result<u64, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match find_server(h, name.clone()) {
+        .None => .Err("mcp: no server named \"${mcpc.clean_text(name.clone(), 80u64)}\""),
+        .Some(s) => {
+            mcpc.Client.clear_sign_in_state(mut h.client, s.name.clone())
+            clear_failure(mut h, s.name.clone())
+            h.ensure_tools(s.name.clone())
+        },
+    }
+}
+
 /// One `/mcp` screen request from the UI worker. Kept small so the app
 /// event loop only sends one result back.
 @derive(Eq, Show)
 pub enum McpJob {
     Snapshot
+    Reload { servers: Vec<mcpc.Server> }
     Restart { server: str }
     Toggle { server: str }
     Tools { server: str }
+    SignOut { server: str }
+    SignedIn { server: str }
+    SignInFailed { server: str, message: str }
 }
 
 /// Run one screen request against the loop's MCP host.
-pub fn Loop.mcp_job(mut lp: Loop, job: McpJob) -> (Vec<bloodrun_tui.McpServerRow>, str) needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+pub fn Loop.mcp_job(mut lp: Loop, job: McpJob) -> (Vec<bloodrun_tui.McpServerRow>, str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let host_opt: Option<McpHost> = std.mem.replace(mut lp.mcp, .None)
     let rows: Vec<bloodrun_tui.McpServerRow> = []
     let note: str = ""
@@ -825,6 +910,19 @@ pub fn Loop.mcp_job(mut lp: Loop, job: McpJob) -> (Vec<bloodrun_tui.McpServerRow
                 McpJob.Snapshot => {
                     let _ = host.sweep()
                     rows = host.ui_rows()
+                },
+                McpJob.Reload { servers } => {
+                    let sp = host.spill_dir.clone()
+                    McpHost.close(move host)
+                    let fresh = McpHost.new(servers.clone(), sp)
+                    rows = fresh.ui_rows()
+                    note = "reloaded ${servers.len()} MCP server(s) (start a new chat if the chat began with none)"
+                    let old_host: Option<McpHost> = std.mem.replace(mut lp.mcp, .Some(move fresh))
+                    match old_host {
+                        .Some(h2) => McpHost.close(move h2),
+                        .None => {},
+                    }
+                    return (rows, note)
                 },
                 McpJob.Restart { server } => {
                     let name: str = server.clone()
@@ -856,6 +954,30 @@ pub fn Loop.mcp_job(mut lp: Loop, job: McpJob) -> (Vec<bloodrun_tui.McpServerRow
                     }
                     rows = host.ui_rows()
                 },
+                McpJob.SignOut { server } => {
+                    let (ok, extra) = host.sign_out(server.clone())
+                    if ok {
+                        note = if extra.is_empty() { "signed out of ${server}" } else { "signed out of ${server} (${extra})" }.clone()
+                    } else {
+                        note = extra.clone()
+                    }
+                    rows = host.ui_rows()
+                },
+                McpJob.SignedIn { server } => {
+                    match host.after_sign_in(server.clone()) {
+                        .Ok(n) => {
+                            note = "signed in to ${server} (${n} tools)"
+                        },
+                        .Err(msg) => {
+                            note = msg.clone()
+                        },
+                    }
+                    rows = host.ui_rows()
+                },
+                McpJob.SignInFailed { server, message } => {
+                    note = "MCP sign-in failed for ${server}: ${mcpc.clean_text(message.clone(), 500u64)}".clone()
+                    rows = host.ui_rows()
+                },
             }
             let old_host: Option<McpHost> = std.mem.replace(mut lp.mcp, .Some(move host))
             match old_host {
@@ -864,7 +986,21 @@ pub fn Loop.mcp_job(mut lp: Loop, job: McpJob) -> (Vec<bloodrun_tui.McpServerRow
             }
         },
         .None => {
-            note = "no active session".clone()
+            match job {
+                McpJob.Reload { servers } => {
+                    let fresh = McpHost.new(servers.clone(), core.spill_dir())
+                    rows = fresh.ui_rows()
+                    note = "reloaded ${servers.len()} MCP server(s) (start a new chat to give the model the mcp tool)"
+                    let old_host: Option<McpHost> = std.mem.replace(mut lp.mcp, .Some(move fresh))
+                    match old_host {
+                        .Some(h2) => McpHost.close(move h2),
+                        .None => {},
+                    }
+                },
+                _ => {
+                    note = "no active session".clone()
+                },
+            }
         },
     }
     (rows, note)

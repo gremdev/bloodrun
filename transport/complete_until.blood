@@ -1,0 +1,127 @@
+namespace transport
+
+// Complete HTTP exchanges that can stop reading as soon as the caller has
+// what it needs (for example a JSON-RPC answer inside an event stream). The
+// same curl child, config and bounded reads as `complete`, and the exchange
+// is always cancelled or finished before returning.
+
+/// Run one HTTP request, stopping early when `done(body_so_far)` is true.
+/// `timeout_ns` bounds the whole exchange and `max_body` bounds the body.
+pub fn complete_until(
+    req: Request,
+    timeout_ns: u64,
+    max_body: u64,
+    done: ([u8]) -> bool,
+) -> Result<CompleteResponse, CompleteError> needs { std.sys.Process, std.sys.Fs } {
+    provide { EarlyClock } {
+        early_inner(req, timeout_ns, max_body, done)
+    }
+}
+
+layer EarlyClock: std.sys.Clock {
+    fn now() -> u64 { std.perf.now_ns() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.perf.now_ns().to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv fn early_map(e: Error) -> CompleteError {
+    match e {
+        Error.Cancelled => CompleteError.Cancelled,
+        Error.Timeout => CompleteError.Timeout,
+        Error.BadUrl => CompleteError.BadUrl,
+        Error.BadHeader => CompleteError.BadHeader,
+        other => CompleteError.Transport { cause: other.clone() },
+    }
+}
+
+priv fn early_inner(
+    req: Request,
+    timeout_ns: u64,
+    max_body: u64,
+    done: ([u8]) -> bool,
+) -> Result<CompleteResponse, CompleteError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if std.tasks.scope_cancelled() {
+        return .Err(CompleteError.Cancelled)
+    }
+    let limit_ns: u64 = if timeout_ns == 0u64 { 10_000_000_000u64 } else { timeout_ns }
+    let opts = Options { timeout_ns: 50_000_000u64 }
+    let ex: Exchange = match try start_curl("curl", DEFAULT_TEMP_DIR, req, opts) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(early_map(e)),
+    }
+    let deadline = std.u64.saturating_add(std.perf.now_ns(), limit_ns)
+    let head: ResponseHead = match early_read_head(mut ex, deadline) {
+        .Ok(h) => h,
+        .Err(e) => {
+            Exchange.cancel(move ex)
+            return .Err(e)
+        },
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    loop {
+        if std.tasks.scope_cancelled() {
+            Exchange.cancel(move ex)
+            return .Err(CompleteError.Cancelled)
+        }
+        if std.perf.now_ns() >= deadline {
+            Exchange.cancel(move ex)
+            return .Err(CompleteError.Timeout)
+        }
+        let got: Result<u64, Error> = try Exchange.read_body_within(mut ex, mut chunk, 50_000_000u64)
+        match move got {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                if body.len() + n > max_body {
+                    Exchange.cancel(move ex)
+                    return .Err(CompleteError.TooLarge)
+                }
+                body.push_bytes(chunk.view_of()[0..n])
+                chunk.clear()
+                if done(body.view_of()) {
+                    Exchange.cancel(move ex)
+                    return .Ok(CompleteResponse {
+                        status: head.status,
+                        headers: head.headers.clone(),
+                        body: std.bytes.Bytes.into_vec(move body),
+                    })
+                }
+            },
+            .Err(Error.Timeout) => {},
+            .Err(e) => {
+                Exchange.cancel(move ex)
+                return .Err(early_map(e))
+            },
+        }
+    }
+    let now = std.perf.now_ns()
+    ex.timeout_ns = if deadline > now { deadline - now } else { 1u64 }
+    if std.tasks.scope_cancelled() {
+        Exchange.cancel(move ex)
+        return .Err(CompleteError.Cancelled)
+    }
+    match try Exchange.finish(move ex) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(early_map(e)),
+    }
+    .Ok(CompleteResponse { status: head.status, headers: head.headers.clone(), body: std.bytes.Bytes.into_vec(move body) })
+}
+
+priv fn early_read_head(mut ex: Exchange, deadline: u64) -> Result<ResponseHead, CompleteError> needs { std.sys.Process } {
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Err(CompleteError.Cancelled)
+        }
+        if std.perf.now_ns() >= deadline {
+            return .Err(CompleteError.Timeout)
+        }
+        match try Exchange.read_head(mut ex) {
+            .Ok(h) => return .Ok(ResponseHead { status: h.status, headers: h.headers.clone() }),
+            .Err(Error.Timeout) => {},
+            .Err(e) => return .Err(early_map(e)),
+        }
+    }
+}

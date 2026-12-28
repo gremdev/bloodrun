@@ -1,0 +1,809 @@
+namespace mcpc
+
+// Remote MCP servers over HTTP (Streamable HTTP): one POST per JSON-RPC
+// message, JSON or event-stream answers, Mcp-Session-Id, and the bearer token
+// for the server the user signed in to. A 401 reports "needs sign-in"; it
+// never starts a sign-in on its own. Tokens are sent only to the exact
+// resource URL they were issued for, and a redirect is never followed with a
+// token to another host.
+
+pub const HTTP_MAX_BODY_BYTES: u64 = 1024u64 * 1024u64
+
+/// Extract one JSON-RPC answer text from a response body (plain JSON or SSE)
+/// whose id matches `want_id`. Returns None while the answer has not arrived.
+priv fn http_extract_answer(text: str, want_id: u64, mut progress: Vec<str>) -> Option<str> {
+    let trimmed: str = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.starts_with("{") {
+        let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(trimmed.clone())
+        match move doc_res {
+            .Ok(doc) => {
+                let root: std.json.DocNode = doc.root()
+                let got: Option<str> = http_match_envelope(root, want_id, mut progress)
+                return got
+            },
+            .Err(_) => return .None,
+        }
+    }
+    let answer: Option<str> = .None
+    for raw_line in text.split("\n") {
+        let line: str = raw_line.trim()
+        if !line.starts_with("data:") {
+            continue
+        }
+        let payload: str = line[5u64..line.len()].trim().clone()
+        if payload.is_empty() || payload == "[DONE]" {
+            continue
+        }
+        let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(payload.clone())
+        match move doc_res {
+            .Ok(doc) => {
+                let root: std.json.DocNode = doc.root()
+                let got = http_match_envelope(root, want_id, mut progress)
+                if got is .Some(s) {
+                    answer = .Some(s.clone())
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    answer
+}
+
+priv fn http_is_progress(root: std.json.DocNode) -> bool {
+    match root.get("method") {
+        .Some(m) => (m.as_str() ?? "") == "notifications/progress",
+        .None => false,
+    }
+}
+
+priv fn http_progress_note(root: std.json.DocNode) -> str {
+    match root.get("params") {
+        .Some(p) => {
+            let msg: str = node_str(p, "message") ?? ""
+            if !msg.is_empty() {
+                return clean_text(msg.clone(), 300u64)
+            }
+            let prog: str = node_num_text(p, "progress")
+            let total: str = node_num_text(p, "total")
+            if !prog.is_empty() && !total.is_empty() {
+                return "progress ${prog} of ${total}"
+            }
+            if !prog.is_empty() {
+                return "progress ${prog}"
+            }
+            "progress".clone()
+        },
+        .None => "progress".clone(),
+    }
+}
+
+priv fn http_match_envelope(root: std.json.DocNode, want_id: u64, mut progress: Vec<str>) -> Option<str> {
+    if http_is_progress(root) {
+        let note: str = http_progress_note(root)
+        progress.push(note.clone())
+        return .None
+    }
+    if root.get("method").is_some() {
+        return .None
+    }
+    match root.get("id") {
+        .Some(idn) => {
+            let got: u64 = idn.as_u64() ?? 0u64
+            if got != want_id {
+                return .None
+            }
+        },
+        .None => return .None,
+    }
+    if root.get("result").is_none() && root.get("error").is_none() {
+        return .None
+    }
+    .Some(root.encode())
+}
+
+/// Progress of an event-stream body read in chunks, so each chunk is
+/// scanned once instead of re-parsing the whole body.
+struct HttpScan {
+    started: bool
+    json: bool
+    line_start: u64
+    search_pos: u64
+}
+
+priv fn http_data_line_answer(line: str, want_id: u64) -> bool {
+    if !line.starts_with("data:") {
+        return false
+    }
+    let payload: str = line[5u64..line.len()].trim().clone()
+    if payload.is_empty() || payload == "[DONE]" {
+        return false
+    }
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(payload.clone())
+    match move doc_res {
+        .Ok(doc) => {
+            let root: std.json.DocNode = doc.root()
+            match http_match_envelope(root, want_id, mut []) {
+                .Some(_) => true,
+                .None => false,
+            }
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn http_scan_step(mut st: HttpScan, bytes: [u8], want_id: u64) -> bool {
+    if !st.started {
+        let i: u64 = 0u64
+        while i < bytes.len() && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) {
+            i += 1u64
+        }
+        if i >= bytes.len() {
+            return false
+        }
+        st.started = true
+        st.json = bytes[i] == 123u8
+    }
+    if st.json {
+        let text: str = std.text.from_utf8_lossy(bytes)
+        match http_extract_answer(text.clone(), want_id, mut []) {
+            .Some(_) => true,
+            .None => false,
+        }
+    } else {
+        let mut_done: bool = false
+        loop {
+            let pos: u64 = std.bytes.find_byte(bytes, st.search_pos, bytes.len(), 10u8)
+            if pos < bytes.len() {
+                let line: str = std.text.from_utf8_lossy(bytes[st.line_start..pos])
+                if http_data_line_answer(line.trim().clone(), want_id) {
+                    mut_done = true
+                    break
+                }
+                st.line_start = pos + 1u64
+                st.search_pos = pos + 1u64
+            } else {
+                st.search_pos = bytes.len()
+                break
+            }
+        }
+        mut_done
+    }
+}
+
+priv fn http_body_done_scan(
+    scan: std.sync.Shared<std.sync.Mutex<HttpScan>>,
+    bytes: [u8],
+    want_id: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<HttpScan, bool>(scan, { mut st => http_scan_step(mut st, bytes, want_id) })
+}
+
+priv fn http_resolve_location(current: str, loc: str) -> Option<str> {
+    let l: str = loc.trim()
+    if l.is_empty() {
+        return .None
+    }
+    let low: str = std.text.lower(l.clone())
+    if low.starts_with("https://") || low.starts_with("http://") {
+        return .Some(l.clone())
+    }
+    let base: tools.WebUrl = match tools.parse_web_url(current.clone()) {
+        .Ok(w) => w,
+        .Err(_) => return .None,
+    }
+    if l.starts_with("//") {
+        return .Some("${base.scheme}:${l}")
+    }
+    if l.starts_with("/") {
+        return .Some("${base.origin()}${l}")
+    }
+    let q: u64 = base.path.find("?") ?? base.path.len()
+    let path_only: str = base.path[0..q].clone()
+    let slash: u64 = path_only.rfind("/") ?? 0u64
+    let dir: str = if slash < path_only.len() { path_only[0..slash + 1u64].clone() } else { "/".clone() }
+    .Some("${base.origin()}${dir}${l}")
+}
+
+/// POST one JSON-RPC message. Follows same-origin redirects only; with a
+/// bearer token a redirect to another host is refused.
+priv fn http_send(
+    server_name: str,
+    start_url: str,
+    headers: Vec<(str, str)>,
+    body: str,
+    has_auth: bool,
+    answer_id: Option<u64>,
+    timeout_ns: u64,
+) -> Result<transport.CompleteResponse, Fail> needs { std.sys.Process, std.sys.Fs } {
+    let cur: str = start_url.trim().clone()
+    let hops: u64 = 0u64
+    loop {
+        match parse_safe_url(cur.clone()) {
+            .Ok(_) => {},
+            .Err(msg) => return .Err(Fail.Http { server: server_name.clone(), detail: msg.clone() }),
+        }
+        let req = transport.Request.new(cur.clone())
+        req.method = "POST".clone()
+        req.headers.push(transport.Header { name: "User-Agent", value: "bloodrun/0.1 (mcp)" })
+        for (n, v) in headers.clone() {
+            req.headers.push(transport.Header { name: n.clone(), value: v.clone() })
+        }
+        if !body.is_empty() {
+            req.body.push_str(body.clone())
+        }
+        let eff_timeout_ns: u64 = if timeout_ns == 0u64 { 120_000_000_000u64 } else { timeout_ns }
+        let resp_res: Result<transport.CompleteResponse, transport.CompleteError> = match answer_id {
+            .Some(want) => {
+                let scan: std.sync.Shared<std.sync.Mutex<HttpScan>> = std.sync.Shared.new_mutex<HttpScan>(HttpScan {
+                    started: false,
+                    json: false,
+                    line_start: 0u64,
+                    search_pos: 0u64,
+                })
+                defer std.sync.Shared.release_mutex(move scan)
+                transport.complete_until(req, eff_timeout_ns, HTTP_MAX_BODY_BYTES, { (buf: [u8]) -> bool => http_body_done_scan(scan, buf, want) })
+            },
+            .None => transport.complete(req, eff_timeout_ns, HTTP_MAX_BODY_BYTES),
+        }
+        let resp: transport.CompleteResponse = match resp_res {
+            .Ok(r) => r,
+            .Err(e) => {
+                let msg: str = match e {
+                    transport.CompleteError.Timeout => "timed out waiting for the server".clone(),
+                    transport.CompleteError.Cancelled => return .Err(Fail.Cancelled { server: server_name.clone() }),
+                    other => "request failed: ${transport.CompleteError.message(other)}".clone(),
+                }
+                return .Err(Fail.Http { server: server_name.clone(), detail: msg.clone() })
+            },
+        }
+        if resp.status == 301u64 || resp.status == 302u64 || resp.status == 303u64 || resp.status == 307u64 || resp.status == 308u64 {
+            if hops >= 3u64 {
+                return .Err(Fail.Http { server: server_name.clone(), detail: "too many redirects".clone() })
+            }
+            let loc: str = match transport.CompleteResponse.header(resp.clone(), "location") {
+                .Some(v) => v.clone(),
+                .None => return .Err(Fail.Http { server: server_name.clone(), detail: "redirect without a Location header".clone() }),
+            }
+            let next: str = match http_resolve_location(cur.clone(), loc.clone()) {
+                .Some(u) => u.clone(),
+                .None => return .Err(Fail.Http { server: server_name.clone(), detail: "redirect with a bad address".clone() }),
+            }
+            if has_auth && !oauth_same_origin(next.clone(), cur.clone()) {
+                return .Err(Fail.Http { server: server_name.clone(), detail: "refused a redirect that would carry the sign-in token to another host".clone() })
+            }
+            match parse_safe_url(next.clone()) {
+                .Ok(_) => {},
+                .Err(msg) => return .Err(Fail.Http { server: server_name.clone(), detail: msg.clone() }),
+            }
+            cur = next
+            hops += 1u64
+            continue
+        }
+        return .Ok(resp)
+    }
+}
+
+priv fn http_auth_challenge(resp: transport.CompleteResponse) -> (str, str) {
+    let www: str = match transport.CompleteResponse.header(resp, "www-authenticate") {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+    let err: str = match oauth_www_authenticate_param(www.clone(), "error".clone()) {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+    let scope: str = match oauth_www_authenticate_param(www.clone(), "scope".clone()) {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+    (err.clone(), scope.clone())
+}
+
+priv fn http_body_text(resp: transport.CompleteResponse) -> str {
+    std.text.from_utf8_lossy(resp.body.view_of())
+}
+
+priv fn http_redact_secret(text: str, secret: str) -> str {
+    if secret.len() < 4u64 {
+        return text.clone()
+    }
+    text.replace(secret.clone(), "[hidden]")
+}
+
+/// A short, token-free explanation of the sign-in problem from a 401/403.
+priv fn http_signin_detail(resp: transport.CompleteResponse, has_token: bool, auth_token: str) -> str {
+    let (err, scope) = http_auth_challenge(resp.clone())
+    if !has_token {
+        return "the server asked for a login".clone()
+    }
+    if err == "invalid_token" {
+        return "the sign-in expired or was refused".clone()
+    }
+    if err == "insufficient_scope" || scope.len() > 0u64 {
+        let redacted: str = http_redact_secret(scope.clone(), auth_token.clone())
+        let sc: str = clean_text(redacted.clone(), 120u64)
+        if !sc.is_empty() {
+            return "more permissions are needed (${sc})".clone()
+        }
+        return "more permissions are needed".clone()
+    }
+    "the server refused the saved sign-in".clone()
+}
+
+/// Resolve the token to send to `url`. Returns None when there is no saved
+/// sign-in for exactly this resource. Refreshes an expired access token once
+/// and saves the new one.
+pub fn token_for_resource(
+    token_path: str,
+    url: str,
+    now_ms: u64,
+) -> Result<Option<StoredToken>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if token_path.is_empty() {
+        return .Ok(.None)
+    }
+    let want: str = oauth_canonical_resource(url.clone())
+    let found: Option<StoredToken> = match load_token_at(token_path.clone(), want.clone()) {
+        .Ok(t) => t,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let t: StoredToken = match found {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    if t.resource != want {
+        return .Ok(.None)
+    }
+    if oauth_deadline_passed(t.clone(), now_ms) {
+        if t.refresh_token.is_empty() {
+            return .Err("the sign-in for this server expired; sign in again".clone())
+        }
+        match oauth_refresh(t.clone(), now_ms) {
+            .Ok(fresh) => {
+                match save_token_at(token_path.clone(), want.clone(), fresh.clone()) {
+                    .Ok(_) => {},
+                    .Err(msg) => {
+                        return .Err("could not save the refreshed sign-in: ${msg}".clone())
+                    },
+                }
+                return .Ok(.Some(fresh))
+            },
+            .Err(msg) => {
+                return .Err(msg.clone())
+            },
+        }
+    }
+    .Ok(.Some(t))
+}
+
+priv fn http_needs_signin(server_name: str, detail: str) -> Fail {
+    if detail.is_empty() {
+        Fail.NeedsSignIn { server: server_name.clone(), detail: "".clone() }
+    } else {
+        Fail.NeedsSignIn { server: server_name.clone(), detail: detail.clone() }
+    }
+}
+
+/// Send one JSON-RPC request or notification over HTTP and return the
+/// response line. `id` is the JSON-RPC id the answer must carry; None is a
+/// notification. A 401/403 renews once with the refresh token when there is
+/// one, then reports NeedsSignIn. It never starts a sign-in by itself.
+pub fn Conn.http_rpc(
+    mut c: Conn,
+    method: str,
+    params_json: str,
+    id: Option<u64>,
+    timeout_ms: u64,
+    on_progress: (move str) -> (),
+) -> Result<str, Fail> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let name: str = c.server.name.clone()
+    let url: str = c.server.url.clone()
+    let token_path: str = token_file_path() ?? ""
+    let timeout_ns: u64 = if timeout_ms == 0u64 {
+        120_000_000_000u64
+    } else {
+        std.u64.saturating_mul(timeout_ms, 1_000_000u64)
+    }
+    let retried: bool = false
+    loop {
+        let now_ms: u64 = wall_clock_ms()
+        let token_res: Result<Option<StoredToken>, str> = token_for_resource(token_path.clone(), url.clone(), now_ms)
+        let token_opt: Option<StoredToken> = match move token_res {
+            .Ok(t) => t,
+            .Err(msg) => {
+                c.http_needs_signin = true
+                c.http_signin_detail = msg.clone()
+                return .Err(http_needs_signin(name.clone(), msg.clone()))
+            },
+        }
+        let auth_token: str = match token_opt.clone() {
+            .Some(t) => t.access_token.clone(),
+            .None => "".clone(),
+        }
+        let has_auth: bool = !auth_token.is_empty()
+        let headers: Vec<(str, str)> = []
+        headers.push(("Content-Type".clone(), "application/json".clone()))
+        headers.push(("Accept".clone(), "application/json, text/event-stream".clone()))
+        if has_auth {
+            headers.push(("Authorization".clone(), "Bearer ${auth_token}"))
+        }
+        if !c.http_session_id.is_empty() {
+            headers.push(("Mcp-Session-Id".clone(), c.http_session_id.clone()))
+        }
+        if !c.protocol_version.is_empty() {
+            headers.push(("MCP-Protocol-Version".clone(), c.protocol_version.clone()))
+        }
+        let body: str = match id {
+            .Some(n) => "{\"jsonrpc\":\"2.0\",\"id\":${n},\"method\":${std.json.encode(method.clone())},\"params\":${params_json}}",
+            .None => "{\"jsonrpc\":\"2.0\",\"method\":${std.json.encode(method.clone())},\"params\":${params_json}}",
+        }
+        let resp_res: Result<transport.CompleteResponse, Fail> = http_send(name.clone(), url.clone(), headers, body, has_auth, id, timeout_ns)
+        let resp: transport.CompleteResponse = match move resp_res {
+            .Ok(r) => r,
+            .Err(f) => return .Err(f.clone()),
+        }
+        match transport.CompleteResponse.header(resp.clone(), "mcp-session-id") {
+            .Some(v) => { if !v.is_empty() { c.http_session_id = v.clone() } },
+            .None => {},
+        }
+        if resp.status == 401u64 || resp.status == 403u64 {
+            if (resp.status == 401u64 || http_auth_challenge(resp.clone()).0 == "invalid_token") && has_auth && !retried && token_opt.clone() is .Some(t) && !t.refresh_token.is_empty() {
+                retried = true
+                match oauth_refresh(t.clone(), wall_clock_ms()) {
+                    .Ok(fresh) => {
+                        match save_token_at(token_path.clone(), oauth_canonical_resource(url.clone()), fresh.clone()) {
+                            .Ok(_) => {},
+                            .Err(msg) => {
+                                let detail: str = "could not save the refreshed sign-in: ${msg}".clone()
+                                c.http_needs_signin = true
+                                c.http_signin_detail = detail.clone()
+                                return .Err(http_needs_signin(name.clone(), detail.clone()))
+                            },
+                        }
+                        continue
+                    },
+                    .Err(msg) => {
+                        c.http_needs_signin = true
+                        c.http_signin_detail = msg.clone()
+                        return .Err(http_needs_signin(name.clone(), msg.clone()))
+                    },
+                }
+            }
+            let detail: str = http_signin_detail(resp.clone(), has_auth, auth_token.clone())
+            if resp.status == 403u64 && !detail.contains("permission") {
+                return .Err(Fail.Http { server: name.clone(), detail: "the server refused the request (HTTP 403)".clone() })
+            }
+            c.http_needs_signin = true
+            c.http_signin_detail = detail.clone()
+            return .Err(http_needs_signin(name.clone(), detail.clone()))
+        }
+        c.http_needs_signin = false
+        c.http_signin_detail = ""
+        match id {
+            .Some(n) => {
+                if resp.status == 404u64 && !c.http_session_id.is_empty() {
+                    c.http_session_id = ""
+                    c.ready = false
+                    c.alive = false
+                    return .Err(Fail.Protocol { server: name.clone(), detail: "the server closed the session".clone() })
+                }
+                if resp.status != 200u64 {
+                    let text: str = http_redact_secret(http_body_text(resp.clone()), auth_token.clone())
+                    let clean: str = clean_text(text, 200u64)
+                    let suffix: str = if clean.is_empty() { "" } else { ": ${clean}" }
+                    return .Err(Fail.Http { server: name.clone(), detail: "the server answered HTTP ${resp.status}${suffix}".clone() })
+                }
+                let text: str = http_body_text(resp.clone())
+                let notes: Vec<str> = []
+                let answer: Option<str> = http_extract_answer(text.clone(), n, mut notes)
+                for note in notes.clone() {
+                    on_progress(note.clone())
+                }
+                match answer {
+                    .Some(line) => return .Ok(line.clone()),
+                    .None => return .Err(Fail.Protocol { server: name.clone(), detail: "the server answered without a matching JSON-RPC answer".clone() }),
+                }
+            },
+            .None => {
+                return .Ok("".clone())
+            },
+        }
+    }
+    .Ok("".clone())
+}
+
+/// Start (initialize) an HTTP connection: sets session id and negotiated
+/// protocol version. Never signs in by itself.
+pub fn Conn.ensure_started_http(mut c: Conn) -> Result<(), Fail> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let name: str = c.server.name.clone()
+    if c.ready && c.alive {
+        return .Ok(())
+    }
+    match parse_safe_url(c.server.url.clone()) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(Fail.BadSettings { server: name.clone(), detail: msg.clone() }),
+    }
+    c.alive = true
+    c.ready = false
+    c.http_session_id = ""
+    c.protocol_version = ""
+    c.tools = []
+    c.tools_loaded = false
+    c.list_changed = false
+    let id: u64 = c.next_id
+    c.next_id += 1u64
+    let init_params: str = "{\"protocolVersion\":${std.json.encode(PROTOCOL_VERSION)},\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodrun\",\"title\":\"Bloodrun\",\"version\":\"0.1.0\"}}"
+    let timeout_ms: u64 = if c.server.start_timeout_ms == 0u64 { START_TIMEOUT_MS_DEFAULT } else { c.server.start_timeout_ms }
+    let resp_res: Result<str, Fail> = c.http_rpc("initialize".clone(), init_params, .Some(id), timeout_ms, { move _ => () })
+    let resp_line: str = match move resp_res {
+        .Ok(s) => s,
+        .Err(f) => {
+            c.alive = false
+            return .Err(f.clone())
+        },
+    }
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(resp_line.clone())
+    let doc: std.json.Doc = match move doc_res {
+        .Ok(d) => d,
+        .Err(_) => {
+            c.alive = false
+            return .Err(Fail.Protocol { server: name.clone(), detail: "initialize answer was not JSON".clone() })
+        },
+    }
+    let result_node: std.json.DocNode = match doc.root().get("result") {
+        .Some(r) => r,
+        .None => {
+            c.alive = false
+            return .Err(Fail.Protocol { server: name.clone(), detail: "initialize answer had no result".clone() })
+        },
+    }
+    let version: str = node_str(result_node, "protocolVersion") ?? ""
+    if version.is_empty() {
+        c.alive = false
+        return .Err(Fail.Protocol { server: name.clone(), detail: "initialize answer had no protocolVersion".clone() })
+    }
+    if !version_supported(version.clone()) {
+        c.alive = false
+        return .Err(Fail.VersionRefused { server: name.clone(), detail: "server uses protocol version ${clean_text(version.clone(), 60u64)}, which this client does not support (supported: 2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05)" })
+    }
+    c.protocol_version = version.clone()
+    match result_node.get("serverInfo") {
+        .Some(info) => {
+            c.server_name = clean_name(node_str(info, "name") ?? "")
+        },
+        .None => {},
+    }
+    let _ = c.http_rpc("notifications/initialized".clone(), "{}".clone(), .None, timeout_ms, { move _ => () })
+    c.ready = true
+    c.tools_loaded = false
+    c.last_active_ms = clock_ms()
+    .Ok(())
+}
+
+/// True when this URL has a saved sign-in for exactly this resource.
+pub fn has_saved_sign_in(token_path: str, url: str) -> bool needs { std.sys.Fs } {
+    let want: str = oauth_canonical_resource(url.clone())
+    match load_token_at(token_path.clone(), want.clone()) {
+        .Ok(.Some(t)) => t.resource == want && (!t.access_token.is_empty() || !t.refresh_token.is_empty()),
+        _ => false,
+    }
+}
+
+/// Exchange an authorization code received at the loopback callback.
+/// Validates state and error, exchanges the code, saves the token, and
+/// returns the saved token's resource.
+pub fn complete_sign_in(
+    pending: PendingSignIn,
+    query: str,
+    token_path: str,
+) -> Result<StoredToken, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let pairs: Vec<(str, str)> = oauth_query_pairs(query.clone())
+    let err: str = ""
+    let code: str = ""
+    let got_state: str = ""
+    for (k, v) in pairs {
+        if k == "error" {
+            err = v.clone()
+        } else if k == "error_description" {
+            if err.is_empty() {
+                err = v.clone()
+            }
+        } else if k == "code" {
+            code = v.clone()
+        } else if k == "state" {
+            got_state = v.clone()
+        }
+    }
+    if !err.is_empty() {
+        return .Err("sign-in was refused: ${clean_text(err.clone(), 100u64)}".clone())
+    }
+    if got_state.is_empty() || got_state != pending.state {
+        return .Err("sign-in answer had a wrong state value; refused".clone())
+    }
+    if code.is_empty() {
+        return .Err("sign-in answer had no authorization code".clone())
+    }
+    let now_ms: u64 = wall_clock_ms()
+    let tok_res: Result<StoredToken, str> = oauth_exchange_code(pending.clone(), code.clone(), now_ms)
+    let tok: StoredToken = match move tok_res {
+        .Ok(t) => t,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    if token_path.is_empty() {
+        return .Err("no data folder is available to save the sign-in".clone())
+    }
+    match save_token_at(token_path.clone(), tok.resource.clone(), tok.clone()) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    .Ok(tok.clone())
+}
+
+/// A listener kept beside the pending sign-in. Linear so it is always closed.
+pub linear struct SignInSession {
+    pub pending: PendingSignIn
+    pub port: u16
+    priv listener: Option<LoopbackListener>
+}
+
+pub fn SignInSession.close(move s: SignInSession) needs { std.sys.Net } {
+    let SignInSession { pending: _, port: _, listener } = move s
+    match move listener {
+        .Some(l) => l.close(),
+        .None => {},
+    }
+}
+
+/// Wait for the browser's answer on the loopback listener and finish the
+/// token exchange. Closes the listener and consumes the session.
+pub fn SignInSession.wait_and_finish(move s: SignInSession, token_path: str, timeout_ms: u64, cancelled: () -> bool) -> Result<StoredToken, str> needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let SignInSession { pending, port: _, listener } = move s
+    let l: LoopbackListener = match move listener {
+        .Some(v) => v,
+        .None => return .Err("the sign-in listener is closed".clone()),
+    }
+    let query_res: Result<str, str> = l.wait_callback(timeout_ms, cancelled)
+    l.close()
+    let query: str = match move query_res {
+        .Ok(q) => q.clone(),
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    complete_sign_in(pending.clone(), query.clone(), token_path)
+}
+
+/// Discover, register or use the configured client id, open the loopback
+/// listener and build the authorization URL. Does not open a browser; the
+/// caller does that only after the user chose to sign in.
+pub fn prepare_sign_in(
+    server_name: str,
+    server_url: str,
+    configured_client_id: str,
+) -> Result<SignInSession, str> needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } {
+    if token_file_path() is .None {
+        return .Err("no data folder is available to save the sign-in (HOME is not set)".clone())
+    }
+    match parse_safe_url(server_url.clone()) {
+        .Ok(_) => {},
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let req = transport.Request.new(server_url.clone())
+    req.method = "POST".clone()
+    req.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+    req.headers.push(transport.Header { name: "Accept", value: "application/json, text/event-stream" })
+    req.headers.push(transport.Header { name: "User-Agent", value: "bloodrun/0.1 (mcp)" })
+    req.body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodrun\",\"version\":\"0.1.0\"}}}")
+    let probe: transport.CompleteResponse = match transport.complete(req, 15_000_000_000u64, 64u64 * 1024u64) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("could not reach the server: ${transport.CompleteError.message(e)}".clone()),
+    }
+    if probe.status != 401u64 {
+        if probe.status >= 200u64 && probe.status < 300u64 {
+            return .Err("this server does not ask for a login".clone())
+        }
+        return .Err("the server did not ask for a login (HTTP ${probe.status})".clone())
+    }
+    let www: str = match transport.CompleteResponse.header(probe.clone(), "www-authenticate") {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+    let disc_res: Result<Discovery, str> = oauth_discover(server_url.clone(), www.clone())
+    let disc0: Discovery = match move disc_res {
+        .Ok(d) => d,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let disc: Discovery = disc0
+    let lres: Result<LoopbackListener, str> = oauth_loopback_open()
+    let listener: LoopbackListener = match move lres {
+        .Ok(l) => l,
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let port: u16 = match listener.port() {
+        .Ok(p) => p,
+        .Err(msg) => {
+            listener.close()
+            return .Err(msg.clone())
+        },
+    }
+    let redirect_uri: str = "http://127.0.0.1:${port}/callback"
+    let client_id: str = configured_client_id.trim().clone()
+    let client_secret: str = ""
+    if client_id.is_empty() {
+        if disc.registration_endpoint.is_empty() {
+            listener.close()
+            return .Err("the sign-in server offers no client registration; set client_id for ${server_name} in settings".clone())
+        }
+        let reg_res: Result<(str, str), str> = oauth_register_client(disc.registration_endpoint.clone(), redirect_uri.clone())
+        match move reg_res {
+            .Ok((cid, secret)) => {
+                client_id = cid.clone()
+                client_secret = secret.clone()
+            },
+            .Err(msg) => {
+                listener.close()
+                return .Err(msg.clone())
+            },
+        }
+    }
+    let verifier_res: Result<str, str> = oauth_random_verifier()
+    let verifier: str = match move verifier_res {
+        .Ok(v) => v,
+        .Err(msg) => {
+            listener.close()
+            return .Err(msg.clone())
+        },
+    }
+    let state_res: Result<str, str> = oauth_random_state()
+    let state: str = match move state_res {
+        .Ok(v) => v,
+        .Err(msg) => {
+            listener.close()
+            return .Err(msg.clone())
+        },
+    }
+    let challenge: str = oauth_pkce_challenge(verifier.clone())
+    let auth_url: str = match oauth_build_auth_url(disc.clone(), client_id.clone(), redirect_uri.clone(), state.clone(), challenge.clone(), "".clone()) {
+        .Ok(u) => u,
+        .Err(msg) => {
+            listener.close()
+            return .Err(msg.clone())
+        },
+    }
+    let pending: PendingSignIn = PendingSignIn {
+        server_url: server_url.clone(),
+        resource: if disc.resource.is_empty() { oauth_canonical_resource(server_url.clone()) } else { disc.resource.clone() },
+        redirect_uri: redirect_uri.clone(),
+        state: state.clone(),
+        code_verifier: verifier.clone(),
+        client_id: client_id.clone(),
+        client_secret: client_secret.clone(),
+        auth_url: auth_url.clone(),
+        discovery: disc.clone(),
+    }
+    .Ok(SignInSession { pending: pending.clone(), port: port, listener: .Some(move listener) })
+}
+
+/// Sign out for one server: revoke at the issuer when it offers revocation,
+/// then remove the saved token for that resource. Returns a short note.
+pub fn sign_out_server(token_path: str, url: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let want: str = oauth_canonical_resource(url.clone())
+    let found: Result<Option<StoredToken>, str> = load_token_at(token_path.clone(), want.clone())
+    let tok_opt: Option<StoredToken> = match move found {
+        .Ok(t) => t,
+        .Err(msg) => return (false, msg.clone()),
+    }
+    let revoke_note: str = ""
+    match tok_opt {
+        .Some(t) => {
+            if t.resource == want {
+                revoke_note = oauth_revoke(t.clone())
+            }
+        },
+        .None => {},
+    }
+    match remove_token_at(token_path.clone(), want) {
+        .Ok(_) => (true, revoke_note.clone()),
+        .Err(msg) => (false, msg.clone()),
+    }
+}

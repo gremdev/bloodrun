@@ -1,0 +1,132 @@
+namespace core
+
+priv fn l_home(base: str) -> () needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", base.clone())
+    std.sys.Env.Test.unset("BLOODRUN_HOME")
+    std.sys.Env.Test.unset("BLOODRUN_DATA_HOME")
+    std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+    std.sys.Env.Test.unset("XDG_DATA_HOME")
+    std.sys.Env.Test.set("TERM", "xterm-test")
+    std.sys.Env.Test.set("TERM_PROGRAM", "TestTerm")
+    std.sys.Env.Test.set("COLUMNS", "100")
+    std.sys.Env.Test.set("LINES", "30")
+}
+
+test "log writes private lines, hides fake keys and never writes when off" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("brlog-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.path.join(tmp.path().clone(), "home")
+        l_home(home.clone())
+        log_start(APP_VERSION_TEXT, true)
+        log_event("ERROR", APP_VERSION_TEXT, "TEST", "a fake key sk-LIVE-FAKE-123456 leaked here", true)
+        log_event("ERROR", APP_VERSION_TEXT, "TEST", "api_key=sk-OTHER-FAKE-999 and token: abcdefghijk", true)
+        log_event("ERROR", APP_VERSION_TEXT, "TEST", "path ${home}/.bloodrun/config.toml", true)
+        log_event("INFO", APP_VERSION_TEXT, "OFF", "must not appear", false)
+        log_stop(APP_VERSION_TEXT, 0u8, true)
+        let path = log_path()
+        let today = today_date_text()
+        assert path == "${home}/.bloodrun/logs/${today}.log"
+        let dir_st = std.sys.Fs.lstat(logs_dir())?
+        if dir_st.mode != 0u16 { assert (dir_st.mode & 0o777u16) == 0o700u16 }
+        let st = std.sys.Fs.lstat(path.clone())?
+        if st.mode != 0u16 { assert (st.mode & 0o777u16) == 0o600u16 }
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains(" START ")
+        assert text.contains(" STOP ")
+        assert text.contains(APP_VERSION_TEXT)
+        assert text.contains("os=")
+        assert text.contains("terminal=TestTerm")
+        assert text.contains("size=100x30")
+        assert text.contains("TEST")
+        assert text.contains("~/.bloodrun/config.toml")
+        assert !text.contains("sk-LIVE-FAKE-123456")
+        assert !text.contains("sk-OTHER-FAKE-999")
+        assert !text.contains("abcdefghijk")
+        assert !text.contains("must not appear")
+        assert !text.contains(home.clone())
+        // Local only: no network code here, nothing was sent.
+        let lines = text.split("\n")
+        let non_empty: u64 = 0u64
+        for line in lines {
+            if !line.is_empty() { non_empty += 1u64 }
+        }
+        assert non_empty >= 5u64
+    }
+}
+
+test "daily log caps at 2 MB, prunes older than 14 days, and report spans dates" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("brlogrot-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.path.join(tmp.path().clone(), "home")
+        l_home(home.clone())
+        // 1) Retention: 15-day-old deleted, 13-day-old kept, non-date file kept.
+        let ldir = logs_dir()
+        assert ensure_private_dir(ldir.clone()) is .Ok(_)
+        let today_days = epoch_days_now()
+        let d_old = date_from_epoch_days(today_days - 15i64)
+        let d_keep = date_from_epoch_days(today_days - 13i64)
+        let f_old = log_path_for_date(d_old)
+        let f_keep = log_path_for_date(d_keep)
+        let f_other = std.path.join(ldir.clone(), "notes.txt")
+        std.sys.Fs.write(f_old.clone(), std.bytes.of_str("old\n"))?
+        std.sys.Fs.write(f_keep.clone(), std.bytes.of_str("2026-01-01T00:00:00Z INFO 0.1.0 PREV from previous day\n"))?
+        std.sys.Fs.write(f_other.clone(), std.bytes.of_str("keep me\n"))?
+        let removed = prune_old_logs(ldir.clone(), today_days)
+        assert removed == 1u64
+        assert !(std.sys.Fs.exists(f_old)?)
+        assert std.sys.Fs.exists(f_keep)?
+        assert std.sys.Fs.exists(f_other)?
+        // 2) CRASH line + report spanning previous day and today (<= 50 lines).
+        log_crash(APP_VERSION_TEXT, "fake crash trace", true)
+        let cur_text = std.sys.Fs.read_text(log_path())?
+        assert cur_text.contains(" CRASH ")
+        assert cur_text.contains("fake crash trace")
+        let rep = report_text(APP_VERSION_TEXT)
+        assert rep.starts_with("${REPORT_FIRST_LINE}\n")
+        assert rep.contains("version: ${APP_VERSION_TEXT}")
+        assert rep.contains("os: ")
+        assert rep.contains("terminal: TestTerm")
+        assert rep.contains("PREV from previous day")
+        assert rep.contains("CRASH")
+        // 3) Daily 2 MB cap stops growing past LOG_MAX_BYTES.
+        let filler = ""
+        for _ in 0..60 {
+            filler.push("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        }
+        let i: u64 = 0u64
+        while i < 800u64 {
+            log_event("INFO", APP_VERSION_TEXT, "BIG", filler.clone(), true)
+            i += 1u64
+        }
+        let cur = std.sys.Fs.lstat(log_path())?
+        assert cur.len <= LOG_MAX_BYTES
+        assert cur.len > 1_900_000u64
+        let rep2 = report_text(APP_VERSION_TEXT)
+        let big_lines: u64 = 0u64
+        for line in rep2.split("\n") {
+            if line.contains(" BIG ") { big_lines += 1u64 }
+        }
+        assert big_lines == 50u64
+    }
+}
+
+test "next start notes an abnormal previous run with its chat id" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("brlogab-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = std.path.join(tmp.path().clone(), "home")
+        l_home(home.clone())
+        log_start(APP_VERSION_TEXT, true)
+        log_set_chat("chat-fake-77", true)
+        // No log_stop: the previous run ended without a normal stop.
+        log_start(APP_VERSION_TEXT, true)
+        let text = std.sys.Fs.read_text(log_path())?
+        assert text.contains("ABEND")
+        assert text.contains("did not end normally")
+        assert text.contains("chat-fake-77")
+        log_stop(APP_VERSION_TEXT, 0u8, true)
+        assert !(std.sys.Fs.exists(last_run_path())?)
+    }
+}

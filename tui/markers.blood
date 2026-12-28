@@ -87,6 +87,189 @@ pub fn attachment_number(marker: str) -> u32 {
     if n > 4294967295u64 { 0u32 } else { n.to_u32() }
 }
 
+/// Files above this size do not become attachments from paste or drag; the
+/// content would not be sent. Matches the read tool media limit.
+pub const ATTACH_MAX_CONTENT_BYTES: u64 = 16u64 * 1024u64 * 1024u64;
+/// Longest attachment name shown in a sent chat message, in cells.
+pub const ATTACH_NAME_MAX_COLS: u64 = 32u64;
+
+/// Cut a long name in the middle with an ellipsis so the start and end stay.
+pub fn shorten_middle(text: str, max_cells: u64) -> str {
+    if cell_width(text) <= max_cells {
+        return text.clone()
+    }
+    if max_cells <= 1u64 {
+        return "…"
+    }
+    let budget = max_cells - 1u64
+    let front_budget = (budget + 1u64) / 2u64
+    let front = ""
+    let used = 0u64
+    let pos = 0u64
+    while pos < text.len() {
+        let nxt = next_grapheme(text, pos)
+        if nxt <= pos {
+            break
+        }
+        let w = ui.tokens.cluster_width_with(text, pos, nxt, ui.tokens.WidthMethod.Unicode)
+        if used + w > front_budget {
+            break
+        }
+        front.push(text[pos..nxt])
+        used += w
+        pos = nxt
+    }
+    let tail_budget = budget - used
+    let tail_used = 0u64
+    let end = text.len()
+    while end > pos {
+        let prev = prev_grapheme(text, end)
+        if prev >= end {
+            break
+        }
+        let w = ui.tokens.cluster_width_with(text, prev, end, ui.tokens.WidthMethod.Unicode)
+        if tail_used + w > tail_budget {
+            break
+        }
+        tail_used += w
+        end = prev
+    }
+    if end < pos {
+        end = pos
+    }
+    "${front}…${text[end..text.len()].clone()}"
+}
+
+/// Label for an attachment in the sent user message in the chat.
+pub fn attachment_chat_label(number: u32, name: str) -> str {
+    let clean = clean_text(name)
+    let short = shorten_middle(clean, ATTACH_NAME_MAX_COLS)
+    "[attachment ${number}: ${short}]"
+}
+
+/// Replace `[attachment N]` markers in text with labels that show the name.
+pub fn attachment_labels_for_text(text: str, attachments: [Attachment]) -> str {
+    let out = ""
+    let n = text.len()
+    let seg = 0u64
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == 91u8 {
+            match marker_end_at(text, i) {
+                .Some(end) => {
+                    let marker = text[i..end].clone()
+                    let number = attachment_number(marker.clone())
+                    if number > 0u32 {
+                        out.push(text[seg..i].clone())
+                        let found = false
+                        for a in attachments {
+                            if a.number == number {
+                                out.push(attachment_chat_label(number, a.name.clone()))
+                                found = true
+                                break
+                            }
+                        }
+                        if !found {
+                            out.push(marker)
+                        }
+                        i = end
+                        seg = end
+                        continue
+                    }
+                },
+                .None => {},
+            }
+        }
+        i += 1u64
+    }
+    out.push(text[seg..n].clone())
+    out
+}
+
+/// What kind of file a pasted path points to: image, pdf, text, file (binary),
+/// folder, large, or empty when it does not exist.
+@derive(Eq, Show)
+pub struct PathClass {
+    pub kind: str,
+    pub size: u64,
+}
+
+/// Classify a path token the same way add_path_attachment does.
+pub fn classify_pasted_path(s: SessionState, tok: str) -> PathClass needs { std.sys.Fs } {
+    let path = match existing_project_path(s, tok.clone()) {
+        .Some(p) => p,
+        .None => return PathClass { kind: "", size: 0u64 },
+    }
+    let full = if path.starts_with("/") || s.project_dir.is_empty() {
+        path.clone()
+    } else {
+        std.path.join(s.project_dir.clone(), path.clone())
+    }
+    let st = match try std.sys.Fs.stat(full.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return PathClass { kind: "", size: 0u64 },
+    }
+    if st.kind == std.sys.FileKind.Dir {
+        return PathClass { kind: "folder", size: st.len }
+    }
+    if st.len > ATTACH_MAX_CONTENT_BYTES {
+        return PathClass { kind: "large", size: st.len }
+    }
+    let img = image_mime_for_name(path.clone())
+    let head = read_head(full.clone(), 512u64)
+    let low = std.text.lower(path.clone())
+    let pdf_named = low.ends_with(".pdf")
+    let pdf_magic = head.len() >= 5u64 && head[0] == 37u8 && head[1] == 80u8 && head[2] == 68u8 && head[3] == 70u8 && head[4] == 45u8
+    if !img.is_empty() {
+        return PathClass { kind: "image", size: st.len }
+    }
+    if pdf_named || pdf_magic {
+        return PathClass { kind: "pdf", size: st.len }
+    }
+    let magic = image_mime_for_bytes(head.view_of())
+    if !magic.is_empty() {
+        return PathClass { kind: "image", size: st.len }
+    }
+    if looks_binary(head.view_of()) {
+        return PathClass { kind: "file", size: st.len }
+    }
+    PathClass { kind: "text", size: st.len }
+}
+
+/// Pure rule for a pasted or dragged path: only content that is really sent
+/// becomes an attachment. Text files stay text after other text on the line;
+/// images and PDFs always attach. Folders, binaries and too-large files stay text.
+pub fn pasted_path_should_attach(kind: str, size: u64, has_text_before: bool) -> bool {
+    if size > ATTACH_MAX_CONTENT_BYTES {
+        return false
+    }
+    if kind == "image" || kind == "pdf" {
+        return true
+    }
+    if kind == "text" {
+        return !has_text_before
+    }
+    false
+}
+
+/// True when the box already has other text on the cursor line before the cursor.
+pub fn composer_line_has_text_before_cursor(s: SessionState) -> bool {
+    let text = s.composer.text
+    let len = text.len()
+    let cur = if s.composer.cursor > len { len } else { s.composer.cursor }
+    let cur = text.floor_char_boundary(cur)
+    let start = 0u64
+    let k = cur
+    while k > 0u64 {
+        k -= 1u64
+        if text.byte(k) == 10u8 {
+            start = k + 1u64
+            break
+        }
+    }
+    !text[start..cur].trim().is_empty()
+}
+
 /// Format a short byte size such as `12B`, `4.2k`, `3.1M`.
 pub fn format_size(n: u64) -> str {
     if n < 1024u64 {
@@ -200,7 +383,7 @@ priv fn hex_value(b: u8) -> i64 {
 /// True when `s` starts with `file://` in any ASCII case.
 pub fn is_file_url(s: str) -> bool {
     let t = s.trim()
-    t.len() >= 7u64 && std.text.lower(t[0u64..7u64].clone()) == "file://"
+    starts_with_ci(t, "file://")
 }
 
 /// Decode a `file://` URL or return a plain path token unchanged.
@@ -210,7 +393,7 @@ pub fn decode_file_token(tok: str) -> str {
         return s.clone()
     }
     let rest = s[7u64..s.len()].clone()
-    let raw = if rest.len() >= 10u64 && std.text.lower(rest[0u64..10u64].clone()) == "localhost/" {
+    let raw = if starts_with_ci(rest.clone(), "localhost/") {
         rest[9u64..rest.len()].clone()
     } else if rest.starts_with("/") {
         rest
@@ -333,6 +516,8 @@ priv fn read_head(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } {
 }
 
 /// Add a file or folder at `tok` to the attachment strip and return its marker.
+/// PDFs get kind "pdf": files are sent when the model takes PDF, otherwise
+/// their page text is extracted now so the strip can say so.
 pub fn add_path_attachment(mut s: SessionState, tok: str) -> Option<str> needs { std.sys.Fs } {
     let path = match existing_project_path(s, tok.clone()) {
         .Some(p) => p,
@@ -354,18 +539,37 @@ pub fn add_path_attachment(mut s: SessionState, tok: str) -> Option<str> needs {
     let detail = ""
     let mime = ""
     let name_only = false
+    let size = st.len
+    let pdf_text = ""
+    let pdf_status = ""
+    let pdf_pages = 0u64
+    let pdf_total = 0u64
+    let pdf_error = ""
     if st.kind == std.sys.FileKind.Dir {
         kind = "folder"
         detail = "folder"
     } else {
         let img = image_mime_for_name(path.clone())
-        if !img.is_empty() {
+        let head = read_head(full.clone(), 512u64)
+        let low = std.text.lower(path.clone())
+        let pdf_named = low.ends_with(".pdf")
+        let pdf_magic = head.len() >= 5u64 && head[0] == 37u8 && head[1] == 80u8 && head[2] == 68u8 && head[3] == 70u8 && head[4] == 45u8
+        if (!img.is_empty()) {
             mime = img
             kind = "image"
             let d = format_size(st.len)
             detail = "image, ${d}"
+        } else if pdf_named || pdf_magic {
+            kind = "pdf"
+            mime = "application/pdf".clone()
+            let d = format_size(st.len)
+            if s.model_accepts_pdf {
+                detail = "pdf, ${d}"
+            } else {
+                pdf_status = "pending".clone()
+                detail = "pdf, ${d}, reading text"
+            }
         } else {
-            let head = read_head(full.clone(), 512u64)
             let magic = image_mime_for_bytes(head.view_of())
             if !magic.is_empty() {
                 mime = magic
@@ -396,6 +600,12 @@ pub fn add_path_attachment(mut s: SessionState, tok: str) -> Option<str> needs {
         kind,
         mime,
         name_only,
+        size,
+        pdf_text,
+        pdf_status,
+        pdf_pages,
+        pdf_total,
+        pdf_error,
     })
     .Some("[attachment ${number}]")
 }
@@ -418,18 +628,115 @@ pub fn add_blob_attachment(mut s: SessionState, name: str, mime: str, blob: str,
         kind: "image",
         mime: mime.clone(),
         name_only: false,
+        size,
+        pdf_text: "",
+        pdf_status: "",
+        pdf_pages: 0u64,
+        pdf_total: 0u64,
+        pdf_error: "",
     })
     "[attachment ${number}]"
 }
 
-/// Refresh whether each image attachment is supported by the current model.
-pub fn refresh_attachment_support(mut s: SessionState, accepts_images: bool) {
+/// Refresh whether each attachment is supported by the current model.
+/// A PDF on a model without PDF input is queued for text extraction (see
+/// queue_pdf_jobs and apply_pdf_result) so the strip can say that text is
+/// sent, or that it is a scan with no text.
+pub fn refresh_attachment_support(mut s: SessionState, accepts_images: bool, accepts_pdf: bool) {
     s.model_accepts_images = accepts_images
+    s.model_accepts_pdf = accepts_pdf
     for i in 0u64..s.attachments.len() {
         if s.attachments[i].kind == "image" {
             let bad = !accepts_images
             s.attachments[i].unsupported = bad
             s.attachments[i].unsupported_reason = if bad { "model cannot see images" } else { "" }
+        } else if s.attachments[i].kind == "pdf" {
+            let d = format_size(s.attachments[i].size)
+            if accepts_pdf {
+                s.attachments[i].unsupported = false
+                s.attachments[i].unsupported_reason = ""
+                s.attachments[i].detail = "pdf, ${d}"
+            } else if s.attachments[i].pdf_status == "text" && !s.attachments[i].pdf_text.is_empty() {
+                s.attachments[i].detail = "pdf, ${d}, text sent"
+            } else if s.attachments[i].pdf_status == "scan" {
+                s.attachments[i].detail = "pdf, ${d}, scan: no text"
+            } else if s.attachments[i].pdf_status == "error" {
+                s.attachments[i].detail = "pdf, ${d}, text not extracted"
+            } else if s.attachments[i].pdf_status == "queued" {
+                s.attachments[i].detail = "pdf, ${d}, reading text"
+            } else {
+                s.attachments[i].pdf_status = "pending".clone()
+                s.attachments[i].detail = "pdf, ${d}, reading text"
+            }
+        }
+    }
+}
+
+/// Full path of an attachment for reading from disk.
+pub fn attachment_full_path(path: str, project_dir: str) -> str {
+    if path.starts_with("/") || project_dir.is_empty() {
+        path.clone()
+    } else {
+        std.path.join(project_dir.clone(), path.clone())
+    }
+}
+
+/// Attachments whose PDF text still needs reading. Marks each as queued so
+/// it is asked for once; returns (attachment number, full path) pairs.
+/// Only PDFs counted in a message being sent are read (a message holding the
+/// attachment marker is in the composer), so opening a chat never starts work.
+/// At most `max_jobs` are marked and returned per call.
+pub fn queue_pdf_jobs(mut s: SessionState, max_jobs: u64 = 4096u64) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    if max_jobs == 0u64 {
+        return out
+    }
+    for i in 0u64..s.attachments.len() {
+        if out.len() >= max_jobs {
+            break
+        }
+        if s.attachments[i].kind == "pdf" && !s.model_accepts_pdf && s.attachments[i].pdf_status == "pending" && !s.attachments[i].path.is_empty() && s.composer.text.contains("[attachment ${s.attachments[i].number}]") {
+            s.attachments[i].pdf_status = "queued".clone()
+            out.push((s.attachments[i].number, attachment_full_path(s.attachments[i].path.clone(), s.project_dir.clone())))
+        }
+    }
+    out
+}
+
+/// Put a queued PDF attachment back to pending after the job could not be sent.
+pub fn reset_pdf_job(mut s: SessionState, number: u32) {
+    for i in 0u64..s.attachments.len() {
+        if s.attachments[i].number == number && s.attachments[i].kind == "pdf" && s.attachments[i].pdf_status == "queued" {
+            s.attachments[i].pdf_status = "pending".clone()
+            return
+        }
+    }
+}
+
+/// Put a finished PDF text extraction onto the matching attachment.
+pub fn apply_pdf_result(mut s: SessionState, number: u32, ex: PdfExtract) {
+    for i in 0u64..s.attachments.len() {
+        if s.attachments[i].number == number && s.attachments[i].kind == "pdf" {
+            let d = format_size(s.attachments[i].size)
+            if !ex.ok {
+                s.attachments[i].pdf_status = "error".clone()
+                s.attachments[i].pdf_text = ""
+                s.attachments[i].pdf_error = ex.error.clone()
+                s.attachments[i].detail = if s.model_accepts_pdf { "pdf, ${d}" } else { "pdf, ${d}, text not extracted" }
+            } else if ex.scan || ex.text.is_empty() {
+                s.attachments[i].pdf_status = "scan".clone()
+                s.attachments[i].pdf_text = ""
+                s.attachments[i].pdf_pages = ex.pages
+                s.attachments[i].pdf_total = ex.total
+                s.attachments[i].detail = if s.model_accepts_pdf { "pdf, ${d}" } else { "pdf, ${d}, scan: no text" }
+            } else {
+                s.attachments[i].pdf_status = "text".clone()
+                s.attachments[i].pdf_text = ex.text.clone()
+                s.attachments[i].pdf_pages = ex.pages
+                s.attachments[i].pdf_total = ex.total
+                s.attachments[i].detail = if s.model_accepts_pdf { "pdf, ${d}" } else { "pdf, ${d}, text sent" }
+            }
+            return
         }
     }
 }
@@ -557,9 +864,9 @@ pub fn remove_attachment_both(mut s: SessionState, number: u32) {
     }
 }
 
-/// Text shown in the transcript for a saved user entry: attachment labels map back
-/// to their markers and generated file/paste content blocks stay out of the chat.
-pub fn display_user_blocks(blocks: [core.Block]) -> str {
+/// Text shown in the transcript for a saved user entry with attachment markers
+/// still as markers; generated file/paste content blocks stay out of the chat.
+pub fn user_blocks_with_markers(blocks: [core.Block]) -> str {
     let out = ""
     let skip_next = false
     for b in blocks {
@@ -576,6 +883,49 @@ pub fn display_user_blocks(blocks: [core.Block]) -> str {
                     let n = std.num.parse_u64(inner.trim().clone()) ?? 0u64
                     if n > 0u64 {
                         out.push("[attachment ${n}]")
+                    } else {
+                        out.push(text.clone())
+                    }
+                    skip_next = true
+                } else if trimmed.starts_with("[file: ") && trimmed.ends_with("]") {
+                    skip_next = true
+                } else if trimmed.starts_with("[pasted ") && trimmed.ends_with("]") {
+                    out.push(text.clone())
+                    skip_next = true
+                } else {
+                    out.push(text.clone())
+                }
+            },
+            core.Block.Media { .. } => {
+                skip_next = false
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Text shown in the transcript for a saved user entry: attachment labels stay
+/// with their file name (long names cut in the middle), and generated file/paste
+/// content blocks stay out of the chat.
+pub fn display_user_blocks(blocks: [core.Block]) -> str {
+    let out = ""
+    let skip_next = false
+    for b in blocks {
+        match b {
+            core.Block.Text { text } => {
+                if skip_next {
+                    skip_next = false
+                    continue
+                }
+                let trimmed = text.trim()
+                if trimmed.starts_with("[attachment ") && trimmed.contains(": ") && trimmed.ends_with("]") {
+                    let colon = trimmed.find(": ") ?? 0u64
+                    let inner = if colon > 12u64 { trimmed[12u64..colon].clone() } else { "".clone() }
+                    let n = std.num.parse_u64(inner.trim().clone()) ?? 0u64
+                    if n > 0u64 && colon + 2u64 <= trimmed.len() - 1u64 {
+                        let name = trimmed[colon + 2u64..trimmed.len() - 1u64].clone()
+                        out.push(attachment_chat_label(n.to_u32(), name))
                     } else {
                         out.push(text.clone())
                     }

@@ -108,6 +108,9 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(3.0)
             self._send(200, TAVILY_JSON)
             return
+        if path == "/unicode-boundary":
+            self._send(200, ("a" * 199) + "é<div>ok</div>", "text/plain; charset=utf-8")
+            return
         if path == "/page":
             self._send(200, PAGE_HTML, "text/html; charset=utf-8")
             return

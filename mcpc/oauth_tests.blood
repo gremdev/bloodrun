@@ -1,0 +1,860 @@
+namespace mcpc
+
+// Sign-in tests use only the local fake OAuth + MCP server in
+// `http_test_server.py` on 127.0.0.1. No real service is contacted and no
+// browser is opened; a tiny python process plays the browser.
+
+@derive(Show)
+priv struct OAuthTestError {
+    reason: str,
+}
+
+priv fn oas_server_script() -> str needs { std.sys.Fs } fails { OAuthTestError } {
+    if std.sys.Fs.exists("mcpc/http_test_server.py") ?? false {
+        return "mcpc/http_test_server.py"
+    }
+    if std.sys.Fs.exists("http_test_server.py") ?? false {
+        return "http_test_server.py"
+    }
+    fail OAuthTestError { reason: "http_test_server.py not found" }
+}
+
+priv fn oas_start_server(log_path: str) -> (std.sys.IoChild, str, u16) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, OAuthTestError } {
+    let script: str = oas_server_script()?
+    let cmd = std.sys.command("python3")
+    cmd.args.push(script)
+    cmd.args.push("--port")
+    cmd.args.push("0")
+    cmd.args.push("--parent-pid")
+    cmd.args.push("${std.sys.Process.pid()}")
+    if !log_path.is_empty() {
+        cmd.args.push("--log")
+        cmd.args.push(log_path.clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    errdefer std.sys.IoChild.abort(move child)
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_within(mut buf, 5_000_000_000)?
+        if n == 0u64 {
+            fail OAuthTestError { reason: "fake server exited before its first line" }
+        }
+        if buf.len() > 4096u64 {
+            fail OAuthTestError { reason: "fake server line too long" }
+        }
+        let nl = std.bytes.find_byte_opt(buf.view_of(), 10u8)
+        if nl is .Some(pos) {
+            let line = std.text.from_utf8_slice(buf.view_of()[0..pos])?
+            if !line.starts_with("PORT=") {
+                fail OAuthTestError { reason: "unexpected fake server line" }
+            }
+            let sp: u64 = line.find(" ") ?? line.len()
+            let port_text: str = line[5..sp].clone()
+            let port_num: u64 = std.num.parse_u64(port_text.clone()) ?? 0u64
+            if port_num == 0u64 || port_num > 65535u64 {
+                fail OAuthTestError { reason: "bad fake server port" }
+            }
+            let rest: str = if sp < line.len() { line[sp + 1u64..line.len()].clone() } else { "".clone() }
+            if !rest.starts_with("BASE=") {
+                fail OAuthTestError { reason: "fake server base missing" }
+            }
+            let base: str = rest[5..rest.len()].clone()
+            return (child, base.clone(), port_num.to_u16())
+        }
+    }
+}
+
+priv fn oas_control(base: str, cfg: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let req = transport.Request.new("${base}/control")
+    req.method = "POST".clone()
+    req.headers.push(transport.Header { name: "Content-Type", value: "application/json" })
+    req.body.push_str(cfg.clone())
+    match transport.complete(req, 5_000_000_000u64, 65536u64) {
+        .Ok(r) => std.text.from_utf8_lossy(r.body.view_of()),
+        .Err(_) => {
+            assert false
+            "".clone()
+        },
+    }
+}
+
+priv fn oas_browser_hit(auth_url: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let code: str = "import sys, urllib.request\nurllib.request.urlopen(sys.argv[1], timeout=20).read()\n"
+    let cmd = std.sys.command("python3")
+    cmd.args = ["-c", code, auth_url.clone()]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn oas_finish_sign_in(move session: SignInSession, token_path: str) -> StoredToken needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let browse = match try oas_browser_hit(session.pending.auth_url.clone()) {
+        .Ok(c) => c,
+        .Err(_) => {
+            session.close()
+            assert false
+            return StoredToken {}
+        },
+    }
+    defer std.sys.IoChild.abort(move browse)
+    match session.wait_and_finish(token_path.clone(), 20_000u64, { => false }) {
+        .Ok(t) => t,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("sign-in failed: ${msg}")
+            assert false
+            StoredToken {}
+        },
+    }
+}
+
+priv fn oas_finish_sign_in_with_favicon(move session: SignInSession, token_path: str, fav_url: str) -> StoredToken needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let fav_res: Result<std.sys.IoChild, std.sys.IoError> = try oas_browser_hit(fav_url.clone())
+    match move fav_res {
+        .Ok(fav) => {
+            std.sys.Clock.sleep(std.time.millis(80))
+            let token: StoredToken = oas_finish_sign_in(move session, token_path.clone())
+            std.sys.IoChild.abort(move fav)
+            token
+        },
+        .Err(_) => {
+            session.close()
+            assert false
+            StoredToken {}
+        },
+    }
+}
+
+priv fn oas_http_init(url: str) -> Result<str, Fail> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let conn: Conn = Conn.for_http(Server {
+        name: "remote".clone(),
+        program: "".clone(),
+        url: url.clone(),
+        origin: Origin.User,
+    })
+    let init_params: str = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodrun\",\"version\":\"0.1.0\"}}"
+    let out: Result<str, Fail> = conn.http_rpc("initialize".clone(), init_params.clone(), .Some(1u64), 5000u64, { move _ => () })
+    Conn.stop_owned(move conn)
+    out
+}
+
+priv fn oas_prepare(name: str, url: str, client_id: str) -> SignInSession needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } fails { OAuthTestError } {
+    match prepare_sign_in(name.clone(), url.clone(), client_id.clone()) {
+        .Ok(s) => s,
+        .Err(msg) => fail OAuthTestError { reason: msg.clone() },
+    }
+}
+
+priv fn oas_chmod(path: str, mode: u32) -> () needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadWrite) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return
+        },
+    }
+    let r: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, mode)
+    std.sys.Fs.close_quiet(move fd)
+    match move r {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+}
+
+priv fn oas_chmod_dir(path: str, mode: u32) -> () needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return
+        },
+    }
+    let r: Result<(), std.sys.IoError> = try std.sys.set_file_mode(fd, mode)
+    std.sys.Fs.close_quiet(move fd)
+    match move r {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+}
+
+priv fn oas_client(base: str, url: str, tmp: str) -> Client {
+    // The base is kept only so tests can show which server a client uses.
+    let _ = base
+    let spec = Server {
+        name: "remote".clone(),
+        program: "".clone(),
+        url: url.clone(),
+        origin: Origin.User,
+    }
+    let cfg: Config = Config {
+        servers: [spec.clone()],
+        spill_dir: std.path.join(tmp.clone(), "spill"),
+        store_root: "",
+        idle_stop_ms: 300000u64,
+    }
+    Client.new(cfg.clone())
+}
+
+test "oauth metadata parsing, safe URLs and PKCE helpers" {
+    provide { std.sys.Random.Live } {
+    match parse_safe_url("https://example.invalid/mcp") {
+        .Ok(w) => assert w.origin() == "https://example.invalid",
+        .Err(_) => assert false,
+    }
+    assert parse_safe_url("http://127.0.0.1:8080/mcp") is .Ok(_)
+    assert parse_safe_url("http://[::1]:8080/mcp") is .Ok(_)
+    assert parse_safe_url("http://localhost:1/mcp") is .Ok(_)
+    assert parse_safe_url("http://10.0.0.1/mcp") is .Err(_)
+    assert parse_safe_url("http://127.0.0.1.evil.example/mcp") is .Err(_)
+    assert parse_safe_url("https://user:pass@example.invalid/mcp") is .Err(_)
+    assert parse_safe_url("file:///etc/passwd") is .Err(_)
+    assert oauth_canonical_resource("https://example.invalid") == "https://example.invalid/"
+    assert oauth_canonical_resource("https://example.invalid/mcp#part") == "https://example.invalid/mcp"
+    assert oauth_same_origin("https://a.example/x", "https://a.example/y")
+    assert !oauth_same_origin("https://a.example/x", "https://a.example:444/x")
+    assert !oauth_same_origin("http://127.0.0.1:1/x", "http://127.0.0.1:2/x")
+
+    // RFC 7636 example verifier and challenge.
+    let verifier: str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert oauth_pkce_challenge(verifier.clone()) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let v: str = match oauth_random_verifier() {
+        .Ok(x) => x,
+        .Err(_) => {
+            assert false
+            "".clone()
+        },
+    }
+    assert v.len() >= 43u64 && v.len() <= 128u64
+    assert !v.contains("=") && !v.contains("+") && !v.contains("/")
+    let s: str = match oauth_random_state() {
+        .Ok(x) => x,
+        .Err(_) => {
+            assert false
+            "".clone()
+        },
+    }
+    assert s.len() == 32u64
+    match oauth_random_state() {
+        .Ok(other) => assert other != s,
+        .Err(_) => assert false,
+    }
+
+    assert oauth_query_pairs("code=a%20b&state=x+y") == [("code".clone(), "a b".clone()), ("state".clone(), "x y".clone())]
+    assert oauth_percent_decode("bad%zz") is .Err(_)
+    let hdr: str = "Bearer realm=\"fake\", error=\"invalid_token\", scope=\"mcp:read write\", resource_metadata=\"https://x.example/prm\""
+    assert oauth_www_authenticate_param(hdr.clone(), "error".clone()) == .Some("invalid_token")
+    assert oauth_www_authenticate_param(hdr.clone(), "scope".clone()) == .Some("mcp:read write")
+    assert oauth_www_authenticate_param(hdr.clone(), "resource_metadata".clone()) == .Some("https://x.example/prm")
+    assert oauth_www_authenticate_param("Basic abc", "error".clone()) is .None
+
+    let prm: str = "{\"resource\":\"https://a.example/mcp\",\"authorization_servers\":[\"https://a.example\"],\"scopes_supported\":[\"mcp:read\"]}"
+    match oauth_parse_prm(prm.clone(), "https://a.example/mcp") {
+        .Ok((res, servers, scopes)) => {
+            assert res == "https://a.example/mcp"
+            assert servers == ["https://a.example".clone()]
+            assert scopes == "mcp:read"
+        },
+        .Err(_) => assert false,
+    }
+    match oauth_parse_prm(prm.clone(), "https://b.example/mcp") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("different resource"),
+    }
+    match oauth_parse_prm("{\"authorization_servers\":[\"https://a.example\"]}".clone(), "https://a.example/mcp") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("no resource"),
+    }
+    let as_doc: str = "{\"issuer\":\"https://a.example\",\"authorization_endpoint\":\"https://a.example/auth\",\"token_endpoint\":\"https://a.example/token\",\"code_challenge_methods_supported\":[\"S256\"],\"registration_endpoint\":\"https://a.example/reg\"}"
+    match oauth_parse_as_metadata(as_doc.clone(), "https://a.example") {
+        .Ok(d) => {
+            assert d.authorization_endpoint == "https://a.example/auth"
+            assert d.registration_endpoint == "https://a.example/reg"
+        },
+        .Err(_) => assert false,
+    }
+    match oauth_parse_as_metadata(as_doc.clone(), "https://other.example") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("different issuer"),
+    }
+    let no_s256: str = "{\"issuer\":\"https://a.example\",\"authorization_endpoint\":\"https://a.example/auth\",\"token_endpoint\":\"https://a.example/token\",\"code_challenge_methods_supported\":[\"plain\"]}"
+    match oauth_parse_as_metadata(no_s256.clone(), "https://a.example") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("PKCE S256"),
+    }
+    // RFC 8414 allows endpoints on another origin than the issuer.
+    let cross_token: str = "{\"issuer\":\"https://a.example\",\"authorization_endpoint\":\"https://a.example/auth\",\"token_endpoint\":\"https://b.example/token\"}"
+    match oauth_parse_as_metadata(cross_token.clone(), "https://a.example") {
+        .Ok(d) => assert d.token_endpoint == "https://b.example/token",
+        .Err(_) => assert false,
+    }
+    let cross_revoke: str = "{\"issuer\":\"https://a.example\",\"authorization_endpoint\":\"https://a.example/auth\",\"token_endpoint\":\"https://a.example/token\",\"revocation_endpoint\":\"https://b.example/revoke\"}"
+    match oauth_parse_as_metadata(cross_revoke.clone(), "https://a.example") {
+        .Ok(d) => assert d.revocation_endpoint == "https://b.example/revoke",
+        .Err(_) => assert false,
+    }
+    let no_issuer: str = "{\"authorization_endpoint\":\"https://a.example/auth\",\"token_endpoint\":\"https://a.example/token\"}"
+    match oauth_parse_as_metadata(no_issuer.clone(), "https://a.example") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("no issuer"),
+    }
+    let other_issuer: str = "{\"issuer\":\"https://a.example/other\",\"authorization_endpoint\":\"https://a.example/auth\",\"token_endpoint\":\"https://a.example/token\"}"
+    match oauth_parse_as_metadata(other_issuer.clone(), "https://a.example") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("different issuer"),
+    }
+    let http_ep: str = "{\"issuer\":\"https://a.example\",\"authorization_endpoint\":\"http://a.example/auth\",\"token_endpoint\":\"https://a.example/token\"}"
+    match oauth_parse_as_metadata(http_ep.clone(), "https://a.example") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("only https"),
+    }
+    let http_token: str = "{\"issuer\":\"https://a.example\",\"authorization_endpoint\":\"https://a.example/auth\",\"token_endpoint\":\"http://b.example/token\"}"
+    match oauth_parse_as_metadata(http_token.clone(), "https://a.example") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("only https"),
+    }
+    let http_reg: str = "{\"issuer\":\"https://a.example\",\"authorization_endpoint\":\"https://a.example/auth\",\"token_endpoint\":\"https://a.example/token\",\"registration_endpoint\":\"http://b.example/reg\"}"
+    match oauth_parse_as_metadata(http_reg.clone(), "https://a.example") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("only https"),
+    }
+    let d = Discovery {
+        resource: "https://a.example/mcp".clone(),
+        authorization_endpoint: "https://a.example/auth?x=1".clone(),
+        scopes: "mcp:read".clone(),
+    }
+    let au: str = match oauth_build_auth_url(d.clone(), "cid".clone(), "http://127.0.0.1:1234/callback".clone(), "st".clone(), "ch".clone(), "") {
+        .Ok(u) => u,
+        .Err(_) => {
+            assert false
+            "".clone()
+        },
+    }
+    assert au.starts_with("https://a.example/auth?x=1&")
+    assert au.contains("response_type=code")
+    assert au.contains("client_id=cid")
+    assert au.contains("code_challenge=ch")
+    assert au.contains("code_challenge_method=S256")
+    assert au.contains("state=st")
+    assert au.contains("resource=https%3A%2F%2Fa.example%2Fmcp")
+    assert au.contains("scope=mcp%3Aread")
+    }
+}
+
+test "token file is private, scoped, never leaks in errors and refuses links or loose modes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mcpc-token-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.path.join(tmp.path().clone(), "data")
+        let path: str = std.path.join(dir.clone(), "mcp_tokens.json")
+        let url: str = "https://a.example/mcp"
+        let tok: StoredToken = StoredToken {
+            resource: url.clone(),
+            issuer: "https://a.example".clone(),
+            client_id: "client-1".clone(),
+            authorization_endpoint: "https://a.example/auth".clone(),
+            token_endpoint: "https://a.example/token".clone(),
+            revocation_endpoint: "https://a.example/revoke".clone(),
+            access_token: "at-secret-123456".clone(),
+            refresh_token: "rt-secret-abcdef".clone(),
+            expires_at_ms: 4_000_000_000_000u64,
+            updated_at_ms: 1000u64,
+        }
+        match save_token_at(path.clone(), url.clone(), tok.clone()) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        let dst = std.sys.Fs.lstat(dir.clone())?
+        assert (dst.mode & 0o777u16) == 0o700u16
+        let fst = std.sys.Fs.lstat(path.clone())?
+        assert (fst.mode & 0o777u16) == 0o600u16
+        match load_token_at(path.clone(), url.clone()) {
+            .Ok(.Some(t)) => {
+                assert t.access_token == "at-secret-123456"
+                assert t.refresh_token == "rt-secret-abcdef"
+                assert t.resource == url
+            },
+            _ => assert false,
+        }
+        // A saved entry whose recorded resource differs from its key is not
+        // treated as a sign-in for that URL.
+        let bad_tok: StoredToken = tok.clone()
+        bad_tok.resource = "https://other.example/mcp".clone()
+        match save_token_at(path.clone(), url.clone(), bad_tok.clone()) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        assert !has_saved_sign_in(path.clone(), url.clone())
+        match save_token_at(path.clone(), url.clone(), tok.clone()) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        assert has_saved_sign_in(path.clone(), url.clone())
+        assert load_token_at(path.clone(), "https://a.example/other") is .Ok(.None)
+        assert token_usable(StoredToken { access_token: "x".clone(), expires_at_ms: 100_000u64 }, 1_000u64)
+        assert !token_usable(StoredToken { access_token: "x".clone(), expires_at_ms: 20_000u64 }, 1_000u64)
+        assert token_usable(StoredToken { access_token: "x".clone(), refresh_token: "r".clone(), expires_at_ms: 1_000u64 }, 1_000u64)
+        assert !token_usable(StoredToken {}, 1_000u64)
+
+        // Loose permissions are refused and saving does not proceed.
+        oas_chmod(path.clone(), 0o644u32)
+        match load_token_at(path.clone(), url.clone()) {
+            .Ok(_) => assert false,
+            .Err(msg) => {
+                assert msg.contains("chmod 600")
+                assert !msg.contains("at-secret")
+            },
+        }
+        match save_token_at(path.clone(), url.clone(), tok.clone()) {
+            .Ok(_) => assert false,
+            .Err(msg) => {
+                assert msg.contains("chmod 600")
+                assert !msg.contains("at-secret")
+            },
+        }
+        oas_chmod(path.clone(), 0o600u32)
+        match load_token_at(path.clone(), url.clone()) {
+            .Ok(.Some(t)) => assert t.access_token == "at-secret-123456",
+            _ => assert false,
+        }
+
+        // A damaged file is never overwritten and its error has no token.
+        let damaged: str = "not json at-secret-123456 rt-secret-abcdef"
+        std.sys.write_text(path.clone(), damaged.clone())?
+        match load_token_at(path.clone(), url.clone()) {
+            .Ok(_) => assert false,
+            .Err(msg) => {
+                assert msg.contains("damaged")
+                assert !msg.contains("at-secret")
+                assert !msg.contains("rt-secret")
+            },
+        }
+        match save_token_at(path.clone(), url.clone(), tok.clone()) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert !msg.contains("at-secret"),
+        }
+        assert (std.sys.Fs.read_text(path.clone()) ?? "") == damaged
+
+        // Removing an entry works and keeps the file private.
+        std.sys.write_text(path.clone(), "{\"version\":1,\"entries\":{}}\n")?
+        match save_token_at(path.clone(), url.clone(), tok.clone()) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        match remove_token_at(path.clone(), url.clone()) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+        assert load_token_at(path.clone(), url.clone()) is .Ok(.None)
+        let fst2 = std.sys.Fs.lstat(path.clone())?
+        assert (fst2.mode & 0o777u16) == 0o600u16
+
+        // A symbolic link is refused for reading and writing.
+        let link: str = std.path.join(tmp.path().clone(), "link.json")
+        std.sys.Fs.symlink(path.clone(), link.clone())?
+        match load_token_at(link.clone(), url.clone()) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("symbolic link"),
+        }
+        match save_token_at(link.clone(), url.clone(), tok.clone()) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("symbolic link"),
+        }
+    }
+}
+
+test "remote MCP sign-in: discovery, PKCE, loopback, refresh, redirect guard and sign-out" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
+            let tmp = std.r#test.TempDir.with_prefix("mcpc-oauth-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let data: str = std.path.join(tmp.path().clone(), "data")
+            std.sys.Env.Test.set("BLOODRUN_DATA_HOME", data.clone())
+            std.sys.Env.Test.set("XDG_DATA_HOME", std.path.join(tmp.path().clone(), "xdg"))
+            std.sys.Env.Test.set("HOME", tmp.path().clone())
+            let log_path: str = std.path.join(tmp.path().clone(), "oauth.log")
+            let (server, base, _port) = oas_start_server(log_path.clone())?
+            defer std.sys.IoChild.abort(move server)
+            let url: str = "${base}/mcp"
+            let token_path: str = token_file_path() ?? ""
+            assert token_path == std.path.join(data.clone(), "mcp_tokens.json")
+            assert wall_clock_ms() > 1_600_000_000_000u64
+
+            // Settings accept a client_id for one server and know the key.
+            assert config.known_keys().contains("mcp_servers.client_id")
+            let (parsed, probs) = parse_servers("[mcp_servers.remote]\nurl = \"${url}\"\nclient_id = \"fixed-client\"\n", Origin.User, "user.toml")
+            assert probs.is_empty()
+            assert parsed.len() == 1u64 && parsed[0].client_id == "fixed-client"
+
+            // Before sign-in a call reports "needs sign-in" and starts nothing.
+            let c0: Client = oas_client(base.clone(), url.clone(), tmp.path().clone())
+            defer Client.close(move c0)
+            match Client.load_tools_for(mut c0, "remote".clone()) {
+                .Ok(_) => assert false,
+                .Err(f) => {
+                    assert f is Fail.NeedsSignIn { .. }
+                    let msg: str = Fail.message(f.clone())
+                    assert msg.contains("needs sign-in")
+                    assert msg.contains("/mcp")
+                    assert msg.contains("-p")
+                },
+            }
+            let log0: str = std.sys.Fs.read_text(log_path.clone()) ?? ""
+            assert log0.contains("\"path\": \"/mcp\"")
+            assert !log0.contains("\"has_auth\": true")
+            assert !log0.contains("/authorize")
+
+            // A metadata fetch with a token refuses a redirect to another host.
+            match oauth_fetch_json("${base}/redirect?to=http%3A%2F%2F127.0.0.1%3A1%2Fsteal".clone(), .Some("fake-token-1234".clone()), base.clone()) {
+                .Ok(_) => assert false,
+                .Err(msg) => assert msg.contains("refused a redirect"),
+            }
+
+            // The loopback listener gets a random nonzero port on 127.0.0.1.
+            let session: SignInSession = oas_prepare("remote".clone(), url.clone(), "")?
+            assert session.port > 0u16
+            assert session.pending.redirect_uri == "http://127.0.0.1:${session.port}/callback"
+            assert session.pending.redirect_uri.starts_with("http://127.0.0.1:")
+            assert session.pending.auth_url.contains("code_challenge_method=S256")
+            assert session.pending.auth_url.contains("code_challenge=")
+            assert session.pending.auth_url.contains("state=${session.pending.state}")
+            assert session.pending.auth_url.contains("resource=")
+            let au_low: str = std.text.lower(session.pending.auth_url.clone())
+            assert au_low.starts_with("http://127.0.0.1:")
+            // The verifier never travels in the browser URL.
+            assert !session.pending.auth_url.contains(session.pending.code_verifier.clone())
+            assert session.pending.client_id.starts_with("client-")
+
+            // Wrong state and error answers are refused without a token exchange.
+            let pending_wrong: PendingSignIn = session.pending.clone()
+            match complete_sign_in(pending_wrong.clone(), "code=abc&state=wrong".clone(), token_path.clone()) {
+                .Ok(_) => assert false,
+                .Err(msg) => assert msg.contains("wrong state"),
+            }
+            match complete_sign_in(pending_wrong, "error=access_denied&state=x".clone(), token_path.clone()) {
+                .Ok(_) => assert false,
+                .Err(msg) => assert msg.contains("refused"),
+            }
+            assert !has_saved_sign_in(token_path.clone(), url.clone())
+
+            // A stray request (like a favicon fetch) is answered 404 and does
+            // not end the wait for the real callback. A huge expires_in is
+            // clamped instead of overflowing u64.
+            let fav_url: str = "http://127.0.0.1:${session.port}/favicon.ico"
+            let _ = oas_control(base.clone(), "{\"expires_in\":18446744073709551615}".clone())
+            // The fake browser follows the authorization redirect to the loopback listener.
+            let stored: StoredToken = oas_finish_sign_in_with_favicon(move session, token_path.clone(), fav_url.clone())
+            let _ = oas_control(base.clone(), "{\"expires_in\":3600}".clone())
+            assert stored.resource == oauth_canonical_resource(url.clone())
+            assert stored.client_id.starts_with("client-")
+            assert stored.access_token.starts_with("at-")
+            assert stored.refresh_token.starts_with("rt-")
+            assert stored.token_endpoint == "${base}/token"
+            assert stored.expires_at_ms == 18446744073709551615u64
+            assert stored.updated_at_ms > 1_600_000_000_000u64
+            let fst = std.sys.Fs.lstat(token_path.clone())?
+            assert (fst.mode & 0o777u16) == 0o600u16
+            assert has_saved_sign_in(token_path.clone(), url.clone())
+            assert !has_saved_sign_in(token_path.clone(), "${base}/other")
+            let log1: str = std.sys.Fs.read_text(log_path.clone()) ?? ""
+            assert log1.contains("\"path\": \"/authorize\"")
+            assert log1.contains("\"path\": \"/token\"")
+            assert !log1.contains(stored.access_token.clone())
+            assert !log1.contains(stored.refresh_token.clone())
+
+            // The signed-in server lists and calls its tools over HTTP.
+            let c1: Client = oas_client(base.clone(), url.clone(), tmp.path().clone())
+            defer Client.close(move c1)
+            match Client.load_tools_for(mut c1, "remote".clone()) {
+                .Ok(n) => assert n == 2u64,
+                .Err(f) => {
+                    std.sys.Stdio.eprintln("tools failed: ${Fail.message(f.clone())}")
+                    assert false
+                },
+            }
+            assert !Client.needs_sign_in(c1, "remote".clone())
+            assert Client.ready_now(mut c1, "remote".clone())
+            assert c1.conns[0].tools.len() == 2u64
+            let info: ToolInfo = c1.conns[0].tools[0].clone()
+            assert info.name == "echo"
+            let call_args: str = "{\"text\":\"hi\"}"
+            let why: str = approval_why("remote".clone(), info.clone(), call_args.clone())
+            let appr: Approval = Approval.new("remote".clone(), "echo".clone(), info.fingerprint.clone(), call_args.clone(), why.clone())
+            let r_ok: ToolResult = c1.execute_plain("{\"action\":\"call\",\"server\":\"remote\",\"tool\":\"echo\",\"arguments\":{\"text\":\"hi\"}}", .Some(appr))
+            assert r_ok.ok
+            assert r_ok.text.contains("echo:hi:sess-1")
+            // An SSE answer with a progress notice still yields the result.
+            let sse_args: str = "{\"text\":\"sse\",\"sse\":true}"
+            let why_sse: str = approval_why("remote".clone(), info.clone(), sse_args.clone())
+            let appr_sse: Approval = Approval.new("remote".clone(), "echo".clone(), info.fingerprint.clone(), sse_args.clone(), why_sse.clone())
+            let r_sse: ToolResult = c1.execute_plain("{\"action\":\"call\",\"server\":\"remote\",\"tool\":\"echo\",\"arguments\":{\"text\":\"sse\",\"sse\":true}}", .Some(appr_sse))
+            assert r_sse.ok
+            assert r_sse.text.contains("echo:sse:sess-1")
+
+            // The per-request timeout setting reaches the HTTP exchange.
+            let _ = oas_control(base.clone(), "{\"delay_ms\":450}".clone())
+            let conn_to: Conn = Conn.for_http(Server {
+                name: "remote".clone(),
+                program: "".clone(),
+                url: url.clone(),
+                origin: Origin.User,
+            })
+            let init_params_to: str = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodrun\",\"version\":\"0.1.0\"}}"
+            let r_to: Result<str, Fail> = conn_to.http_rpc("initialize".clone(), init_params_to, .Some(1u64), 120u64, { move _ => () })
+            Conn.stop_owned(move conn_to)
+            let _ = oas_control(base.clone(), "{\"delay_ms\":0}".clone())
+            match move r_to {
+                .Ok(_) => assert false,
+                .Err(f) => {
+                    assert f is Fail.Http { .. }
+                    assert Fail.message(f.clone()).contains("timed out")
+                },
+            }
+
+            // Redirect to another host is refused and never carries the token.
+            let _ = oas_control(base.clone(), "{\"redirect_to\":\"http://127.0.0.1:1/steal\"}".clone())
+            let r_redir: Result<str, Fail> = oas_http_init(url.clone())
+            let _ = oas_control(base.clone(), "{\"redirect_to\":\"\"}".clone())
+            match move r_redir {
+                .Ok(_) => assert false,
+                .Err(f) => {
+                    let msg: str = Fail.message(f.clone())
+                    assert msg.contains("refused a redirect")
+                    assert !msg.contains(stored.access_token.clone())
+                },
+            }
+
+            // A server error that echoes the bearer token does not show it.
+            let _ = oas_control(base.clone(), "{\"fail_with_auth\":true}".clone())
+            let r_echo: Result<str, Fail> = oas_http_init(url.clone())
+            let _ = oas_control(base.clone(), "{\"fail_with_auth\":false}".clone())
+            match move r_echo {
+                .Ok(_) => assert false,
+                .Err(f) => {
+                    let msg: str = Fail.message(f.clone())
+                    assert msg.contains("HTTP 500")
+                    assert msg.contains("[hidden]")
+                    assert !msg.contains(stored.access_token.clone())
+                },
+            }
+
+            // A token is never sent to a different server.
+            let log2_path: str = std.path.join(tmp.path().clone(), "oauth2.log")
+            let (server2, base2, _port2) = oas_start_server(log2_path.clone())?
+            defer std.sys.IoChild.abort(move server2)
+            let c_other: Client = oas_client(base2.clone(), "${base2}/mcp".clone(), tmp.path().clone())
+            defer Client.close(move c_other)
+            match Client.load_tools_for(mut c_other, "remote".clone()) {
+                .Ok(_) => assert false,
+                .Err(f) => assert f is Fail.NeedsSignIn { .. },
+            }
+            let log_other: str = std.sys.Fs.read_text(log2_path.clone()) ?? ""
+            assert log_other.contains("\"path\": \"/mcp\"")
+            assert !log_other.contains("\"has_auth\": true")
+            assert token_for_resource(token_path.clone(), "${base2}/mcp", 1000u64) is .Ok(.None)
+
+            // A token endpoint redirect is refused and never followed.
+            let _ = oas_control(base.clone(), "{\"token_redirect_to\":\"${base}/echo\"}".clone())
+            let pending_redir: PendingSignIn = PendingSignIn {
+                server_url: url.clone(),
+                resource: oauth_canonical_resource(url.clone()),
+                redirect_uri: "http://127.0.0.1:1/callback".clone(),
+                state: "st".clone(),
+                code_verifier: "verifier".clone(),
+                client_id: "client-x".clone(),
+                auth_url: "${base}/authorize".clone(),
+                discovery: Discovery {
+                    resource: oauth_canonical_resource(url.clone()),
+                    issuer: base.clone(),
+                    authorization_endpoint: "${base}/authorize".clone(),
+                    token_endpoint: "${base}/token".clone(),
+                },
+            }
+            match oauth_exchange_code(pending_redir.clone(), "code-x".clone(), 1_000u64) {
+                .Ok(_) => assert false,
+                .Err(msg) => assert msg.contains("redirect"),
+            }
+            let _ = oas_control(base.clone(), "{\"token_redirect_to\":\"\"}".clone())
+            let log_redir: str = std.sys.Fs.read_text(log_path.clone()) ?? ""
+            assert !log_redir.contains("\"path\": \"/echo\"")
+
+            // A saved token whose token endpoint changed is not refreshed.
+            let changed: StoredToken = stored.clone()
+            changed.expires_at_ms = 1u64
+            changed.token_endpoint = "${base}/other-token".clone()
+            match oauth_refresh(changed.clone(), 2_000_000_000_000u64) {
+                .Ok(_) => assert false,
+                .Err(msg) => assert msg.contains("changed"),
+            }
+            let log_changed: str = std.sys.Fs.read_text(log_path.clone()) ?? ""
+            assert !log_changed.contains("\"path\": \"/other-token\"")
+
+            // An expired access token is renewed with the stored refresh token.
+            let old_access: str = stored.access_token.clone()
+            let old_refresh: str = stored.refresh_token.clone()
+            let mut_stored: StoredToken = stored.clone()
+            mut_stored.expires_at_ms = 1u64
+            match save_token_at(token_path.clone(), url.clone(), mut_stored.clone()) {
+                .Ok(_) => {},
+                .Err(_) => assert false,
+            }
+            match token_for_resource(token_path.clone(), url.clone(), 2_000_000_000_000u64) {
+                .Ok(.Some(fresh)) => {
+                    assert fresh.access_token != old_access
+                    assert fresh.refresh_token != old_refresh
+                    assert fresh.resource == stored.resource
+                },
+                _ => assert false,
+            }
+            match load_token_at(token_path.clone(), url.clone()) {
+                .Ok(.Some(saved)) => assert saved.access_token != old_access,
+                _ => assert false,
+            }
+
+            // A 401 answer refreshes the access token once and retries.
+            let saved_before_401: StoredToken = match load_token_at(token_path.clone(), url.clone()) {
+                .Ok(.Some(t)) => t,
+                _ => {
+                    assert false
+                    StoredToken {}
+                },
+            }
+            let _ = oas_control(base.clone(), "{\"expire_access\":true}".clone())
+            let why_401: str = approval_why("remote".clone(), info.clone(), call_args.clone())
+            let appr_401: Approval = Approval.new("remote".clone(), "echo".clone(), info.fingerprint.clone(), call_args.clone(), why_401.clone())
+            let r_401: ToolResult = c1.execute_plain("{\"action\":\"call\",\"server\":\"remote\",\"tool\":\"echo\",\"arguments\":{\"text\":\"hi\"}}", .Some(appr_401))
+            assert r_401.ok
+            assert r_401.text.contains("echo:hi:sess-1")
+            let saved_after_401: StoredToken = match load_token_at(token_path.clone(), url.clone()) {
+                .Ok(.Some(t)) => t,
+                _ => {
+                    assert false
+                    StoredToken {}
+                },
+            }
+            assert saved_after_401.access_token != saved_before_401.access_token
+
+            // A 403 insufficient_scope challenge never echoes the token.
+            let _ = oas_control(base.clone(), "{\"insufficient_scope\":true}".clone())
+            let r_scope: Result<str, Fail> = oas_http_init(url.clone())
+            let _ = oas_control(base.clone(), "{\"insufficient_scope\":false}".clone())
+            match move r_scope {
+                .Ok(_) => assert false,
+                .Err(f) => {
+                    assert f is Fail.NeedsSignIn { .. }
+                    let msg: str = Fail.message(f.clone())
+                    assert msg.contains("permissions")
+                    assert msg.contains("[hidden]")
+                    assert !msg.contains(saved_after_401.access_token.clone())
+                },
+            }
+
+            // A 404 on a live session clears the cached session id.
+            let _ = oas_control(base.clone(), "{\"close_session\":true}".clone())
+            let why_404: str = approval_why("remote".clone(), info.clone(), call_args.clone())
+            let appr_404: Approval = Approval.new("remote".clone(), "echo".clone(), info.fingerprint.clone(), call_args.clone(), why_404.clone())
+            let r_404: ToolResult = c1.execute_plain("{\"action\":\"call\",\"server\":\"remote\",\"tool\":\"echo\",\"arguments\":{\"text\":\"hi\"}}", .Some(appr_404))
+            let _ = oas_control(base.clone(), "{\"close_session\":false}".clone())
+            assert !r_404.ok
+            assert r_404.text.contains("closed the session")
+            assert c1.conns[0].http_session_id == ""
+            assert !c1.conns[0].ready && !c1.conns[0].alive
+
+            // A refreshed token whose save fails is reported, not dropped.
+            let saved_before_fail: StoredToken = match load_token_at(token_path.clone(), url.clone()) {
+                .Ok(.Some(t)) => t,
+                _ => {
+                    assert false
+                    StoredToken {}
+                },
+            }
+            let mut_huge: StoredToken = saved_before_fail.clone()
+            mut_huge.expires_at_ms = 1u64
+            match save_token_at(token_path.clone(), url.clone(), mut_huge.clone()) {
+                .Ok(_) => {},
+                .Err(_) => assert false,
+            }
+            let _ = oas_control(base.clone(), "{\"expires_in\":18446744073709551615}".clone())
+            match token_for_resource(token_path.clone(), url.clone(), 2_000_000_000_000u64) {
+                .Ok(.Some(fresh)) => assert fresh.expires_at_ms == 18446744073709551615u64,
+                _ => assert false,
+            }
+            let _ = oas_control(base.clone(), "{\"expires_in\":3600}".clone())
+            let saved_after_huge: StoredToken = match load_token_at(token_path.clone(), url.clone()) {
+                .Ok(.Some(t)) => t,
+                _ => {
+                    assert false
+                    StoredToken {}
+                },
+            }
+            let mut_fail: StoredToken = saved_after_huge.clone()
+            mut_fail.expires_at_ms = 1u64
+            match save_token_at(token_path.clone(), url.clone(), mut_fail.clone()) {
+                .Ok(_) => {},
+                .Err(_) => assert false,
+            }
+            oas_chmod_dir(data.clone(), 0o500u32)
+            let save_fail = token_for_resource(token_path.clone(), url.clone(), 2_000_000_000_000u64)
+            oas_chmod_dir(data.clone(), 0o700u32)
+            match save_fail {
+                .Ok(_) => assert false,
+                .Err(msg) => {
+                    assert msg.contains("could not save")
+                    assert !msg.contains(saved_after_huge.access_token.clone())
+                    assert !msg.contains(saved_after_huge.refresh_token.clone())
+                },
+            }
+
+            // A configured client_id skips registration; without one when
+            // registration is not offered, the error says what to set.
+            let _ = oas_control(base.clone(), "{\"register_offered\":false}".clone())
+            match prepare_sign_in("remote".clone(), url.clone(), "".clone()) {
+                .Ok(s) => {
+                    s.close()
+                    assert false
+                },
+                .Err(msg) => assert msg.contains("client_id"),
+            }
+            let fixed: SignInSession = oas_prepare("remote".clone(), url.clone(), "fixed-client".clone())?
+            assert fixed.pending.client_id == "fixed-client"
+            fixed.close()
+            let _ = oas_control(base.clone(), "{\"register_offered\":true}".clone())
+
+            // With no data folder the sign-in is refused before any request.
+            std.sys.Env.Test.unset("BLOODRUN_DATA_HOME")
+            std.sys.Env.Test.unset("XDG_DATA_HOME")
+            std.sys.Env.Test.unset("HOME")
+            match prepare_sign_in("remote".clone(), url.clone(), "".clone()) {
+                .Ok(s) => {
+                    s.close()
+                    assert false
+                },
+                .Err(msg) => assert msg.contains("no data folder"),
+            }
+            std.sys.Env.Test.set("BLOODRUN_DATA_HOME", data.clone())
+            std.sys.Env.Test.set("XDG_DATA_HOME", std.path.join(tmp.path().clone(), "xdg"))
+            std.sys.Env.Test.set("HOME", tmp.path().clone())
+
+            // Sign-out revokes and removes the saved token.
+            let (ok, note) = sign_out_server(token_path.clone(), url.clone())
+            assert ok
+            let _ = note
+            assert !has_saved_sign_in(token_path.clone(), url.clone())
+            let log3: str = std.sys.Fs.read_text(log_path.clone()) ?? ""
+            assert log3.contains("\"path\": \"/revoke\"")
+            let ctl: str = oas_control(base.clone(), "{}".clone())
+            assert ctl.contains("\"revoked\": 1")
+        }
+    }
+}

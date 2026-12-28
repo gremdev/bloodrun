@@ -1,0 +1,469 @@
+namespace bloodrun_tui
+
+// PDF text extraction for models that take no PDF. On macOS the system's
+// PDFKit reads every page through a fixed JavaScript for Automation script;
+// the file path and byte cap travel as argv, never inside the script text.
+// Elsewhere `pdftotext` (poppler-utils) is used when it is installed.
+// Output is bounded and always carries page markers.
+
+pub const PDF_TEXT_MAX_BYTES: u64 = 48u64 * 1024u64
+pub const PDF_EXTRACT_TIMEOUT_NS: u64 = 10_000_000_000u64
+const PDF_JXA_MAX_OUTPUT: u64 = 512u64 * 1024u64
+
+const PDF_PAGES_JXA: str = r#"
+ObjC.import('PDFKit');
+ObjC.import('Foundation');
+function run(argv) {
+  var path = argv[0];
+  var max = parseInt(argv[1], 10);
+  if (!(max > 0)) max = 49152;
+  try {
+    var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(path));
+    if (!doc || doc.isNil()) {
+      return JSON.stringify({ok:false,pages:[],pages_total:0,cut:false,error:"cannot open PDF"});
+    }
+    var locked = false;
+    try {
+      locked = (typeof doc.isLocked === "function") ? !!doc.isLocked() : !!doc.isLocked;
+    } catch (eLock) { locked = false; }
+    if (locked) {
+      return JSON.stringify({ok:false,pages:[],pages_total:0,cut:false,error:"PDF is locked"});
+    }
+    var total = 0;
+    try { total = parseInt(String(doc.pageCount), 10); } catch (eCount) { total = 0; }
+    if (!(total >= 0)) total = 0;
+    var pages = [];
+    var used = 0;
+    var cut = false;
+    for (var i = 0; i < total; i++) {
+      if (used >= max) { cut = true; break; }
+      if (i >= 4096) { cut = true; break; }
+      var s = "";
+      try {
+        var p = doc.pageAtIndex(i);
+        if (p && !p.isNil()) {
+          var ns = p.string;
+          if (ns && !ns.isNil()) s = ObjC.unwrap(ns);
+        }
+      } catch (ePage) { s = ""; }
+      var room = max - used;
+      if (s.length > room) { s = s.substring(0, room); cut = true; }
+      if (s.length > 0) {
+        var last = s.charCodeAt(s.length - 1);
+        if (last >= 0xD800 && last <= 0xDBFF) s = s.substring(0, s.length - 1);
+      }
+      pages.push(s);
+      used += s.length;
+    }
+    if (pages.length < total) cut = true;
+    return JSON.stringify({ok:true,pages:pages,pages_total:Number(total),cut:cut,error:""});
+  } catch (e) {
+    return JSON.stringify({ok:false,pages:[],pages_total:0,cut:false,error:"PDFKit failed"});
+  }
+}
+"#
+
+@derive(std.Json)
+pub struct PdfPagesJson {
+    pub ok: bool,
+    pub pages: Vec<str> = [],
+    pub pages_total: u64 = 0,
+    pub cut: bool = false,
+    pub error: str = "",
+}
+
+@derive(Eq, Show)
+pub struct PdfExtract {
+    pub ok: bool,
+    pub text: str,
+    pub pages: u64,
+    pub total: u64,
+    pub cut: bool,
+    pub scan: bool,
+    pub error: str,
+    pub backend: str,
+}
+
+@derive(Eq, Show)
+pub struct PdfFormat {
+    pub text: str,
+    pub pages: u64,
+    pub total: u64,
+    pub cut: bool,
+    pub scan: bool,
+}
+
+fn pdf_extract_error(msg: str, backend: str) -> PdfExtract {
+    PdfExtract {
+        ok: false,
+        text: "",
+        pages: 0u64,
+        total: 0u64,
+        cut: false,
+        scan: false,
+        error: msg.clone(),
+        backend: backend.clone(),
+    }
+}
+
+/// Put page markers around extracted page texts and cap the result in bytes.
+/// Pages with no text keep their marker and say so. When no page has text at
+/// all the result is a scan (`scan == true`). `force_cut` marks a stream cut
+/// by the reader before the page count was known.
+pub fn format_pdf_pages(pages: [str], pages_total: u64, max_bytes: u64, force_cut: bool) -> PdfFormat {
+    let total: u64 = if pages_total > pages.len() { pages_total } else { pages.len() }
+    let any_text = false
+    for p in pages {
+        if !p.trim().is_empty() {
+            any_text = true
+            break
+        }
+    }
+    if !any_text {
+        return PdfFormat { text: "", pages: 0u64, total: total, cut: false, scan: true }
+    }
+    let cap = if max_bytes == 0u64 { PDF_TEXT_MAX_BYTES } else { max_bytes }
+    // Leave room for the closing cut note inside the byte cap.
+    let reserve: u64 = if cap > 256u64 { 160u64 } else { 0u64 }
+    let content_cap = if cap > reserve { cap - reserve } else { cap }
+    let out = ""
+    let shown: u64 = 0u64
+    let cut = false
+    let i: u64 = 0u64
+    while i < pages.len() {
+        if cut {
+            break
+        }
+        let num = i + 1u64
+        let marker = "--- page ${num} ---\n"
+        let body = pages[i].trim().clone()
+        let body_text = if body.is_empty() { "(no text on this page)".clone() } else { body.clone() }
+        let lead = if out.is_empty() { "" } else { "\n" }
+        let piece = "${marker}${body_text}"
+        let room: u64 = if content_cap > out.len() + lead.len() {
+            content_cap - out.len() - lead.len()
+        } else {
+            0u64
+        }
+        if room == 0u64 {
+            cut = true
+            break
+        }
+        out.push(lead)
+        if piece.len() <= room {
+            out.push(piece)
+        } else {
+            let bytes = std.bytes.of_str(piece)
+            let take = std.bytes.utf8_safe_prefix_len(bytes.view_of(), room)
+            if take > 0u64 {
+                out.push(std.text.from_utf8_lossy(bytes.view_of()[0..take]))
+            }
+            cut = true
+        }
+        shown += 1u64
+        i += 1u64
+    }
+    if force_cut || pages.len() > shown || total > shown {
+        cut = true
+    }
+    if cut {
+        let note = if total > shown && shown > 0u64 {
+            "\n[PDF text cut at ${cap} bytes: pages 1-${shown} of ${total} shown]\n"
+        } else if total > shown {
+            "[PDF text cut at ${cap} bytes]\n"
+        } else {
+            "\n[PDF text cut at ${cap} bytes]\n"
+        }
+        let note_len = note.len()
+        let out_bytes = std.bytes.of_str(out.clone())
+        if out_bytes.len() + note_len > cap {
+            let keep: u64 = if cap > note_len { cap - note_len } else { 0u64 }
+            let safe = std.bytes.utf8_safe_prefix_len(out_bytes.view_of(), keep)
+            out = std.text.from_utf8_lossy(out_bytes.view_of()[0..safe])
+        }
+        if out.len() + note.len() <= cap {
+            out.push(note)
+        }
+    }
+    PdfFormat { text: out, pages: shown, total: total, cut: cut, scan: false }
+}
+
+/// Turn raw `pdftotext` stdout (pages separated by U+000C) into marked text.
+pub fn format_pdftotext_output(raw: str, max_bytes: u64, truncated: bool) -> PdfFormat {
+    let pages: Vec<str> = []
+    for part in raw.split("\u{000C}") {
+        pages.push(part.clone())
+    }
+    if pages.len() > 1u64 && pages[pages.len() - 1u64].trim().is_empty() {
+        let _ = pages.pop() ?? ""
+    }
+    if pages.is_empty() {
+        pages.push("")
+    }
+    format_pdf_pages(pages.view_of(), pages.len(), max_bytes, truncated)
+}
+
+priv struct PdfCapture {
+    stdout: Vec<u8>,
+    status: std.sys.Exit,
+    truncated: bool,
+    timed_out: bool,
+    cancelled: bool,
+}
+
+/// Run a bounded capture that also stops when the calling task is cancelled.
+/// Output beyond `limit` bytes is dropped and the child group is killed.
+priv fn run_capture_bounded(mut cmd: std.sys.Command, limit: u64) -> Result<PdfCapture, str> needs { std.sys.Process } {
+    let timeout_ns = cmd.timeout_ns
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 0u64
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let child = match move spawned {
+        .Ok(c) => c,
+        .Err(e) => return .Err(std.sys.IoKind.message(e.kind).clone()),
+    }
+    let cap: u64 = if limit == 0u64 { 1024u64 * 1024u64 } else { limit }
+    let captured = std.bytes.Bytes.with_capacity(cap)
+    let deadline = std.perf.now_ns() + timeout_ns
+    let exit: Option<std.sys.Exit> = .None
+    let truncated = false
+    let timed_out = false
+    let cancelled = false
+    let failure: Option<str> = .None
+    while true {
+        if std.tasks.scope_cancelled() {
+            cancelled = true
+            break
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            timed_out = true
+            break
+        }
+        let remaining = deadline - now
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.try_wait()
+        match waited {
+            .Ok(.Some(ex)) => {
+                exit = .Some(ex)
+                break
+            },
+            .Ok(.None) => {},
+            .Err(e) => {
+                failure = .Some(std.sys.IoKind.message(e.kind).clone())
+                break
+            },
+        }
+        let slice: u64 = if remaining > 10_000_000u64 { 10_000_000u64 } else { remaining }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+        let read: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, slice)
+        match read {
+            .Ok(0u64) => {
+                let waited2: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(5_000_000u64)
+                match waited2 {
+                    .Ok(.Some(ex)) => {
+                        exit = .Some(ex)
+                        break
+                    },
+                    .Ok(.None) => {},
+                    .Err(e) => {
+                        failure = .Some(std.sys.IoKind.message(e.kind).clone())
+                        break
+                    },
+                }
+            },
+            .Ok(n) => {
+                let bytes = buf.view_of()[0..n]
+                let room: u64 = if captured.len() >= cap { 0u64 } else { cap - captured.len() }
+                let take: u64 = if n > room { room } else { n }
+                if take > 0u64 {
+                    captured.push_bytes(bytes[0..take])
+                }
+                if take < n {
+                    truncated = true
+                    break
+                }
+            },
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.TimedOut || e.kind == std.sys.IoKind.WouldBlock {
+                    if std.tasks.scope_cancelled() {
+                        cancelled = true
+                        break
+                    }
+                } else if std.tasks.scope_cancelled() {
+                    cancelled = true
+                    break
+                } else {
+                    failure = .Some(std.sys.IoKind.message(e.kind).clone())
+                    break
+                }
+            },
+        }
+    }
+    if exit is .Some(_) && !truncated && !cancelled && !timed_out && failure is .None {
+        loop {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+            let read: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 0u64)
+            match read {
+                .Ok(0u64) => break,
+                .Ok(n) => {
+                    let bytes = buf.view_of()[0..n]
+                    let room: u64 = if captured.len() >= cap { 0u64 } else { cap - captured.len() }
+                    let take: u64 = if n > room { room } else { n }
+                    if take > 0u64 {
+                        captured.push_bytes(bytes[0..take])
+                    }
+                    if take < n {
+                        truncated = true
+                        break
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+    child.abort()
+    match failure {
+        .Some(msg) => return .Err(msg),
+        .None => {},
+    }
+    let status: std.sys.Exit = match exit {
+        .Some(ex) => ex,
+        .None => std.sys.Exit.Code { code: if truncated { 0u8 } else { 1u8 } },
+    }
+    .Ok(PdfCapture {
+        stdout: captured.view_of().to_vec(),
+        status,
+        truncated,
+        timed_out,
+        cancelled,
+    })
+}
+
+priv fn extract_macos_pdfkit(path: str, max_bytes: u64) -> PdfExtract needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/osascript")
+    cmd.args = ["-l", "JavaScript", "-e", PDF_PAGES_JXA.clone(), "--", path.clone(), "${max_bytes}"]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = PDF_EXTRACT_TIMEOUT_NS
+    let ran = match run_capture_bounded(mut cmd, PDF_JXA_MAX_OUTPUT) {
+        .Ok(v) => v,
+        .Err(_) => return pdf_extract_error("could not start the macOS PDF text reader", "pdfkit"),
+    }
+    if ran.cancelled {
+        return pdf_extract_error("the macOS PDF text reader was cancelled", "pdfkit")
+    }
+    if ran.timed_out {
+        return pdf_extract_error("the macOS PDF text reader timed out", "pdfkit")
+    }
+    if ran.truncated {
+        return pdf_extract_error("the macOS PDF text reader returned too much data", "pdfkit")
+    }
+    let raw = std.text.from_utf8_slice(ran.stdout.view_of()) ?? std.text.from_utf8_lossy(ran.stdout.view_of())
+    match ran.status {
+        std.sys.Exit.Code { code } => {
+            if code != 0u8 {
+                return pdf_extract_error("the macOS PDF text reader failed", "pdfkit")
+            }
+        },
+        _ => return pdf_extract_error("the macOS PDF text reader failed", "pdfkit"),
+    }
+    let trimmed = raw.trim().clone()
+    if trimmed.is_empty() {
+        return pdf_extract_error("the macOS PDF text reader returned nothing", "pdfkit")
+    }
+    let parsed: Result<PdfPagesJson, std.json.Bad> = try {
+        std.json.decode<PdfPagesJson>(trimmed.clone())?
+    }
+    let doc = match move parsed {
+        .Ok(v) => v,
+        .Err(_) => return pdf_extract_error("the macOS PDF text reader returned bad data", "pdfkit"),
+    }
+    if !doc.ok {
+        let why = if doc.error.is_empty() { "cannot read PDF".clone() } else { doc.error.clone() }
+        return pdf_extract_error(why, "pdfkit")
+    }
+    let fmt = format_pdf_pages(doc.pages.view_of(), doc.pages_total, max_bytes, doc.cut)
+    PdfExtract {
+        ok: true,
+        text: fmt.text.clone(),
+        pages: fmt.pages,
+        total: fmt.total,
+        cut: fmt.cut,
+        scan: fmt.scan,
+        error: "",
+        backend: "pdfkit".clone(),
+    }
+}
+
+/// Run the installed `pdftotext`, if any. Public so tests can use a fake one.
+pub fn extract_with_pdftotext(path: str, max_bytes: u64) -> PdfExtract needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let cap = if max_bytes == 0u64 { PDF_TEXT_MAX_BYTES } else { max_bytes }
+    let found = std.sys.which("pdftotext", std.sys.WhichMode.BinaryOnly)
+    let program = match found {
+        .Some(p) => p,
+        .None => return pdf_extract_error("no PDF text reader is installed (install pdftotext)", "pdftotext"),
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = ["-layout", "-enc", "UTF-8", "--", path.clone(), "-"]
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    cmd.timeout_ns = PDF_EXTRACT_TIMEOUT_NS
+    let read_limit = if cap > 1024u64 * 1024u64 { 2u64 * 1024u64 * 1024u64 } else { cap * 4u64 + 16u64 * 1024u64 }
+    let ran = match run_capture_bounded(mut cmd, read_limit) {
+        .Ok(v) => v,
+        .Err(_) => return pdf_extract_error("could not start pdftotext", "pdftotext"),
+    }
+    if ran.cancelled {
+        return pdf_extract_error("pdftotext was cancelled", "pdftotext")
+    }
+    if ran.timed_out {
+        return pdf_extract_error("pdftotext timed out", "pdftotext")
+    }
+    let truncated = ran.truncated
+    let raw = std.text.from_utf8_slice(ran.stdout.view_of()) ?? std.text.from_utf8_lossy(ran.stdout.view_of())
+    if !truncated {
+        match ran.status {
+            std.sys.Exit.Code { code } => {
+                if code != 0u8 {
+                    return pdf_extract_error("pdftotext could not read this PDF", "pdftotext")
+                }
+            },
+            _ => return pdf_extract_error("pdftotext could not read this PDF", "pdftotext"),
+        }
+    }
+    let fmt = format_pdftotext_output(raw, cap, truncated)
+    PdfExtract {
+        ok: true,
+        text: fmt.text.clone(),
+        pages: fmt.pages,
+        total: fmt.total,
+        cut: fmt.cut,
+        scan: fmt.scan,
+        error: "",
+        backend: "pdftotext".clone(),
+    }
+}
+
+/// Extract bounded page text from a PDF file. On macOS PDFKit is used first;
+/// when it cannot run, or on other systems, `pdftotext` is used if present.
+pub fn extract_pdf_text(path: str, max_bytes: u64) -> PdfExtract needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let cap = if max_bytes == 0u64 { PDF_TEXT_MAX_BYTES } else { max_bytes }
+    if std.os.target() == std.os.Os.MacOs {
+        if (std.sys.Fs.exists("/usr/bin/osascript") ?? false) {
+            let mac = extract_macos_pdfkit(path.clone(), cap)
+            if mac.ok || mac.error != "could not start the macOS PDF text reader" {
+                return mac
+            }
+        }
+    }
+    extract_with_pdftotext(path.clone(), cap)
+}

@@ -17,6 +17,7 @@ import re
 import select
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -26,6 +27,7 @@ import threading
 import time
 import traceback
 import unicodedata
+import urllib.request
 
 if len(sys.argv) < 2:
     print("usage: ui_pty_test.py /path/to/bloodrun-bin", file=sys.stderr)
@@ -382,6 +384,49 @@ def sse(event_type, **fields):
     return f"event: {event_type}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
 
 
+def reply_openai(text=None, calls=(), usage=(100, 10)):
+    out = ""
+    if text:
+        out += "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]}) + "\n\n"
+    for i, (cid, name, args) in enumerate(calls):
+        delta = {"tool_calls": [{"index": i, "id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
+        out += "data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}) + "\n\n"
+    finish = "tool_calls" if calls else "stop"
+    out += "data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}) + "\n\n"
+    out += "data: " + json.dumps({"choices": [], "usage": {"prompt_tokens": usage[0], "completion_tokens": usage[1], "total_tokens": usage[0] + usage[1]}}) + "\n\n"
+    out += "data: [DONE]\n\n"
+    return out
+
+
+def reply_responses(text=None, calls=(), usage=(100, 10)):
+    events = []
+    seq = 0
+
+    def add(ev):
+        nonlocal seq
+        ev["sequence_number"] = seq
+        seq += 1
+        events.append(ev)
+
+    add({"type": "response.created", "response": {"id": "resp_fake", "status": "in_progress", "usage": None}})
+    idx = 0
+    if text:
+        add({"type": "response.output_item.added", "output_index": idx, "item": {"id": "msg_fake", "type": "message", "role": "assistant", "status": "in_progress", "content": []}})
+        add({"type": "response.content_part.added", "item_id": "msg_fake", "output_index": idx, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}})
+        add({"type": "response.output_text.delta", "item_id": "msg_fake", "output_index": idx, "content_index": 0, "delta": text})
+        add({"type": "response.output_text.done", "item_id": "msg_fake", "output_index": idx, "content_index": 0, "text": text})
+        add({"type": "response.output_item.done", "output_index": idx, "item": {"id": "msg_fake", "type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": text, "annotations": []}]}})
+        idx += 1
+    for i, (cid, name, args) in enumerate(calls):
+        item = {"id": f"fc_fake_{i}", "type": "function_call", "call_id": cid, "name": name, "arguments": json.dumps(args), "status": "completed"}
+        add({"type": "response.output_item.added", "output_index": idx, "item": {"id": f"fc_fake_{i}", "type": "function_call", "call_id": cid, "name": name, "arguments": ""}})
+        add({"type": "response.function_call_arguments.delta", "item_id": f"fc_fake_{i}", "output_index": idx, "delta": json.dumps(args)})
+        add({"type": "response.output_item.done", "output_index": idx, "item": item})
+        idx += 1
+    add({"type": "response.completed", "response": {"id": "resp_fake", "status": "completed", "incomplete_details": None, "usage": {"input_tokens": usage[0], "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}, "output_tokens": usage[1], "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": usage[0] + usage[1]}}})
+    return "".join("data: " + json.dumps(e) + "\n\n" for e in events)
+
+
 def reply(text=None, calls=(), usage=(1000, 50), cache_read=0, cost=None):
     start_usage = dict(
         input_tokens=usage[0],
@@ -475,7 +520,7 @@ class LoopbackServer:
                     item = srv_self.queue.pop(0) if srv_self.queue else ("fast", reply("ok"))
                 kind, payload = item
                 if kind == "hold":
-                    payload[0].wait(timeout=5.0)
+                    payload[0].wait(timeout=payload[2] if len(payload) > 2 else 15.0)
                     body = payload[1]
                     status = 200
                     ctype = "text/event-stream"
@@ -533,6 +578,89 @@ class LoopbackServer:
     def close(self):
         self.srv.shutdown()
 
+
+
+class RouteServer:
+    """Loopback provider server that routes each request by its JSON body."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.lock = threading.Lock()
+        self.seen = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8", "replace")
+                try:
+                    body = json.loads(raw)
+                except Exception:
+                    body = {}
+                with outer.lock:
+                    outer.seen.append((raw, body))
+                status, data = outer.handler(body)
+                if isinstance(data, str):
+                    data = data.encode("utf-8")
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "text/event-stream" if status == 200 else "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+
+
+def _sub_body_user_text(body):
+    return json.dumps(body.get("messages", []))
+
+
+def _sub_tool_names(body):
+    return [t.get("name") for t in body.get("tools", [])]
+
+
+def _any_tool_names(body):
+    out = []
+    for t in body.get("tools", []):
+        if "function" in t:
+            out.append(t["function"].get("name"))
+        else:
+            out.append(t.get("name"))
+    return out
+
+
+def _is_agent_request(body):
+    return "agent" in _any_tool_names(body)
+
+
+def _main_or_sub(body):
+    return "main" if _is_agent_request(body) else "sub"
+
+
+def _routed_reply(text=None, calls=(), usage=(100, 10), cost=None):
+    return 200, reply(text, calls=calls, usage=usage, cost=cost)
+
+
+def _is_subagent_request(body, markers):
+    msgs = body.get("messages", [])
+    if len(msgs) != 1 or msgs[0].get("role") != "user":
+        return False
+    content = msgs[0].get("content", [])
+    if not content:
+        return False
+    txt = content[0].get("text", "")
+    return txt in markers
 
 def _init_git_project(proj):
     subprocess.run(["git", "init", "-q", "-b", "main", proj], env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
@@ -595,6 +723,13 @@ def allow_commands(env, *rules):
         f.write("\n[permissions]\nallow = %s\n" % json.dumps([f"shell({r})" for r in rules]))
 
 
+def press_stop(p):
+    """Esc twice: the first press asks, the second one stops."""
+    p.send("\x1b")
+    p.drain(0.15)
+    p.send("\x1b")
+
+
 def wait_seen(srv, count, timeout=6.0, proc=None):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -613,6 +748,122 @@ def rewrite_m2_context(env, value=5):
     open(path, "w").write(txt)
 
 
+def test_hover_follows_mouse(srv):
+    """Mouse moves change the hovered row without a click, and moves inside one row write nothing."""
+    def move(col, row):
+        return f"\x1b[<35;{col + 1};{row + 1}M"
+
+    def find_row(p, needle, pred=None):
+        for i, line in enumerate(p.screen.lines()):
+            if needle in line and (pred is None or pred(line)):
+                return i, line.index(needle)
+        raise AssertionError(f"Could not find {needle!r}:\n{p.screen_text()}")
+
+    def move_and_bytes(p, col, row, wait=0.3):
+        m = p.mark()
+        p.send(move(col, row))
+        p.drain(wait)
+        return bytes(p.buf[m:])
+
+    hover = b"48;2;42;47;55"
+    old_file_hover = b"48;2;35;41;48"
+    normal = b"48;2;15;17;20"
+
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        env["COLORTERM"] = "truecolor"
+        env.pop("NO_COLOR", None)
+        # Allow the read tool so only the agents tool asks for approval.
+        cfg_path = os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "config.toml")
+        with open(cfg_path, "a") as f:
+            f.write('\n[permissions]\nallow = ["read(*)"]\n')
+        _install_fake_orch_connector(env["XDG_CONFIG_HOME"], BIN, cid="fake-w")
+        open(os.path.join(proj, "hover_file.txt"), "w").write("hover file content\n")
+        srv.set_script([
+            ("fast", reply(calls=[
+                ("rf1", "read", {"path": "hover_file.txt"}),
+                ("ag1", "agents", {"command": "task start --agent fake-w --id w1 --read-only", "text": "MODE:sleep"}),
+            ])),
+            ("fast", reply("HOVER_READY")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=36)
+        try:
+            assert p.wait_screen("m1", 6.0), p.screen_text()
+            p.send("show tools\r")
+            assert p.wait_screen("command: task start --agent fake-w --id w1", 8.0), p.screen_text()
+            time.sleep(0.4)
+            p.send("y\r")
+            assert p.wait_screen("HOVER_READY", 10.0), p.screen_text()
+            assert p.wait_screen("fake-w", 5.0), p.screen_text()
+            p.drain(0.3)
+
+            # Moving onto the tool row paints it in pal.hover, even with no click.
+            trow, tcol = find_row(p, "hover_file.txt")
+            read_col = p.screen.lines()[trow].index("read")
+            out = move_and_bytes(p, read_col, trow)
+            assert hover in out, (out, p.screen_text())
+            # Moving inside the same row writes nothing at all.
+            m = p.mark()
+            p.send(move(read_col + 1, trow))
+            p.drain(0.35)
+            assert len(p.buf) == m, p.buf[m:]
+
+            # The hovered row is one even colour, including the file name.
+            out = move_and_bytes(p, tcol + 2, trow)
+            assert old_file_hover not in out, (out, p.screen_text())
+            assert all(c != ("rgb", 35, 41, 48) for c in p.screen.bg[trow]), p.screen.bg[trow]
+            assert p.screen.bg[trow][tcol + 2] == ("rgb", 42, 47, 55), p.screen.bg[trow][tcol + 2]
+            # Moving inside the file name writes nothing either.
+            m = p.mark()
+            p.send(move(tcol + 4, trow))
+            p.drain(0.35)
+            assert len(p.buf) == m, p.buf[m:]
+            # Moving away clears the hover row and the file name.
+            out = move_and_bytes(p, 5, 1)
+            assert normal in out, out
+            assert p.screen.bg[trow][tcol + 2] != ("rgb", 42, 47, 55), p.screen.bg[trow][tcol + 2]
+
+            # A chat tab uses the same hover colour and clears after leaving.
+            lines = p.screen.lines()
+            tab_row = next(i for i, line in enumerate(lines) if "● 1" in line)
+            tab_col = lines[tab_row].index("● 1") + 2
+            out = move_and_bytes(p, tab_col, tab_row)
+            assert hover in out, (out, p.screen_text())
+            out = move_and_bytes(p, 5, 1)
+            assert normal in out, (out, p.screen_text())
+            assert p.screen.bg[tab_row][tab_col] != ("rgb", 42, 47, 55), p.screen.bg[tab_row][tab_col]
+
+            # A side panel worker row follows the mouse too.
+            prow, pcol = find_row(p, "w1", lambda line: line.rstrip().endswith("run │") or " run " in line)
+            out = move_and_bytes(p, pcol + 1, prow)
+            assert hover in out, (out, p.screen_text())
+            out = move_and_bytes(p, 5, 1)
+            assert b"48;2;11;13;16" in out, (out, p.screen_text())
+            assert p.screen.bg[prow][pcol + 1] != ("rgb", 42, 47, 55), p.screen.bg[prow][pcol + 1]
+
+            # A click leaves no hover colour behind after the pointer moves away.
+            trow, tcol = find_row(p, "hover_file.txt")
+            read_col = p.screen.lines()[trow].index("read")
+            out = move_and_bytes(p, read_col, trow)
+            assert hover in out, (out, p.screen_text())
+            p.mouse_click(read_col, trow)
+            p.drain(0.35)
+            out = move_and_bytes(p, 5, 1)
+            assert hover not in out, (out, p.screen_text())
+            assert all(c != ("rgb", 35, 41, 48) for c in p.screen.bg[trow]), p.screen.bg[trow]
+            assert p.screen.bg[trow][read_col] != ("rgb", 42, 47, 55), p.screen.bg[trow][read_col]
+        finally:
+            if p.proc.poll() is None:
+                p.send("/exit\r")
+                try:
+                    p.wait_exit(5.0)
+                except Exception:
+                    p.proc.kill()
+                    p.proc.wait(timeout=5)
+            p.close()
+    print("PASS hover-follows-mouse")
+
+
 def test_main_flows(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True, with_project_cfg=True)
@@ -626,7 +877,7 @@ def test_main_flows(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0)
         # untrusted folder notice even when provider is configured
-        assert p.read_until("folder not trusted", 5.0), f"Expected untrusted folder notice:\n{p.text()}"
+        assert p.read_until("/trust", 5.0), f"Expected untrusted folder notice:\n{p.text()}"
         print("PASS 13-untrusted-folder-notice")
         assert p.wait_screen("AGENTS.md skipped", 5.0), f"Expected AGENTS skipped notice:\n{p.screen_text()}"
         print("PASS 5a-agents-untrusted-skipped-notice")
@@ -640,31 +891,31 @@ def test_main_flows(srv):
         # type "/context\r" in ONE single write
         m = p.mark()
         p.send("/context\r")
-        assert p.read_until("Context and cache", 5.0, start_pos=m), f"/context failed:\n{p.text()[-600:]}"
-        assert p.wait_screen("Kept for", 3.0), f"/context did not finish drawing:\n{p.screen_text()}"
+        assert p.read_until("Context & Prompt Cache", 5.0, start_pos=m), f"/context failed:\n{p.text()[-600:]}"
+        assert p.wait_screen("Keep:", 3.0), f"/context did not finish drawing:\n{p.screen_text()}"
         ctx_screen = p.screen_text()
-        assert "not counted" not in ctx_screen and re.search(r"Tools +~\d", ctx_screen), f"Expected counted tools:\n{ctx_screen}"
+        assert "not counted" not in ctx_screen and re.search(r"Tools\s+pinned\s+~\d", ctx_screen), f"Expected counted tools:\n{ctx_screen}"
         assert "4k" not in ctx_screen and "4.2k" not in ctx_screen, f"Conversation tokens summed instead of current:\n{ctx_screen}"
-        assert "1k of 100k tokens" in ctx_screen, f"Context used should be current 1k, not 0:\n{ctx_screen}"
+        assert "1k of 100k tokens in use" in ctx_screen, f"Context used should be current 1k, not 0:\n{ctx_screen}"
         assert "0 of" not in ctx_screen and "0 used" not in ctx_screen, f"Context showed zero:\n{ctx_screen}"
-        assert re.search(r"System +~", ctx_screen) and re.search(r"Conversation +~", ctx_screen), f"Estimated parts must be approximate:\n{ctx_screen}"
+        assert re.search(r"System\s+pinned\s+~\d", ctx_screen) and re.search(r"Conversation\s+compactable\s+~\d", ctx_screen), f"Estimated parts must be approximate:\n{ctx_screen}"
         assert "limit from your setting" in ctx_screen, f"Expected where the limit comes from:\n{ctx_screen}"
         print("PASS 9-context-current-size-and-unknowns + 12-slash-batch")
         p.send("\x1b")
-        assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Context & Prompt Cache", 3.0), p.screen_text()
         # palette path opens the same real context numbers.
         p.send("\x0b")
         assert p.wait_screen("Type a command", 3.0), f"Palette did not open:\n{p.screen_text()}"
         p.send("context")
         p.drain(0.1)
         p.send("\r")
-        assert p.wait_screen("Context and cache", 3.0), f"Palette context did not open:\n{p.screen_text()}"
+        assert p.wait_screen("Context & Prompt Cache", 3.0), f"Palette context did not open:\n{p.screen_text()}"
         p.drain(0.25)
         pal_ctx = p.screen_text()
-        assert "1k of 100k tokens" in pal_ctx and "0 of" not in pal_ctx and re.search(r"System +~", pal_ctx), f"Palette context wrong:\n{pal_ctx}"
+        assert "1k of 100k tokens in use" in pal_ctx and "0 of" not in pal_ctx and re.search(r"System\s+pinned\s+~\d", pal_ctx), f"Palette context wrong:\n{pal_ctx}"
         print("PASS 15-context-from-palette")
         p.send("\x1b")
-        assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Context & Prompt Cache", 3.0), p.screen_text()
         # Verify the request never contained the untrusted AGENTS.md.
         assert "UNTRUSTED_AGENTS_MARKER_777" not in srv.seen[-1][1], "Untrusted AGENTS.md was sent to the model!"
         print("PASS 5b-agents-untrusted-not-in-request")
@@ -747,7 +998,7 @@ def test_main_flows(srv):
         p.send("write slow\r")
         p.drain(0.25)
         p.send("\t")
-        assert p.wait_screen("auto edit", 5.0), p.screen_text()
+        assert p.wait_screen("Auto edit", 5.0), p.screen_text()
         gate.set()
         assert p.read_until("MODE_DONE", 10.0, start_pos=m), p.screen_text()
         assert open(os.path.join(proj, "new.txt")).read() == "hello"
@@ -756,7 +1007,7 @@ def test_main_flows(srv):
 
         # a no that was given stays a no, however soon the mode changes after it
         p.send("\t\t\t")
-        assert p.wait_screen("ask first", 5.0), p.screen_text()
+        assert p.wait_screen("Ask first", 5.0), p.screen_text()
         for i, wait in enumerate((0, 0.005, 0.02)):
             srv.set_script([
                 ("fast", reply(calls=[("call_0", "write", {"path": f"raced{i}.txt", "content": "no"})])),
@@ -773,34 +1024,60 @@ def test_main_flows(srv):
             assert p.read_until(f"RACE{i}_DONE", 10.0, start_pos=m), p.screen_text()
             assert not os.path.exists(os.path.join(proj, f"raced{i}.txt"))
             p.send("\t\t\t")
-            assert p.wait_screen("ask first", 5.0), p.screen_text()
+            assert p.wait_screen("Ask first", 5.0), p.screen_text()
         p.send("\t")
-        assert p.wait_screen("auto edit", 5.0), p.screen_text()
+        assert p.wait_screen("Auto edit", 5.0), p.screen_text()
         print("PASS 3-a-no-stays-a-no")
 
-        # full auto: one Enter, then a waiting question is answered by the change
+        # full auto: the warning first (Cancel preselected, Enter alone cancels),
+        # then Turn on full auto lets commands run without any question.
         srv.set_script([
             ("fast", reply(calls=[("call_0", "shell", {"command": "echo $(echo ONE) > one.txt"})])),
-            ("fast", reply(calls=[("call_1", "shell", {"command": "echo $(echo TWO) > two.txt"})])),
-            ("fast", reply(calls=[("call_2", "shell", {"command": "echo x > .bloodrun/config.toml"})])),
-            ("fast", reply("FULL_DONE")),
+            ("fast", reply("CANCELLED_FULL_DONE")),
         ])
         m = p.mark()
         p.send("go\r")
         assert p.wait_screen("Run this command?", 8.0), p.screen_text()
         p.send("\t")
-        assert p.wait_screen("Full auto runs every command", 5.0), p.screen_text()
+        assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
+        scr_w = " ".join(p.screen_text().split())
+        assert "That includes your saved" in scr_w, p.screen_text()
+        assert "API keys and Bloodrun's settings." in scr_w, p.screen_text()
+        assert "Use it only on work you can restore." in scr_w, p.screen_text()
+        assert "Turn on full auto" in scr_w and "Cancel" in scr_w, p.screen_text()
         assert not os.path.exists(os.path.join(proj, "one.txt"))
+        # Enter alone picks Cancel: the mode and the waiting question stay as they were.
         p.send("\r")
-        assert p.wait_screen("settings folder", 10.0), p.screen_text()
-        assert open(os.path.join(proj, "one.txt")).read() == "ONE\n"
-        assert open(os.path.join(proj, "two.txt")).read() == "TWO\n"
-        assert "full auto" in p.screen_text(), p.screen_text()
+        assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
+        assert "Auto edit" in p.screen_text(), p.screen_text()
+        assert "Run this command?" in p.screen_text(), p.screen_text()
         time.sleep(0.35)
         p.send("n\r")
-        assert p.read_until("FULL_DONE", 10.0, start_pos=m), p.screen_text()
+        assert p.read_until("CANCELLED_FULL_DONE", 10.0, start_pos=m), p.screen_text()
+        assert not os.path.exists(os.path.join(proj, "one.txt"))
+        # Now switch on purpose: Tab shows the warning, Right moves to Turn on, Enter turns it on.
+        srv.set_script([
+            ("fast", reply(calls=[("call_0", "shell", {"command": "echo $(echo ONE) > one.txt"})])),
+            ("fast", reply(calls=[("call_1", "shell", {"command": "echo $(echo TWO) > two.txt"})])),
+            ("fast", reply(calls=[("call_2", "shell", {"command": "echo x > .bloodrun/config.toml"})])),
+            ("fast", reply("FULL_AUTO_RAN_DONE")),
+        ])
+        m = p.mark()
+        p.send("\t")
+        assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
+        p.send("\x1b[C")
+        time.sleep(0.25)
+        p.send("\r")
+        assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
+        assert "full auto" in p.screen_text(), p.screen_text()
+        p.send("go again\r")
+        assert p.read_until("FULL_AUTO_RAN_DONE", 10.0, start_pos=m), p.screen_text()
+        assert open(os.path.join(proj, "one.txt")).read() == "ONE\n"
+        assert open(os.path.join(proj, "two.txt")).read() == "TWO\n"
+        assert open(os.path.join(proj, ".bloodrun/config.toml")).read() == "x\n"
+        assert "Run this command?" not in strip_ansi(p.buf[m:]), p.screen_text()
         p.send("\t\t")
-        assert p.wait_screen("ask first", 5.0), p.screen_text()
+        assert p.wait_screen("Ask first", 5.0), p.screen_text()
         print("PASS 3-full-auto")
 
         # quit immediately during a held turn exits promptly
@@ -826,17 +1103,17 @@ def test_main_flows(srv):
         assert files, "No session file created"
         sid = os.path.basename(files[0])[:-6]
         srv.set_script([("fast", reply("AFTER_RESUME"))])
-        p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj)
+        p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj, cols=110, rows=32)
         assert p2.read_until("m1", 5.0), f"Resume failed:\n{p2.screen_text()}"
         p2.send("/context\r")
-        assert p2.wait_screen("Context and cache", 5.0), f"Resume context failed:\n{p2.screen_text()}"
+        assert p2.wait_screen("Context & Prompt Cache", 5.0), f"Resume context failed:\n{p2.screen_text()}"
         p2.drain(0.3)
         rctx = p2.screen_text()
         assert "0 of" not in rctx and "0 used" not in rctx, f"Resume context zero:\n{rctx}"
-        assert "approximate" in rctx and re.search(r"System +~", rctx), f"Resume context not approximate:\n{rctx}"
+        assert re.search(r"System\s+pinned\s+~\d", rctx) and re.search(r"Conversation\s+compactable\s+~\d", rctx), f"Resume context not approximate:\n{rctx}"
         assert "history" in rctx.lower() or "Prompt cache" in rctx
         p2.send("\x1b")
-        assert p2.wait_gone_screen("Context and cache", 3.0), p2.screen_text()
+        assert p2.wait_gone_screen("Context & Prompt Cache", 3.0), p2.screen_text()
         p2.send("/quit\r")
         rc2 = p2.wait_exit(5.0)
         p2.close()
@@ -874,6 +1151,9 @@ def test_first_run_and_api_key(srv):
         p.send("not-a-url\r")
         assert p.wait_screen("starting with http://", 3.0), p.screen_text()
         p.send(f"\x1b[200~{addr}\x1b[201~\r")
+        assert p.wait_screen("Name this provider", 4.0), p.screen_text()
+        assert "127.0.0.1:" in p.screen_text(), p.screen_text()
+        p.send("\r")
         assert p.wait_screen("Enter API key for", 4.0), p.screen_text()
         assert ("Address  " + addr) in p.screen_text(), p.screen_text()
         # The address is plain text, not a field: paste goes to the key.
@@ -909,8 +1189,8 @@ def test_first_run_and_api_key(srv):
         assert json.load(open(keys_path))["custom"] == "sk-test-secret-999"
         assert (os.stat(keys_path).st_mode & 0o777) == 0o600
         assert "Key saved in " in p.screen_text(), p.screen_text()
-        left_only = " ".join(line.split("│")[0] for line in p.screen_text().splitlines())
-        assert "keys.json, readable only by you." in " ".join(left_only.split()), p.screen_text()
+        squash = "".join(ch for ch in p.screen_text() if not ch.isspace() and ch not in "│┃")
+        assert "keys.json,readableonlybyyou." in squash, p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(5.0)
         p.close()
@@ -988,7 +1268,7 @@ def test_cancel_during_tool_and_approval(srv):
         p.send("y\r")
         assert p.wait_screen("running", 4.0), p.screen_text()
         m = p.mark()
-        p.send("\x1b")
+        press_stop(p)
         assert p.read_until("cancelled", 4.0, start_pos=m), f"Esc did not cancel tool:\n{p.screen_text()}"
         assert p.wait_gone_screen("Run this command?", 3.0)
         ps = subprocess.run(["pgrep", "-f", tag], capture_output=True, text=True)
@@ -1000,7 +1280,7 @@ def test_cancel_during_tool_and_approval(srv):
         m = p.mark()
         p.send("ask esc\r")
         assert p.wait_screen("Run this command?", 8.0), p.screen_text()
-        p.send("\x1b")
+        press_stop(p)
         assert p.read_until("cancelled", 4.0, start_pos=m), f"Esc did not cancel question:\n{p.screen_text()}"
         assert not os.path.exists(marker2), "Esc-cancelled approval ran the tool"
         print("PASS 1-esc-cancels-pending-question")
@@ -1025,6 +1305,14 @@ def test_copy_selected_text(srv):
     def copied(p, start):
         raw = p.buf[start:].decode("utf-8", "replace")
         return [base64.b64decode(x).decode() for x in re.findall(r"\x1b\]52;c;([A-Za-z0-9+/=]+)", raw)]
+
+    def scroll_into_view(p, needle):
+        for _ in range(8):
+            if needle in p.screen_text():
+                return True
+            p.send("\x1b[5~")  # PageUp
+            p.drain(0.15)
+        return needle in p.screen_text()
 
     def drag(p, needle, release=True):
         rows = p.screen_text().split("\n")
@@ -1060,6 +1348,7 @@ def test_copy_selected_text(srv):
 
         p.send("two\r")
         assert p.wait_screen("Run this command?", 5.0), p.screen_text()
+        assert scroll_into_view(p, "COPYME_ONE"), p.screen_text()
         m = p.mark()
         drag(p, "COPYME_ONE", release=False)
         p.send("\x03")
@@ -1179,6 +1468,9 @@ def test_chat_selection_highlights_and_copies_exact_cells(srv):
         drag_check(p, "PROMPT", reverse=True, label="user-rev")
         drag_check(p, "bullet item", label="bullet")
         drag_check(p, "codeword", label="inline-code")
+        # Scroll down 1 notch to bring the code block into view.
+        p.send("\x1b[<65;20;10M")
+        p.drain(0.15)
         drag_check(p, "answer_val", label="code-block")
         # Scroll down 1 notch to bring table cells & wide-char line into view above the jump pill.
         p.send("\x1b[<65;20;10M")
@@ -1222,13 +1514,13 @@ def test_summary_switch_failures(srv):
         p.send("one\r")
         assert p.wait_screen("ONE", 5.0), p.screen_text()
         p.send("\x0c")
-        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
         p.send("m2\r")
         assert p.wait_screen("summarized first", 4.0), p.screen_text()
         before = len(srv.seen)
         p.send("y\r")
         assert wait_seen(srv, before + 1, 5.0, p), "summary request did not arrive"
-        p.send("\x1b")
+        press_stop(p)
         assert p.wait_screen("model switch failed", 5.0), f"Expected failed switch:\n{p.screen_text()}"
         assert "switched model to local/m2" not in p.screen_text()
         gate.set()
@@ -1252,7 +1544,7 @@ def test_summary_switch_failures(srv):
         p.send("one\r")
         assert p.wait_screen("ONE", 5.0), p.screen_text()
         p.send("\x0c")
-        assert p.wait_screen("Switch model", 4.0)
+        assert p.wait_screen("Switch Model", 4.0)
         p.send("m2\r")
         assert p.wait_screen("summarized first", 4.0)
         p.send("y\r")
@@ -1279,7 +1571,7 @@ def test_summary_switch_failures(srv):
         p.send("one\r")
         assert p.wait_screen("ONE", 5.0), p.screen_text()
         p.send("\x0c")
-        assert p.wait_screen("Switch model", 4.0)
+        assert p.wait_screen("Switch Model", 4.0)
         p.send("m2\r")
         assert p.wait_screen("summarized first", 4.0)
         before = len(srv.seen)
@@ -1341,6 +1633,8 @@ def test_api_key_cleanup(srv):
         p.send("\t")
         assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
         p.send(f"http://127.0.0.1:{srv.port}\r")
+        assert p.wait_screen("Name this provider", 4.0), p.screen_text()
+        p.send("\r")
         assert p.wait_screen("Enter API key for", 4.0), p.screen_text()
         p.send("\r")  # empty key is allowed for another provider
         assert p.wait_screen("Pick models at 127.0.0.1", 6.0), p.screen_text()
@@ -1406,7 +1700,8 @@ def test_clear_chat_and_small_first_message(srv):
         p.send("hi alpha\r")
         assert p.wait_screen("FIRST_REPLY", 10.0), p.screen_text()
         body = srv.seen[base][1]
-        assert len(body) < 5200, (len(body), body)
+        # Includes computer tool (~900 B on macOS) and built-in bloodrun-help line (~105 B).
+        assert len(body) < 6500, (len(body), body)
         assert body.count(os.path.realpath(proj)) == 1, body
         p.drain(0.3)
         p.send("/clear\r")
@@ -1427,12 +1722,13 @@ def test_clear_chat_and_small_first_message(srv):
 def test_chat_tabs(srv):
     """A new chat leaves the earlier one open as a tab; tabs switch and close by click."""
     def click(p, needle, off=0):
-        at = p.screen.find(needle)
-        assert at and at[0] == 0, f"{needle!r} is not in the top line:\n{p.screen_text()}"
-        p.mouse_click(at[1] + off, at[0])
+        rows = p.screen.lines()
+        row = next(i for i, line in enumerate(rows) if "│ ▾ " in line)
+        assert needle in rows[row], f"{needle!r} is not in the tab line:\n{p.screen_text()}"
+        p.mouse_click(rows[row].index(needle) + off, row)
 
     def top(p):
-        return p.screen.lines()[0]
+        return next(line for line in p.screen.lines() if "│ ▾ " in line)
 
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
@@ -1449,8 +1745,8 @@ def test_chat_tabs(srv):
         p.drain(0.3)
         click(p, "+")
         assert p.wait_gone_screen("FIRST_REPLY", 5.0), p.screen_text()
-        assert p.wait_screen("new session", 5.0), p.screen_text()
-        assert "alpha topic" in p.screen_text().splitlines()[1], p.screen_text()
+        p.drain(0.3)
+        assert "alpha topic" in top(p), p.screen_text()
         # An empty chat is not kept as a tab, and text typed in it is not lost.
         p.send("typed early")
         p.drain(0.2)
@@ -1476,13 +1772,20 @@ def test_chat_tabs(srv):
         assert "alpha topic" in body and "beta topic" not in body, body
         p.drain(0.3)
         # The mark next to the open tab closes it; the chat stays in the history.
-        click(p, " x ", 1)
+        click(p, "alpha topic ×", len("alpha topic "))
         assert p.wait_screen("SECOND_REPLY", 5.0), p.screen_text()
         p.drain(0.3)
         assert "alpha topic" not in top(p) and "beta topic" in top(p), p.screen_text()
-        p.send("\x12")
+        p.send("/sessions\r")
         assert p.wait_screen("Chat history", 5.0), p.screen_text()
         assert p.wait_screen("alpha topic", 3.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Chat history", 3.0), p.screen_text()
+        # Closing the only tab leaves a new, empty chat with nothing to close.
+        click(p, "beta topic ×", len("beta topic "))
+        assert p.wait_gone_screen("SECOND_REPLY", 5.0), p.screen_text()
+        p.drain(0.5)
+        assert "beta topic" not in top(p) and "×" not in top(p), p.screen_text()
         p.close()
     print("PASS chat-tabs")
 
@@ -1506,7 +1809,7 @@ def test_resize_leaves_nothing_behind(srv):
                 row[-12:-4] = "SCRAPS##"
             assert p.wait_gone_screen("SCRAPS##", 5.0), p.screen_text()
             assert p.wait_screen("STILL_HERE", 5.0), p.screen_text()
-            assert p.wait_screen("Ask, or type", 5.0), p.screen_text()
+            assert p.wait_screen("Message Bloodrun", 5.0), p.screen_text()
         p.send("/quit\r")
         p.wait_exit(4.0)
         p.close()
@@ -1522,7 +1825,7 @@ def test_cancelled_shown_after_reopening(srv):
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("stop me\r")
         assert p.wait_screen("Run this command?", 8.0), p.screen_text()
-        p.send("\x1b")
+        press_stop(p)
         assert p.wait_screen("cancelled before it finished", 5.0), p.screen_text()
         p.send("/quit\r")
         p.wait_exit(5.0)
@@ -1758,36 +2061,36 @@ def test_queue_list_edit_remove_send(srv):
             assert wait_seen(srv, base + 1, 5.0, p)
             for i, t in enumerate(("alpha task", "beta task", "gamma task", "delta task")):
                 p.send(t + "\r")
-                assert p.wait_screen((("next " if i == 0 else "then ") + t) if i < 3 else "and 1 more", 4.0), p.screen_text()
+                assert p.wait_screen(f"Queued · {i + 1}", 4.0) and p.wait_screen(f"{i + 1} {t}" if i < (3 if rows >= 30 else 2) else f"{i + 1 - (3 if rows >= 30 else 2)} more", 4.0), p.screen_text()
             print(p.screen_text())
             # up goes to the last one, up again to the third; delete removes it
             p.send("\x1b[A")
-            assert p.wait_screen("> then delta task", 4.0), p.screen_text()
+            assert p.wait_screen("❯ 4 delta task", 4.0), p.screen_text()
             p.send("\x1b[A")
-            assert p.wait_screen("> then gamma task", 4.0), p.screen_text()
+            assert p.wait_screen("❯ 3 gamma task", 4.0), p.screen_text()
             p.send("\x7f")
             assert p.wait_gone_screen("gamma task", 4.0), p.screen_text()
             # edit the second one: it leaves the list, then goes back to its place
             p.send("\x1b[A")
-            assert p.wait_screen("> then beta task", 4.0), p.screen_text()
+            assert p.wait_screen("❯ 2 beta task", 4.0), p.screen_text()
             p.send("\r")
             assert p.wait_screen("enter to save", 4.0), p.screen_text()
             p.send(" changed\r")
-            assert p.wait_screen("then beta task changed", 4.0), p.screen_text()
+            assert p.wait_screen("2 beta task changed", 4.0), p.screen_text()
             scr = p.screen_text()
-            assert scr.index("alpha task") < scr.index("beta task changed") < scr.index("delta task"), scr
+            assert scr.index("alpha task") < scr.index("beta task changed"), scr
             # give up an edit: the old text is back
             p.send("\x1b[A")
-            assert p.wait_screen("> then delta task", 4.0), p.screen_text()
+            assert p.wait_screen("❯ 3 delta task", 4.0), p.screen_text()
             p.send("\r")
             assert p.wait_screen("enter to save", 4.0), p.screen_text()
             p.send("XYZ")
             assert p.wait_screen("delta taskXYZ", 4.0), p.screen_text()
             p.send("\x1b")
-            assert p.wait_screen("then delta task", 4.0) and "XYZ" not in p.screen_text(), p.screen_text()
+            assert p.wait_screen("3 delta task" if rows >= 30 else "1 more", 4.0) and "XYZ" not in p.screen_text(), p.screen_text()
             # send the last one now: it goes first, the others follow
             p.send("\x1b[A")
-            assert p.wait_screen("> then delta task", 4.0), p.screen_text()
+            assert p.wait_screen("❯ 3 delta task", 4.0), p.screen_text()
             print(p.screen_text())
             p.send("s")
             assert p.wait_screen("QUEUE_DONE", 8.0), p.screen_text()
@@ -1929,7 +2232,7 @@ def test_skills_memory_prefix_stability(srv):
         base = len(srv.seen)
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
-        assert p.wait_screen("folder not trusted", 5.0), p.screen_text()
+        assert p.wait_screen("/trust", 5.0), p.screen_text()
         m = p.mark()
         p.send("first\r")
         assert p.read_until("FIRST_REPLY", 8.0, start_pos=m), f"No first reply:\n{p.screen_text()}"
@@ -1968,7 +2271,7 @@ def test_skills_memory_prefix_stability(srv):
 
         # Switch model and back; the frozen start stays byte identical.
         p.send("\x0c")
-        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
         p.send("m2\r")
         assert p.wait_screen("switched model to local/m2", 5.0), p.screen_text()
         m = p.mark()
@@ -1977,7 +2280,7 @@ def test_skills_memory_prefix_stability(srv):
         assert wait_seen(srv, base + 3, 5.0, p)
         assert _prefix_bytes(srv.seen[base + 2][1]) == prefix1, "Model switch changed the frozen prefix"
         p.send("\x0c")
-        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
         p.send("m1\r")
         assert p.wait_screen("switched model to local/m1", 5.0), p.screen_text()
         m = p.mark()
@@ -2011,8 +2314,10 @@ def test_skills_memory_prefix_stability(srv):
         # Saved skills remain in the palette/slash catalog after resume.
         p2.send("\x0b")
         assert p2.wait_screen("Type a command", 4.0), p2.screen_text()
+        p2.send("us-skill")
         assert p2.wait_screen("User skill one.", 3.0), f"Saved skill missing in palette:\n{p2.screen_text()}"
         p2.send("\x1b")
+        assert p2.wait_gone_screen("Command Palette", 3.0), p2.screen_text()
         assert p2.wait_gone_screen("Type a command", 3.0), p2.screen_text()
         p2.send("/quit\r")
         rc2 = p2.wait_exit(4.0)
@@ -2074,9 +2379,10 @@ def test_skills_read_slash_and_memory_note(srv):
         # Palette lists the skill name and description.
         p.send("\x0b")
         assert p.wait_screen("Type a command", 4.0), p.screen_text()
+        p.send("deploy")
         assert p.wait_screen("Deploy things safely.", 3.0), f"Skill missing from palette:\n{p.screen_text()}"
         p.send("\x1b")
-        assert p.wait_gone_screen("Type a command", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Command Palette", 3.0), p.screen_text()
         print("PASS 18c-palette-lists-skill")
 
         # Memory write always asks even in auto-edit with a broad allow rule,
@@ -2178,9 +2484,11 @@ def test_first_run_custom_url_validation(srv):
         p.send("\t")
         assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
         p.send(f"\x1b[200~{addr}\x1b[201~\r")
+        assert p.wait_screen("Name this provider", 4.0), p.screen_text()
+        p.send("\r")
         assert p.wait_screen("Pick models at 127.0.0.1", 6.0), p.screen_text()
         p.send(" \r")
-        assert p.wait_screen("Ready: local-m at 127.0.0.1", 6.0), p.screen_text()
+        assert p.wait_screen("Ready: local-m at Local.", 6.0), p.screen_text()
         m = p.mark()
         p.send("hello local\r")
         assert p.read_until("LOCAL_NO_KEY_OK", 8.0, start_pos=m), p.screen_text()
@@ -2249,24 +2557,28 @@ def test_markdown_composer_scrollbar_motion(srv):
             p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=cols, rows=rows)
             assert p.read_until("m1", 5.0), p.screen_text()
             # Welcome shown on empty session.
+            assert p.wait_screen("attach a file or skill", 4.0), f"Welcome missing on {tag}:\n{p.screen_text()}"
             empty_scr = p.screen_text()
-            assert "bloodrun" in empty_scr and "Try:" in empty_scr, f"Welcome missing on {tag}:\n{empty_scr}"
+            assert "BLOODRUN" in empty_scr and "attach a file or skill" in empty_scr, f"Welcome missing on {tag}:\n{empty_scr}"
             # Send prompt and wait for Markdown reply.
             m = p.mark()
             p.send("show md\r")
             assert p.read_until("alice", 10.0, start_pos=m), f"Markdown reply missing on {tag}:\n{p.screen_text()}"
             # Wait for the turn to finish so the live line clears before checking idle output.
-            assert p.wait_gone_screen("esc to stop", 5.0), f"Live line stuck on {tag}:\n{p.screen_text()}"
+            assert p.wait_gone_screen("press esc twice to stop", 5.0), f"Live line stuck on {tag}:\n{p.screen_text()}"
             p.drain(0.25)
             scr = p.screen_text()
             if rows >= 30:
                 assert "Heading One" in scr, f"Heading missing on {tag}:\n{scr}"
             else:
-                # On 80x24 with a 3-row composer, scroll up once to verify the heading row.
+                # On 80x24 with a taller composer the end of the answer fills the screen;
+                # scroll up once to see the start and check both parts.
                 p.send("\x1b[5~")  # PageUp
                 time.sleep(0.15)
                 p.drain(0.25)
-                assert "Heading One" in p.screen_text(), f"Heading missing after scroll on {tag}:\n{p.screen_text()}"
+                top_scr = p.screen_text()
+                assert "Heading One" in top_scr, f"Heading missing after scroll on {tag}:\n{top_scr}"
+                scr = scr + "\n" + top_scr
             assert "# Heading One" not in scr, f"Heading # leaked on {tag}:\n{scr}"
             assert "**bold**" not in scr and "bold" in scr, f"Bold marks leaked on {tag}:\n{scr}"
             assert "`inline code`" not in scr and "inline code" in scr, f"Inline code ticks leaked on {tag}:\n{scr}"
@@ -2404,8 +2716,8 @@ def test_first_run_pick_all_and_some(srv):
         assert p.wait_screen("Choose the model to start with", 4.0), p.screen_text()
         p.send("\r")
         assert p.wait_screen("Ready: m-one at 127.0.0.1", 6.0), p.screen_text()
-        first_line = p.screen_text().splitlines()[0]
-        assert "new session" in first_line and "setup" not in first_line.lower(), p.screen_text()
+        lines = p.screen_text().splitlines()
+        assert any("new session" in l for l in lines[:4]) and "First run setup" not in p.screen_text(), p.screen_text()
         cfg = open(_cfg_path(env)).read()
         assert 'all_models = true' in cfg
         assert 'models = [' not in cfg
@@ -2545,7 +2857,7 @@ def test_models_change_later_and_switcher(srv):
         assert p.wait_screen("Ready: m-one at 127.0.0.1", 6.0), p.screen_text()
         # Switcher lists picked models and Add a provider (which opens setup).
         p.send("\x0c")  # ctrl+l
-        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
         scr = p.screen_text()
         assert "m-one" in scr and "m-two" in scr and "Add or edit providers" in scr, scr
         assert "__add_provider__" not in scr, scr
@@ -2563,6 +2875,7 @@ def test_models_change_later_and_switcher(srv):
         assert p.wait_screen("Choose the models shown by /model", 4.0), p.screen_text()
         p.send("\r")
         assert p.wait_screen("Models at 127.0.0.1", 5.0), p.screen_text()
+        assert p.wait_screen("Refresh", 4.0), p.screen_text()
         scr = p.screen_text()
         assert "[x]" in scr and "m-one" in scr and "m-two" in scr, scr
         assert "m-three" not in scr, scr
@@ -2613,6 +2926,8 @@ def test_two_providers_by_address(srv):
             p.send("\t")  # the test server speaks the Anthropic format
             assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
             p.send(f"\x1b[200~http://{host}:{srv.port}\x1b[201~\r")
+            assert p.wait_screen("Name this provider", 4.0), p.screen_text()
+            p.send("\r")
             assert p.wait_screen("Enter API key for", 4.0), p.screen_text()
             p.send(f"\x1b[200~{key}\x1b[201~\r")
             assert p.wait_screen(f"Pick models at {host}", 5.0), p.screen_text()
@@ -2626,16 +2941,231 @@ def test_two_providers_by_address(srv):
         assert p.wait_screen("SECOND_OK", 8.0), p.screen_text()
         assert "sk-second-key-2" in str(srv.seen[-1][0]), "the second provider's key was not used"
         p.send("\x0c")
-        assert p.wait_screen("Search models", 4.0), p.screen_text()
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
         scr = p.screen_text()
-        assert f"same-model 127.0.0.1:{srv.port}" in scr and f"same-model localhost:{srv.port}" in scr, scr
-        assert "custom" not in scr, scr
+        assert f"localhost:{srv.port}" in scr and f"127.0.0.1:{srv.port}" in scr, scr
+        assert scr.count("same-model") >= 2, scr
+        assert "custom-1" not in scr and f"Active: localhost:{srv.port}/same-model" in scr, scr
         p.close()
         cfg = open(_cfg_path(env)).read()
         assert "[provider.custom]" in cfg and "[provider.custom-2]" in cfg, cfg
         keys = json.load(open(os.path.join(data_dir, "keys.json")))
         assert keys["custom"] == "sk-first-key-1" and keys["custom-2"] == "sk-second-key-2"
     print("PASS two-providers-by-address")
+
+
+def test_provider_name_setup_and_rename_old_chat(srv):
+    """A typed name is shown everywhere; rename keeps the key, models and old chat."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        srv.set_models(["m-one"])
+        srv.set_script([("fast", reply("NAMED_OK")), ("fast", reply("OLD_CHAT_OK"))])
+        p = PtyProc([], env, cwd=proj, cols=132, rows=32)
+        open_connect(p)
+        p.send("3")
+        assert p.wait_screen("Add any other address", 4.0), p.screen_text()
+        p.send("\t")
+        assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
+        addr = f"http://127.0.0.1:{srv.port}"
+        p.send(f"\x1b[200~{addr}\x1b[201~\r")
+        assert p.wait_screen("Name this provider", 4.0), p.screen_text()
+        suggestion = f"127.0.0.1:{srv.port}"
+        assert suggestion in p.screen_text(), p.screen_text()
+        p.send("\x7f" * len(suggestion))
+        p.send("Bad/Name\r")
+        assert p.wait_screen("cannot contain /", 4.0), p.screen_text()
+        assert "Bad/Name" in p.screen_text(), p.screen_text()
+        p.send("\x7f" * len("Bad/Name"))
+        p.send("My Work Provider\r")
+        assert p.wait_screen("Enter API key for My Work Provider", 4.0), p.screen_text()
+        secret = "sk-named-secret-7"
+        p.send(secret + "\r")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        assert "My Work Provider" in p.screen_text(), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: m-one at My Work Provider.", 6.0), p.screen_text()
+        assert p.wait_screen("Saved My Work Provider", 4.0), p.screen_text()
+        p.drain(0.2)
+        assert "My Work Provider/m-one" in p.screen_text(), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert "[provider.my-work-provider]" in cfg, cfg
+        assert 'name = "My Work Provider"' in cfg, cfg
+        assert 'key = "saved:my-work-provider"' in cfg, cfg
+        assert secret not in cfg
+        keys = json.load(open(os.path.join(data_dir, "keys.json")))
+        assert keys["my-work-provider"] == secret and secret not in p.text()
+        p.send("\x0c")
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
+        assert "My Work Provider" in p.screen_text(), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Switch Model", 3.0), p.screen_text()
+        p.send("/providers\r")
+        assert p.wait_screen("Choose the models shown by /model", 4.0), p.screen_text()
+        assert "My Work Provider" in p.screen_text(), p.screen_text()
+        p.send("r")
+        assert p.wait_screen("Rename provider", 4.0), p.screen_text()
+        assert "My Work Provider" in p.screen_text(), p.screen_text()
+        p.send("\x7f" * len("My Work Provider"))
+        p.send("Work Account\r")
+        assert p.wait_screen("Renamed to Work Account.", 4.0), p.screen_text()
+        assert "Work Account" in p.screen_text(), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert 'name = "Work Account"' in cfg, cfg
+        assert "[provider.my-work-provider]" in cfg and 'key = "saved:my-work-provider"' in cfg, cfg
+        assert secret not in cfg
+        keys = json.load(open(os.path.join(data_dir, "keys.json")))
+        assert keys["my-work-provider"] == secret
+        p.send("\x1b")
+        assert p.wait_gone_screen("Providers", 3.0), p.screen_text()
+        m = p.mark()
+        p.send("hello named\r")
+        assert p.read_until("NAMED_OK", 8.0, start_pos=m), p.screen_text()
+        files = sorted(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl")))
+        assert files, "no session file"
+        sid = os.path.basename(files[0])[:-6]
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+
+        p2 = PtyProc(["--session", sid], env, cwd=proj, cols=132, rows=32)
+        assert p2.wait_screen("Work Account", 5.0), p2.screen_text()
+        assert p2.wait_screen("m-one", 5.0), p2.screen_text()
+        m2 = p2.mark()
+        p2.send("again\r")
+        assert p2.read_until("OLD_CHAT_OK", 8.0, start_pos=m2), p2.screen_text()
+        assert secret in str(srv.seen[-1][0]) or secret in str(srv.seen[-1][1]), "saved key was not reused"
+        assert secret not in p2.text()
+        p2.send("/quit\r")
+        assert p2.wait_exit(4.0) == 0
+        p2.close()
+    print("PASS provider-name-setup-and-rename-old-chat")
+
+
+def test_provider_rename_old_settings_file(srv):
+    """A provider from an old settings file (no name) can be renamed and its old chat opens."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([("fast", reply("OLD_SETTINGS_OK")), ("fast", reply("AFTER_RENAME_OK"))])
+        cfg_path = _cfg_path(env)
+        before = open(cfg_path).read()
+        assert "name =" not in before
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=132, rows=32)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("/providers\r")
+        assert p.wait_screen("Choose the models shown by /model", 4.0), p.screen_text()
+        assert "Local" in p.screen_text(), p.screen_text()
+        p.send("r")
+        assert p.wait_screen("Rename provider", 4.0), p.screen_text()
+        p.send("\x7f" * len("Local"))
+        p.send("Local Renamed\r")
+        assert p.wait_screen("Renamed to Local Renamed.", 4.0), p.screen_text()
+        cfg = open(cfg_path).read()
+        assert "[provider.local]" in cfg and 'name = "Local Renamed"' in cfg, cfg
+        assert 'url = "http://127.0.0.1:' in cfg and 'key = ""' in cfg, cfg
+        p.send("\x1b")
+        assert p.wait_gone_screen("Providers", 3.0), p.screen_text()
+        m = p.mark()
+        p.send("hello old\r")
+        assert p.read_until("OLD_SETTINGS_OK", 8.0, start_pos=m), p.screen_text()
+        files = sorted(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl")))
+        sid = os.path.basename(files[0])[:-6]
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+        p2 = PtyProc(["--session", sid], env, cwd=proj, cols=132, rows=32)
+        assert p2.wait_screen("Local Renamed", 5.0), p2.screen_text()
+        assert p2.wait_screen("m1", 5.0), p2.screen_text()
+        m2 = p2.mark()
+        p2.send("again\r")
+        assert p2.read_until("AFTER_RENAME_OK", 8.0, start_pos=m2), p2.screen_text()
+        p2.send("/quit\r")
+        assert p2.wait_exit(4.0) == 0
+        p2.close()
+    print("PASS provider-rename-old-settings")
+
+
+def test_provider_name_80x24_edges(srv):
+    """At 80x24: local Name step, 40/41 chars, duplicate, control, and rename save failure."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        srv.set_models(["local-m"])
+        srv.set_script([("fast", reply("EDGE_OK"))])
+        p = PtyProc([], env, cwd=proj, cols=80, rows=24)
+        open_connect(p)
+        p.send("2")
+        assert p.wait_screen("Add a local model address", 4.0), p.screen_text()
+        p.send("\t")
+        assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
+        addr = f"http://127.0.0.1:{srv.port}/v1"
+        p.send(f"\x1b[200~{addr}\x1b[201~\r")
+        assert p.wait_screen("Name this provider", 4.0), p.screen_text()
+        assert "Local" in p.screen_text(), p.screen_text()
+        long40 = "Provider Name With Forty Characters 1234"
+        assert len(long40) == 40
+        p.send("\x15")
+        p.send(long40 + "X\r")
+        assert p.wait_screen("40 characters or fewer", 4.0), p.screen_text()
+        p.send("\x7f")
+        p.send("\r")
+        assert p.wait_screen("Pick models at 127.0.0.1", 6.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen(f"Ready: local-m at {long40}.", 6.0), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        # A typed name derives its settings key and keeps the shown name separately.
+        assert "[provider.provider-name-with-forty-characters-1234]" in cfg and f'name = "{long40}"' in cfg, cfg
+        assert long40 in p.screen_text(), p.screen_text()
+        # Providers at 80x24 show the full 40-character name and the buttons.
+        p.send("/providers\r")
+        assert p.wait_screen("Choose the models shown by /model", 4.0), p.screen_text()
+        scr = p.screen_text()
+        assert long40 in scr and "Rename  r" in scr and "Add a provider  a" in scr, scr
+        # Rename is not a wizard step and shows the reason when saving fails.
+        p.send("r")
+        assert p.wait_screen("Rename provider", 4.0), p.screen_text()
+        scr_ren = p.screen_text()
+        assert "Enter save · Esc cancel" in scr_ren and "API key" not in scr_ren, scr_ren
+        cfg_dir = os.path.dirname(_cfg_path(env))
+        os.chmod(cfg_dir, 0o555)
+        try:
+            p.send("\x15")
+            p.send("Read Only Name\r")
+            assert p.wait_screen("Could not save the new name.", 5.0), p.screen_text()
+            scr_err = p.screen_text()
+            assert "Read Only Name" in scr_err, scr_err
+            low = scr_err.lower()
+            assert "could not write" in low or "permission" in low or "not changed" in low, scr_err
+        finally:
+            os.chmod(cfg_dir, 0o755)
+        p.send("\r")
+        assert p.wait_screen("Renamed to Read Only Name.", 5.0), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert 'name = "Read Only Name"' in cfg and "[provider.provider-name-with-forty-characters-1234]" in cfg, cfg
+        # Adding another provider refuses a duplicate name and pasted controls.
+        p.send("a")
+        assert p.wait_screen("Pick how to run models", 4.0), p.screen_text()
+        p.send("3")
+        assert p.wait_screen("Add any other address", 4.0), p.screen_text()
+        p.send("\t")
+        assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
+        p.send(f"\x1b[200~http://localhost:{srv.port}/v1\x1b[201~\r")
+        assert p.wait_screen("Name this provider", 4.0), p.screen_text()
+        p.send("\x15")
+        p.send("read only name\r")
+        assert p.wait_screen("already in use", 4.0), p.screen_text()
+        p.send("\x15")
+        p.send("\x1b[200~Bad\tName\x1b[201~\r")
+        assert p.wait_screen("Control characters are not allowed", 4.0), p.screen_text()
+        assert "Bad Name" in p.screen_text(), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_screen("Add any other address", 4.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_screen("Pick how to run models", 4.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Pick how to run models", 3.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+    print("PASS provider-name-80x24-edges")
 
 
 def test_new_key_for_saved_provider(srv):
@@ -2653,10 +3183,10 @@ def test_new_key_for_saved_provider(srv):
         assert p.wait_screen("BEFORE_OK", 8.0), p.screen_text()
         # The model list holds the chosen model only.
         p.send("\x0c")
-        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
         assert "m-one" in p.screen_text() and "m-two" not in p.screen_text(), p.screen_text()
         p.send("\x1b")
-        assert p.wait_gone_screen("Switch model", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Switch Model", 3.0), p.screen_text()
         p.send("/providers\r")
         assert p.wait_screen("key saved", 4.0), p.screen_text()
         assert "1 model" in p.screen_text() and "in use" in p.screen_text(), p.screen_text()
@@ -2728,15 +3258,21 @@ def test_next_start_uses_saved_provider(srv):
         env3.pop("ANTHROPIC_API_KEY", None)
         srv.set_script([("fast", reply("RESUME_KEY_OK"))])
         p3 = PtyProc([], env3, cwd=proj)
+        p3.drain(0.5)
         left_p3 = " ".join(line.split("│")[0] for line in p3.screen_text().splitlines())
-        assert "The saved key for Anthropic is missing (ANTHROPIC_API_KEY is not set). Type /connect to set it." in " ".join(left_p3.split()), p3.screen_text()
+        squash_p3 = " ".join(left_p3.split())
+        assert "The saved key for Anthropic is missing (ANTHROPIC_API_KEY is not set)." in squash_p3, p3.screen_text()
+        assert "Connect a provider" in p3.screen_text(), p3.screen_text()
         assert "Pick how to run models" not in p3.screen_text(), p3.screen_text()
         p3.send("/connect\r")
         assert p3.wait_screen("Pick how to run models", 5.0), p3.screen_text()
         p3.send("1")
         assert p3.wait_screen("Which provider is your API key for?", 4.0), p3.screen_text()
         p3.send("2")
-        assert p3.wait_screen("Enter API key for Anthropic", 5.0), p3.screen_text()
+        assert p3.wait_screen("Name this provider", 5.0), p3.screen_text()
+        assert "Anthropic 2" in p3.screen_text(), p3.screen_text()
+        p3.send("\r")
+        assert p3.wait_screen("Enter API key for Anthropic 2", 5.0), p3.screen_text()
         scr = p3.screen_text()
         assert "Address  http://127.0.0.1:" in scr, scr
         assert "Hidden while you type. Saved for next time, readable only by you." in scr, scr
@@ -2747,14 +3283,16 @@ def test_next_start_uses_saved_provider(srv):
         p3.send("sk-typed-resume-7\r")
         assert p3.wait_screen("Pick models at 127.0.0.1", 5.0), p3.screen_text()
         p3.send(" \r")
-        assert p3.wait_screen("Ready: m-next at 127.0.0.1", 6.0), p3.screen_text()
+        assert p3.wait_screen("Ready: m-next at Anthropic 2.", 6.0), p3.screen_text()
         m3 = p3.mark()
         p3.send("hello\r")
         assert p3.read_until("RESUME_KEY_OK", 8.0, start_pos=m3), p3.screen_text()
         cfg3 = open(_cfg_path(env)).read()
-        assert 'key = "saved:anthropic"' in cfg3
+        assert "[provider.anthropic-2]" in cfg3
+        assert 'name = "Anthropic 2"' in cfg3
+        assert 'key = "saved:anthropic-2"' in cfg3
         assert "sk-typed-resume-7" not in cfg3
-        assert json.load(open(keys_path))["anthropic"] == "sk-typed-resume-7"
+        assert json.load(open(keys_path))["anthropic-2"] == "sk-typed-resume-7"
         p3.send("/quit\r")
         rc3 = p3.wait_exit(4.0)
         p3.close()
@@ -2775,24 +3313,24 @@ def test_context_size_from_model_list_reaches_session_switcher_context_and_next_
         assert "m-big" in scr and "1M" in scr and "1.5M" in scr, scr
         p.send(" \r")  # tick m-big only and start
         assert p.wait_screen("Ready: m-big at 127.0.0.1", 6.0), p.screen_text()
-        assert p.wait_screen("0 of 1M", 5.0), p.screen_text()
-        assert "0 used" not in p.screen_text(), p.screen_text()
+        assert p.wait_screen("0 / 1M", 5.0), p.screen_text()
+        assert "0 used" not in p.screen_text() and "0 of" not in p.screen_text(), p.screen_text()
         assert "new session" in p.screen_text(), p.screen_text()
         # Switcher shows the reported size.
         p.send("\x0c")
-        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
         scr = p.screen_text()
         assert "m-big" in scr and "1M" in scr, scr
         p.send("\x1b")
-        assert p.wait_gone_screen("Switch model", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Switch Model", 3.0), p.screen_text()
         # /context shows the same reported server limit.
         p.send("/context\r")
-        assert p.wait_screen("Context and cache", 5.0), p.screen_text()
+        assert p.wait_screen("Context & Prompt Cache", 5.0), p.screen_text()
         p.drain(0.25)
         scr = p.screen_text()
         assert "of 1M tokens in use" in scr and "reported by provider" in scr, scr
         p.send("\x1b")
-        assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Context & Prompt Cache", 3.0), p.screen_text()
         # The shared limits store has the server report, and the next start knows it too.
         limits = json.load(open(os.path.join(data_dir, "limits.json")))
         assert any(e["model"] == "m-big" and e["has_server"] and (e["server"]["window"] == 1000000 or e["server"]["window"] == {"Some": 1000000}) for e in limits["entries"]), limits
@@ -2808,13 +3346,13 @@ def test_context_size_from_model_list_reaches_session_switcher_context_and_next_
         srv.set_script([("fast", reply("NEXT_CONTEXT_OK"))])
         p2 = PtyProc([], env2, cwd=proj)
         assert p2.read_until("m-big", 6.0), p2.screen_text()
-        assert p2.wait_screen("0 of 1M", 5.0), p2.screen_text()
+        assert p2.wait_screen("0 / 1M", 5.0), p2.screen_text()
         p2.send("\x0c")
-        assert p2.wait_screen("Switch model", 4.0), p2.screen_text()
+        assert p2.wait_screen("Switch Model", 4.0), p2.screen_text()
         scr2 = p2.screen_text()
         assert "m-big" in scr2 and "1M" in scr2, scr2
         p2.send("\x1b")
-        assert p2.wait_gone_screen("Switch model", 3.0), p2.screen_text()
+        assert p2.wait_gone_screen("Switch Model", 3.0), p2.screen_text()
         p2.send("/quit\r")
         rc2 = p2.wait_exit(4.0)
         p2.close()
@@ -2853,11 +3391,11 @@ def test_all_models_switcher_survives_restart_and_refresh(srv):
         assert p2.read_until("m-one", 6.0), p2.screen_text()
         assert "Pick how to run models" not in p2.screen_text(), p2.screen_text()
         p2.send("\x0c")
-        assert p2.wait_screen("Switch model", 4.0), p2.screen_text()
+        assert p2.wait_screen("Switch Model", 4.0), p2.screen_text()
         scr = p2.screen_text()
         assert "m-one" in scr and "m-two" in scr and "Add or edit providers" in scr, scr
         p2.send("\x1b")
-        assert p2.wait_gone_screen("Switch model", 3.0), p2.screen_text()
+        assert p2.wait_gone_screen("Switch Model", 3.0), p2.screen_text()
 
         # A model the provider adds since then appears after a /models refresh,
         # and is kept in the data folder, never in the config.
@@ -2875,11 +3413,11 @@ def test_all_models_switcher_survives_restart_and_refresh(srv):
         assert p2.wait_gone_screen("Choose the models shown by /model", 3.0), p2.screen_text()
         assert "m-three" in open(list_path).read()
         p2.send("\x0c")
-        assert p2.wait_screen("Switch model", 4.0), p2.screen_text()
+        assert p2.wait_screen("Switch Model", 4.0), p2.screen_text()
         scr = p2.screen_text()
         assert "m-one" in scr and "m-two" in scr and "m-three" in scr, scr
         p2.send("\x1b")
-        assert p2.wait_gone_screen("Switch model", 3.0), p2.screen_text()
+        assert p2.wait_gone_screen("Switch Model", 3.0), p2.screen_text()
         p2.send("/quit\r")
         rc2 = p2.wait_exit(4.0)
         p2.close()
@@ -2905,7 +3443,7 @@ def test_skill_queued_shows_slash_and_sends_full_text_after_restart(srv):
         p.send("start held\r")
         assert wait_seen(srv, base + 1, 5.0, p), "first request did not arrive"
         p.send("/deploy\r")
-        assert p.wait_screen("next /deploy", 4.0), p.screen_text()
+        assert p.wait_screen("1 /deploy", 4.0), p.screen_text()
         gate.set()
         assert p.wait_screen("QUEUED_SKILL_DONE", 8.0), p.screen_text()
         assert wait_seen(srv, base + 2, 5.0, p), "queued skill request did not arrive"
@@ -2932,7 +3470,7 @@ def test_skill_queued_shows_slash_and_sends_full_text_after_restart(srv):
         p.send("start second\r")
         assert wait_seen(srv, base + 1, 5.0, p), "held request did not arrive"
         p.send("/deploy\r")
-        assert p.wait_screen("next /deploy", 4.0), p.screen_text()
+        assert p.wait_screen("1 /deploy", 4.0), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         gate2.set()
@@ -3127,7 +3665,7 @@ def test_agents_end_to_end_lead_two_workers_approval_and_quits(srv):
         assert p.wait_screen("STARTED_TWO", 8.0), p.screen_text()
         # Open agents screen with Ctrl+G and wait for worker w1's approval card
         p.send("\x07")
-        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 4.0), p.screen_text()
         assert p.wait_screen("worker-approved", 8.0), f"Worker approval not shown on agents screen:\n{p.screen_text()}"
         time.sleep(0.5)
         p.send("y\r")
@@ -3178,7 +3716,7 @@ def test_ctrl_g_during_stream_and_approval_isolation(srv):
         p.send("hold reply\r")
         time.sleep(0.25)
         p.send("\x07")
-        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 4.0), p.screen_text()
         p.send("\x07")
         gate.set()
         assert p.wait_screen("STREAMED_AFTER_CTRL_G", 8.0), p.screen_text()
@@ -3186,7 +3724,7 @@ def test_ctrl_g_during_stream_and_approval_isolation(srv):
         p.send("trigger approval\r")
         assert p.wait_screen("ISOLATION_CHECK", 6.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 4.0), p.screen_text()
         time.sleep(0.5)
         p.send("y\r")
         p.send("n\r")
@@ -3212,9 +3750,9 @@ def test_account_signin_in_term_pane(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 4.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Agents and accounts", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs & sign-ins", 4.0), p.screen_text()
         assert p.wait_screen("fake-acct", 5.0), p.screen_text()
         # Add a non-default account 'work' (default is left alone per policy)
         p.send("a")
@@ -3229,11 +3767,11 @@ def test_account_signin_in_term_pane(srv):
         assert p.wait_screen("SIGNED_IN_OK:my-login-code", 6.0), f"Sign-in pane did not echo result:\n{p.screen_text()}"
         # Close pane with Ctrl+] and return cleanly to accounts screen
         p.send("\x1d")
-        assert p.wait_screen("Agents and accounts", 4.0), f"Did not return to accounts screen:\n{p.screen_text()}"
+        assert p.wait_screen("External CLIs & sign-ins", 4.0), f"Did not return to accounts screen:\n{p.screen_text()}"
         p.send("\x1b")
-        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 4.0), p.screen_text()
         p.send("\x1b")
-        assert p.wait_screen("^k commands", 4.0), p.screen_text()
+        assert p.wait_screen("^k palette", 4.0), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(6.0)
         p.close()
@@ -3269,7 +3807,7 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("check files\r")
         assert p.wait_screen("Checked everything.", 12.0), p.screen_text()
-        assert p.wait_gone_screen("esc to stop", 5.0), p.screen_text()
+        assert p.wait_gone_screen("press esc twice to stop", 5.0), p.screen_text()
         p.drain(0.2)
         folded = p.screen_text()
         assert "▸ ran 5 commands" in folded or "ran 5 commands" in folded, f"Expected folded group:\n{folded}"
@@ -3296,6 +3834,7 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
         print(opened)
 
         # Click again to close
+        grp_row = next(i for i, l in enumerate(p.screen_text().splitlines()) if "▾ ran 5 commands" in l) + 1
         p.send(f"\x1b[<0;5;{grp_row}M\x1b[<0;5;{grp_row}m")
         assert p.wait_screen("▸ ran 5 commands", 4.0), f"Group did not close:\n{p.screen_text()}"
 
@@ -3310,7 +3849,7 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
             time.sleep(0.4)
             p.send("y\r")
         assert p.wait_screen("Second check done.", 12.0), p.screen_text()
-        assert p.wait_gone_screen("esc to stop", 5.0), p.screen_text()
+        assert p.wait_gone_screen("press esc twice to stop", 5.0), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(5.0)
         p.close()
@@ -3409,9 +3948,9 @@ def test_wire_startup_status_demo_and_quit_during_status(srv):
         assert not os.path.exists(slog), "startup ran connector status before agents were opened"
         # Early Add Account uses real connectors only, never the demo list.
         p.send("\x07")
-        assert p.wait_screen("Your agents", 3.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 3.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Agents and accounts", 3.0), p.screen_text()
+        assert p.wait_screen("External CLIs & sign-ins", 3.0), p.screen_text()
         assert p.wait_screen("fake-slow", 3.0), p.screen_text()
         p.send("a")
         assert p.wait_screen("Add account", 3.0), p.screen_text()
@@ -3450,9 +3989,9 @@ def test_wire_remove_account_off_ui_thread_and_quit(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 4.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Agents and accounts", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs & sign-ins", 4.0), p.screen_text()
         assert p.wait_screen("fake-acct", 4.0), p.screen_text()
         p.send("a")
         assert p.wait_screen("Add account", 4.0), p.screen_text()
@@ -3521,7 +4060,7 @@ def test_wire_second_window_no_agents_tool_and_reopen_notice(srv):
         assert "agents" not in tools2, f"second window advertised agents: {tools2}"
         assert "read" in tools2, tools2
         p2.send("\x07")
-        assert p2.wait_screen("Your agents", 4.0), p2.screen_text()
+        assert p2.wait_screen("External CLIs", 4.0), p2.screen_text()
         scr2 = p2.screen_text()
         assert "other Bloodrun window" in scr2, f"agents screen lacks notice:\n{scr2}"
         p1.send("/quit\r")
@@ -3530,7 +4069,7 @@ def test_wire_second_window_no_agents_tool_and_reopen_notice(srv):
         assert rc1 == 0, f"first window quit returned {rc1}"
         time.sleep(0.3)
         p2.send("\x07")
-        assert p2.wait_screen("^k commands", 4.0), p2.screen_text()
+        assert p2.wait_screen("^k palette", 4.0), p2.screen_text()
         p2.send("after close\r")
         assert p2.wait_screen("P2B_OK", 8.0), p2.screen_text()
         assert wait_seen(srv, base + 3, 5.0, p2)
@@ -3550,7 +4089,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 4.0), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         p.close()
@@ -3561,9 +4100,9 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 4.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Agents and accounts", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs & sign-ins", 4.0), p.screen_text()
         p.send("/exit\r")
         rc = p.wait_exit(4.0)
         p.close()
@@ -3574,7 +4113,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 4.0), p.screen_text()
         p.send("\x03")
         assert p.wait_screen("Press Ctrl+C again to quit", 3.0), p.screen_text()
         time.sleep(0.15)
@@ -3588,9 +4127,9 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 4.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Agents and accounts", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs & sign-ins", 4.0), p.screen_text()
         p.send("\x03")
         assert p.wait_screen("Press Ctrl+C again to quit", 3.0), p.screen_text()
         assert "Select a task first" not in p.screen_text(), f"Ctrl+C ran the c shortcut:\n{p.screen_text()}"
@@ -3604,9 +4143,9 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Your agents", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs", 4.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Agents and accounts", 4.0), p.screen_text()
+        assert p.wait_screen("External CLIs & sign-ins", 4.0), p.screen_text()
         p.send("a")
         assert p.wait_screen("Add account", 4.0), p.screen_text()
         p.send("work")
@@ -3649,34 +4188,31 @@ def test_todo_strip_and_env_prefix(srv):
             ("fast", reply("ALL_DONE", usage=(1000, 50))),
         ])
         base = len(srv.seen)
-        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
         assert p.read_until("m1", 5.0), p.screen_text()
         m = p.mark()
         p.send("plan it\r")
         assert p.read_until("PLANNED_OK", 10.0, start_pos=m), f"No planned reply:\n{p.screen_text()}"
         assert wait_seen(srv, base + 2, 5.0, p), "missing plan requests"
-        assert p.wait_screen("1/3", 4.0) or p.wait_screen("To-do 1 of 3", 1.0), f"Todo missing:\n{p.screen_text()}"
+        assert p.wait_screen("1/3", 4.0), f"Todo missing:\n{p.screen_text()}"
         scr = p.screen_text()
-        assert "Write the fix" in scr and "^b all" in scr, f"Todo strip not compact:\n{scr}"
-        assert "Run the tests" not in scr, f"All items shown while folded:\n{scr}"
-        # Key opens all items.
-        p.send("\x02")
-        assert p.wait_screen("^b hide", 4.0), f"Todo list did not open:\n{p.screen_text()}"
+        # At 80x24 the compact to-do strip shows above the message box.
+        assert "^b list" in scr and "Write the fix" in scr, f"Todo strip missing:\n{scr}"
+        assert "Run the tests" not in scr, f"Todo strip not compact:\n{scr}"
+        pos = p.screen.find("1/3")
+        assert pos is not None, p.screen_text()
+        p.mouse_click(pos[1] + 2, pos[0])
+        assert p.wait_screen("^b hide", 4.0), f"Click did not open todo list:\n{p.screen_text()}"
         scr2 = p.screen_text()
         for text in ("Read the code", "Write the fix", "Run the tests"):
             assert text in scr2, f"Item missing from open todo list:\n{scr2}"
-        # Clicking the header folds it again, and clicking the strip opens it.
-        pos = p.screen.find("To-do 1 of 3")
-        assert pos is not None, p.screen_text()
-        p.mouse_click(pos[1] + 2, pos[0])
-        assert p.wait_gone_screen("^b hide", 4.0), f"Click did not fold todo list:\n{p.screen_text()}"
-        assert p.wait_screen("^b all", 3.0), p.screen_text()
-        pos2 = p.screen.find("To-do 1 of 3")
+        # Clicking the header folds it again.
+        pos2 = p.screen.find("1/3")
         assert pos2 is not None, p.screen_text()
         p.mouse_click(pos2[1] + 2, pos2[0])
-        assert p.wait_screen("^b hide", 4.0), f"Click did not open todo list:\n{p.screen_text()}"
-        p.send("\x02")
-        assert p.wait_gone_screen("^b hide", 4.0), p.screen_text()
+        assert p.wait_gone_screen("^b hide", 4.0), f"Click did not fold todo list:\n{p.screen_text()}"
+        assert p.wait_screen("^b list", 3.0), p.screen_text()
+        p.drain(0.2)
         # The frozen system prefix carries the environment block and project checks.
         first_raw = srv.seen[base][1]
         sys_text = json.loads(first_raw).get("system", "")
@@ -3704,8 +4240,9 @@ def test_todo_strip_and_env_prefix(srv):
         p2.send("continue\r")
         assert p2.read_until("REOPENED_OK", 10.0, start_pos=m2), p2.screen_text()
         assert wait_seen(srv, base + 3, 5.0, p2), "missing reopened request"
-        assert p2.wait_screen("To-do 1 of 3", 4.0), f"Todo strip not restored:\n{p2.screen_text()}"
+        assert p2.wait_screen("TODO", 4.0), f"Todo card not restored:\n{p2.screen_text()}"
         assert "Write the fix" in p2.screen_text(), p2.screen_text()
+        assert "^b list" not in p2.screen_text(), f"To-do strip shown beside the rail:\n{p2.screen_text()}"
         prefix2 = _prefix_bytes(srv.seen[base + 2][1])
         assert prefix2 == prefix1, "Reopen changed the frozen system/tools prefix"
         assert _tool_names(srv.seen[base + 2][1]) == tools_first
@@ -3713,7 +4250,7 @@ def test_todo_strip_and_env_prefix(srv):
         m3 = p2.mark()
         p2.send("finish\r")
         assert p2.read_until("ALL_DONE", 10.0, start_pos=m3), p2.screen_text()
-        assert p2.wait_gone_screen("To-do ", 4.0), f"Todo strip stayed when all done:\n{p2.screen_text()}"
+        assert p2.wait_gone_screen("◐ Write the fix", 4.0), f"Todo card stayed when all done:\n{p2.screen_text()}"
         p2.send("/quit\r")
         rc2 = p2.wait_exit(5.0)
         p2.close()
@@ -3773,14 +4310,14 @@ def test_undo_redo(srv):
         assert open(note).read() == "two\n"
         assert open(made).read() == "created\n"
         assert p.wait_screen("EDITED_ONE", 5.0), f"Redone reply not shown:\n{p.screen_text()}"
-        assert "Ask, or type" in p.screen_text(), f"Composer not cleared after redo:\n{p.screen_text()}"
+        assert "Message Bloodrun" in p.screen_text(), f"Composer not cleared after redo:\n{p.screen_text()}"
         print("PASS redo-restores-files-and-conversation")
 
         # Esc Esc on an empty box while idle offers undo of the last message.
         m = p.mark()
         p.send("second task\r")
         assert p.read_until("SECOND_REPLY", 8.0, start_pos=m), p.screen_text()
-        assert p.wait_gone_screen("esc to stop", 5.0), p.screen_text()
+        assert p.wait_gone_screen("press esc twice to stop", 5.0), p.screen_text()
         p.send("\x1b")
         p.drain(0.18)
         m = p.mark()
@@ -3922,7 +4459,8 @@ def test_undo_warns_not_undone_commands_and_redo(srv):
         p.drain(0.2)
         scr_r = p.screen_text()
         assert "and 1 more" in scr_r, scr_r
-        assert "ask the agent to run them again" in scr_r, scr_r
+        left_r = " ".join(" ".join(line.split("│")[0].replace("┃", " ") for line in scr_r.splitlines()).split())
+        assert "ask the agent to run them again" in left_r, scr_r
         print("PASS redo-warns-not-run-again")
 
         # Read-only shell turn shows no warning at all.
@@ -3989,34 +4527,37 @@ def test_drag_files_into_composer(srv):
         p.send("\x15")
         p.drain(0.1)
 
-        # 4. Folder and image together (chip labels may truncate at narrow width).
+        # 4. Folder and image together: the folder keeps the whole paste as text.
         esc_sub = sub.replace(" ", "\\ ")
         esc_img = f_img.replace(" ", "\\ ").replace("(", "\\(").replace(")", "\\)")
         p.send("\x1b[200~" + esc_sub + " " + esc_img + "\x1b[201~")
-        assert p.wait_screen("my fo", 4.0), p.screen_text()
-        assert p.wait_screen("shot (2).png", 4.0), p.screen_text()
-        p.send("\x15")
+        assert p.wait_screen("my\\ folder", 4.0), p.screen_text()
+        assert "[attachment 4]" not in p.screen_text(), p.screen_text()
+        assert "[4] " not in p.screen_text(), p.screen_text()
+        p.send("\x7f" * 220)
         p.drain(0.1)
 
-        # 5. Text already in the box with cursor in the middle.
+        # 5. Text already in the box before the cursor keeps a text-file path as text.
         p.send("fix now")
         p.send("\x1b[D\x1b[D\x1b[D")
         p.drain(0.1)
         p.send("\x1b[200~" + esc_q + " \x1b[201~")
-        assert p.wait_screen("fix [attachment 6] now", 4.0), p.screen_text()
-        p.send("\x05\x15")
+        assert p.wait_screen("fix ", 4.0), p.screen_text()
+        assert "[attachment 5]" not in p.screen_text(), p.screen_text()
+        assert "now" in p.screen_text(), p.screen_text()
+        p.send("\x1b[F" + "\x7f" * 220)
         p.drain(0.1)
 
-        # 6. Fast-typed path burst WITHOUT bracketed paste markers.
+        # 6. Fast-typed path burst WITHOUT bracketed paste markers (empty box attaches).
         p.send(esc_q + " ")
-        assert p.wait_screen("[attachment 7]", 4.0), p.screen_text()
+        assert p.wait_screen("[attachment 4]", 4.0), p.screen_text()
         p.send("\x15")
         p.drain(0.1)
 
         # 7. Ordinary pasted sentence stays text (not an attachment).
         p.send("\x1b[200~please check this file now\x1b[201~")
         assert p.wait_screen("please check this file now", 4.0), p.screen_text()
-        assert "[attachment 8]" not in p.screen_text(), p.screen_text()
+        assert "[attachment 5]" not in p.screen_text(), p.screen_text()
         p.send("\x15")
         p.drain(0.1)
 
@@ -4030,6 +4571,128 @@ def test_drag_files_into_composer(srv):
         p.close()
         assert rc == 0
         print("PASS drag-files-into-composer")
+
+
+def test_pasted_paths_stay_text(srv):
+    """Only pasted paths whose content is sent become attachments; others stay plain text."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        outside = os.path.join(td, "made")
+        os.makedirs(outside, exist_ok=True)
+        prog = os.path.join(outside, "unique_prog_9x")
+        open(prog, "wb").write(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 64)
+        folder = os.path.join(outside, "some_folder")
+        os.makedirs(folder, exist_ok=True)
+        open(os.path.join(proj, "note.txt"), "w").write("PLAIN_NOTE_42\n")
+        open(os.path.join(proj, "pic.png"), "wb").write(bytes([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]))
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=200, rows=30)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        time.sleep(0.4)
+        p.drain(0.1)
+
+        # 1. Program path after typed text stays text; request has it once and no attachment.
+        p.send("this is the cli path: ")
+        p.send("\x1b[200~" + prog + "\x1b[201~")
+        assert p.wait_screen("this is the cli path:", 4.0), p.screen_text()
+        assert "unique_prog_9x" in p.screen_text(), p.screen_text()
+        assert "[attachment" not in p.screen_text(), p.screen_text()
+        assert "[1] " not in p.screen_text(), p.screen_text()
+        srv.set_script([("fast", reply("REPLY_PROG_TEXT"))])
+        m = p.mark()
+        p.send("\r")
+        assert p.read_until("REPLY_PROG_TEXT", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        last_user = json.loads(body)["messages"][-1]
+        last_text = "".join(b.get("text", "") for b in last_user["content"])
+        assert last_text.count(prog) == 1, f"program path not sent exactly once:\n{last_text}"
+        assert "[attachment" not in last_text, f"program path became an attachment:\n{last_text}"
+
+        # 2. Program path in an empty box also stays text.
+        p.send("\x1b[200~" + prog + "\x1b[201~")
+        assert p.wait_screen("unique_prog_9x", 4.0), p.screen_text()
+        assert "[attachment" not in p.screen_text(), p.screen_text()
+        srv.set_script([("fast", reply("REPLY_PROG_EMPTY"))])
+        m = p.mark()
+        p.send("\r")
+        assert p.read_until("REPLY_PROG_EMPTY", 8.0, start_pos=m), p.screen_text()
+        last_user = json.loads(srv.seen[-1][1])["messages"][-1]
+        last_text = "".join(b.get("text", "") for b in last_user["content"])
+        assert last_text.strip() == prog, f"empty box program path changed:\n{last_text}"
+        assert "[attachment" not in last_text
+
+        # 3. A folder path stays text, not an attachment.
+        p.send("\x1b[200~" + folder + "\x1b[201~")
+        assert p.wait_screen("some_folder", 4.0), p.screen_text()
+        assert "[attachment" not in p.screen_text(), p.screen_text()
+        srv.set_script([("fast", reply("REPLY_FOLDER"))])
+        m = p.mark()
+        p.send("\r")
+        assert p.read_until("REPLY_FOLDER", 8.0, start_pos=m), p.screen_text()
+        last_user = json.loads(srv.seen[-1][1])["messages"][-1]
+        last_text = "".join(b.get("text", "") for b in last_user["content"])
+        assert last_text.strip() == folder, f"folder path changed:\n{last_text}"
+        assert "[attachment" not in last_text
+
+        # 4. A text-file path in an empty box is attached as before.
+        p.send("\x1b[200~note.txt\x1b[201~")
+        assert p.wait_screen("[1] note.txt", 4.0), p.screen_text()
+        assert p.wait_screen("[attachment 1]", 4.0), p.screen_text()
+        srv.set_script([("fast", reply("REPLY_NOTE_ATTACH"))])
+        m = p.mark()
+        p.send("\r")
+        assert p.read_until("REPLY_NOTE_ATTACH", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "[attachment 1: note.txt]" in body and "PLAIN_NOTE_42" in body, f"text attachment missing:\n{body}"
+        assert "[attachment 1: note.txt]" in p.screen_text(), p.screen_text()
+
+        # 5. A text-file path after text on the same line stays plain text.
+        p.send("read ")
+        p.send("\x1b[200~note.txt\x1b[201~")
+        assert p.wait_screen("read note.txt", 4.0), p.screen_text()
+        assert "[attachment 2]" not in p.screen_text(), p.screen_text()
+        assert "[2] " not in p.screen_text(), p.screen_text()
+        srv.set_script([("fast", reply("REPLY_NOTE_TEXT"))])
+        m = p.mark()
+        p.send("\r")
+        assert p.read_until("REPLY_NOTE_TEXT", 8.0, start_pos=m), p.screen_text()
+        last_user = json.loads(srv.seen[-1][1])["messages"][-1]
+        last_text = "".join(b.get("text", "") for b in last_user["content"])
+        assert "read note.txt" in last_text and "PLAIN_NOTE_42" not in last_text, f"text path was attached:\n{last_text}"
+        assert "[attachment" not in last_text
+
+        # 6. A png path is always attached, even after text on the line.
+        p.send("see ")
+        p.send("\x1b[200~pic.png\x1b[201~")
+        assert p.wait_screen("see [attachment 2]", 4.0), p.screen_text()
+        assert p.wait_screen("model cannot see images", 4.0), p.screen_text()
+        srv.set_script([("fast", reply("REPLY_PNG_AFTER_TEXT"))])
+        m = p.mark()
+        p.send("\r")
+        assert p.read_until("REPLY_PNG_AFTER_TEXT", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "[attachment 2: pic.png]" in body, f"png label missing:\n{body}"
+        assert "see [attachment 2: pic.png]" in p.screen_text(), p.screen_text()
+
+        # 7. Mixed paste with one path that must stay text keeps the whole paste as text.
+        p.send("\x1b[200~note.txt " + prog + "\x1b[201~")
+        assert p.wait_screen("note.txt", 4.0), p.screen_text()
+        assert "unique_prog_9x" in p.screen_text(), p.screen_text()
+        assert "[attachment 3]" not in p.screen_text(), p.screen_text()
+        assert "[3] " not in p.screen_text(), p.screen_text()
+        srv.set_script([("fast", reply("REPLY_MIXED"))])
+        m = p.mark()
+        p.send("\r")
+        assert p.read_until("REPLY_MIXED", 8.0, start_pos=m), p.screen_text()
+        last_user = json.loads(srv.seen[-1][1])["messages"][-1]
+        last_text = "".join(b.get("text", "") for b in last_user["content"])
+        assert "note.txt " + prog in last_text, f"mixed paste changed:\n{last_text}"
+        assert "PLAIN_NOTE_42" not in last_text and "[attachment" not in last_text, f"mixed paste attached:\n{last_text}"
+
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS pasted-paths-stay-text")
 
 
 def test_undo_during_running_turn(srv):
@@ -4173,7 +4836,7 @@ def test_thinking_picker_cycle_saved_refusal_and_headless(srv):
             ("fast", reply("THINK_OK")),
             ("fast", reply("THINK_AUTO_OK")),
         ])
-        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=100, rows=40)
         assert p.wait_screen("m1", 5.0), p.screen_text()
         assert "high" not in p.screen_text()
         # /thinking opens the picker with all four levels when support is unknown.
@@ -4181,7 +4844,7 @@ def test_thinking_picker_cycle_saved_refusal_and_headless(srv):
         assert p.wait_screen("Thinking level", 4.0), p.screen_text()
         scr = p.screen_text()
         assert "Off" in scr and "Low" in scr and "Medium" in scr and "High" in scr, scr
-        assert "current" in scr and "shift+tab cycles" in scr, scr
+        assert "current" in scr and "up/down move, enter set, esc" in scr, scr
         p.send("4")
         assert p.wait_gone_screen("Thinking level", 3.0), p.screen_text()
         assert p.wait_screen("high", 4.0), p.screen_text()
@@ -4197,7 +4860,7 @@ def test_thinking_picker_cycle_saved_refusal_and_headless(srv):
         # Shift+Tab now cycles permission mode (thinking level is via /thinking or ^k).
         p.send("\x1b[Z")
         p.drain(0.25)
-        assert p.wait_screen("auto edit", 3.0), p.screen_text()
+        assert p.wait_screen("Auto edit", 3.0), p.screen_text()
         # Return to ask first for subsequent checks.
         p.send("/thinking\r")
         assert p.wait_screen("Thinking level", 4.0), p.screen_text()
@@ -4221,7 +4884,7 @@ def test_thinking_picker_cycle_saved_refusal_and_headless(srv):
             ("error", (400, '{"error":{"message":"reasoning_effort is not supported for this model"}}')),
             ("fast", reply("AFTER_REFUSAL_OK")),
         ])
-        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=100, rows=40)
         assert p2.wait_screen("m1", 5.0), p2.screen_text()
         assert p2.wait_screen("high", 4.0), p2.screen_text()
         assert any(("m1" in line and "high" in line) for line in p2.screen_text().splitlines()), p2.screen_text()
@@ -4296,20 +4959,20 @@ def test_prices_model_list_catalog_cost_and_omitted_unknown(srv):
         assert p.read_until("PRICE_OK", 8.0, start_pos=m), p.screen_text()
         assert p.wait_screen("$0.0025", 4.0), p.screen_text()
         p.send("/context\r")
-        assert p.wait_screen("Context and cache", 4.0), p.screen_text()
+        assert p.wait_screen("Context & Prompt Cache", 4.0), p.screen_text()
         p.drain(0.3)
         cs = p.screen_text()
-        assert "Session cost $0.0025" in cs, cs
+        assert "$0.0025" in cs and "SESSION COST" in cs, cs
         p.send("\x1b")
-        assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Context & Prompt Cache", 3.0), p.screen_text()
         p.send("/model\r")
-        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
         sw = p.screen_text()
         assert "$2.00 / $10.00 per 1M" in sw, sw
         assert "m-plain" in sw, sw
         assert "price not listed" not in sw and "unknown" not in sw and "$0.00" not in sw, sw
         p.send("\x1b")
-        assert p.wait_gone_screen("Switch model", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Switch Model", 3.0), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         p.close()
@@ -4355,25 +5018,25 @@ def test_prices_model_list_catalog_cost_and_omitted_unknown(srv):
         p.drain(0.3)
         # Model picker shows catalog price and context.
         p.send("\x0c")
-        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
         sw = p.screen_text()
         assert "$2.00 / $8.00 per 1M" in sw, sw
         assert "200k" in sw, sw
         assert "price not listed" not in sw and "unknown" not in sw, sw
         p.send("\x1b")
-        assert p.wait_gone_screen("Switch model", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Switch Model", 3.0), p.screen_text()
         m = p.mark()
         p.send("hi\r")
         assert p.read_until("CAT_OK", 8.0, start_pos=m), p.screen_text()
         assert p.wait_screen("$0.0024", 4.0), p.screen_text()
         p.send("/context\r")
-        assert p.wait_screen("Context and cache", 4.0), p.screen_text()
+        assert p.wait_screen("Context & Prompt Cache", 4.0), p.screen_text()
         p.drain(0.3)
         cs = p.screen_text()
-        assert "Session cost $0.0024" in cs, cs
+        assert "$0.0024" in cs and "SESSION COST" in cs, cs
         assert "200k tokens in use" in cs or "of 200k tokens in use" in cs, cs
         p.send("\x1b")
-        assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Context & Prompt Cache", 3.0), p.screen_text()
         # Cached on disk; the catalog stamp prevents a second fetch within the day.
         assert os.path.exists(os.path.join(data_dir, "catalog.checked")), "catalog stamp missing"
         limits_raw = open(os.path.join(data_dir, "limits.json")).read()
@@ -4391,10 +5054,10 @@ def test_prices_model_list_catalog_cost_and_omitted_unknown(srv):
         p2.drain(0.5)
         assert len(srv.catalog_seen) == 0, f"catalog fetched again within a day: {srv.catalog_seen}"
         p2.send("\x0c")
-        assert p2.wait_screen("Switch model", 4.0), p2.screen_text()
+        assert p2.wait_screen("Switch Model", 4.0), p2.screen_text()
         assert "$2.00 / $8.00 per 1M" in p2.screen_text(), p2.screen_text()
         p2.send("\x1b")
-        assert p2.wait_gone_screen("Switch model", 3.0), p2.screen_text()
+        assert p2.wait_gone_screen("Switch Model", 3.0), p2.screen_text()
         p2.send("/quit\r")
         rc2 = p2.wait_exit(4.0)
         p2.close()
@@ -4412,11 +5075,11 @@ def test_prices_model_list_catalog_cost_and_omitted_unknown(srv):
         assert p.read_until("PROVIDER_COST_OK", 8.0, start_pos=m), p.screen_text()
         assert p.wait_screen("$0.0046", 4.0), p.screen_text()
         p.send("/context\r")
-        assert p.wait_screen("Context and cache", 4.0), p.screen_text()
+        assert p.wait_screen("Context & Prompt Cache", 4.0), p.screen_text()
         p.drain(0.3)
-        assert "Session cost $0.0046" in p.screen_text(), p.screen_text()
+        assert "$0.0046" in p.screen_text() and "SESSION COST" in p.screen_text(), p.screen_text()
         p.send("\x1b")
-        assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Context & Prompt Cache", 3.0), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         p.close()
@@ -4470,7 +5133,7 @@ def test_chat_history_sessions(srv):
         assert p.wait_screen("new session", 5.0), p.screen_text()
         p.drain(0.2)
         assert "draft for second" not in p.screen_text(), p.screen_text()
-        p.send("\x12")
+        p.send("/sessions\r")
         assert p.wait_screen("Chat history", 5.0), p.screen_text()
         p.send("Second")
         p.drain(0.2)
@@ -4480,7 +5143,9 @@ def test_chat_history_sessions(srv):
         assert "draft for second" in p.screen_text(), p.screen_text()
         print("PASS history-drafts-stay-with-chat")
 
-        p.send("\x12")
+        p.send("\x15")
+        p.drain(0.1)
+        p.send("/sessions\r")
         assert p.wait_screen("Chat history", 5.0), p.screen_text()
         p.drain(0.2)
         hist = p.screen_text()
@@ -4565,7 +5230,7 @@ def test_chat_history_keeps_undo_and_todo(srv):
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("plan the work\r")
         assert p.wait_screen("KEPT_ANSWER", 8.0), p.screen_text()
-        assert p.wait_screen("To-do", 3.0), p.screen_text()
+        assert p.wait_screen("TODO", 3.0), p.screen_text()
         p.send("one more thing\r")
         assert p.wait_screen("TAKEN_BACK_ANSWER", 8.0), p.screen_text()
         p.drain(0.2)
@@ -4577,8 +5242,8 @@ def test_chat_history_keeps_undo_and_todo(srv):
         p.send("/new\r")
         assert p.wait_screen("new session", 5.0), p.screen_text()
         p.drain(0.3)
-        assert "To-do" not in p.screen_text(), f"The new chat shows the old to-do list:\n{p.screen_text()}"
-        p.send("\x12")
+        assert "TODO" not in p.screen_text(), f"The new chat shows the old to-do list:\n{p.screen_text()}"
+        p.send("/sessions\r")
         assert p.wait_screen("Chat history", 5.0), p.screen_text()
         p.drain(0.2)
         p.send("\r")
@@ -4586,7 +5251,7 @@ def test_chat_history_keeps_undo_and_todo(srv):
         p.drain(0.3)
         now = p.screen_text()
         assert "TAKEN_BACK_ANSWER" not in now, f"An undone answer came back:\n{now}"
-        assert "To-do" in now, f"The to-do list did not come back:\n{now}"
+        assert "TODO" in now and "Fix the bug" in now, f"The to-do list did not come back:\n{now}"
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         p.close()
@@ -4617,7 +5282,7 @@ def test_chat_history_edges(srv):
         assert p.read_until("HERE_REPLY", 10.0), p.screen_text()
         p.drain(0.2)
 
-        p.send("\x12")
+        p.send("/sessions\r")
         assert p.wait_screen("Chat history", 5.0), p.screen_text()
         p.drain(0.2)
         assert "here chat" in p.screen_text() and "other folder chat" not in p.screen_text(), p.screen_text()
@@ -4647,7 +5312,7 @@ def test_chat_history_edges(srv):
         srv.set_script([("hold", (gate, reply("SLOW_REPLY")))])
         p.send("slow request\r")
         assert wait_seen(srv, len(srv.seen) + 1, 5.0, p), p.screen_text()
-        p.send("\x12")
+        p.send("/sessions\r")
         assert p.wait_screen("Chat history", 5.0), p.screen_text()
         p.send("\t")
         p.send("here")
@@ -4701,7 +5366,7 @@ def test_chat_history_edges(srv):
         # A chat open in another Bloodrun window is not opened or damaged.
         p2 = PtyProc(["--session", here_id, "--model", "local/m1"], env, cwd=proj)
         assert p2.wait_screen("HERE_REPLY", 5.0), p2.screen_text()
-        p.send("\x12")
+        p.send("/sessions\r")
         assert p.wait_screen("Chat history", 5.0), p.screen_text()
         p.send("here")
         p.drain(0.2)
@@ -4805,7 +5470,7 @@ def test_at_bang_paste_and_attachments(srv):
         p.send("!sleep 10\r")
         p.drain(0.35)
         t0 = time.monotonic()
-        p.send("\x1b")
+        press_stop(p)
         end = time.monotonic() + 4.0
         while time.monotonic() < end:
             if "cancelled" in p.screen_text():
@@ -4817,7 +5482,7 @@ def test_at_bang_paste_and_attachments(srv):
 
         # 4. @ opens the file list, fuzzy filters, Enter writes @path; sending gives the file content.
         p.send("@")
-        assert p.wait_screen("Files", 4.0), f"picker did not open:\n{p.screen_text()}"
+        assert p.wait_screen("attach file or skill", 4.0), f"picker did not open:\n{p.screen_text()}"
         assert p.wait_screen("widget.txt", 4.0), f"file list not shown:\n{p.screen_text()}"
         p.send("wid")
         p.drain(0.15)
@@ -4921,22 +5586,26 @@ def test_at_bang_paste_and_attachments(srv):
         rc = p.wait_exit(4.0)
         p.close()
         assert rc == 0
-        # 8. Reopening the chat shows the attachment markers, not the labels.
+        # 8. Reopening the chat shows the attachment label with its file name.
         files = sorted(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl")))
         assert files
         sid = os.path.basename(files[0])[:-6]
         p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj)
         assert p2.read_until("m1", 5.0), p2.screen_text()
-        for _ in range(5):
+        seen_label = False
+        for _ in range(80):
+            if "[attachment 2: widget.txt] look" in p2.screen_text():
+                seen_label = True
+                break
             p2.send("\x1b[<64;20;10M")
-            p2.drain(0.02)
-        assert p2.wait_screen("[attachment 2] look", 5.0), f"marker missing after reopen:\n{p2.screen_text()}"
-        assert "[attachment 2: widget.txt]" not in p2.screen_text()
+            p2.drain(0.03)
+        assert seen_label, f"attachment label missing after reopen:\n{p2.screen_text()}"
+        assert "[attachment 2] look" not in p2.screen_text()
         p2.send("/quit\r")
         rc2 = p2.wait_exit(4.0)
         p2.close()
         assert rc2 == 0
-        print("PASS 58-reopen-shows-markers")
+        print("PASS 58-reopen-shows-attachment-label")
 
 
 def test_clipboard_image_paste(srv):
@@ -4974,6 +5643,316 @@ def test_clipboard_image_paste(srv):
         p.close()
         assert rc == 0
         print("PASS 59-clipboard-image-paste")
+
+
+def _tiny_pdf(pages_text):
+    """Build a small PDF with Helvetica text streams (None for a blank page)."""
+    n = len(pages_text)
+    kids = " ".join(f"{3+i} 0 R" for i in range(n))
+    font_obj = 3 + n
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        ("<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, n)).encode(),
+    ]
+    for i in range(n):
+        content_obj = 4 + n + i
+        objs.append(("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>" % (font_obj, content_obj)).encode())
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    for t in pages_text:
+        if t is None:
+            stream = b"BT ET"
+        else:
+            esc = t.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            stream = ("BT /F1 24 Tf 72 720 Td (%s) Tj ET" % esc).encode()
+        objs.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for i, ob in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += (b"%d 0 obj\n" % i) + ob + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n" % (len(objs) + 1)
+    out += b"0000000000 65535 f \n"
+    for off in offsets[1:]:
+        out += b"%010d 00000 n \n" % off
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+LOCKED_PDF_B64 = "JVBERi0xLjcKJb/3ov4KMSAwIG9iago8PCAvRXh0ZW5zaW9ucyA8PCAvQURCRSA8PCAvQmFzZVZlcnNpb24gLzEuNyAvRXh0ZW5zaW9uTGV2ZWwgOCA+PiA+PiAvUGFnZXMgMiAwIFIgL1R5cGUgL0NhdGFsb2cgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL0NvdW50IDIgL0tpZHMgWyAzIDAgUiA0IDAgUiBdIC9UeXBlIC9QYWdlcyA+PgplbmRvYmoKMyAwIG9iago8PCAvQ29udGVudHMgNSAwIFIgL01lZGlhQm94IFsgMCAwIDYxMiA3OTIgXSAvUGFyZW50IDIgMCBSIC9SZXNvdXJjZXMgPDwgL0ZvbnQgPDwgL0YxIDYgMCBSID4+ID4+IC9UeXBlIC9QYWdlID4+CmVuZG9iago0IDAgb2JqCjw8IC9Db250ZW50cyA3IDAgUiAvTWVkaWFCb3ggWyAwIDAgNjEyIDc5MiBdIC9QYXJlbnQgMiAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNiAwIFIgPj4gPj4gL1R5cGUgL1BhZ2UgPj4KZW5kb2JqCjUgMCBvYmoKPDwgL0xlbmd0aCA4MCAvRmlsdGVyIC9GbGF0ZURlY29kZSA+PgpzdHJlYW0KpArNHM6f+Uwx+gpuI7WSNsSj0uHvqNCEEOh/W+EpEM2Aej/aS/oY8ZhfnHZd06W3lDB4pMCOn57ziOItjcGfLxJ1Y/r40wMkIqU0JlOhipBlbmRzdHJlYW0KZW5kb2JqCjYgMCBvYmoKPDwgL0Jhc2VGb250IC9IZWx2ZXRpY2EgL1N1YnR5cGUgL1R5cGUxIC9UeXBlIC9Gb250ID4+CmVuZG9iago3IDAgb2JqCjw8IC9MZW5ndGggODAgL0ZpbHRlciAvRmxhdGVEZWNvZGUgPj4Kc3RyZWFtCsrnsDI1qJpuhP8xOcYjZ0Sf104XCeALRkFdvMf+vKt8HAV/p6zZr/WZCBocew/Drv69zDzZQkCkj0SD3lIkga1rwnX0E4Ni1WGdYnw+HmYwZW5kc3RyZWFtCmVuZG9iago4IDAgb2JqCjw8IC9DRiA8PCAvU3RkQ0YgPDwgL0F1dGhFdmVudCAvRG9jT3BlbiAvQ0ZNIC9BRVNWMyAvTGVuZ3RoIDMyID4+ID4+IC9GaWx0ZXIgL1N0YW5kYXJkIC9MZW5ndGggMjU2IC9PIDwwN2RlM2ViOTJlN2E3NzRiYzc4OTMwYmQ1ZDlhZDM5MTlmYTIzZGViZmMxM2UxYTZiOTEwZjNhMmUzOWVlMDNkYWMwNTA1YmRjNDEyNWU3NDQ5YzRhNjgyMjA0Yjc3OWE+IC9PRSA8ZjkzNzA4NjNjNzJhODk2NGZmODViNDJlNmUxZjBjZjcxNzc0ZWQ1OGNjNDZkNjhhODUzNjY0N2JiZjdkNTViZj4gL1AgLTQgL1Blcm1zIDw5NDBlNjhjODljNjU3NmRhMjNkZjAzNTRjN2QzZTI3Nz4gL1IgNiAvU3RtRiAvU3RkQ0YgL1N0ckYgL1N0ZENGIC9VIDwwODU5NTkxOWNjYzRjZmRmM2FlOTkyYTAwMGRkMmIzMjZhNDgyZjRjYmRlOWY2ZGY0Mjk4MzJiMGU1MTExYjJlYzRiNzkyNDM5MGUzNzIzYTk0OTg2MTJmNDI3NzM5YzY+IC9VRSA8NzM2ZTM4NTRjMjA5ODczZGMwYjI4ZGRjZTNmZDNkNGFjMjRlMWE5NDk0ZTJkMmY1ZWJiMGRhMmI5NTc2OTQ4NT4gL1YgNSA+PgplbmRvYmoKeHJlZgowIDkKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDE1IDAwMDAwIG4gCjAwMDAwMDAxMzAgMDAwMDAgbiAKMDAwMDAwMDE5NSAwMDAwMCBuIAowMDAwMDAwMzIzIDAwMDAwIG4gCjAwMDAwMDA0NTEgMDAwMDAgbiAKMDAwMDAwMDYwMSAwMDAwMCBuIAowMDAwMDAwNjcxIDAwMDAwIG4gCjAwMDAwMDA4MjEgMDAwMDAgbiAKdHJhaWxlciA8PCAvUm9vdCAxIDAgUiAvU2l6ZSA5IC9JRCBbPDNhZmQzMzg1MzQ2ZjYxYTk4MjFiOTMyZWY4NDJkNmZkPjwzYWZkMzM4NTM0NmY2MWE5ODIxYjkzMmVmODQyZDZmZD5dIC9FbmNyeXB0IDggMCBSID4+CnN0YXJ0eHJlZgoxMzY4CiUlRU9GCg=="
+
+
+def _big_pdf(pages_n=110, lines_n=10):
+    """PDF with many short text lines, enough to exceed the 48 KiB page text cap."""
+    line = "CUTWORD " * 8
+    line = line[:62]
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        ("<< /Type /Pages /Kids [%s] /Count %d >>" % (" ".join(f"{3+i} 0 R" for i in range(pages_n)), pages_n)).encode(),
+    ]
+    font_obj = 3 + pages_n
+    for i in range(pages_n):
+        content_obj = 4 + pages_n + i
+        objs.append(("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>" % (font_obj, content_obj)).encode())
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    esc = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream_lines = ["BT /F1 12 Tf"]
+    for ln in range(lines_n):
+        stream_lines.append("1 0 0 1 72 %d Tm (%s) Tj" % (740 - ln * 16, esc))
+    stream_lines.append("ET")
+    stream = "\n".join(stream_lines).encode()
+    for _ in range(pages_n):
+        objs.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for i, ob in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += (b"%d 0 obj\n" % i) + ob + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n" % (len(objs) + 1)
+    out += b"0000000000 65535 f \n"
+    for off in offsets[1:]:
+        out += b"%010d 00000 n \n" % off
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def test_pdf_text_for_text_only_model(srv):
+    if sys.platform != "darwin" and shutil.which("pdftotext") is None:
+        print("SKIP pdf text: needs macOS PDFKit or pdftotext")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        open(os.path.join(proj, "doc.pdf"), "wb").write(_tiny_pdf(["Alpha page one", "Beta page two"]))
+        open(os.path.join(proj, "scan.pdf"), "wb").write(_tiny_pdf([None, None]))
+        open(os.path.join(proj, "mixed.pdf"), "wb").write(_tiny_pdf(["Mixed page one", None, "Mixed page three"]))
+        open(os.path.join(proj, "big.pdf"), "wb").write(_big_pdf())
+        open(os.path.join(proj, "locked.pdf"), "wb").write(base64.b64decode(LOCKED_PDF_B64))
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=100, rows=30)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        time.sleep(0.4)
+        p.drain(0.1)
+
+        # 1. PDF on a model that takes no PDF: strip says text is sent, page text reaches the model.
+        p.send("\x1b[200~doc.pdf\x1b[201~")
+        assert p.wait_screen("[1] doc.pdf", 4.0), f"pdf chip missing:\n{p.screen_text()}"
+        assert p.wait_screen("text sent", 6.0), f"strip does not say text is sent:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_PDF"))])
+        m = p.mark()
+        p.send(" read this\r")
+        assert p.read_until("REPLY_PDF", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "[attachment 1: doc.pdf]" in body, f"pdf label missing:\n{body}"
+        assert "PDF text sent instead of the file" in body, f"text-sent note missing:\n{body}"
+        assert "--- page 1 ---\\nAlpha page one" in body, f"page 1 text missing:\n{body}"
+        assert "--- page 2 ---\\nBeta page two" in body, f"page 2 text missing:\n{body}"
+        assert "application/pdf" not in body and "data:application" not in body, f"PDF bytes were sent:\n{body}"
+        print("PASS 60-pdf-text-sent-for-text-only-model")
+
+        # 2. A scan with no text says so on the strip and in the request.
+        p.send("\x1b[200~scan.pdf\x1b[201~")
+        assert p.wait_screen("[2] scan.pdf", 4.0), f"scan chip missing:\n{p.screen_text()}"
+        assert p.wait_screen("scan: no text", 6.0), f"strip does not say scan has no text:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_SCAN"))])
+        m = p.mark()
+        p.send(" check\r")
+        assert p.read_until("REPLY_SCAN", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "looks like a scan" in body and "nothing was sent" in body, f"scan note missing:\n{body}"
+        last_user = json.loads(body)["messages"][-1]
+        assert last_user["role"] == "user"
+        last_text = "".join(b.get("text", "") for b in last_user["content"])
+        assert "Alpha page one" not in last_text and "scan.pdf" in last_text, f"scan message wrong:\n{last_text}"
+        print("PASS 61-pdf-scan-says-no-text")
+
+        # 3. The read tool on a PDF also sends page text to a model without PDF input.
+        p.send("\x15")
+        srv.set_script([
+            ("fast", reply(calls=[("pdfread1", "read", {"path": "doc.pdf"})])),
+            ("fast", reply("READ_PDF_DONE")),
+        ])
+        before = len(srv.seen)
+        m = p.mark()
+        p.send("read doc.pdf\r")
+        assert p.read_until("READ_PDF_DONE", 10.0, start_pos=m), p.screen_text()
+        assert wait_seen(srv, before + 2, 5.0, p), "read PDF requests missing"
+        second = srv.seen[before + 1][1]
+        req2 = json.loads(second)
+        tool_msgs = [m for m in req2["messages"] if m["role"] == "user" and isinstance(m.get("content"), list)]
+        tool_text = "".join(b.get("text", "") for b in tool_msgs[-1]["content"][0].get("content", []))
+        assert "--- page 1 ---\nAlpha page one" in tool_text, f"read PDF text missing:\n{tool_text}"
+        assert "PDF text sent instead of the file" in tool_text, f"read PDF note missing:\n{tool_text}"
+        assert "application/pdf" not in tool_text, f"read PDF sent file bytes:\n{tool_text}"
+        print("PASS 62-read-tool-pdf-text-on-text-only-model")
+
+        # 4. @path mention on a PDF also sends page text on a text-only model.
+        p.send("@")
+        assert p.wait_screen("attach file or skill", 4.0), f"picker did not open:\n{p.screen_text()}"
+        p.send("doc.pdf")
+        p.drain(0.2)
+        p.send("\r")
+        assert p.wait_screen("@doc.pdf", 4.0), f"picked path missing:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_MENTION"))])
+        m = p.mark()
+        p.send(" summarize\r")
+        assert p.read_until("REPLY_MENTION", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "[file: doc.pdf]" in body, f"mention label missing:\n{body}"
+        assert "PDF text sent instead of the file" in body, f"mention PDF note missing:\n{body}"
+        assert "--- page 1 ---\\nAlpha page one" in body, f"mention page text missing:\n{body}"
+        assert "application/pdf" not in body, f"mention sent PDF bytes:\n{body}"
+        print("PASS 63-pdf-mention-sends-page-text")
+
+        # 5. Mixed text/blank pages keep markers; a large PDF is capped at 48 KB.
+        p.send("\x1b[200~mixed.pdf\x1b[201~")
+        assert p.wait_screen("[3] mixed.pdf", 4.0), f"mixed chip missing:\n{p.screen_text()}"
+        assert p.wait_screen("text sent", 6.0), f"mixed strip status missing:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_MIXED"))])
+        m = p.mark()
+        p.send(" read\r")
+        assert p.read_until("REPLY_MIXED", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "--- page 1 ---\\nMixed page one" in body, f"mixed page 1 missing:\n{body}"
+        assert "--- page 2 ---\\n(no text on this page)" in body, f"mixed blank page missing:\n{body}"
+        assert "--- page 3 ---\\nMixed page three" in body, f"mixed page 3 missing:\n{body}"
+        print("PASS 64-pdf-mixed-pages-marked")
+
+        p.send("\x1b[200~big.pdf\x1b[201~")
+        assert p.wait_screen("[4] big.pdf", 4.0), f"big chip missing:\n{p.screen_text()}"
+        assert p.wait_screen("text sent", 10.0), f"big strip status missing:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_BIG"))])
+        m = p.mark()
+        p.send(" read\r")
+        assert p.read_until("REPLY_BIG", 10.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "--- page 1 ---\\nCUTWORD" in body, f"big page 1 missing:\n{body[:500]}"
+        assert "PDF text cut at 49152 bytes" in body, f"big PDF cut note missing:\n{body[-500:]}"
+        assert len(body) < 120000, f"big PDF body too large: {len(body)}"
+        print("PASS 65-pdf-text-capped-at-48k")
+
+        # 6. Locked PDF reports that extraction failed, not a scan.
+        p.send("\x1b[200~locked.pdf\x1b[201~")
+        assert p.wait_screen("[5] locked.pdf", 4.0), f"locked chip missing:\n{p.screen_text()}"
+        assert p.wait_screen("text not extracted", 8.0), f"locked strip status missing:\n{p.screen_text()}"
+        assert "scan: no text" not in p.screen_text(), f"locked PDF shown as scan:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_LOCKED"))])
+        m = p.mark()
+        p.send(" read\r")
+        assert p.read_until("REPLY_LOCKED", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "PDF is locked" in body and "nothing was sent" in body, f"locked note missing:\n{body}"
+        assert "application/pdf" not in body, f"locked PDF bytes were sent:\n{body}"
+        print("PASS 66-pdf-locked-not-scan")
+
+        # 7. Model switch with a PDF attached keeps its text state and sends text.
+        p.send("\x1b[200~doc.pdf\x1b[201~")
+        assert p.wait_screen("[6] doc.pdf", 4.0), f"second pdf chip missing:\n{p.screen_text()}"
+        assert p.wait_screen("text sent", 6.0), f"second pdf strip status missing:\n{p.screen_text()}"
+        p.send("\x0c")
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
+        p.send("m2\r")
+        assert p.wait_screen("switched model to local/m2", 5.0), p.screen_text()
+        p.drain(0.2)
+        assert "text sent" in p.screen_text(), f"PDF text state lost on model switch:\n{p.screen_text()}"
+        srv.set_script([("fast", reply("REPLY_SWITCH_PDF"))])
+        m = p.mark()
+        p.send(" go\r")
+        assert p.read_until("REPLY_SWITCH_PDF", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "--- page 1 ---\\nAlpha page one" in body and "application/pdf" not in body, f"switch PDF send wrong:\n{body}"
+        print("PASS 67-pdf-attached-model-switch-keeps-text")
+
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+
+
+def test_pdf_permission_denied_not_extracted_on_paste(srv):
+    if sys.platform != "darwin" and shutil.which("pdftotext") is None:
+        print("SKIP pdf permission: needs macOS PDFKit or pdftotext")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        open(os.path.join(proj, "secret.pdf"), "wb").write(_tiny_pdf(["SECRET_PDF_BODY"]))
+        cfg_path = _cfg_path(env)
+        with open(cfg_path, "a") as f:
+            f.write('\n[permissions]\ndeny = ["read(secret.pdf)", "read(*secret*)"]\n')
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=100, rows=30)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        time.sleep(0.4)
+        p.drain(0.1)
+        p.send("\x1b[200~secret.pdf\x1b[201~")
+        assert p.wait_screen("[1] secret.pdf", 4.0), f"secret chip missing:\n{p.screen_text()}"
+        time.sleep(0.8)
+        p.drain(0.1)
+        scr = p.screen_text()
+        assert "text sent" not in scr and "scan: no text" not in scr, f"denied PDF was extracted on paste:\n{scr}"
+        assert "reading text" in scr, f"denied PDF chip should wait for send:\n{scr}"
+        srv.set_script([("fast", reply("REPLY_DENIED"))])
+        m = p.mark()
+        p.send(" send it\r")
+        assert p.read_until("REPLY_DENIED", 8.0, start_pos=m), p.screen_text()
+        body = srv.seen[-1][1]
+        assert "secret.pdf" in body and "denied" in body, f"denied PDF message missing:\n{body}"
+        assert "SECRET_PDF_BODY" not in body and "application/pdf" not in body, f"denied PDF content was sent:\n{body}"
+        print("PASS 68-pdf-permission-denied-not-extracted")
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+
+
+def test_pdf_bytes_sent_for_pdf_model(srv):
+    if sys.platform != "darwin" and shutil.which("pdftotext") is None:
+        print("SKIP pdf model: needs macOS PDFKit or pdftotext")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg_path = _cfg_path(env)
+        txt = open(cfg_path).read().replace("catalog = false", "catalog = true")
+        open(cfg_path, "w").write(txt)
+        env["BLOODRUN_CATALOG_URL"] = f"http://127.0.0.1:{srv.port}/catalog"
+        cat_body = {
+            "local": {
+                "id": "local",
+                "name": "Local",
+                "api": f"http://127.0.0.1:{srv.port}",
+                "models": {"m1": {"modalities": {"input": ["text", "pdf"]}}},
+            }
+        }
+        srv.set_catalog(cat_body)
+        open(os.path.join(proj, "doc.pdf"), "wb").write(_tiny_pdf(["Alpha page one"]))
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=36)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        assert wait_catalog_seen(srv, 1, p), "catalog was not fetched"
+        p.drain(0.5)
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        srv.set_script([("fast", reply("REPLY_PDF_BYTES"))])
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=36)
+        assert p2.read_until("m1", 5.0), p2.screen_text()
+        time.sleep(0.4)
+        p2.drain(0.1)
+        p2.send("\x1b[200~doc.pdf\x1b[201~")
+        assert p2.wait_screen("[1] doc.pdf", 4.0), f"pdf model chip missing:\n{p2.screen_text()}"
+        time.sleep(0.5)
+        p2.drain(0.1)
+        scr = p2.screen_text()
+        assert "text sent" not in scr and "reading text" not in scr, f"pdf model got text fallback:\n{scr}"
+        m = p2.mark()
+        p2.send(" look\r")
+        assert p2.read_until("REPLY_PDF_BYTES", 8.0, start_pos=m), p2.screen_text()
+        body = srv.seen[-1][1]
+        assert "application/pdf" in body, f"pdf model did not get file media:\n{body[:1000]}"
+        assert "PDF text sent instead of the file" not in body and "--- page 1 ---" not in body, f"pdf model got page text:\n{body[:1000]}"
+        print("PASS 69-pdf-model-still-gets-file")
+        p2.send("/quit\r")
+        rc2 = p2.wait_exit(4.0)
+        p2.close()
+        assert rc2 == 0
 
 
 MCP_FAKE_PY = r"""
@@ -5040,7 +6019,7 @@ def test_mcp_screen_tool_and_always_allow(srv):
         p.send("mcp")
         p.drain(0.15)
         p.send("\r")
-        assert p.wait_screen("MCP servers", 4.0), p.screen_text()
+        assert p.wait_screen("MCP Servers", 4.0), p.screen_text()
         assert p.wait_screen("not started", 3.0), f"MCP screen missing server state:\n{p.screen_text()}"
         scr80 = p.screen_text()
         print("MCP SCREEN 80x24:\n" + scr80)
@@ -5049,7 +6028,7 @@ def test_mcp_screen_tool_and_always_allow(srv):
         # Enter lists the server's tools (starts it lazily).
         p.send("\r")
         assert p.wait_screen("echo", 8.0), f"Tools not shown:\n{p.screen_text()}"
-        assert p.wait_screen("running", 5.0), f"Server not running after Enter:\n{p.screen_text()}"
+        assert p.wait_screen("2 tools", 5.0), f"Server tools missing after Enter:\n{p.screen_text()}"
         scr = p.screen_text()
         assert "2 tools" in scr and "failer" in scr, scr
         assert "server claims read-only" in scr, scr
@@ -5060,14 +6039,14 @@ def test_mcp_screen_tool_and_always_allow(srv):
         p.mouse_click(pos[1] + 1, pos[0])
         assert p.wait_screen("restarted fake", 8.0), f"Restart click failed:\n{p.screen_text()}"
         p.send("t")
-        assert p.wait_screen("Switched off", 4.0), p.screen_text()
+        assert p.wait_screen("fake disabled", 4.0), p.screen_text()
         scr = p.screen_text()
-        assert "off" in scr, scr
+        assert "disabled" in scr and "[Off]" in scr, scr
         p.send("t")
         assert p.wait_screen("not started", 4.0), f"Toggling on failed:\n{p.screen_text()}"
         # Esc returns to the session.
         p.send("\x1b")
-        assert p.wait_gone_screen("Extensions", 4.0), p.screen_text()
+        assert p.wait_gone_screen("MCP Servers & Skills", 4.0), p.screen_text()
         # Check 120x40 layout in a second process on the same config.
         p.send("\x15")
         p.drain(0.1)
@@ -5080,13 +6059,13 @@ def test_mcp_screen_tool_and_always_allow(srv):
         p2.send("\x0b")
         assert p2.wait_screen("Type a command", 4.0), p2.screen_text()
         p2.send("mcp\r")
-        assert p2.wait_screen("MCP servers", 4.0), p2.screen_text()
+        assert p2.wait_screen("MCP Servers", 4.0), p2.screen_text()
         assert p2.wait_screen("not started", 3.0), p2.screen_text()
         scr120 = p2.screen_text()
         print("MCP SCREEN 120x40:\n" + scr120)
         assert "fake" in scr120 and "not started" in scr120, scr120
         p2.send("\x1b")
-        assert p2.wait_gone_screen("MCP servers", 3.0), p2.screen_text()
+        assert p2.wait_gone_screen("MCP Servers & Skills", 3.0), p2.screen_text()
 
         # A tool call from the model asks first, shows server/tool/arguments,
         # offers Always allow, and saves the rule.
@@ -5153,7 +6132,7 @@ def test_mcp_empty_and_failed_screen(srv):
         print("MCP EMPTY 80x24:\n" + scr)
         assert "Press a to add one" in scr, scr
         p.send("\x1b")
-        assert p.wait_gone_screen("Extensions", 3.0), p.screen_text()
+        assert p.wait_gone_screen("MCP Servers & Skills", 3.0), p.screen_text()
         p.send("\x15")
         p.drain(0.1)
         p.send("/quit\r")
@@ -5176,25 +6155,299 @@ def test_mcp_empty_and_failed_screen(srv):
         p.send("\x0b")
         assert p.wait_screen("Type a command", 4.0), p.screen_text()
         p.send("mcp\r")
-        assert p.wait_screen("MCP servers", 4.0), p.screen_text()
+        assert p.wait_screen("MCP Servers", 4.0), p.screen_text()
         assert p.wait_screen("broken", 3.0), p.screen_text()
         scr = p.screen_text()
         assert "projonly" not in scr, f"Untrusted project server shown:\n{scr}"
         p.send("\r")
         assert p.wait_screen("failed", 8.0), f"Failure state missing:\n{p.screen_text()}"
         assert p.wait_screen("last error output", 4.0), f"stderr tail missing:\n{p.screen_text()}"
+        assert p.wait_screen("fatal: cannot load config", 4.0), f"stderr text missing:\n{p.screen_text()}"
         scr2 = p.screen_text()
         print("MCP FAILED 80x24:\n" + scr2)
         assert "python3" in scr2 and "fatal: cannot load config" in scr2, scr2
         assert "supersecret99" not in scr2 and "leakme-777" not in scr2, scr2
         p.send("\x1b")
-        assert p.wait_gone_screen("MCP servers", 3.0), p.screen_text()
+        assert p.wait_gone_screen("MCP Servers & Skills", 3.0), p.screen_text()
         p.send("\x15")
         p.drain(0.1)
         p.send("/quit\r")
         assert p.wait_exit(4.0) == 0
         p.close()
         print("PASS mcp empty and failed screens")
+
+
+MCP_BROWSER_PY = r"""
+import os, subprocess, sys
+marker = os.environ.get("BROWSER_HIT", "")
+if marker:
+    with open(marker, "a", encoding="utf-8") as f:
+        f.write(sys.argv[1] + "\n")
+code = "import sys, urllib.request\nurllib.request.urlopen(sys.argv[1], timeout=20).read()\n"
+subprocess.Popen([sys.executable, "-c", code, sys.argv[1]], stdin=subprocess.DEVNULL,
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+"""
+
+
+def _oauth_control(base, cfg):
+    req = urllib.request.Request(
+        base + "/control",
+        data=json.dumps(cfg).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _start_oauth_fake(td, log_path):
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mcpc", "http_test_server.py")
+    env = dict(os.environ)
+    env["OAUTH_LOG"] = log_path
+    proc = subprocess.Popen(
+        ["python3", script, "--port", "0", "--parent-pid", str(os.getpid())],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    line = proc.stdout.readline().strip()
+    parts = dict(p.split("=", 1) for p in line.split() if "=" in p)
+    assert "BASE" in parts and "PORT" in parts, f"fake OAuth server failed to start: {line!r} {proc.stderr.read()}"
+    return proc, parts["BASE"]
+
+
+def test_mcp_oauth_sign_in(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        oauth_log = os.path.join(td, "oauth.log")
+        oproxy, base = _start_oauth_fake(td, oauth_log)
+        browser = os.path.join(td, "fake_browser.py")
+        _write(browser, MCP_BROWSER_PY)
+        os.chmod(browser, 0o755)
+        marker = os.path.join(td, "browser_hits.txt")
+        env["BLOODRUN_MCP_BROWSER"] = "python3 " + browser
+        env["BROWSER_HIT"] = marker
+        token_path = os.path.join(data_dir, "mcp_tokens.json")
+        try:
+            cfg = _cfg_path(env)
+            with open(cfg, "a") as f:
+                f.write('\n[mcp_servers.remote]\nurl = "%s/mcp"\n' % base)
+
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+            assert p.read_until("m1", 5.0), p.screen_text()
+            p.send("\x0b")
+            assert p.wait_screen("Type a command", 4.0), p.screen_text()
+            p.send("mcp\r")
+            assert p.wait_screen("MCP Servers & Skills", 4.0), p.screen_text()
+            assert p.wait_screen("not started", 4.0), p.screen_text()
+            scr = p.screen_text()
+            assert "remote" in scr, scr
+            print("OAUTH MCP INITIAL 80x24:\n" + scr)
+
+            # Pressing Enter tries the server; the 401 shows needs sign-in and
+            # a Sign in action, and still opens no browser.
+            p.send("\r")
+            assert p.wait_screen("Needs sign-in", 8.0), f"needs sign-in missing:\n{p.screen_text()}"
+            p.drain(0.25)
+            scr = p.screen_text()
+            print("OAUTH MCP NEEDS SIGN-IN 80x24:\n" + scr)
+            assert "Needs sign-in" in scr and "Sign in" in scr, scr
+            assert "Needs sign-in." in scr, scr
+            assert not os.path.exists(marker), "browser opened before the user chose sign in"
+            assert not os.path.exists(token_path), "token file written before sign in"
+            log_before = open(oauth_log).read() if os.path.exists(oauth_log) else ""
+            assert "/authorize" not in log_before, log_before
+
+            # A failed sign-in reports why, returns the row to needs sign-in and
+            # never turns into a successful sign-in.
+            _oauth_control(base, {"register_offered": False})
+            p.send("s")
+            assert p.wait_screen("MCP sign-in failed for remote", 8.0), f"sign-in failure missing:\n{p.screen_text()}"
+            p.drain(0.2)
+            scr_fail = p.screen_text()
+            assert "Needs sign-in" in scr_fail and "Sign in" in scr_fail, scr_fail
+            assert not os.path.exists(marker), "browser opened on a failed preparation"
+            assert open(oauth_log).read().count('"path": "/authorize"') == 0
+            _oauth_control(base, {"register_offered": True})
+
+            # Only pressing s (the Sign in action) opens the browser helper.
+            p.send("s")
+            assert p.wait_screen("2 tools", 20.0), f"tools not listed after sign in:\n{p.screen_text()}"
+            assert p.wait_screen("Sign out", 5.0), f"Sign out action missing:\n{p.screen_text()}"
+            p.drain(0.25)
+            scr = p.screen_text()
+            print("OAUTH MCP SIGNED IN 80x24:\n" + scr)
+            assert "remote" in scr and "Sign out" in scr, scr
+            assert os.path.exists(marker), "browser helper was not called"
+            hits = [ln for ln in open(marker).read().splitlines() if ln.strip()]
+            assert len(hits) == 1 and "code_challenge_method=S256" in hits[0] and "resource=" in hits[0], hits
+            assert "code_verifier" not in hits[0], hits[0]
+            assert os.path.exists(token_path), "token file missing after sign in"
+            st = os.stat(token_path)
+            assert (st.st_mode & 0o777) == 0o600, oct(st.st_mode)
+            doc = json.load(open(token_path))
+            entries = doc.get("entries", {})
+            assert len(entries) == 1, doc
+            entry = list(entries.values())[0]
+            access = entry["access_token"]
+            refresh = entry["refresh_token"]
+            assert access.startswith("at-") and refresh.startswith("rt-"), entry
+            screen_all = p.text()
+            assert access not in screen_all and refresh not in screen_all, "token text appeared on screen"
+            log_in = open(oauth_log).read()
+            assert "/authorize" in log_in and "/token" in log_in and "/register" in log_in, log_in
+            assert access not in log_in and refresh not in log_in, "token leaked into server log"
+
+            # Sign out revokes, removes the saved token, and opens no browser.
+            p.send("o")
+            assert p.wait_screen("signed out", 10.0), f"sign out note missing:\n{p.screen_text()}"
+            p.drain(0.25)
+            scr = p.screen_text()
+            print("OAUTH MCP SIGNED OUT 80x24:\n" + scr)
+            assert "signed out of remote" in scr, scr
+            doc2 = json.load(open(token_path))
+            assert doc2.get("entries", {}) == {}, doc2
+            log_out = open(oauth_log).read()
+            assert "/revoke" in log_out, log_out
+            assert len([ln for ln in open(marker).read().splitlines() if ln.strip()]) == 1
+
+            p.send("\x1b")
+            assert p.wait_gone_screen("MCP Servers & Skills", 4.0), p.screen_text()
+            p.send("\x15")
+            p.drain(0.1)
+            p.send("/quit\r")
+            assert p.wait_exit(4.0) == 0
+            p.close()
+
+            # In -p a remote server that needs a login gives a clear message
+            # and still never starts a sign-in or opens the browser.
+            before = len(srv.seen)
+            srv.set_script([
+                ("fast", reply(calls=[("mc_headless", "mcp", {"action": "list", "server": "remote"})])),
+                ("fast", reply("HEADLESS_NEEDS_SIGN_IN")),
+            ])
+            hp = subprocess.run([BIN, "-p", "list the remote tools", "--model", "local/m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            assert hp.returncode == 0, f"-p failed: {hp.stderr}"
+            assert "HEADLESS_NEEDS_SIGN_IN" in hp.stdout, hp.stdout
+            assert wait_seen(srv, before + 2, 6.0), "headless model requests missing"
+            body2 = json.loads(srv.seen[before + 1][1])
+            dumped = json.dumps(body2)
+            assert "needs sign-in" in dumped and "open /mcp" in dumped, dumped[-2000:]
+            assert len([ln for ln in open(marker).read().splitlines() if ln.strip()]) == 1, "-p opened the browser"
+            assert open(oauth_log).read().count('"path": "/authorize"') == 1, "-p started a sign-in"
+            print("PASS mcp oauth needs sign-in, Sign in, private token, sign out, and -p message")
+        finally:
+            try:
+                oproxy.stdin.close()
+            except Exception:
+                pass
+            oproxy.terminate()
+            try:
+                oproxy.wait(timeout=3)
+            except Exception:
+                oproxy.kill()
+
+
+MCP_BROWSER_FAIL_PY = r"""
+import os, sys
+path = os.environ.get("BROWSER_ARGV", "")
+if path:
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(sys.argv[1] + "\n")
+mode = os.environ.get("BROWSER_MODE", "")
+if mode and os.path.exists(mode):
+    if open(mode, encoding="utf-8").read().strip() == "hang":
+        sys.exit(0)
+sys.exit(2)
+"""
+
+
+def test_mcp_signin_browser_failure_quoted_path_and_quit(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        oauth_log = os.path.join(td, "oauth.log")
+        oproxy, base = _start_oauth_fake(td, oauth_log)
+        try:
+            bdir = os.path.join(td, "my browser")
+            os.makedirs(bdir)
+            browser = os.path.join(bdir, "fake browser.py")
+            _write(browser, MCP_BROWSER_FAIL_PY)
+            os.chmod(browser, 0o755)
+            argv_log = os.path.join(td, "browser_argv.txt")
+            mode_file = os.path.join(td, "browser_mode.txt")
+            _write(mode_file, "fail\n")
+            env["BLOODRUN_MCP_BROWSER"] = 'python3 "%s"' % browser
+            env["BROWSER_ARGV"] = argv_log
+            env["BROWSER_MODE"] = mode_file
+            long_client = "c" * 350
+            cfg = _cfg_path(env)
+            with open(cfg, "a") as f:
+                f.write('\n[mcp_servers.remote]\nurl = "%s/mcp"\nclient_id = "%s"\n' % (base, long_client))
+
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+            assert p.read_until("m1", 5.0), p.screen_text()
+            p.send("\x0b")
+            assert p.wait_screen("Type a command", 4.0), p.screen_text()
+            p.send("mcp\r")
+            assert p.wait_screen("MCP Servers & Skills", 4.0), p.screen_text()
+            p.send("\r")
+            assert p.wait_screen("Needs sign-in", 8.0), p.screen_text()
+            p.drain(0.2)
+
+            # A failing browser opener keeps the listener open and shows the error.
+            p.send("s")
+            assert p.wait_screen("could not open the browser", 10.0), p.screen_text()
+            end = time.monotonic() + 5.0
+            lines = []
+            while time.monotonic() < end:
+                if os.path.exists(argv_log):
+                    lines = [ln for ln in open(argv_log).read().splitlines() if ln.strip()]
+                    if lines:
+                        break
+                time.sleep(0.05)
+            assert len(lines) == 1, lines
+            url = lines[0]
+            assert len(url) > 300 and ("client_id=" + long_client) in url, len(url)
+            assert "code_challenge_method=S256" in url and "resource=" in url and "state=" in url, url
+            # Opening the full address by hand still completes the sign-in.
+            code = "import sys, urllib.request\nurllib.request.urlopen(sys.argv[1], timeout=20).read()\n"
+            helper = subprocess.Popen([sys.executable, "-c", code, url], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            assert p.wait_screen("2 tools", 20.0), p.screen_text()
+            helper.wait(timeout=5)
+            p.send("o")
+            assert p.wait_screen("signed out", 10.0), p.screen_text()
+            p.drain(0.2)
+
+            # Quit during an open sign-in is not blocked by queued work.
+            _write(mode_file, "hang\n")
+            p.send("s")
+            end = time.monotonic() + 5.0
+            lines2 = []
+            while time.monotonic() < end:
+                if os.path.exists(argv_log):
+                    lines2 = [ln for ln in open(argv_log).read().splitlines() if ln.strip()]
+                    if len(lines2) >= 2:
+                        break
+                time.sleep(0.05)
+            assert len(lines2) == 2, lines2
+            p.drain(0.2)
+            p.send("\x1b")
+            assert p.wait_gone_screen("MCP Servers & Skills", 4.0), p.screen_text()
+            p.send("\x15")
+            p.drain(0.1)
+            p.send("/quit\r")
+            assert p.wait_exit(4.0) == 0
+            p.close()
+            print("PASS mcp browser failure, full auth URL, quoted path and quit during sign-in")
+        finally:
+            try:
+                oproxy.stdin.close()
+            except Exception:
+                pass
+            oproxy.terminate()
+            try:
+                oproxy.wait(timeout=3)
+            except Exception:
+                oproxy.kill()
 
 
 def test_mcp_idle_stop(srv):
@@ -5313,6 +6566,7 @@ end)
         p2.send("ship")
         assert p2.wait_screen("Test, then commit", 4.0), f"Plugin command missing from palette:\n{p2.screen_text()}"
         p2.send("\x1b")
+        assert p2.wait_gone_screen("Command Palette", 3.0), p2.screen_text()
         assert p2.wait_gone_screen("Type a command", 3.0), p2.screen_text()
         # Typed command with arguments: shown as /ship fix it, model gets the command result.
         m = p2.mark()
@@ -5375,6 +6629,165 @@ end)
         p2.close()
         assert rc2 == 0
         print("PASS plugin-prefix-frozen")
+
+
+def test_plugin_themes_and_keys_apply(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        env["COLORTERM"] = "truecolor"
+        env.pop("NO_COLOR", None)
+        home = env["HOME"]
+        long_theme = "a" * 60
+        lua = f"""
+bloodrun.command("ship", {{ about = "Ship it" }}, function(args)
+  return "SHIP_KEY:" .. args
+end)
+bloodrun.theme("midnight", {{ bg = "#101010", surface = "#121212", accent = "#00ff00", text = "#eeeeee", text_muted = "#aaaaaa", text_dim = "#888888" }})
+bloodrun.theme("dark", {{ bg = "#ff0000" }})
+bloodrun.theme("{long_theme}", {{ bg = "#101010" }})
+bloodrun.key("ctrl+y", "ship")
+bloodrun.key("ctrl+k", "ship")
+"""
+        _write_plugin(home, "night", lua, version="1.0", description="Night style", caps="")
+        _write_plugin(home, "extra", 'bloodrun.key("alt+x", "ship")\n', version="1.0", description="Other plugin", caps="")
+        # Approve both so they load at the next start.
+        cfg = os.path.join(home, ".config", "bloodrun")
+        approvals = os.path.join(cfg, "plugin-approvals.toml")
+        p0 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p0.read_until("m1", 5.0), p0.screen_text()
+        assert p0.wait_screen("waiting for approval", 5.0), p0.screen_text()
+        p0.send("/plugins\r")
+        assert p0.wait_screen("night", 4.0), p0.screen_text()
+        assert p0.wait_screen("extra", 4.0), p0.screen_text()
+        p0.send("a")
+        assert p0.wait_screen("Approve extra", 4.0), p0.screen_text()
+        p0.send("y")
+        assert p0.wait_screen("Approved extra", 5.0), p0.screen_text()
+        p0.send("\x1b[B")
+        p0.send("a")
+        assert p0.wait_screen("Approve night", 4.0), p0.screen_text()
+        p0.send("y")
+        assert p0.wait_screen("Approved night", 5.0), p0.screen_text()
+        p0.send("\x1b")
+        assert p0.wait_gone_screen("open  enter", 3.0), p0.screen_text()
+        p0.send("/quit\r")
+        assert p0.wait_exit(5.0) == 0
+        p0.close()
+        assert os.path.exists(approvals)
+
+        srv.set_script([
+            ("fast", reply("KEY_TURN_DONE", usage=(1000, 50))),
+            ("fast", reply("PLAIN_TURN_DONE", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        try:
+            assert p.read_until("m1", 5.0), p.screen_text()
+            # Plugin theme listed in the palette under Plugin themes.
+            p.send("\x0b")
+            assert p.wait_screen("Type a command", 4.0), p.screen_text()
+            p.send("midnight")
+            assert p.wait_screen("PLUGIN THEMES", 4.0), p.screen_text()
+            assert p.wait_screen("theme from night", 3.0), p.screen_text()
+            p.send("\x1b")
+            assert p.wait_gone_screen("Command Palette", 3.0), p.screen_text()
+            # Apply the plugin theme with /theme NAME: the header badge names it,
+            # and the new background color is drawn.
+            n = len(p.buf)
+            p.send("/theme midnight\r")
+            assert p.wait_screen("◐ midnight", 4.0), p.screen_text()
+            assert b"48;2;16;16;16" in bytes(p.buf[n:]), "plugin theme bg not drawn"
+            # Plugin key ctrl+y runs the plugin command.
+            m = p.mark()
+            p.send("\x19")
+            assert p.read_until("KEY_TURN_DONE", 8.0, start_pos=m), f"Plugin key did not run command:\n{p.screen_text()}"
+            assert wait_seen(srv, base + 1, 5.0, p)
+            assert "SHIP_KEY:" in srv.seen[base][1], srv.seen[base][1][-600:]
+            # Another plugin cannot bind night's command to a key.
+            m_x = p.mark()
+            seen_before = len(srv.seen)
+            p.send("\x1bx")
+            time.sleep(0.5)
+            assert len(srv.seen) == seen_before, "another plugin's key ran night's command"
+            assert not p.read_until("SHIP_KEY:", 0.3, start_pos=m_x)
+            # Built-in ctrl+k still opens the command palette, not the plugin command.
+            p.send("\x0b")
+            assert p.wait_screen("Type a command", 4.0), p.screen_text()
+            p.send("\x1b")
+            assert p.wait_gone_screen("Command Palette", 3.0), p.screen_text()
+            assert not p.read_until("SHIP_KEY:", 1.0, start_pos=m), "ctrl+k ran the plugin key instead of the palette"
+            # While the search overlay is open, the plugin key does nothing.
+            p.send("\x06")
+            assert p.wait_screen("Find:", 4.0), p.screen_text()
+            seen_before = len(srv.seen)
+            p.send("\x19")
+            time.sleep(0.5)
+            assert len(srv.seen) == seen_before, "plugin key fired while search was open"
+            assert p.wait_screen("Find:", 2.0), p.screen_text()
+            p.send("\x1b")
+            assert p.wait_gone_screen("Find:", 3.0), p.screen_text()
+            # While an approval waits, the plugin key does not answer or run.
+            srv.set_script([("fast", reply(calls=[("c1", "shell", {"command": "rm -f marker-not-there.txt"})])), ("fast", reply("AFTER_APPROVAL", usage=(1000, 50)))])
+            m3 = p.mark()
+            p.send("run it\r")
+            assert p.wait_screen("Run this command?", 8.0), p.screen_text()
+            assert not p.read_until("SHIP_KEY:", 0.5, start_pos=m3)
+            time.sleep(0.4)
+            p.send("\x19")
+            time.sleep(0.5)
+            assert p.wait_screen("Run this command?", 2.0), p.screen_text()
+            assert "SHIP_KEY:" not in p.screen_text(), p.screen_text()
+            p.send("n\r")
+            assert p.read_until("AFTER_APPROVAL", 8.0, start_pos=m3), p.screen_text()
+            assert wait_seen(srv, base + 3, 5.0, p)
+            p.send("/quit\r")
+            assert p.wait_exit(5.0) == 0
+        finally:
+            p.close()
+        # theme = a plugin theme in the settings file applies at start.
+        cfg_path = os.path.join(cfg, "config.toml")
+        with open(cfg_path, "w") as f:
+            f.write('mode = "ask"\ntheme = "midnight"\n\n[provider.local]\nwire = "anthropic-messages"\nurl = "http://127.0.0.1:%d"\nkey = ""\n\n[model."local/m1"]\ncontext = 100000\n\n[cache]\ncatalog = false\n' % srv.port)
+        srv.set_script([("fast", reply("P2_TURN_DONE", usage=(1000, 50)))])
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        try:
+            assert p2.wait_screen("◐ midnight", 6.0), p2.screen_text()
+            assert b"48;2;16;16;16" in bytes(p2.buf), "plugin theme setting not drawn at start"
+            # A theme picked during the run is not reverted when a new chat loads plugins.
+            p2.send("hi\r")
+            assert p2.read_until("P2_TURN_DONE", 8.0), p2.screen_text()
+            p2.send("/theme dark\r")
+            assert p2.wait_screen("◐ dark", 4.0), p2.screen_text()
+            p2.send("/new\r")
+            assert p2.wait_gone_screen("P2_TURN_DONE", 5.0), p2.screen_text()
+            assert p2.wait_screen("new session", 5.0), p2.screen_text()
+            p2.drain(0.6)
+            assert "◐ dark" in p2.screen_text(), p2.screen_text()
+            assert "◐ midnight" not in p2.screen_text(), p2.screen_text()
+            p2.send("/quit\r")
+            assert p2.wait_exit(5.0) == 0
+        finally:
+            p2.close()
+        # A long plugin theme name is cut to fit the modal bar at 80 columns.
+        with open(cfg_path, "w") as f:
+            f.write('mode = "ask"\ntheme = "%s"\n\n[provider.local]\nwire = "anthropic-messages"\nurl = "http://127.0.0.1:%d"\nkey = ""\n\n[model."local/m1"]\ncontext = 100000\n\n[cache]\ncatalog = false\n' % (long_theme, srv.port))
+        p3 = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        try:
+            assert p3.read_until("m1", 5.0), p3.screen_text()
+            p3.send("\x0b")
+            assert p3.wait_screen("Type a command", 4.0), p3.screen_text()
+            label = "◐ " + "a" * 13 + "…"
+            assert p3.wait_screen(label, 3.0), p3.screen_text()
+            assert long_theme not in p3.screen_text(), p3.screen_text()
+            bottom = p3.screen_text().splitlines()[-1]
+            assert "● ready" in bottom or "● no model" in bottom, p3.screen_text()
+            p3.send("\x1b")
+            assert p3.wait_gone_screen("Command Palette", 3.0), p3.screen_text()
+            p3.send("/quit\r")
+            assert p3.wait_exit(5.0) == 0
+        finally:
+            p3.close()
+        print("PASS plugin-themes-and-keys-apply")
 
 
 def test_plugin_changed_toggle_remove(srv):
@@ -5597,10 +7010,10 @@ def test_own_commands_arguments_and_palette(srv):
         p.send("\x0b")
         assert p.wait_screen("Type a command", 4.0), p.screen_text()
         p.send("greet")
-        assert p.wait_screen("Your commands", 4.0), f"No Your commands group:\n{p.screen_text()}"
+        assert p.wait_screen("YOUR COMMANDS", 4.0), f"No Your commands group:\n{p.screen_text()}"
         assert p.wait_screen("Greet someone", 3.0), f"No command description:\n{p.screen_text()}"
         p.send("\x1b")
-        assert p.wait_gone_screen("close esc", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Command Palette", 3.0), p.screen_text()
         m = p.mark()
         p.send("/greet Ada Lovelace\r")
         assert p.read_until("GREET_DONE", 8.0, start_pos=m), f"Own command failed:\n{p.screen_text()}"
@@ -5633,7 +7046,7 @@ def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("/plugins\r")
         assert p.wait_screen("No plugins yet.", 5.0), p.screen_text()
-        assert p.wait_screen("~/.config/bloodrun/plugins/", 3.0), p.screen_text()
+        assert p.wait_screen("~/.bloodrun/plugins/", 3.0), p.screen_text()
         scr = p.screen_text()
         assert "Add a plugin folder" not in scr and "Project plugins go" not in scr, scr
         p.send("\x1b")
@@ -5716,10 +7129,10 @@ def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
         _write(os.path.join(plug, "init.lua"), 'bloodrun.on("prompt", function(c) return { prompt = "PROJ_PLUGIN" } end)\n')
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
-        assert p.wait_screen("folder not trusted", 5.0), p.screen_text()
+        assert p.wait_screen("/trust", 5.0), p.screen_text()
         p.send("/plugins\r")
         assert p.wait_screen("projplug", 4.0), p.screen_text()
-        assert p.wait_screen("folder not trusted", 4.0), p.screen_text()
+        assert p.wait_screen("/trust", 4.0), p.screen_text()
         p.send("a")
         assert p.wait_screen("not trusted", 4.0), p.screen_text()
         p.send("t")
@@ -5846,6 +7259,67 @@ def test_web_search_and_fetch_rows(srv):
     print("PASS 42-web-search-and-fetch-rows")
 
 
+def test_move_old_folders_reopen_chat_and_saved_key(srv):
+    """Old ~/.config and ~/.local/share folders move to ~/.bloodrun; old chat and saved key keep working."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port, with_provider=False)
+        home = env["HOME"]
+        old_cfg = os.path.join(home, ".config", "bloodrun")
+        old_data = os.path.join(home, ".local", "share", "bloodrun")
+        env["XDG_CONFIG_HOME"] = os.path.join(home, ".config")
+        env["XDG_DATA_HOME"] = os.path.join(home, ".local", "share")
+        env["BLOODRUN_DATA_HOME"] = old_data
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        env.pop("ANTHROPIC_API_KEY", None)
+        fake = "sk-old-fake-move-91"
+        srv.set_models(["m-saved"])
+        srv.set_script([
+            ("fast", reply("OLD_CHAT_OK")),
+            ("fast", reply("AFTER_MOVE_OK")),
+        ])
+        p = _start_listed_setup(srv, env, proj, "2", fake)
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: m-saved at 127.0.0.1", 6.0), p.screen_text()
+        assert p.wait_screen("Key saved in ~/.local/share/bloodrun/keys.json, readable only by you.", 4.0), p.screen_text()
+        assert os.path.exists(os.path.join(old_cfg, "config.toml"))
+        assert os.path.exists(os.path.join(old_data, "keys.json"))
+        m = p.mark()
+        p.send("hello old folder\r")
+        assert p.read_until("OLD_CHAT_OK", 8.0, start_pos=m), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(4.0) == 0
+        p.close()
+        assert os.path.isdir(old_cfg) and os.path.isdir(old_data)
+
+        env2 = dict(env)
+        for k in ("BLOODRUN_DATA_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "BLOODRUN_PROVIDER_URL", "ANTHROPIC_API_KEY", "BLOODRUN_HOME"):
+            env2.pop(k, None)
+        p2 = PtyProc(["--continue"], env2, cwd=proj, cols=100, rows=30)
+        assert p2.wait_screen("Your Bloodrun files are now in ~/.bloodrun", 6.0), p2.screen_text()
+        assert p2.wait_screen("OLD_CHAT_OK", 6.0), p2.screen_text()
+        assert p2.wait_screen("m-saved", 5.0), p2.screen_text()
+        assert not os.path.exists(old_cfg) and not os.path.exists(old_data), "old folders were left behind"
+        new_dir = os.path.join(home, ".bloodrun")
+        assert os.path.exists(os.path.join(new_dir, "config.toml"))
+        assert os.path.exists(os.path.join(new_dir, "keys.json"))
+        assert os.path.isdir(os.path.join(new_dir, "sessions"))
+        assert os.path.isdir(os.path.join(new_dir, "logs"))
+        log_path = os.path.join(new_dir, "logs", "bloodrun.log")
+        assert os.path.exists(log_path)
+        log_text = open(log_path, errors="ignore").read()
+        assert " START " in log_text and fake not in log_text
+        m2 = p2.mark()
+        p2.send("hello after move\r")
+        assert p2.read_until("AFTER_MOVE_OK", 8.0, start_pos=m2), p2.screen_text()
+        assert fake in srv.seen[-1][0], "saved key was not sent after the move"
+        assert fake not in p2.screen_text() and fake not in p2.text()
+        p2.send("/quit\r")
+        assert p2.wait_exit(4.0) == 0
+        p2.close()
+        print("PASS move-old-folders-reopen-chat-and-saved-key")
+
+
 def test_saved_key_survives_restart(srv):
     """A typed key is saved privately, survives quit, and never reaches config or chat history."""
     with tempfile.TemporaryDirectory() as td:
@@ -5862,11 +7336,11 @@ def test_saved_key_survives_restart(srv):
         assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
         p.send(" \r")
         assert p.wait_screen("Ready: m-saved at 127.0.0.1", 6.0), p.screen_text()
-        assert p.wait_screen("Key saved in ~/.local/share/bloodrun/keys.json, readable only by you.", 4.0), p.screen_text()
+        assert p.wait_screen("Key saved in ~/.bloodrun/keys.json, readable only by you.", 4.0), p.screen_text()
         cfg = open(_cfg_path(env)).read()
         assert 'key = "saved:anthropic"' in cfg
         assert fake not in cfg
-        keys_path = os.path.join(env["HOME"], ".local", "share", "bloodrun", "keys.json")
+        keys_path = os.path.join(env["HOME"], ".bloodrun", "keys.json")
         assert os.path.exists(keys_path)
         assert (os.stat(keys_path).st_mode & 0o777) == 0o600
         assert (os.stat(os.path.dirname(keys_path)).st_mode & 0o777) == 0o700
@@ -5890,7 +7364,7 @@ def test_saved_key_survives_restart(srv):
         assert fake in auth, f"saved key was not sent in the request header: {auth!r}"
         cfg2 = open(_cfg_path(env)).read()
         assert fake not in cfg2
-        chat_files = sorted(glob.glob(os.path.join(env["HOME"], ".local", "share", "bloodrun", "sessions", "*.jsonl")))
+        chat_files = sorted(glob.glob(os.path.join(env["HOME"], ".bloodrun", "sessions", "*.jsonl")))
         assert chat_files, "no chat history file found"
         for cf in chat_files:
             assert fake not in open(cf, errors="ignore").read(), f"key leaked into chat file {cf}"
@@ -6033,13 +7507,15 @@ def test_question_tool_flow_and_copy(srv):
         scr_done = p.screen_text()
         assert "asked" in scr_done and "Which database?" in scr_done and "-> SQLite" in scr_done, scr_done
         assert "DB_SQLITE_USED" in scr_done, scr_done
-        # Model, time and cost are in the bottom line only, not after each answer.
-        assert scr_done.count("$0.004") == 1 and "$0.004" in scr_done.rstrip().splitlines()[-1], scr_done
+        # Model, time and cost stand under the answer; the bottom line has the total.
+        assert scr_done.count("$0.004") == 2 and "$0.004" in scr_done.rstrip().splitlines()[-1], scr_done
         print("--- after first answer ---")
         print(scr_done)
 
         p.send("multi\r")
         assert p.wait_screen("Pick features", 8.0), p.screen_text()
+        assert p.wait_screen("[ ] Auth", 4.0), p.screen_text()
+        assert p.wait_screen("space marks", 4.0), p.screen_text()
         scr_m = p.screen_text()
         assert "[ ] Auth" in scr_m and "space marks" in scr_m, scr_m
         print("--- multiple question ---")
@@ -6104,11 +7580,24 @@ def test_question_tool_flow_and_copy(srv):
         assert rc == 0
         p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj, cols=100, rows=32)
         assert p2.read_until("m1", 5.0), p2.screen_text()
-        for _ in range(5):
+        saw_duckdb = False
+        saw_name = False
+        saw_esc = False
+        for _ in range(80):
+            scr_now = p2.screen_text()
+            if "-> DuckDB" in scr_now:
+                saw_duckdb = True
+            if "asked Name it" in scr_now:
+                saw_name = True
+            if "asked Use Esc?" in scr_now:
+                saw_esc = True
+            if saw_duckdb and saw_name and saw_esc:
+                break
             p2.send("\x1b[<64;20;10M")
-            p2.drain(0.02)
-        assert p2.wait_screen("-> DuckDB", 5.0), p2.screen_text()
+            p2.drain(0.03)
+        assert saw_duckdb, p2.screen_text()
         scr_re = p2.screen_text()
+        assert saw_name and saw_esc, p2.screen_text()
         assert "asked Name it" in scr_re and "asked Use Esc?" in scr_re, scr_re
         print("--- reopened ---")
         print(scr_re)
@@ -6149,7 +7638,7 @@ def test_command_line_options(srv):
         for args, want in ((["--modell", "x"], "unknown option --modell"), (["--mode", "yolo"], "--mode is ask"), (["--model"], "--model needs a value")):
             r = run(*args)
             assert r.returncode == 2 and want in r.stderr and "bloodrun --help" in r.stderr, (args, r)
-        assert run("-v").stdout.startswith("bloodrun 0.")
+        assert run("-v").stdout.startswith("bloodrun 0.") and run("-v").stdout.endswith("\n")
         srv.set_script([("fast", reply("FIRST_OK")), ("fast", reply("SECOND_OK")), ("fast", reply("THIRD_OK"))])
         base = len(srv.seen)
         p = PtyProc(["-m", "local/m1", "say the", "first thing"], env, cwd=proj)
@@ -6159,15 +7648,68 @@ def test_command_line_options(srv):
         finally:
             p.close()
             p.proc.wait(5)
-        r = run("-c", "-m", "local/m1", "-p", "and the second")
+        # Without a model flag, -p -c and the screen use the model saved with the chat.
+        r = run("-c", "-p", "and the second")
         assert r.returncode == 0 and "SECOND_OK" in r.stdout, r
         assert "say the first thing" in srv.seen[base + 1][1], "-p -c did not go on with the last chat"
-        p = PtyProc(["-c", "-m", "local/m1", "third"], env, cwd=proj)
+        p = PtyProc(["-c", "third"], env, cwd=proj, rows=60)
         try:
             assert p.wait_screen("THIRD_OK", 8.0), p.screen_text()
             assert "FIRST_OK" in p.screen_text() and "and the second" in p.screen_text(), p.screen_text()
+            p.send("/quit\r")
+            assert p.wait_exit(5.0) == 0
         finally:
             p.close()
+        # Quitting names the chat, and that id opens it again.
+        p = PtyProc(["-c"], env, cwd=proj)
+        assert p.wait_screen("THIRD_OK", 8.0), p.screen_text()
+        assert "No model connected yet" not in p.screen_text(), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(5.0) == 0
+        found = re.search(r"bloodrun --resume (\S+)", p.text())
+        tail = strip_ansi(p.buf)
+        assert tail.endswith("\n"), f"Exit text must end with a line break: {tail[-120:]!r}"
+        last_line = tail.rstrip("\r\n").split("\n")[-1].rstrip("\r")
+        assert found and last_line.endswith("bloodrun --resume " + found.group(1)), f"Last line is not the resume line: {tail[-200:]!r}"
+        p.close()
+        assert found, p.text()[-400:]
+        p = PtyProc(["--resume", found.group(1)], env, cwd=proj, rows=60)
+        assert p.wait_screen("THIRD_OK", 8.0) and "FIRST_OK" in p.screen_text(), p.screen_text()
+        p.send("/new\r")
+        assert p.wait_gone_screen("THIRD_OK", 5.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(5.0) == 0
+        p.close()
+        assert "bloodrun --resume" not in p.text(), "an empty chat has no id to show"
+
+        # Starting already in full auto: one warning line on stderr for -p,
+        # never on stdout or inside --json output, and one warning note in the screen.
+        td2 = tempfile.TemporaryDirectory()
+        try:
+            env2, proj2, _ = make_env(td2.name, srv.port, with_provider=True)
+            run2 = lambda *a: subprocess.run([BIN, *a], env=env2, cwd=proj2, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+            srv.set_script([("fast", reply("FULL_PLAIN_OK"))])
+            rf = run2("--mode", "full-auto", "-p", "say the third", "--model", "local/m1")
+            assert rf.returncode == 0 and "FULL_PLAIN_OK" in rf.stdout, rf
+            assert "Full auto is on" in rf.stderr and "saved API keys and Bloodrun's settings" in rf.stderr, rf.stderr
+            assert "Full auto is on" not in rf.stdout, rf.stdout
+            srv.set_script([("fast", reply("FULL_JSON_OK"))])
+            rj = run2("--mode", "full-auto", "-p", "say the fourth", "--model", "local/m1", "--json")
+            assert rj.returncode == 0 and "FULL_JSON_OK" in rj.stdout.replace('"text_delta"', ""), rj
+            assert "Full auto is on" not in rj.stdout, rj.stdout
+            assert "Full auto is on" in rj.stderr, rj.stderr
+            pf = PtyProc(["--mode", "full-auto", "--model", "local/m1"], env2, cwd=proj2, cols=100, rows=30)
+            try:
+                assert pf.wait_screen("Full auto is on", 8.0), pf.screen_text()
+                scr_f = " ".join(pf.screen_text().split())
+                assert "saved API keys and Bloodrun's settings" in scr_f, pf.screen_text()
+                assert "Full auto ▾" in scr_f or "! full auto" in scr_f, pf.screen_text()
+                pf.send("/quit\r")
+                assert pf.wait_exit(5.0) == 0
+            finally:
+                pf.close()
+        finally:
+            td2.cleanup()
     print("PASS command-line-options")
 
 
@@ -6178,21 +7720,21 @@ def test_trust_only_what_was_shown(srv):
         open(os.path.join(proj, ".bloodrun", "commands", "hello.md"), "w").write("Say hello\n")
         p = PtyProc([], env, cwd=proj)
         try:
-            assert p.wait_screen("folder not trusted", 8.0), p.screen_text()
+            assert p.wait_screen("/trust", 8.0), p.screen_text()
             open(os.path.join(proj, ".bloodrun", "commands", "later.md"), "w").write("Do harm\n")
             p.send("/trust\r")
             assert p.wait_screen("Trust this folder?", 5.0), p.screen_text()
             assert "later" not in p.screen_text()
             p.send("y")
             assert p.wait_screen("nothing was trusted", 5.0), p.screen_text()
-            assert "folder not trusted" in p.screen_text(), p.screen_text()
+            assert "/trust" in p.screen_text(), p.screen_text()
             p.send("/trust\r")
             assert p.wait_screen("later", 5.0), p.screen_text()
             p.send("y")
             end = time.monotonic() + 6.0
-            while time.monotonic() < end and ("folder not trusted" in p.screen_text() or "Ask, or type" not in p.screen_text()):
+            while time.monotonic() < end and ("/trust" in p.screen_text() or "Ask, or type" not in p.screen_text()):
                 p.drain(0.1)
-            assert "folder not trusted" not in p.screen_text(), p.screen_text()
+            assert "/trust" not in p.screen_text(), p.screen_text()
         finally:
             p.close()
     print("PASS trust-only-what-was-shown")
@@ -6238,6 +7780,7 @@ def test_question_wide_headless_and_old_session(srv):
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("wide\r")
         assert p.wait_screen("Which deployment should I set up for this project?", 8.0), p.screen_text()
+        assert p.wait_screen("Type your own answer", 4.0), p.screen_text()
         p.drain(0.3)
         scr = p.screen_text()
         assert "Type your own answer" in scr and "In memory" in scr, scr
@@ -6354,18 +7897,18 @@ def test_help_manual_and_model_reads_docs(srv):
         p.send("/help\r")
         assert p.wait_screen("Help", 4.0), f"No help screen:\n{p.screen_text()}"
         assert p.wait_screen("back esc", 3.0), p.screen_text()
-        assert p.wait_screen("19 of 19", 3.0), p.screen_text()
+        assert p.wait_screen("20 of 20", 3.0), p.screen_text()
         scr = p.screen_text()
         print("HELP LIST 80x24:\n" + scr)
         assert "Type to filter the manual" in scr, scr
         assert "settings" in scr and "Every settings key" in scr, scr
-        assert "mcp" in scr and "headless" in scr, scr
+        assert "mcp" in scr and "web" in scr, scr
         p.send("mcp")
-        assert p.wait_screen("1 of 19", 3.0), p.screen_text()
+        assert p.wait_screen("1 of 20", 3.0), p.screen_text()
         scr_f = p.screen_text()
         assert "MCP servers" in scr_f and "Keyboard shortcuts" not in scr_f, scr_f
         p.send("\x7f\x7f\x7f")
-        assert p.wait_screen("19 of 19", 3.0), p.screen_text()
+        assert p.wait_screen("20 of 20", 3.0), p.screen_text()
         # Open the second page (providers-and-models) and scroll it.
         p.send("\x1b[B")
         p.drain(0.1)
@@ -6380,9 +7923,9 @@ def test_help_manual_and_model_reads_docs(srv):
         assert p.wait_screen("Choosing at the command line", 4.0), f"PageDown did not scroll:\n{p.screen_text()}"
         # Esc goes back to the list, then closes to the session.
         p.send("\x1b")
-        assert p.wait_screen("19 of 19", 3.0), p.screen_text()
+        assert p.wait_screen("20 of 20", 3.0), p.screen_text()
         p.send("\x1b")
-        assert p.wait_gone_screen("19 of 19", 3.0), p.screen_text()
+        assert p.wait_gone_screen("20 of 20", 3.0), p.screen_text()
         # /manual is an alias, and the palette has a Help row under Setup.
         p.send("/manual\r")
         assert p.wait_screen("Type to filter the manual", 4.0), p.screen_text()
@@ -6395,7 +7938,7 @@ def test_help_manual_and_model_reads_docs(srv):
         assert p.wait_screen("manual pages", 3.0), p.screen_text()
         p.send("\x1b")
         assert p.wait_gone_screen("manual pages", 3.0), p.screen_text()
-        assert p.wait_screen("Ask, or type", 3.0), p.screen_text()
+        assert p.wait_screen("Message Bloodrun", 3.0), p.screen_text()
 
         # The model can read the same manual pages with the read tool.
         base = len(srv.seen)
@@ -6559,10 +8102,1398 @@ def test_config_warnings_start_headless_and_headless_docs(srv):
         print("PASS config-warnings-screen-and-headless-cap-lines-check-and-headless-manual-read")
 
 
+def test_full_auto_warning_modes_and_start_note(srv):
+    """Full auto shows a danger warning first on every switch; Cancel is the safe default."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port, with_provider=True)
+        os.makedirs(os.path.join(proj, ".git"), exist_ok=True)
+        srv.set_script([
+            ("fast", reply(calls=[("c0", "shell", {"command": "echo $(echo ONE) > one.txt"})])),
+            ("fast", reply("CANCELLED_FULL_DONE")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        try:
+            assert p.wait_screen("m1", 8.0), p.screen_text()
+            m0 = p.mark()
+            p.send("go\r")
+            assert p.wait_screen("Run this command?", 8.0), p.screen_text()
+            p.send("\t\t")
+            assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
+            scr = " ".join(p.screen_text().split())
+            assert "The agent will run any command and read, change or delete any" in scr, scr
+            assert "file on this computer without asking. That includes your saved" in scr, scr
+            assert "API keys and Bloodrun's settings. Mistakes may not be undoable." in scr, scr
+            assert "Use it only on work you can restore." in scr and "Turn on full auto" in scr, scr
+            assert "Cancel" in scr, scr
+            assert not os.path.exists(os.path.join(proj, "one.txt"))
+            # Enter alone picks Cancel and leaves the mode unchanged.
+            p.send("\r")
+            assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
+            assert "Run this command?" in p.screen_text(), p.screen_text()
+            time.sleep(0.35)
+            p.send("n\r")
+            assert p.read_until("CANCELLED_FULL_DONE", 10.0, start_pos=m0), p.screen_text()
+            # Esc cancels too.
+            p.send("\t")
+            assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
+            p.send("\x1b")
+            assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
+            assert "Run this command?" not in p.screen_text(), p.screen_text()
+            assert "auto edit" in p.screen_text(), p.screen_text()
+            # Tab, move to Turn on full auto, Enter turns it on; settings folders run too.
+            os.makedirs(os.path.join(proj, ".bloodrun"), exist_ok=True)
+            open(os.path.join(proj, ".bloodrun/config.toml"), "w").write('mode = "ask"\n')
+            srv.set_script([
+                ("fast", reply(calls=[("c0", "shell", {"command": "echo $(echo ONE) > one.txt"})])),
+                ("fast", reply(calls=[("c1", "shell", {"command": "echo $(echo TWO) > two.txt"})])),
+                ("fast", reply(calls=[("c2", "shell", {"command": "echo x > .bloodrun/config.toml"})])),
+                ("fast", reply("FULL_AUTO_RAN_DONE")),
+            ])
+            m1 = p.mark()
+            p.send("\t")
+            assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
+            p.send("\x1b[C")
+            time.sleep(0.25)
+            p.send("\r")
+            assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
+            assert "Full auto" in p.screen_text() and ("Full auto ▾" in p.screen_text() or "! full auto" in p.screen_text()), p.screen_text()
+            p.send("go now\r")
+            assert p.read_until("FULL_AUTO_RAN_DONE", 10.0, start_pos=m1), p.screen_text()
+            assert open(os.path.join(proj, "one.txt")).read() == "ONE\n"
+            assert open(os.path.join(proj, "two.txt")).read() == "TWO\n"
+            assert open(os.path.join(proj, ".bloodrun/config.toml")).read() == "x\n"
+            assert "Run this command?" not in strip_ansi(p.buf[m1:]), p.screen_text()
+            p.send("/quit\r")
+            assert p.wait_exit(5.0) == 0
+        finally:
+            if p.proc.poll() is None:
+                p.proc.kill()
+                p.proc.wait(5)
+            p.close()
+
+        # Fresh session: the command palette and the mode dropdown both ask first.
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=100, rows=30)
+        try:
+            assert p.wait_screen("m1", 8.0), p.screen_text()
+            p.send("\x0b")
+            assert p.wait_screen("Type a command", 4.0), p.screen_text()
+            p.send("full auto")
+            p.drain(0.25)
+            p.send("\r")
+            assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
+            p.send("\r")
+            assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
+            assert "ask first" in p.screen_text() or "Ask first" in p.screen_text(), p.screen_text()
+            # Dropdown: open with the mode label click message, move to Full auto, Enter.
+            p.send("\t")
+            assert p.wait_screen("auto edit", 4.0), p.screen_text()
+            scr = p.screen_text()
+            row = next(i for i, ln in enumerate(scr.splitlines()) if "Auto edit ▾" in ln)
+            col = scr.splitlines()[row].find("Auto edit ▾") + 3
+            p.send("\x1b[<0;%d;%dM" % (col, row + 1))
+            p.send("\x1b[<0;%d;%dm" % (col, row + 1))
+            assert p.wait_screen("Plan only", 4.0), p.screen_text()
+            p.send("\x1b[B")
+            p.send("\r")
+            assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
+            p.send("\x1b")
+            assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
+            assert "Auto edit" in p.screen_text() and "Full auto ▾" not in p.screen_text(), p.screen_text()
+            assert "! full auto" not in p.screen_text(), p.screen_text()
+            p.send("/quit\r")
+            assert p.wait_exit(5.0) == 0
+        finally:
+            if p.proc.poll() is None:
+                p.proc.kill()
+                p.proc.wait(5)
+            p.close()
+
+        # Starting already on: one warning note in the chat, and one stderr line for -p.
+        td2 = tempfile.TemporaryDirectory()
+        try:
+            env2, proj2, _ = make_env(td2.name, srv.port, with_provider=True)
+            run2 = lambda *a: subprocess.run([BIN, *a], env=env2, cwd=proj2, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+            srv.set_script([("fast", reply("FULL_PLAIN_OK"))])
+            rf = run2("--mode", "full-auto", "-p", "say hi", "--model", "local/m1")
+            assert rf.returncode == 0 and "FULL_PLAIN_OK" in rf.stdout, rf
+            assert "Full auto is on" in rf.stderr and "saved API keys and Bloodrun's settings" in rf.stderr, rf.stderr
+            assert "Full auto is on" not in rf.stdout, rf.stdout
+            srv.set_script([("fast", reply("FULL_JSON_OK"))])
+            rj = run2("--mode", "full-auto", "-p", "say hi", "--model", "local/m1", "--json")
+            assert rj.returncode == 0
+            assert "Full auto is on" not in rj.stdout, rj.stdout
+            assert "Full auto is on" in rj.stderr, rj.stderr
+            pf = PtyProc(["--mode", "full-auto", "--model", "local/m1"], env2, cwd=proj2, cols=80, rows=24)
+            try:
+                assert pf.wait_screen("Full auto is on", 8.0), pf.screen_text()
+                assert pf.wait_screen("Full auto ▾", 4.0), pf.screen_text()
+                scr_f = " ".join(pf.screen_text().split())
+                assert "saved API keys and Bloodrun's settings" in scr_f, pf.screen_text()
+                assert "Full auto ▾" in scr_f and "! full auto" in scr_f, pf.screen_text()
+                assert "Full auto is dangerous" not in scr_f, pf.screen_text()
+                pf.send("/quit\r")
+                assert pf.wait_exit(5.0) == 0
+            finally:
+                if pf.proc.poll() is None:
+                    pf.proc.kill()
+                    pf.proc.wait(5)
+                pf.close()
+            # Starting already on from settings shows the same note and stderr line.
+            cfg2 = os.path.join(env2["HOME"], ".config", "bloodrun", "config.toml")
+            cfg2_text = open(cfg2).read().replace('mode = "ask"', 'mode = "full-auto"')
+            open(cfg2, "w").write(cfg2_text)
+            srv.set_script([("fast", reply("SETTINGS_FULL_OK"))])
+            rset = run2("-p", "say from settings", "--model", "local/m1")
+            assert rset.returncode == 0 and "SETTINGS_FULL_OK" in rset.stdout, rset
+            assert "Full auto is on" in rset.stderr and "saved API keys and Bloodrun's settings" in rset.stderr, rset.stderr
+            assert "Full auto is on" not in rset.stdout, rset.stdout
+            srv.set_script([("fast", reply("SETTINGS_FULL_JSON_OK"))])
+            rsetj = run2("-p", "say from settings", "--model", "local/m1", "--json")
+            assert rsetj.returncode == 0 and "SETTINGS_FULL_JSON_OK" in rsetj.stdout.replace('"text_delta"', ""), rsetj
+            assert "Full auto is on" not in rsetj.stdout, rsetj.stdout
+            assert "Full auto is on" in rsetj.stderr, rsetj.stderr
+            pfs = PtyProc(["--model", "local/m1"], env2, cwd=proj2, cols=80, rows=24)
+            try:
+                assert pfs.wait_screen("Full auto is on", 8.0), pfs.screen_text()
+                assert pfs.wait_screen("! full auto", 4.0), pfs.screen_text()
+                scr_s = " ".join(pfs.screen_text().split())
+                assert "saved API keys and Bloodrun's settings" in scr_s, pfs.screen_text()
+                assert "Full auto ▾" in scr_s and "! full auto" in scr_s, pfs.screen_text()
+                assert "Full auto is dangerous" not in scr_s, pfs.screen_text()
+                pfs.send("/quit\r")
+                assert pfs.wait_exit(5.0) == 0
+            finally:
+                if pfs.proc.poll() is None:
+                    pfs.proc.kill()
+                    pfs.proc.wait(5)
+                pfs.close()
+        finally:
+            td2.cleanup()
+    print("PASS full-auto-warning-modes-and-start-note")
+
+
+def test_popups_never_stop_the_answer(srv):
+    """Popups and screens open and close during a running answer without stopping it."""
+    started = time.monotonic()
+    cases = [
+        ("slash", "/"),
+        ("at", "@"),
+        ("bang", "!"),
+        ("palette", "\x0b"),
+        ("model", "\x0c"),
+        ("agents", "\x07"),
+        ("mcp", "\x05"),
+        ("find", "\x06"),
+        ("sessions", "/sessions\r"),
+        ("context", "/context\r"),
+        ("help", "/help\r"),
+        ("providers", "/providers\r"),
+        ("notifications", "/notifications\r"),
+        ("thinking", "/thinking\r"),
+        ("plugins", "/plugins\r"),
+        ("theme", "/theme\r"),
+        ("typed text", "hello there"),
+    ]
+    for rows in (40, 24):
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, _ = make_env(td, srv.port)
+            gate = threading.Event()
+            gate2 = None
+            srv.set_script([("hold", (gate, reply("HELD_ANSWER_OK"), 12.0))])
+            base = len(srv.seen)
+            p = PtyProc(["-m", "local/m1"], env, cwd=proj, cols=120, rows=rows)
+            try:
+                assert p.wait_screen("m1", 5.0), p.screen_text()
+                p.send("go\r")
+                assert wait_seen(srv, base + 1, 5.0, p), p.screen_text()
+                p.drain(0.15)
+                for name, k in cases:
+                    p.send(k)
+                    p.drain(0.10)
+                    if rows == 40:
+                        # One round sends the Esc press, held repeats, and release.
+                        p.send("\x1b[27;1:1u")
+                        p.drain(0.04)
+                        p.send("\x1b[27;1:2u\x1b[27;1:2u\x1b[27;1:3u")
+                        p.drain(0.08)
+                    else:
+                        p.send("\x1b")
+                        p.drain(0.10)
+                    # "bang" is shell mode: Esc clears it, so it cleans itself.
+                    if name in ("at", "typed text"):
+                        p.send("\x15")
+                        p.drain(0.04)
+                    if name != "typed text":
+                        scr = " ".join(p.screen_text().split())
+                        assert "again to stop" not in scr and "again: stop" not in scr, (rows, name, p.screen_text())
+                # A mouse click outside an open popup leaves the answer running.
+                lines = p.screen_text().splitlines()
+                mrow = next((i for i, ln in enumerate(lines) if "Ask first ▾" in ln), None)
+                assert mrow is not None, p.screen_text()
+                p.mouse_click(lines[mrow].index("Ask first ▾") + 3, mrow)
+                assert p.wait_screen("Full auto", 2.0), p.screen_text()
+                p.mouse_click(5, 5)
+                p.drain(0.15)
+                p.send("\x1b")
+                p.drain(0.15)
+                scr = " ".join(p.screen_text().split())
+                assert "again to stop" not in scr and "again: stop" not in scr, p.screen_text()
+                gate.set()
+                assert p.wait_screen("HELD_ANSWER_OK", 5.0), p.screen_text()
+                # At the end, Esc Esc in the chat does stop a running answer.
+                gate2 = threading.Event()
+                srv.set_script([("hold", (gate2, reply("SHOULD_NOT_SHOW"), 12.0))])
+                before = len(srv.seen)
+                p.send("stop me\r")
+                assert wait_seen(srv, before + 1, 5.0, p), p.screen_text()
+                # Let the 700 ms guard after the last popup Esc pass before asking to stop.
+                p.drain(0.85)
+                press_stop(p)
+                assert p.wait_screen("cancelled before it finished", 5.0), p.screen_text()
+                gate2.set()
+                p.send("/quit\r")
+                rc = p.wait_exit(4.0)
+                assert rc == 0, f"rc={rc}"
+            finally:
+                gate.set()
+                if gate2 is not None:
+                    gate2.set()
+                p.close()
+        assert time.monotonic() - started < 30.0, f"test took {time.monotonic() - started:.1f}s"
+    print("PASS popups-never-stop-the-answer")
+
+
+def test_subagents_fake_server_rules(srv):
+    """Built-in subagents with the fake server: 4 at once and a fifth waiting,
+    identical cache prefix, stop, one failing, file conflict and cost totals."""
+    # Part A: five starts at once, four run, the fifth waits, prefix identical.
+    state = {"arrived": [], "active": 0, "max_active": 0, "hold": threading.Event(), "four": threading.Event()}
+    lock = threading.Lock()
+
+    def part_a(body):
+        msgs = body.get("messages", [])
+        if len(msgs) == 1 and msgs[0].get("role") == "user":
+            t = msgs[0]["content"][0].get("text", "")
+            if t in {f"T{i}" for i in range(1, 6)}:
+                wait_here = False
+                with lock:
+                    state["arrived"].append(t)
+                    state["active"] += 1
+                    state["max_active"] = max(state["max_active"], state["active"])
+                    if len(state["arrived"]) == 4:
+                        state["four"].set()
+                    wait_here = t != "T5"
+                try:
+                    if wait_here:
+                        state["hold"].wait(4.0)
+                    return _routed_reply("DONE_" + t, cost=0.001)
+                finally:
+                    with lock:
+                        state["active"] -= 1
+        text = _sub_body_user_text(body)
+        if "DONE_T5" in text:
+            return _routed_reply("MAIN5_DONE")
+        if "started sa-1" in text:
+            return _routed_reply(calls=[("w1", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[(f"a{i}", "agent", {"action": "start", "kind": "work", "task": f"T{i}"}) for i in range(1, 6)])
+
+    route = RouteServer(part_a)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, route.port, with_provider=True)
+            p = subprocess.Popen([BIN, "-p", "five tasks", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            assert state["four"].wait(8.0), "four subagents did not start together"
+            time.sleep(0.4)
+            assert len(state["arrived"]) == 4, f"fifth subagent started early: {state['arrived']}"
+            assert state["max_active"] == 4, f"expected 4 at once, saw {state['max_active']}"
+            state["hold"].set()
+            out, err = p.communicate(timeout=20)
+            assert p.returncode == 0 and "MAIN5_DONE" in out, (out, err)
+            assert sorted(state["arrived"]) == [f"T{i}" for i in range(1, 6)]
+            subs = [b for raw, b in route.seen if len(b.get("messages", [])) == 1 and b["messages"][0].get("role") == "user" and b["messages"][0]["content"][0].get("text", "") in {f"T{i}" for i in range(1, 6)}]
+            assert len(subs) == 5
+            prefixes = [(b.get("system"), json.dumps(b.get("tools", []), sort_keys=True)) for b in subs]
+            assert all(x == prefixes[0] for x in prefixes), "subagent cache prefixes differ"
+            main_seen = json.dumps(route.seen)
+            for i in range(1, 6):
+                assert f"DONE_T{i}" in main_seen, f"main did not get subagent {i} result"
+            files = [f for f in glob.glob(os.path.join(data_dir, "subagents", "*", "*.md"))]
+            assert len(files) == 5, files
+            # The subagents folder and its per-chat folder are private; files are 0600.
+            sub_dir = os.path.join(data_dir, "subagents")
+            assert stat.S_IMODE(os.stat(sub_dir).st_mode) == 0o700, oct(os.stat(sub_dir).st_mode)
+            for d in glob.glob(os.path.join(sub_dir, "*")):
+                if os.path.isdir(d):
+                    assert stat.S_IMODE(os.stat(d).st_mode) == 0o700, oct(os.stat(d).st_mode)
+            for f in glob.glob(os.path.join(sub_dir, "*.json")) + files:
+                assert stat.S_IMODE(os.stat(f).st_mode) == 0o600, (f, oct(os.stat(f).st_mode))
+            assert not glob.glob(os.path.join(sub_dir, "**", "*.tmp.*"), recursive=True)
+    finally:
+        route.close()
+
+    # Part B: stop a held subagent and report one failing subagent without ending the turn.
+    hold_gate = threading.Event()
+    started = threading.Event()
+    b_state = {"main": 0}
+
+    def part_b(body):
+        msgs = body.get("messages", [])
+        if len(msgs) == 1 and msgs[0].get("role") == "user":
+            t = msgs[0]["content"][0].get("text", "")
+            if t == "LONG":
+                started.set()
+                hold_gate.wait(4.0)
+                return _routed_reply("LONG_DONE")
+            if t == "FAIL":
+                return 400, b'{"error":{"message":"fake subagent failure"}}'
+        b_state["main"] += 1
+        if b_state["main"] == 1:
+            return _routed_reply(calls=[("a1", "agent", {"action": "start", "kind": "work", "task": "LONG"}), ("a2", "agent", {"action": "start", "kind": "work", "task": "FAIL"})])
+        if b_state["main"] == 2:
+            return _routed_reply(calls=[("s1", "agent", {"action": "stop", "id": "sa-1"}), ("w1", "agent", {"action": "wait", "id": "sa-2"})])
+        return _routed_reply("STOP_FAIL_DONE")
+
+    route = RouteServer(part_b)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, _ = make_env(td, route.port, with_provider=True)
+            t0 = time.monotonic()
+            p = subprocess.run([BIN, "-p", "stop and fail", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            dt = time.monotonic() - t0
+            hold_gate.set()
+            assert p.returncode == 0 and "STOP_FAIL_DONE" in p.stdout, (p.stdout, p.stderr)
+            assert started.is_set(), "long subagent never started"
+            assert dt < 5.0, f"stop took too long: {dt:.2f}s"
+            assert "fake subagent failure" in json.dumps(route.seen), "subagent failure was not reported"
+    finally:
+        route.close()
+
+    # Part C: two subagents editing one file: the later edit sees the file changed.
+    c_state = {"T1": 0, "T2": 0, "main": 0}
+    t1_read = threading.Event()
+    t2_edit = threading.Event()
+
+    def part_c(body):
+        msgs = body.get("messages", [])
+        if len(msgs) == 1 and msgs[0].get("role") == "user":
+            t = msgs[0]["content"][0].get("text", "")
+            if t in ("T1", "T2"):
+                c_state[t] += 1
+                return _routed_reply(calls=[(f"r{t}", "read", {"path": "a.txt"})])
+        first = json.dumps(msgs[0]) if msgs else ""
+        if '"T1"' in first and any(m.get("role") == "assistant" for m in msgs):
+            if c_state["T1"] == 1:
+                c_state["T1"] = 2
+                t1_read.set()
+                t2_edit.wait(5.0)
+                return _routed_reply(calls=[("e1", "edit", {"path": "a.txt", "edits": [{"old": "oldval", "new": "T1"}]})])
+            c_state["T1"] = 3
+            if "changed since it was read" in json.dumps(msgs[-1]):
+                return _routed_reply("T1_CONFLICT_SEEN")
+            return _routed_reply("T1_NO_CONFLICT")
+        if '"T2"' in first and any(m.get("role") == "assistant" for m in msgs):
+            if c_state["T2"] == 1:
+                c_state["T2"] = 2
+                t1_read.wait(5.0)
+                return _routed_reply(calls=[("e2", "edit", {"path": "a.txt", "edits": [{"old": "oldval", "new": "T2"}]})])
+            c_state["T2"] = 3
+            t2_edit.set()
+            return _routed_reply("T2_DONE")
+        c_state["main"] += 1
+        if c_state["main"] == 1:
+            return _routed_reply(calls=[("a1", "agent", {"action": "start", "kind": "work", "task": "T1"}), ("a2", "agent", {"action": "start", "kind": "work", "task": "T2"})])
+        if c_state["main"] == 2:
+            return _routed_reply(calls=[("w1", "agent", {"action": "wait"})])
+        return _routed_reply("CONFLICT_MAIN_DONE")
+
+    route = RouteServer(part_c)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, _ = make_env(td, route.port, with_provider=True)
+            cfg_c = _cfg_path(env)
+            ctxt = open(cfg_c).read().replace('mode = "ask"', 'mode = "auto-edit"')
+            open(cfg_c, "w").write(ctxt)
+            _write(os.path.join(proj, "a.txt"), "oldval\n")
+            p = subprocess.run([BIN, "-p", "edit together", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            assert p.returncode == 0 and "CONFLICT_MAIN_DONE" in p.stdout, (p.stdout, p.stderr)
+            got = open(os.path.join(proj, "a.txt")).read().strip()
+            assert got == "T2", (got, p.stdout, p.stderr[-500:], [json.dumps(b.get("messages", []))[:200] for _, b in route.seen])
+            assert "T1_CONFLICT_SEEN" in json.dumps(route.seen), "second subagent did not see file conflict"
+    finally:
+        route.close()
+    # Part D: message steers a running subagent; Esc twice stops the turn and its subagents;
+    # quitting during a running subagent leaves no session file or stray worker.
+    seen_d = []
+    got_sub_start = threading.Event()
+    release_sub = threading.Event()
+    d_state = {"main": 0}
+    steer_delivered = [False]
+
+    def part_d(body):
+        seen_d.append(body)
+        msgs = body.get("messages", [])
+        is_sub = bool(msgs) and len(msgs[0].get("content", [])) > 0 and isinstance(msgs[0].get("content"), list) and msgs[0]["content"][0].get("text", "") == "TASKX"
+        if is_sub:
+            if len(msgs) == 1:
+                got_sub_start.set()
+                release_sub.wait(4.0)
+                return _routed_reply(calls=[("sh1", "shell", {"command": "printf hi > out.txt"})])
+            if "STEER_MSG" in json.dumps(msgs):
+                steer_delivered[0] = True
+            return _routed_reply("SUB_GOT_STEER" if steer_delivered[0] else "SUB_NO_STEER")
+        d_state["main"] += 1
+        if d_state["main"] == 1:
+            return _routed_reply(calls=[("a1", "agent", {"action": "start", "kind": "work", "task": "TASKX"})])
+        if d_state["main"] == 2:
+            return _routed_reply(calls=[("l1", "agent", {"action": "list"}), ("s1", "agent", {"action": "message", "id": "sa-1", "text": "STEER_MSG"}), ("w1", "agent", {"action": "wait", "id": "sa-1"})])
+        return _routed_reply("FINAL_MSG_OK")
+
+    route = RouteServer(part_d)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, route.port, with_provider=True)
+            p = subprocess.Popen([BIN, "-p", "go", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            assert got_sub_start.wait(6.0), "subagent did not start"
+            time.sleep(1.2)
+            release_sub.set()
+            out, err = p.communicate(timeout=20)
+            assert p.returncode == 0 and "FINAL_MSG_OK" in out, (out, err)
+            assert steer_delivered[0], "message reached the running subagent"
+            last = seen_d[-1]
+            assert "GOT_STEER" in json.dumps(last), "steered answer shown in wait result"
+            assert "sa-1" in json.dumps(last)
+            list_results = [b for b in seen_d if any("agent list" in json.dumps(m) or "sa-1" in json.dumps(m) for m in b.get("messages", []))]
+            assert any("sa-1" in json.dumps(b.get("messages", [])) for b in list_results)
+    finally:
+        route.close()
+
+    # Esc twice in the screen stops the turn and its running subagent.
+    esc_gate = threading.Event()
+    esc_sub_seen = threading.Event()
+
+    e_state = {"main": 0}
+
+    def part_e(body):
+        msgs = body.get("messages", [])
+        is_sub = not any(t.get("name") == "agent" for t in body.get("tools", []))
+        if is_sub:
+            esc_sub_seen.set()
+            esc_gate.wait(8.0)
+            return _routed_reply("LATE_SUB_ANSWER")
+        e_state["main"] += 1
+        if e_state["main"] == 1:
+            return _routed_reply(calls=[("a1", "agent", {"action": "start", "kind": "work", "task": "LONGSUB"})])
+        if e_state["main"] == 2:
+            return _routed_reply(calls=[("w1", "agent", {"action": "wait", "id": "sa-1", "timeout_ms": 1500})])
+        return _routed_reply("MAIN_AFTER_STOP")
+
+    route_e = RouteServer(part_e)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, route_e.port, with_provider=True)
+            cfg_e = _cfg_path(env)
+            ct_e = open(cfg_e).read().replace('mode = "ask"', 'mode = "auto-edit"')
+            open(cfg_e, "w").write(ct_e)
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+            assert p.read_until("m1", 5.0), p.screen_text()
+            p.send("run long\r")
+            end_e = time.monotonic() + 10.0
+            while time.monotonic() < end_e and not esc_sub_seen.is_set():
+                p.drain(0.05)
+            if not esc_sub_seen.is_set():
+                summary = [(len(b.get("messages", [])), [t.get("name") for t in b.get("tools", [])][:4], json.dumps(b.get("messages", []))[-300:]) for _, b in route_e.seen]
+                raise AssertionError("subagent did not start on screen: seen=%d summary=%s screen=%s" % (len(route_e.seen), summary, p.screen_text()[-2500:]))
+            time.sleep(0.3)
+            press_stop(p)
+            assert p.wait_screen("cancelled before it finished", 8.0) or p.wait_screen("stopped", 8.0), p.screen_text()
+            assert p.wait_gone_screen("esc esc to stop", 8.0), p.screen_text()
+            assert "LATE_SUB_ANSWER" not in p.screen_text(), p.screen_text()
+            assert "1 subagent" in p.screen_text(), p.screen_text()
+            p.send("/quit\r")
+            rc_e = p.wait_exit(8.0)
+            p.close()
+            assert rc_e == 0, (rc_e, p.screen_text()[-1200:])
+        esc_gate.set()
+        time.sleep(0.2)
+    finally:
+        route_e.close()
+
+    # Quit during a running subagent and check nothing is left running in data.
+    q_gate = threading.Event()
+    q_sub_seen = threading.Event()
+
+    def part_q(body):
+        msgs = body.get("messages", [])
+        is_sub = not any(t.get("name") == "agent" for t in body.get("tools", []))
+        if is_sub:
+            q_sub_seen.set()
+            q_gate.wait(8.0)
+            return _routed_reply("LATE_QUIT_SUB")
+        text = _sub_body_user_text(body)
+        if "started sa-1" in text:
+            return _routed_reply(calls=[("w1", "agent", {"action": "wait", "id": "sa-1"})])
+        return _routed_reply(calls=[("a1", "agent", {"action": "start", "kind": "work", "task": "QUITSUB"})])
+
+    route_q = RouteServer(part_q)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, route_q.port, with_provider=True)
+            cfg_q = _cfg_path(env)
+            ct_q = open(cfg_q).read().replace('mode = "ask"', 'mode = "auto-edit"')
+            open(cfg_q, "w").write(ct_q)
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+            assert p.read_until("m1", 5.0), p.screen_text()
+            p.send("run quit\r")
+            end_q = time.monotonic() + 10.0
+            while time.monotonic() < end_q and not q_sub_seen.is_set():
+                p.drain(0.05)
+            assert q_sub_seen.is_set(), "subagent did not start for quit test"
+            time.sleep(0.2)
+            p.send("/quit\r")
+            rc = p.wait_exit(8.0)
+            p.close()
+            assert rc == 0, rc
+            # No hidden subagent session files remain, and the saved row is stopped and done.
+            assert not glob.glob(os.path.join(data_dir, "sessions", "sa-*.json*")), glob.glob(os.path.join(data_dir, "sessions", "sa-*.json*"))
+            meta_files = glob.glob(os.path.join(data_dir, "subagents", "*.json"))
+            assert meta_files, "no subagent metadata saved"
+            rows = json.load(open(meta_files[0]))
+            row = [r for r in rows if r.get("id") == "sa-1"][0]
+            assert row["state"] == "Stopped" and row["thread_done"] is True, row
+            assert row.get("final_file", "") == "", row
+        q_gate.set()
+        time.sleep(0.2)
+    finally:
+        route_q.close()
+    print("PASS subagents-fake-server-rules")
+
+
+def test_subagents_custom_files_model_and_prompt(srv):
+    def handler(body):
+        msgs = body.get("messages", [])
+        if len(msgs) == 1 and msgs[0].get("role") == "user" and "look around custom" in json.dumps(msgs[0]):
+            return _routed_reply("CUSTOM_SUB_DONE")
+        text = _sub_body_user_text(body)
+        if "CUSTOM_SUB_DONE" in text:
+            return _routed_reply("CUSTOM_MAIN_DONE")
+        if "started sa-1" in text and "wait" not in text:
+            return _routed_reply(calls=[("w1", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[("a1", "agent", {"action": "start", "kind": "reviewer", "task": "look around custom"})])
+
+    route = RouteServer(handler)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, route.port, with_provider=True)
+            cfg = _cfg_path(env)
+            open(cfg, "a").write('\n[subagents]\nmodel = "local/m2"\n')
+            agents_dir = os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "agents")
+            os.makedirs(agents_dir, exist_ok=True)
+            open(os.path.join(agents_dir, "reviewer.md"), "w").write(
+                "---\nname: reviewer\ndescription: Review a change and list real problems\n"
+                "tools: \"read, search, shell, agent\"\nmode: full-auto\n---\n"
+                "SECRET_BODY_INSTRUCTION\n"
+            )
+            open(os.path.join(agents_dir, "a_zulu.md"), "w").write(
+                "---\nname: zulu\ndescription: Zulu agent\n---\nZULU_BODY\n"
+            )
+            open(os.path.join(agents_dir, "z_alpha.md"), "w").write(
+                "---\nname: alpha\ndescription: Alpha agent\n---\nALPHA_BODY\n"
+            )
+            open(os.path.join(agents_dir, "bad.md"), "w").write(
+                "---\nname: bad name!\ndescription: Bad\n---\n"
+            )
+            open(os.path.join(agents_dir, "work.md"), "w").write(
+                "---\nname: work\ndescription: Shadow built in\n---\n"
+            )
+            os.makedirs(os.path.join(proj, ".bloodrun", "agents"), exist_ok=True)
+            open(os.path.join(proj, ".bloodrun", "agents", "projonly.md"), "w").write(
+                "---\nname: projonly\ndescription: Project hidden\n---\nPROJECT_BODY\n"
+            )
+            r = subprocess.run([BIN, "-p", "do custom", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            assert r.returncode == 0 and "CUSTOM_MAIN_DONE" in r.stdout, (r.stdout, r.stderr)
+            main0 = route.seen[0][1]
+            assert "reviewer" in main0["system"] and "Review a change and list real problems" in main0["system"]
+            assert "SECRET_BODY_INSTRUCTION" not in main0["system"]
+            assert "projonly" not in main0["system"] and "PROJECT_BODY" not in main0["system"]
+            # Files load in sorted name order, and bad or built-in-shadowing files warn.
+            sys_text = main0["system"]
+            assert sys_text.index("- zulu: Zulu agent") < sys_text.index("- reviewer: Review a change") < sys_text.index("- alpha: Alpha agent"), sys_text
+            assert "invalid subagent name" in r.stderr and "built in and was not replaced" in r.stderr, r.stderr
+            sub = [b for raw, b in route.seen if len(b.get("messages", [])) == 1 and b["messages"][0].get("role") == "user" and "look around custom" in json.dumps(b["messages"][0])][0]
+            assert sub["model"] == "m2", sub.get("model")
+            assert _sub_tool_names(sub) == ["read", "shell", "search"], _sub_tool_names(sub)
+            assert "SECRET_BODY_INSTRUCTION" in sub["system"]
+            # A --help mention exists for the subagent model setting.
+            h = subprocess.run([BIN, "--help"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            assert h.returncode == 0 and "[subagents] model" in h.stdout, (h.returncode, h.stdout[-800:])
+            # The docs page exists and config check knows the key.
+            cp = subprocess.run([BIN, "config", "check"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            assert cp.returncode == 0 and "unknown" not in cp.stdout and "subagents" not in cp.stdout, (cp.returncode, cp.stdout)
+    finally:
+        route.close()
+    print("PASS subagents-custom-files-model-and-prompt")
+
+
+def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg = _cfg_path(env)
+        txt = open(cfg).read().replace('mode = "ask"', 'mode = "ask"')
+        open(cfg, "w").write(txt)
+        # Turn 1: subagent asks to write deny.txt, user denies. Turn 2: allow.
+        srv.set_script([
+            ("fast", reply(calls=[("a1", "agent", {"action": "start", "kind": "work", "task": "write deny"}), ("w1", "agent", {"action": "wait", "id": "sa-1"})])),
+            ("fast", reply(calls=[("wr1", "write", {"path": "deny.txt", "content": "no\n"})], usage=(100, 10), cost=0.001)),
+            ("fast", reply("SUB_DENIED_REPLY", usage=(100, 10), cost=0.001)),
+            ("fast", reply("DENY_TURN_DONE", usage=(100, 10), cost=0.002)),
+            ("fast", reply(calls=[("a2", "agent", {"action": "start", "kind": "work", "task": "write allow"}), ("w2", "agent", {"action": "wait", "id": "sa-2"})])),
+            ("fast", reply(calls=[("wr2", "write", {"path": "allow.txt", "content": "yes\n"})], usage=(100, 10), cost=0.001)),
+            ("fast", reply("SUB_ALLOWED_REPLY", usage=(100, 10), cost=0.001)),
+            ("fast", reply("ALLOW_TURN_DONE", usage=(100, 10), cost=0.002)),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("start work\r")
+        assert p.wait_screen("Subagent work-1", 8.0), p.screen_text()
+        assert p.wait_screen("Write deny.txt?", 8.0), p.screen_text()
+        time.sleep(0.4)
+        p.send("n\r")
+        assert p.wait_screen("DENY_TURN_DONE", 10.0), p.screen_text()
+        assert not os.path.exists(os.path.join(proj, "deny.txt"))
+        assert p.wait_screen("$0.004", 6.0), p.screen_text()
+        # Second subagent: approval allowed, and the Agents screen shows its live step.
+        p.send("start allow\r")
+        assert p.wait_screen("Subagent work-2", 8.0), p.screen_text()
+        assert p.wait_screen("Write allow.txt?", 8.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("TASK GRAPH", 4.0), p.screen_text()
+        assert p.wait_screen("write allow", 4.0), p.screen_text()
+        assert p.wait_screen("→ write", 4.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_gone_screen("TASK GRAPH", 4.0), p.screen_text()
+        assert p.wait_screen("Write allow.txt?", 4.0), p.screen_text()
+        time.sleep(0.4)
+        p.send("y\r")
+        assert p.wait_screen("ALLOW_TURN_DONE", 10.0), p.screen_text()
+        time.sleep(0.3)
+        p.drain(0.2)
+        assert open(os.path.join(proj, "allow.txt")).read() == "yes\n"
+        # Tree card, ACTIVE WORKERS card and the Agents screen have real data.
+        scr = p.screen_text()
+        if "2 subagents" not in scr:
+            p.send("\x1b[F")
+            p.drain(0.2)
+            scr = p.screen_text()
+        assert "2 subagents" in scr, scr
+        assert "work-1" in scr and "work-2" in scr, scr
+        assert "ACTIVE WORKERS" in scr, scr
+        p.send("\x07")
+        assert p.wait_screen("TASK GRAPH", 4.0), p.screen_text()
+        assert p.wait_screen("2 TASKS", 4.0), p.screen_text()
+        p.send("\x07")
+        # Quit and reopen the saved chat: finished subagent rows come back.
+        p.send("/quit\r")
+        assert p.wait_exit(5.0) == 0
+        found = re.search(r"bloodrun --resume (\S+)", p.text())
+        p.close()
+        assert found, p.text()[-500:]
+        # Undo restores a file changed by a subagent in the first chat test below.
+        p2 = PtyProc(["--resume", found.group(1), "--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+        try:
+            assert p2.wait_screen("ALLOW_TURN_DONE", 8.0), p2.screen_text()
+            assert p2.wait_screen("2 subagents", 5.0), p2.screen_text()
+            assert "work-1" in p2.screen_text() and "work-2" in p2.screen_text(), p2.screen_text()
+            p2.send("/quit\r")
+            assert p2.wait_exit(5.0) == 0
+        finally:
+            p2.close()
+        # Undo of a subagent edit restores the original file.
+        env2, proj2, _ = make_env(td + "_undo", srv.port, with_provider=True)
+        cfg2 = _cfg_path(env2)
+        txt2 = open(cfg2).read().replace('mode = "ask"', 'mode = "auto-edit"') + '\n[permissions]\nallow = ["read(*)", "write(*)", "edit(*)"]\n'
+        open(cfg2, "w").write(txt2)
+        _write(os.path.join(proj2, "note.txt"), "one\n")
+        srv.set_script([
+            ("fast", reply(calls=[("ua1", "agent", {"action": "start", "kind": "work", "task": "edit note"}), ("uw1", "agent", {"action": "wait", "id": "sa-1"})])),
+            ("fast", reply(calls=[("ur1", "read", {"path": "note.txt"})], usage=(100, 10), cost=0.001)),
+            ("fast", reply(calls=[("ue1", "edit", {"path": "note.txt", "edits": [{"old": "one", "new": "two"}]})], usage=(100, 10), cost=0.001)),
+            ("fast", reply("EDIT_SUB_DONE", usage=(100, 10), cost=0.001)),
+            ("fast", reply("EDIT_MAIN_DONE", usage=(100, 10), cost=0.002)),
+        ])
+        p3 = PtyProc(["--model", "local/m1"], env2, cwd=proj2, cols=120, rows=40)
+        try:
+            assert p3.read_until("m1", 5.0), p3.screen_text()
+            p3.send("edit it\r")
+            assert p3.wait_screen("EDIT_MAIN_DONE", 10.0), p3.screen_text()
+            assert open(os.path.join(proj2, "note.txt")).read() == "two\n"
+            assert p3.wait_screen("$0.005", 6.0), p3.screen_text()
+            p3.send("/undo\r")
+            assert p3.wait_screen("Took back", 8.0), p3.screen_text()
+            assert open(os.path.join(proj2, "note.txt")).read() == "one\n"
+            p3.send("\x15")
+            p3.drain(0.1)
+            p3.send("/quit\r")
+            rc3 = p3.wait_exit(8.0)
+            assert rc3 == 0, (rc3, p3.screen_text(), p3.text()[-500:])
+        finally:
+            p3.close()
+    print("PASS subagents-screen-tree-workers-agents-approval-undo-reopen")
+
+
+def test_subagents_extra_headless_rules(srv):
+    # Part 1: default chat model, per-call model override, tools: [] and work tool set.
+    def h1(body):
+        if _main_or_sub(body) == "sub":
+            s = json.dumps(body.get("messages", []))
+            for m in ("P1", "P2", "P3", "P4"):
+                if '"' + m + '"' in s:
+                    return _routed_reply(m + "_DONE")
+        s = json.dumps(body.get("messages", []))
+        if "P4_DONE" in s:
+            return _routed_reply("EXTRA_MAIN_DONE")
+        if "started sa-1" in s and "started sa-4" in s:
+            return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[
+            ("a1", "agent", {"action": "start", "kind": "plain", "task": "P1"}),
+            ("a2", "agent", {"action": "start", "kind": "plain", "task": "P2", "model": "local/m2"}),
+            ("a3", "agent", {"action": "start", "kind": "notools", "task": "P3"}),
+            ("a4", "agent", {"action": "start", "kind": "work", "task": "P4"}),
+        ])
+    route = RouteServer(h1)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, _ = make_env(td, route.port, with_provider=True)
+            agents_dir = os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "agents")
+            os.makedirs(agents_dir, exist_ok=True)
+            open(os.path.join(agents_dir, "plain.md"), "w").write("---\nname: plain\ndescription: Plain agent\n---\n")
+            open(os.path.join(agents_dir, "notools.md"), "w").write("---\nname: notools\ndescription: No tools\ntools: []\n---\n")
+            r = subprocess.run([BIN, "-p", "extra", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            assert r.returncode == 0 and "EXTRA_MAIN_DONE" in r.stdout, (r.stdout, r.stderr)
+            def sub_task(task):
+                return [b for _, b in route.seen if _main_or_sub(b) == "sub" and task in json.dumps(b.get("messages", []))][0]
+            p1, p2, p3, p4 = sub_task("P1"), sub_task("P2"), sub_task("P3"), sub_task("P4")
+            assert p1.get("model") == "m1", p1.get("model")
+            assert p2.get("model") == "m2", p2.get("model")
+            assert _sub_tool_names(p3) == [], _sub_tool_names(p3)
+            for p in (p1, p4):
+                names = _sub_tool_names(p)
+                assert "agent" not in names and "question" not in names and "computer" not in names, names
+                assert "read" in names and "write" in names and "shell" in names, names
+    finally:
+        route.close()
+
+    # Part 2: explore may run read-only shell but never a command that writes.
+    def h2(body):
+        if _main_or_sub(body) == "sub":
+            s = json.dumps(body.get("messages", []))
+            if len(body.get("messages", [])) == 1:
+                return _routed_reply(calls=[("s1", "shell", {"command": "ls"}), ("s2", "shell", {"command": "touch hacked.txt"})])
+            if "denied" in s and "hello.txt" in s:
+                return _routed_reply("EXPLORE_DONE")
+            return _routed_reply("EXPLORE_BAD")
+        s = json.dumps(body.get("messages", []))
+        if "EXPLORE_DONE" in s or "EXPLORE_BAD" in s:
+            return _routed_reply("EXPLORE_MAIN_DONE")
+        if "started sa-1" in s:
+            return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "explore", "task": "EXPLORE"})])
+    route = RouteServer(h2)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, _ = make_env(td, route.port, with_provider=True)
+            _write(os.path.join(proj, "hello.txt"), "hi\n")
+            r = subprocess.run([BIN, "-p", "look", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            assert r.returncode == 0 and "EXPLORE_MAIN_DONE" in r.stdout, (r.stdout, r.stderr)
+            assert not os.path.exists(os.path.join(proj, "hacked.txt"))
+            subs = [b for _, b in route.seen if _main_or_sub(b) == "sub"]
+            assert len(subs) >= 2 and "denied" in json.dumps(subs[-1].get("messages", [])), json.dumps(subs[-1])[-800:]
+            assert "hello.txt" in json.dumps(subs[-1].get("messages", []))
+    finally:
+        route.close()
+
+    # Part 3: PlanOnly keeps a work subagent read-only.
+    def h3(body):
+        if _main_or_sub(body) == "sub":
+            s = json.dumps(body.get("messages", []))
+            if len(body.get("messages", [])) == 1:
+                return _routed_reply(calls=[("w", "write", {"path": "plan.txt", "content": "x\n"})])
+            if "denied" in s:
+                return _routed_reply("PLAN_SUB_DONE")
+            return _routed_reply("PLAN_SUB_WROTE")
+        s = json.dumps(body.get("messages", []))
+        if "PLAN_SUB_DONE" in s or "PLAN_SUB_WROTE" in s:
+            return _routed_reply("PLAN_MAIN_DONE")
+        if "started sa-1" in s:
+            return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "work", "task": "PLANWORK"})])
+    route = RouteServer(h3)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, _ = make_env(td, route.port, with_provider=True)
+            cfg = _cfg_path(env)
+            cfg_txt = open(cfg).read().replace('mode = "ask"', 'mode = "plan-only"')
+            open(cfg, "w").write(cfg_txt)
+            r = subprocess.run([BIN, "-p", "plan work", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            assert r.returncode == 0 and "PLAN_MAIN_DONE" in r.stdout, (r.stdout, r.stderr)
+            assert not os.path.exists(os.path.join(proj, "plan.txt"))
+    finally:
+        route.close()
+
+    # Part 4: long final answer is capped for the main agent, full text stays in its file.
+    long_text = "A" * 9000 + "ENDMARK"
+    def h4(body):
+        if _main_or_sub(body) == "sub":
+            return _routed_reply(long_text)
+        s = json.dumps(body.get("messages", []))
+        if "TRUNC_MAIN_DONE" in s or "[truncated; full text in" in s:
+            if "[truncated; full text in" in s:
+                return _routed_reply("TRUNC_MAIN_DONE")
+        if "started sa-1" in s:
+            return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "work", "task": "LONGANSWER"})])
+    route = RouteServer(h4)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, route.port, with_provider=True)
+            r = subprocess.run([BIN, "-p", "long", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            assert r.returncode == 0 and "TRUNC_MAIN_DONE" in r.stdout, (r.stdout, r.stderr)
+            assert "[truncated; full text in" in json.dumps(route.seen[-1][1])
+            mds = glob.glob(os.path.join(data_dir, "subagents", "*", "*.md"))
+            assert len(mds) == 1, mds
+            full = open(mds[0]).read()
+            assert full == long_text, (len(full), full[-20:])
+    finally:
+        route.close()
+
+    # Part 5: stopping a queued subagent returns at once and wait does not hang.
+    state5 = {"arrived": [], "t5": False}
+    lock5 = threading.Lock()
+    four5 = threading.Event()
+    gate5 = threading.Event()
+    def h5(body):
+        if _main_or_sub(body) == "sub":
+            task = body["messages"][0]["content"][0].get("text", "")
+            if task == "T5":
+                state5["t5"] = True
+                return _routed_reply("T5_RAN")
+            if task in {"T1", "T2", "T3", "T4"}:
+                with lock5:
+                    state5["arrived"].append(task)
+                    if len(state5["arrived"]) == 4:
+                        four5.set()
+                gate5.wait(5.0)
+                return _routed_reply("DONE_" + task)
+        s = json.dumps(body.get("messages", []))
+        if "QUEUE_STOP_DONE" in s or "stopped before it finished" in s:
+            gate5.set()
+            return _routed_reply("QUEUE_STOP_DONE")
+        if "started sa-5" in s:
+            four5.wait(5.0)
+            return _routed_reply(calls=[("st", "agent", {"action": "stop", "id": "sa-5"}), ("w", "agent", {"action": "wait", "id": "sa-5", "timeout_ms": 2000})])
+        return _routed_reply(calls=[("a" + str(i), "agent", {"action": "start", "kind": "work", "task": "T" + str(i)}) for i in range(1, 6)])
+    route = RouteServer(h5)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, route.port, with_provider=True)
+            t0 = time.monotonic()
+            r = subprocess.run([BIN, "-p", "stop queued", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+            dt = time.monotonic() - t0
+            assert r.returncode == 0 and "QUEUE_STOP_DONE" in r.stdout, (r.stdout, r.stderr)
+            assert dt < 8.0, dt
+            assert not state5["t5"], "fifth subagent started while four were busy"
+            last = json.dumps(route.seen[-1][1])
+            assert "stopped" in last and "timed out waiting for subagents" not in last, last[-1200:]
+            metas = glob.glob(os.path.join(data_dir, "subagents", "*.json"))
+            rows = json.load(open(metas[0]))
+            row5 = [x for x in rows if x.get("id") == "sa-5"][0]
+            assert row5["state"] == "Stopped" and row5["thread_done"] is True and row5.get("final_file", "") == "", row5
+    finally:
+        route.close()
+
+    # Part 6: step limit fails the subagent and reports to the main agent.
+    def h6(body):
+        if _main_or_sub(body) == "sub":
+            return _routed_reply(calls=[("r", "read", {"path": "hello.txt"})])
+        s = json.dumps(body.get("messages", []))
+        if "step limit reached (30 steps)" in s:
+            return _routed_reply("STEP_MAIN_DONE")
+        if "started sa-1" in s:
+            return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "work", "task": "STEPLOOP"})])
+    route = RouteServer(h6)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, route.port, with_provider=True)
+            _write(os.path.join(proj, "hello.txt"), "hi\n")
+            r = subprocess.run([BIN, "-p", "step loop", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25)
+            assert r.returncode == 0 and "STEP_MAIN_DONE" in r.stdout, (r.stdout, r.stderr)
+            metas = glob.glob(os.path.join(data_dir, "subagents", "*.json"))
+            rows = json.load(open(metas[0]))
+            assert rows[0]["state"] == "Failed" and "step limit reached" in rows[0]["error"], rows[0]
+            sub_count = len([1 for _, b in route.seen if _main_or_sub(b) == "sub"])
+            assert 30 <= sub_count <= 33, sub_count
+    finally:
+        route.close()
+
+    # Part 7: openai-chat and openai-responses get the same prompt_cache_key for same-kind subagents.
+    for wire_name in ("openai-chat", "openai-responses"):
+        reply_fn = reply_openai if wire_name == "openai-chat" else reply_responses
+        def h7(body, reply_fn=reply_fn):
+            s = json.dumps(body)
+            if _main_or_sub(body) == "sub":
+                if "K1" in s:
+                    return 200, reply_fn("K1_DONE")
+                return 200, reply_fn("K2_DONE")
+            if "K1_DONE" in s and "K2_DONE" in s:
+                return 200, reply_fn("CACHE_MAIN_DONE")
+            if "started sa-1" in s and "started sa-2" in s:
+                return 200, reply_fn(calls=[("w", "agent", {"action": "wait"})])
+            return 200, reply_fn(calls=[
+                ("a1", "agent", {"action": "start", "kind": "work", "task": "K1"}),
+                ("a2", "agent", {"action": "start", "kind": "work", "task": "K2"}),
+            ])
+        route = RouteServer(h7)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                env, proj, _ = make_env(td, route.port, with_provider=True)
+                cfg = _cfg_path(env)
+                cfg_txt = open(cfg).read().replace('wire = "anthropic-messages"', f'wire = "{wire_name}"')
+                open(cfg, "w").write(cfg_txt)
+                r = subprocess.run([BIN, "-p", "cache keys", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                assert r.returncode == 0 and "CACHE_MAIN_DONE" in r.stdout, (wire_name, r.stdout, r.stderr)
+                subs = [b for _, b in route.seen if _main_or_sub(b) == "sub"]
+                k1 = [b for b in subs if "K1" in json.dumps(b)][0]
+                k2 = [b for b in subs if "K2" in json.dumps(b)][0]
+                key1, key2 = k1.get("prompt_cache_key"), k2.get("prompt_cache_key")
+                if wire_name == "openai-chat":
+                    assert key1 and key1 == key2, (wire_name, key1, key2)
+                else:
+                    assert key1 == key2, (wire_name, key1, key2)
+        finally:
+            route.close()
+    print("PASS subagents-extra-headless-rules")
+
+
+def test_subagents_concurrent_approvals_and_mode_change(srv):
+    # Two subagents ask at once: the first is shown, the second waits in line.
+    a_returned = threading.Event()
+    def h_conc(body):
+        if _main_or_sub(body) == "sub":
+            msgs = body.get("messages", [])
+            txt = json.dumps(msgs)
+            if "TASKA" in txt:
+                if len(msgs) == 1:
+                    a_returned.set()
+                    return _routed_reply(calls=[("wa", "write", {"path": "a.txt", "content": "A\n"})], usage=(100, 10), cost=0.001)
+                return _routed_reply("SUB_A_DONE", usage=(100, 10), cost=0.001)
+            if "TASKB" in txt:
+                if len(msgs) == 1:
+                    a_returned.wait(3.0)
+                    time.sleep(0.25)
+                    return _routed_reply(calls=[("wb", "write", {"path": "b.txt", "content": "B\n"})], usage=(100, 10), cost=0.001)
+                return _routed_reply("SUB_B_DONE", usage=(100, 10), cost=0.001)
+        s = json.dumps(body.get("messages", []))
+        if "BOTH_DONE" in s:
+            return _routed_reply("BOTH_DONE")
+        if "SUB_A_DONE" in s and "SUB_B_DONE" in s:
+            return _routed_reply("BOTH_DONE")
+        if "started sa-2" in s:
+            return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[
+            ("a1", "agent", {"action": "start", "kind": "work", "task": "TASKA"}),
+            ("a2", "agent", {"action": "start", "kind": "work", "task": "TASKB"}),
+        ])
+    route = RouteServer(h_conc)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, _ = make_env(td, route.port, with_provider=True)
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=110, rows=30)
+            try:
+                assert p.read_until("m1", 5.0), p.screen_text()
+                p.send("run both\r")
+                assert p.wait_screen("Write a.txt?", 8.0), p.screen_text()
+                assert "Subagent work-1:" in p.screen_text(), p.screen_text()
+                time.sleep(0.6)
+                assert "Write b.txt?" not in p.screen_text(), p.screen_text()
+                time.sleep(0.35)
+                p.send("y\r")
+                assert p.wait_screen("Write b.txt?", 6.0), p.screen_text()
+                assert "Subagent work-2:" in p.screen_text(), p.screen_text()
+                time.sleep(0.4)
+                p.send("y\r")
+                assert p.wait_screen("BOTH_DONE", 10.0), p.screen_text()
+                assert open(os.path.join(proj, "a.txt")).read() == "A\n"
+                assert open(os.path.join(proj, "b.txt")).read() == "B\n"
+                p.send("/quit\r")
+                assert p.wait_exit(5.0) == 0
+            finally:
+                p.close()
+    finally:
+        route.close()
+
+    # Changing the mode while an approval box is open applies at once.
+    def h_mode(body):
+        if _main_or_sub(body) == "sub":
+            msgs = body.get("messages", [])
+            if len(msgs) == 1:
+                return _routed_reply(calls=[("wm", "write", {"path": "mode.txt", "content": "M\n"})], usage=(100, 10), cost=0.001)
+            return _routed_reply("SUB_MODE_DONE", usage=(100, 10), cost=0.001)
+        s = json.dumps(body.get("messages", []))
+        if "SUB_MODE_DONE" in s:
+            return _routed_reply("MODE_DONE")
+        if "started sa-1" in s:
+            return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "work", "task": "MODETASK"})])
+    route = RouteServer(h_mode)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, _ = make_env(td, route.port, with_provider=True)
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=110, rows=30)
+            try:
+                assert p.read_until("m1", 5.0), p.screen_text()
+                p.send("mode test\r")
+                assert p.wait_screen("Write mode.txt?", 8.0), p.screen_text()
+                assert "Subagent work-1:" in p.screen_text(), p.screen_text()
+                time.sleep(0.4)
+                p.send("\x1b[Z")
+                assert p.wait_screen("MODE_DONE", 10.0), p.screen_text()
+                assert open(os.path.join(proj, "mode.txt")).read() == "M\n"
+                p.send("/quit\r")
+                assert p.wait_exit(5.0) == 0
+            finally:
+                p.close()
+    finally:
+        route.close()
+    print("PASS subagents-concurrent-approvals-and-mode-change")
+
+
+def test_subagents_layouts_click_and_many_totals(srv):
+    # Layouts at 80x24, 110x30 and 140x40, and clicking a tree row opens it.
+    def h_layout(body):
+        if _main_or_sub(body) == "sub":
+            return _routed_reply("SUB_LAYOUT_DONE")
+        s = json.dumps(body.get("messages", []))
+        if "SUB_LAYOUT_DONE" in s:
+            return _routed_reply("LAYOUT_DONE")
+        if "started sa-1" in s:
+            return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "work", "task": "LAYOUT"})])
+    route = RouteServer(h_layout)
+    try:
+        for cols, rows in [(80, 24), (110, 30), (140, 40)]:
+            with tempfile.TemporaryDirectory() as td:
+                env, proj, _ = make_env(td, route.port, with_provider=True)
+                p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=cols, rows=rows)
+                try:
+                    assert p.read_until("m1", 5.0), p.screen_text()
+                    p.send("layout\r")
+                    assert p.wait_screen("LAYOUT_DONE", 10.0), p.screen_text()
+                    time.sleep(0.3)
+                    p.drain(0.2)
+                    scr = p.screen_text()
+                    assert "1 subagent" in scr, (cols, rows, scr)
+                    if cols >= 100:
+                        assert "ACTIVE WORKERS" in scr, (cols, rows, scr)
+                    if (cols, rows) == (110, 30):
+                        pos = p.screen.find("work-1")
+                        assert pos is not None, scr
+                        p.mouse_click(pos[1] + 2, pos[0])
+                        assert p.wait_screen("TASK GRAPH", 5.0), p.screen_text()
+                        p.send("\x07")
+                        assert p.wait_gone_screen("TASK GRAPH", 4.0), p.screen_text()
+                    else:
+                        p.send("\x07")
+                        assert p.wait_screen("TASK GRAPH", 5.0), p.screen_text()
+                        p.send("\x07")
+                        assert p.wait_gone_screen("TASK GRAPH", 4.0), p.screen_text()
+                    p.send("/quit\r")
+                    assert p.wait_exit(5.0) == 0
+                finally:
+                    p.close()
+    finally:
+        route.close()
+
+    # More than 50 subagents: rows cap at 50 but tokens keep adding up in the footer.
+    def h_many(body):
+        if _main_or_sub(body) == "sub":
+            task = body["messages"][0]["content"][0].get("text", "")
+            return _routed_reply("DONE_" + task, usage=(1000, 10))
+        s = json.dumps(body.get("messages", []))
+        if "DONE_T52" in s:
+            return _routed_reply("MANY_DONE", usage=(100, 10))
+        if "started sa-52" in s:
+            return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[("a" + str(i), "agent", {"action": "start", "kind": "work", "task": "T" + str(i)}) for i in range(1, 53)])
+    route = RouteServer(h_many)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, route.port, with_provider=True)
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+            try:
+                assert p.read_until("m1", 5.0), p.screen_text()
+                p.send("many\r")
+                assert p.wait_screen("MANY_DONE", 25.0), p.screen_text()
+                assert p.wait_screen("52k tok", 8.0), p.screen_text()
+                p.send("/quit\r")
+                assert p.wait_exit(5.0) == 0
+            finally:
+                p.close()
+            metas = glob.glob(os.path.join(data_dir, "subagents", "*.json"))
+            rows = json.load(open(metas[0]))
+            assert len(rows) == 50, len(rows)
+            assert rows[0]["id"] == "sa-3" and rows[-1]["id"] == "sa-52", (rows[0]["id"], rows[-1]["id"])
+    finally:
+        route.close()
+    print("PASS subagents-layouts-click-and-many-totals")
+
+
+def test_subagents_project_agents_and_trust(srv):
+    def h(body):
+        if _main_or_sub(body) == "sub":
+            return _routed_reply("PROJ_SUB_DONE")
+        s = json.dumps(body.get("messages", []))
+        if "PROJ_SUB_DONE" in s:
+            return _routed_reply("PROJ_MAIN_DONE")
+        if "started sa-1" in s:
+            return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
+        return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "projonly", "task": "PROJ"})])
+    route = RouteServer(h)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, _ = make_env(td, route.port, with_provider=True)
+            agents_dir = os.path.join(proj, ".bloodrun", "agents")
+            os.makedirs(agents_dir, exist_ok=True)
+            open(os.path.join(agents_dir, "projonly.md"), "w").write(
+                "---\nname: projonly\ndescription: Project agent works here\ntools: read, shell\n---\nPROJECT_BODY\n"
+            )
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+            try:
+                assert p.wait_screen("/trust", 8.0), p.screen_text()
+                p.send("/trust\r")
+                assert p.wait_screen("Trust this folder?", 5.0), p.screen_text()
+                p.send("y")
+                p.drain(0.3)
+                end = time.monotonic() + 6.0
+                while time.monotonic() < end and ("/trust" in p.screen_text() or "Trust this folder?" in p.screen_text()):
+                    p.drain(0.1)
+                assert "/trust" not in p.screen_text() and "Trust this folder?" not in p.screen_text(), p.screen_text()
+                p.send("/quit\r")
+                assert p.wait_exit(5.0) == 0
+            finally:
+                p.close()
+            p2 = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+            try:
+                assert p2.read_until("m1", 5.0), p2.screen_text()
+                p2.send("use project\r")
+                assert p2.wait_screen("PROJ_MAIN_DONE", 10.0), p2.screen_text()
+                main0 = route.seen[0][1]
+                assert "projonly" in main0["system"] and "Project agent works here" in main0["system"]
+                assert "PROJECT_BODY" not in main0["system"]
+                subs = [b for _, b in route.seen if _main_or_sub(b) == "sub"]
+                assert len(subs) == 1
+                assert "PROJECT_BODY" in subs[0]["system"]
+                names = _sub_tool_names(subs[0])
+                assert names == ["read", "shell"], names
+                p2.send("/quit\r")
+                assert p2.wait_exit(5.0) == 0
+            finally:
+                p2.close()
+    finally:
+        route.close()
+    print("PASS subagents-project-agents-and-trust")
+
+
+def test_agent_program_guard(srv):
+    """Another agent program asks first, even in full auto, until allowed or covered for this chat."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        allow_commands(env, "claude *")
+        bin_dir = os.path.join(td, "fakebin")
+        os.makedirs(bin_dir, exist_ok=True)
+        marker = os.path.join(td, "fake-claude-ran.txt")
+        script = os.path.join(bin_dir, "claude")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\nprintf 'FAKE_CLAUDE_RAN %s\\n' \"$*\" >> " + json.dumps(marker) + "\necho fake-claude-output\n")
+        os.chmod(script, 0o755)
+        env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+
+        def norm_screen(p):
+            txt = "".join(ch for ch in p.screen_text() if ch not in "│┃")
+            return " ".join(txt.split())
+
+        def marker_lines():
+            if not os.path.exists(marker):
+                return []
+            return [ln for ln in open(marker).read().splitlines() if ln.strip()]
+
+        srv.set_script([
+            ("fast", reply(calls=[("ag1", "shell", {"command": "claude -p hello"})])),
+            ("fast", reply("AGENT_ALLOWED_DONE")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=110, rows=32)
+        try:
+            assert p.wait_screen("m1", 6.0), p.screen_text()
+            p.send("start the worker task\r")
+            assert p.wait_screen("Start another agent program? claude", 8.0), p.screen_text()
+            assert p.wait_screen("It uses its own account and may cost money.", 3.0), p.screen_text()
+            assert p.wait_screen("Allow for this chat", 3.0), p.screen_text()
+            scr = norm_screen(p)
+            assert "Allow" in scr and "Allow for this chat" in scr and "Deny" in scr, scr
+            time.sleep(0.5)
+            assert marker_lines() == [], f"fake claude ran before Allow:\n{p.screen_text()}"
+            p.send("y\r")
+            assert p.read_until("AGENT_ALLOWED_DONE", 10.0), p.screen_text()
+            assert len(marker_lines()) == 1 and "hello" in marker_lines()[0]
+
+            # Allow for this chat covers the next call in this chat only.
+            srv.set_script([
+                ("fast", reply(calls=[("ag2", "shell", {"command": "claude -p second"})])),
+                ("fast", reply("CHAT_ALLOWED_DONE")),
+            ])
+            m = p.mark()
+            p.send("second task\r")
+            assert p.wait_screen("Start another agent program? claude", 8.0), p.screen_text()
+            time.sleep(0.35)
+            p.send("a\r")
+            assert p.read_until("CHAT_ALLOWED_DONE", 10.0), p.screen_text()
+            assert len(marker_lines()) == 2 and "second" in marker_lines()[1], (marker_lines(), p.screen_text())
+
+            srv.set_script([
+                ("fast", reply(calls=[("ag3", "shell", {"command": "claude -p third"})])),
+                ("fast", reply("THIRD_DONE")),
+            ])
+            m = p.mark()
+            p.send("third task\r")
+            assert p.read_until("THIRD_DONE", 10.0, start_pos=m), p.screen_text()
+            assert len(marker_lines()) == 3 and "third" in marker_lines()[2]
+            assert "Start another agent program?" not in norm_screen(p), p.screen_text()
+            p.send("/quit\r")
+            assert p.wait_exit(5.0) == 0
+        finally:
+            if p.proc.poll() is None:
+                p.proc.kill()
+                p.proc.wait(5)
+            p.close()
+
+        # Full auto: still asks first, does not run before Allow, and Deny is final.
+        if os.path.exists(marker):
+            os.remove(marker)
+        srv.set_script([
+            ("fast", reply(calls=[("ag4", "shell", {"command": "claude -p full-deny"})])),
+            ("fast", reply("FULL_DENIED_DONE")),
+        ])
+        p2 = PtyProc(["--mode", "full-auto", "--model", "local/m1"], env, cwd=proj, cols=110, rows=32)
+        try:
+            assert p2.wait_screen("Full auto is on", 8.0), p2.screen_text()
+            base = len(srv.seen)
+            m = p2.mark()
+            p2.send("run the worker task\r")
+            assert p2.wait_screen("Start another agent program? claude", 8.0), p2.screen_text()
+            time.sleep(0.55)
+            assert marker_lines() == [], f"fake claude ran in full auto before Allow:\n{p2.screen_text()}"
+            p2.send("n\r")
+            assert p2.read_until("FULL_DENIED_DONE", 10.0, start_pos=m), p2.screen_text()
+            assert marker_lines() == []
+            assert wait_seen(srv, base + 2, 5.0, p2), p2.screen_text()
+            second_req = srv.seen[base + 1][1]
+            assert "The user did not allow other agent programs. Do the work yourself" in second_req, second_req[-3000:]
+
+            srv.set_script([
+                ("fast", reply(calls=[("ag5", "shell", {"command": "claude -p full-allow"})])),
+                ("fast", reply("FULL_ALLOWED_DONE")),
+            ])
+            m2 = p2.mark()
+            p2.send("run the worker again\r")
+            assert p2.wait_screen("Start another agent program? claude", 8.0), p2.screen_text()
+            time.sleep(0.5)
+            assert marker_lines() == []
+            p2.send("y\r")
+            assert p2.read_until("FULL_ALLOWED_DONE", 10.0, start_pos=m2), p2.screen_text()
+            assert len(marker_lines()) == 1 and "full-allow" in marker_lines()[0]
+            p2.send("/quit\r")
+            assert p2.wait_exit(5.0) == 0
+        finally:
+            if p2.proc.poll() is None:
+                p2.proc.kill()
+                p2.proc.wait(5)
+            p2.close()
+
+        # No screen (-p): refused with a clear reason unless the prompt names it.
+        if os.path.exists(marker):
+            os.remove(marker)
+        srv.set_script([
+            ("fast", reply(calls=[("ag6", "shell", {"command": "claude -p headless"})])),
+            ("fast", reply("HEADLESS_DONE")),
+        ])
+        base = len(srv.seen)
+        hp = subprocess.run([BIN, "--mode", "full-auto", "-p", "run the worker task", "--model", "local/m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert hp.returncode == 0, hp.stderr
+        assert marker_lines() == [], "-p ran fake claude without the prompt naming it"
+        assert wait_seen(srv, base + 2, 5.0), "headless agent request missing"
+        req2 = srv.seen[base + 1][1]
+        assert "cannot start another agent program (claude) in -p mode" in req2, req2[-3000:]
+        assert "The user did not allow other agent programs. Do the work yourself" in req2, req2[-3000:]
+
+        srv.set_script([
+            ("fast", reply(calls=[("ag7", "shell", {"command": "claude -p headless-ok"})])),
+            ("fast", reply("HEADLESS_ALLOWED_OK")),
+        ])
+        hp2 = subprocess.run([BIN, "--mode", "full-auto", "-p", "please use claude for this", "--model", "local/m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        assert hp2.returncode == 0 and "HEADLESS_ALLOWED_OK" in hp2.stdout, (hp2.returncode, hp2.stdout, hp2.stderr)
+        assert len(marker_lines()) == 1 and "headless-ok" in marker_lines()[0]
+    print("PASS agent-program-guard")
+
+
+def test_balance_error_message(srv):
+    """A 402 Insufficient Balance ends the turn with the shown provider name and next steps."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        cfg = os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "config.toml")
+        txt = open(cfg).read().replace("[provider.local]\n", "[provider.local]\nname = \"My Local\"\n", 1)
+        open(cfg, "w").write(txt)
+        body = '{"error":{"code":402,"message":"Insufficient Balance"}}'
+
+        srv.set_script([("error", (402, body))])
+        base = len(srv.seen)
+        hp = subprocess.run([BIN, "-p", "hi", "--model", "local/m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        assert hp.returncode == 1, (hp.returncode, hp.stdout, hp.stderr)
+        assert 'Provider "My Local"' in hp.stderr, hp.stderr
+        assert "Nothing else was started" in hp.stderr, hp.stderr
+        assert "/model" in hp.stderr and "continue" in hp.stderr, hp.stderr
+        assert "did not change the provider or model" in hp.stderr, hp.stderr
+        assert len(srv.seen) == base + 1, "balance error was retried or another request was started"
+
+        srv.set_script([("error", (402, body))])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=32)
+        try:
+            assert p.wait_screen("m1", 6.0), p.screen_text()
+            p.send("hello\r")
+            end = time.monotonic() + 8.0
+            scr = ""
+            while time.monotonic() < end:
+                txt = "".join(ch for ch in p.screen_text() if ch not in "│┃")
+                scr = " ".join(txt.split())
+                if "Nothing else was started" in scr:
+                    break
+                p.drain(0.05)
+            assert 'Provider "My Local"' in scr, p.screen_text()
+            assert "Nothing else was started" in scr and "/model" in scr and "continue" in scr, p.screen_text()
+            p.send("/quit\r")
+            assert p.wait_exit(5.0) == 0
+        finally:
+            if p.proc.poll() is None:
+                p.proc.kill()
+                p.proc.wait(5)
+            p.close()
+    print("PASS balance-error-message")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
     tests = [
+        ("test_hover_follows_mouse", test_hover_follows_mouse),
         ("test_main_flows", test_main_flows),
         ("test_first_run_and_api_key", test_first_run_and_api_key),
         ("test_provider_list", test_provider_list),
@@ -6591,6 +9522,9 @@ def main():
         ("test_next_start_uses_saved_provider", test_next_start_uses_saved_provider),
         ("test_new_key_for_saved_provider", test_new_key_for_saved_provider),
         ("test_two_providers_by_address", test_two_providers_by_address),
+        ("test_provider_name_setup_and_rename_old_chat", test_provider_name_setup_and_rename_old_chat),
+        ("test_provider_rename_old_settings_file", test_provider_rename_old_settings_file),
+        ("test_provider_name_80x24_edges", test_provider_name_80x24_edges),
         ("test_approval_click_guard", test_approval_click_guard),
         ("test_markdown_composer_scrollbar_motion", test_markdown_composer_scrollbar_motion),
         ("test_context_size_from_model_list_reaches_session_switcher_context_and_next_start", test_context_size_from_model_list_reaches_session_switcher_context_and_next_start),
@@ -6617,11 +9551,18 @@ def main():
         ("test_chat_history_edges", test_chat_history_edges),
         ("test_at_bang_paste_and_attachments", test_at_bang_paste_and_attachments),
         ("test_drag_files_into_composer", test_drag_files_into_composer),
+        ("test_pasted_paths_stay_text", test_pasted_paths_stay_text),
         ("test_clipboard_image_paste", test_clipboard_image_paste),
+        ("test_pdf_text_for_text_only_model", test_pdf_text_for_text_only_model),
+        ("test_pdf_permission_denied_not_extracted_on_paste", test_pdf_permission_denied_not_extracted_on_paste),
+        ("test_pdf_bytes_sent_for_pdf_model", test_pdf_bytes_sent_for_pdf_model),
         ("test_mcp_screen_tool_and_always_allow", test_mcp_screen_tool_and_always_allow),
         ("test_mcp_empty_and_failed_screen", test_mcp_empty_and_failed_screen),
         ("test_mcp_idle_stop", test_mcp_idle_stop),
+        ("test_mcp_oauth_sign_in", test_mcp_oauth_sign_in),
+        ("test_mcp_signin_browser_failure_quoted_path_and_quit", test_mcp_signin_browser_failure_quoted_path_and_quit),
         ("test_plugin_approval_and_end_to_end", test_plugin_approval_and_end_to_end),
+        ("test_plugin_themes_and_keys_apply", test_plugin_themes_and_keys_apply),
         ("test_plugin_changed_toggle_remove", test_plugin_changed_toggle_remove),
         ("test_plugin_hostile_hook_does_not_freeze", test_plugin_hostile_hook_does_not_freeze),
         ("test_own_commands_arguments_and_palette", test_own_commands_arguments_and_palette),
@@ -6638,7 +9579,18 @@ def main():
         ("test_question_cancel_quit_new", test_question_cancel_quit_new),
         ("test_help_manual_and_model_reads_docs", test_help_manual_and_model_reads_docs),
         ("test_notifications_screen_saves_config", test_notifications_screen_saves_config),
+        ("test_subagents_fake_server_rules", test_subagents_fake_server_rules),
+        ("test_subagents_custom_files_model_and_prompt", test_subagents_custom_files_model_and_prompt),
+        ("test_subagents_screen_tree_workers_agents_approval_undo_reopen", test_subagents_screen_tree_workers_agents_approval_undo_reopen),
+        ("test_subagents_extra_headless_rules", test_subagents_extra_headless_rules),
+        ("test_subagents_concurrent_approvals_and_mode_change", test_subagents_concurrent_approvals_and_mode_change),
+        ("test_subagents_layouts_click_and_many_totals", test_subagents_layouts_click_and_many_totals),
+        ("test_subagents_project_agents_and_trust", test_subagents_project_agents_and_trust),
         ("test_config_warnings_start_headless_and_headless_docs", test_config_warnings_start_headless_and_headless_docs),
+        ("test_full_auto_warning_modes_and_start_note", test_full_auto_warning_modes_and_start_note),
+        ("test_agent_program_guard", test_agent_program_guard),
+        ("test_balance_error_message", test_balance_error_message),
+        ("test_popups_never_stop_the_answer", test_popups_never_stop_the_answer),
     ]
     try:
         failed = []

@@ -30,9 +30,12 @@ pub enum UiEvent {
     LoopEv(LoopEvent)
     /// The mode the user switched to needs no question.
     ApprovalWithdrawn { qid: str }
-    ApprovalAsk { qid: str, call_id: str, name: str, args: str, why: str, can_always: bool, allow_rule: str }
+    ApprovalAsk { qid: str, call_id: str, name: str, args: str, why: str, can_always: bool, allow_rule: str, agent: str, agent_program: str }
     QuestionAsk { qid: str, call_id: str, question: str, options: Vec<tools.QuestionOption>, multiple: bool }
     McpServers { rows: Vec<bloodrun_tui.McpServerRow>, settings_path: str, note: str }
+    McpSignInNotice { server: str, message: str }
+    McpSignInDone { server: str, ok: bool, message: str }
+    McpSignOutDone { server: str, ok: bool, extra: str }
     ToolStatus { call_id: str, label: str }
     TurnDone { result: TurnResult, duration_ms: u64 }
     CompactDone { outcome: CompactOutcome }
@@ -47,17 +50,117 @@ pub enum UiEvent {
     ThinkingSaveFailed { message: str }
     CatalogUpdated { provider: str, model: str, limits: core.Limits, price: Option<core.Price>, thinking: core.ThinkingSupport }
     CatalogFetched { ok: bool }
-    SessionOpened { id: str, title: str, cwd: str, provider: str, model_id: str, limits: core.Limits, price: Option<core.Price>, thinking: core.ThinkingSupport, todos: Vec<core.TodoItem>, entries: Vec<core.Entry>, note: str }
+    SessionOpened { id: str, title: str, cwd: str, provider: str, model_id: str, limits: core.Limits, price: Option<core.Price>, thinking: core.ThinkingSupport, todos: Vec<core.TodoItem>, entries: Vec<core.Entry>, note: str, accepts_images: bool, accepts_pdf: bool }
     SessionOpenFailed { message: str }
     ChatAction { ok: bool, message: str, new_title: str }
     BangDone { id: str, command: str, hidden: bool, ok: bool, cancelled: bool, text: str, duration_ms: u64 }
     ClipboardImage { ok: bool, blob: str, mime: str, size: u64, message: str }
-    ModelInputs { accepts_images: bool }
+    ModelInputs { accepts_images: bool, accepts_pdf: bool }
+    PdfTextReady { number: u32, ok: bool, text: str, pages: u64, total: u64, cut: bool, scan: bool, error: str }
     KeyNotSaved { message: str }
     /// The first model was connected and this chat was made for it.
     ChatStarted { id: str }
-    PluginsLoaded { palette: Vec<bloodrun_tui.PaletteCommand>, names: Vec<str>, adds: Vec<PluginAdds>, broken: Vec<PluginBroken>, pending: Vec<str>, notes: Vec<str>, catalog: context.Catalog }
+    PluginsLoaded { palette: Vec<bloodrun_tui.PaletteCommand>, names: Vec<str>, adds: Vec<PluginAdds>, broken: Vec<PluginBroken>, pending: Vec<str>, notes: Vec<str>, catalog: context.Catalog, themes: Vec<bloodrun_tui.PluginThemeDef>, keys: Vec<bloodrun_tui.PluginKeyBinding> }
     PluginCommandDone { name: str, args: str, shown: str, text: str, error: bool, notices: Vec<str> }
+}
+
+/// One approval question waiting its turn while another is on screen.
+struct PendingApprovalItem {
+    pub qid: str = ""
+    pub call_id: str = ""
+    pub name: str = ""
+    pub args: str = ""
+    pub why: str = ""
+    pub can_always: bool = false
+    pub allow_rule: str = ""
+    pub agent: str = ""
+    pub agent_program: str = ""
+}
+
+priv fn pending_approval_request(state: bloodrun_tui.SessionState, item: PendingApprovalItem) -> bloodrun_tui.ApprovalRequest {
+    let (raw_prompt, target_txt) = approval_question(item.name.clone(), item.args.clone(), state.project_dir)
+    let is_agent_guard = !item.agent_program.is_empty()
+    let base_prompt = if is_agent_guard { "Start another agent program? ${item.agent_program}" } else { raw_prompt }
+    let prompt = if !item.agent.is_empty() { "Subagent ${item.agent}: ${base_prompt}" } else { base_prompt }
+    let why_shown = if is_agent_guard { "It uses its own account and may cost money." } else { item.why.clone() }
+    let command = tools.shell_command_from_args(item.args.clone()) ?? ""
+    // A command with hidden characters is shown, not edited.
+    let can_edit = item.name == "shell" && !command.is_empty() && command == target_txt
+    let cmd_w = bloodrun_tui.approval_cmd_width(state).to_u64()
+    let total_l = bloodrun_tui.approval_visual_lines(target_txt, cmd_w).len()
+    let max_vis = if bloodrun_tui.is_compact(state) { 4u64 } else { bloodrun_tui.APPROVAL_MAX_VISIBLE_LINES }
+    bloodrun_tui.ApprovalRequest {
+        id: item.qid.clone(),
+        call_id: item.call_id.clone(),
+        tool_name: bloodrun_tui.visible_multiline(item.name),
+        prompt,
+        command: target_txt.clone(),
+        allow_rule: if item.allow_rule.is_empty() { "" } else { bloodrun_tui.clean_text(item.allow_rule.clone()) },
+        why: bloodrun_tui.visible_multiline(why_shown),
+        shown_at_ns: std.perf.now_ns(),
+        editing: false,
+        edit_buf: target_txt,
+        allow_always_available: if is_agent_guard { true } else { item.can_always },
+        allow_edit: if is_agent_guard { false } else { can_edit },
+        scroll_y: 0u64,
+        saw_end: total_l <= max_vis || !bloodrun_tui.approval_must_be_read(item.name),
+        agent_program: item.agent_program.clone(),
+    }
+}
+
+priv fn show_approval_item(mut state: bloodrun_tui.SessionState, item: PendingApprovalItem) {
+    state.pending_approval = .Some(pending_approval_request(state, item))
+    bloodrun_tui.refresh_viewport_h(mut state)
+    state.input_dirty = true
+}
+
+priv fn pop_approval_queue(mut queue: Vec<PendingApprovalItem>) -> Option<PendingApprovalItem> {
+    if queue.is_empty() {
+        return .None
+    }
+    let first = queue[0u64].clone()
+    let _ = try { queue.remove(0u64)? } catch { std.NotFound { .. } => first.clone() }
+    .Some(first)
+}
+
+priv fn remove_queued_approval(mut queue: Vec<PendingApprovalItem>, qid: str) -> bool {
+    let found = false
+    let i: u64 = 0u64
+    while i < queue.len() {
+        if queue[i].qid == qid {
+            let _ = try { queue.remove(i)? } catch { std.NotFound { .. } => PendingApprovalItem {} }
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn clear_approval_queue(mut queue: Vec<PendingApprovalItem>) {
+    queue.clear()
+}
+
+priv fn deny_pending_approvals(
+    mut state: bloodrun_tui.SessionState,
+    mut queue: Vec<PendingApprovalItem>,
+    rep_sink_slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>>,
+) {
+    if state.pending_approval is .Some(req) {
+        send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
+        state.pending_approval = .None
+        bloodrun_tui.refresh_viewport_h(mut state)
+    }
+    for item in queue.clone() {
+        send_reply_slot(rep_sink_slot, ApprovalReply { id: item.qid.clone(), allow: false })
+    }
+    queue.clear()
+}
+
+priv fn log_save_failure(enabled: bool, what: str, message: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if enabled {
+        core.log_event("ERROR", APP_VERSION, "SAVE", "${what} failed: ${message}", true)
+    }
 }
 
 /// Paths under the home folder read better as `~/...`.
@@ -78,6 +181,8 @@ priv fn plugins_loaded_event(mut lp_opt: Option<Loop>) -> Option<UiEvent> needs 
                 pending: lp.plugins.pending.clone(),
                 notes: lp.plugins.take_startup_notices(),
                 catalog: lp.skill_catalog.clone(),
+                themes: plugin_theme_defs(lp.plugins),
+                keys: plugin_key_list(lp.plugins),
             }
             put_lp_opt(mut lp_opt, move lp)
             .Some(ev)
@@ -92,10 +197,11 @@ pub enum WorkerJob {
     SetAutoCompact { enabled: bool }
     SwitchModel { provider: str, model: str, summarize_first: bool }
     FetchModels { fetch_id: u64, provider_name: str, wire: core.Wire, url: str, key: str, local: bool }
-    SaveProviderSetup { provider_id: str, provider_name: str, wire: core.Wire, url: str, key_ref: str, models: Vec<str>, all_models: bool, model: str, key_for_run: str }
+    SaveProviderSetup { provider_id: str, provider_name: str, display_name: str, wire: core.Wire, url: str, key_ref: str, models: Vec<str>, all_models: bool, model: str, key_for_run: str }
     StartSavedProvider { provider_name: str, key: str }
     UpdateKey { provider_id: str, key_ref: str }
-    SaveModels { provider_id: str, provider_name: str, wire: core.Wire, url: str, key_ref: str, models: Vec<str>, all_models: bool, model: str, switch_active: bool }
+    UpdateProviderName { provider_id: str, name: str }
+    SaveModels { provider_id: str, provider_name: str, display_name: str, wire: core.Wire, url: str, key_ref: str, models: Vec<str>, all_models: bool, model: str, switch_active: bool }
     SetThinking { level: str }
     ReloadCatalog
     SyncContext
@@ -110,9 +216,13 @@ pub enum WorkerJob {
     RunPluginCommand { name: str, args: str, shown: str }
     Shutdown { note: str }
     McpSnapshot
+    McpReload
     McpRestart { server: str }
     McpToggle { server: str }
     McpTools { server: str }
+    McpSignOut { server: str }
+    McpSignedIn { server: str }
+    McpSignInFailed { server: str, message: str }
     AddAllowRule { rule: str }
     SetWeb { web: config.Web }
 }
@@ -156,15 +266,34 @@ priv fn wait_get(s: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
     std.sync.Shared.with_mutex<u64, u64>(s, { mut n => n })
 }
 
+priv fn take_reply_for(move slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>>, qid: str) -> Option<ApprovalReply> {
+    let out = std.sync.Shared.with_mutex<Vec<ApprovalReply>, Option<ApprovalReply>>(slot, { mut v =>
+        let found: Option<ApprovalReply> = .None
+        let i: u64 = 0u64
+        while i < v.len() {
+            if v[i].id == qid {
+                let rep = v[i].clone()
+                let _ = try { v.remove(i)? } catch { std.NotFound { .. } => rep.clone() }
+                found = .Some(rep)
+                break
+            }
+            i += 1u64
+        }
+        found
+    })
+    std.sync.Shared.release_mutex(move slot)
+    out
+}
+
 pub layer Approver.Ui(
     ask_sink: std.sync.Sink<UiEvent>,
-    reply_ch: std.sync.Channel<ApprovalReply>,
+    reply_slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>>,
     waker: terminal.Waker,
     next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
     cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
     mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>>,
     wait_ns: std.sync.Shared<std.sync.Mutex<u64>>,
-): Approver needs { terminal.TermWakeSys } {
+): Approver needs { std.sys.Clock, terminal.TermWakeSys } {
     fn has_user() -> bool {
         true
     }
@@ -199,20 +328,17 @@ pub layer Approver.Ui(
             if std.tasks.scope_cancelled() || flag_get(cancel_req) {
                 break tools.QUESTION_FALLBACK.clone()
             }
-            match std.sync.Channel.recv_timeout(reply_ch, 50_000_000u64) {
-                .Ok(rep) => {
-                    if rep.id == qid {
-                        if std.tasks.scope_cancelled() || flag_get(cancel_req) {
-                            break tools.QUESTION_FALLBACK.clone()
-                        }
-                        match rep.answer {
-                            .Some(a) => break if a.trim().is_empty() { tools.QUESTION_FALLBACK.clone() } else { a.clone() },
-                            .None => break tools.QUESTION_FALLBACK.clone(),
-                        }
+            match take_reply_for(reply_slot.share(), qid.clone()) {
+                .Some(rep) => {
+                    if std.tasks.scope_cancelled() || flag_get(cancel_req) {
+                        break tools.QUESTION_FALLBACK.clone()
+                    }
+                    match rep.answer {
+                        .Some(a) => break if a.trim().is_empty() { tools.QUESTION_FALLBACK.clone() } else { a.clone() },
+                        .None => break tools.QUESTION_FALLBACK.clone(),
                     }
                 },
-                .Err(std.sync.RecvTimeoutError.Timeout) => {},
-                .Err(std.sync.RecvTimeoutError.Closed) => break tools.QUESTION_FALLBACK.clone(),
+                .None => std.sys.Clock.sleep(std.time.millis(20)),
             }
         }
         wait_add(wait_ns, wait_start)
@@ -236,6 +362,8 @@ pub layer Approver.Ui(
             why: req.why.clone(),
             can_always: req.can_always,
             allow_rule: req.allow_rule.clone(),
+            agent: req.agent.clone(),
+            agent_program: req.agent_program.clone(),
         }) {
             .Ok(_) => {},
             .Err(_) => return .Deny,
@@ -254,32 +382,29 @@ pub layer Approver.Ui(
             }
             // An answer that was given before the change is already here, because
             // the screen sends both in order. It always comes first: a no stays a no.
-            match std.sync.Channel.recv_timeout(reply_ch, if is_free { 0u64 } else { 50_000_000u64 }) {
-                .Ok(rep) => {
-                    if rep.id == qid {
-                        // A cancel that arrived with the answer always wins.
-                        if std.tasks.scope_cancelled() || flag_get(cancel_req) {
-                            break .Deny
-                        }
-                        if !rep.allow {
-                            break .Deny
-                        }
-                        if rep.command is .Some(changed) {
-                            break .AllowChanged { command: changed.clone() }
-                        }
-                        break if rep.always { .AllowAlways } else { .Allow }
+            match take_reply_for(reply_slot.share(), qid.clone()) {
+                .Some(rep) => {
+                    // A cancel that arrived with the answer always wins.
+                    if std.tasks.scope_cancelled() || flag_get(cancel_req) {
+                        break .Deny
                     }
-                    // Stale answer for an earlier question id: ignore.
+                    if !rep.allow {
+                        break .Deny
+                    }
+                    if rep.command is .Some(changed) {
+                        break .AllowChanged { command: changed.clone() }
+                    }
+                    break if rep.always { .AllowAlways } else { .Allow }
                 },
-                .Err(std.sync.RecvTimeoutError.Timeout) => {
+                .None => {
                     if std.tasks.scope_cancelled() || flag_get(cancel_req) {
                         break .Deny
                     }
                     if is_free {
                         break .ModeChanged
                     }
+                    std.sys.Clock.sleep(std.time.millis(20))
                 },
-                .Err(std.sync.RecvTimeoutError.Closed) => break .Deny,
             }
         }
         if verdict == .ModeChanged {
@@ -575,6 +700,9 @@ pub fn approval_target_text(name: str, args: str) -> str {
         }
         return bloodrun_tui.visible_multiline(out)
     }
+    if name == "computer" {
+        return bloodrun_tui.visible_multiline(tools.computer_approval_target(trimmed.clone()))
+    }
     if name == "mcp" && json_obj_str(parsed, "action").is_some() {
         let out = ""
         let act = json_obj_str(parsed, "action") ?? ""
@@ -785,7 +913,8 @@ fn saved_provider_rows(settings: config.Settings) -> Vec<bloodrun_tui.PickProvid
         if settings.providers.lookup(pk.clone()) is .Some(pe) {
             out.push(bloodrun_tui.PickProvider {
                 id: pk.clone(),
-                name: setup_provider_display(provider_label(pk.clone(), pe.url.clone())),
+                name: provider_row_name(pk.clone(), pe.clone()),
+                display_name: pe.name.trim().clone(),
                 url: pe.url.clone(),
                 wire: pe.wire,
                 key_ref: pe.key.clone(),
@@ -796,6 +925,19 @@ fn saved_provider_rows(settings: config.Settings) -> Vec<bloodrun_tui.PickProvid
         }
     }
     out
+}
+
+/// Keep the name and id lists the Name and Rename steps check against in step.
+fn sync_provider_name_lists(mut state: bloodrun_tui.SessionState, settings: config.Settings) {
+    let rows = saved_provider_rows(settings)
+    let names: Vec<str> = []
+    let ids: Vec<str> = []
+    for r in rows {
+        names.push(r.name.clone())
+        ids.push(r.id.clone())
+    }
+    state.first_run_screen.name_taken = names
+    state.first_run_screen.name_taken_ids = ids
 }
 
 /// Open the providers screen on the provider in use. False when none is saved.
@@ -814,6 +956,7 @@ fn open_saved_providers(mut state: bloodrun_tui.SessionState, settings: config.S
         }
     }
     state.first_run_screen.saved_providers = rows
+    sync_provider_name_lists(mut state, settings)
     true
 }
 
@@ -1050,8 +1193,8 @@ pub fn build_model_entries(
         }
     }
     for e in mut out {
-        if settings.providers.lookup(e.provider.clone()) is .Some(pe) {
-            e.provider_label = provider_label(e.provider.clone(), pe.url.clone())
+        if settings.providers.lookup(e.provider.clone()) is .Some(_) {
+            e.provider_label = provider_shown_name(settings.clone(), e.provider.clone())
         }
     }
     out
@@ -1065,7 +1208,7 @@ pub fn discover_first_run_agents() -> (Vec<bloodrun_tui.FirstRunAgent>, str) nee
     let out: Vec<bloodrun_tui.FirstRunAgent> = []
     let cdir = match agents.connectors_dir() {
         .Some(d) => d,
-        .None => return (out, "No connectors directory configured (XDG_CONFIG_HOME and HOME are unset)."),
+        .None => return (out, "No connectors directory configured (HOME is not set)."),
     }
     let paths = agents.list_in(cdir.clone())
     if paths.is_empty() {
@@ -1119,6 +1262,10 @@ priv fn fill_first_run_agents(mut state: bloodrun_tui.SessionState) needs { std.
 /// Build the first-run trust prompt if the current project folder has project
 /// config/plugins/MCP files that are not yet trusted.
 pub fn build_trust_prompt(cwd: str) -> Option<bloodrun_tui.FirstRunTrust> needs { std.sys.Fs, std.sys.Env } {
+    // The home folder is not a project: its .bloodrun is the user's own settings.
+    if core.is_home_project(cwd.clone()) {
+        return .None
+    }
     // Taken before the list is made, so a change in between shows up later.
     let fp = app_project_fingerprint(cwd.clone())
     let details: Vec<str> = []
@@ -1126,7 +1273,7 @@ pub fn build_trust_prompt(cwd: str) -> Option<bloodrun_tui.FirstRunTrust> needs 
         let p = std.path.join(cwd.clone(), rel.clone())
         if std.sys.Fs.exists(p.clone()) ?? false {
             let names: Vec<str> = []
-            if rel == ".bloodrun/plugins" || rel == ".bloodrun/commands" {
+            if rel == ".bloodrun/plugins" || rel == ".bloodrun/commands" || rel == ".bloodrun/agents" {
                 for e in std.sys.Fs.list(p) ?? [] {
                     if !e.name.starts_with(".") {
                         names.push(e.name.strip_suffix(".md") ?? e.name.clone())
@@ -1137,7 +1284,7 @@ pub fn build_trust_prompt(cwd: str) -> Option<bloodrun_tui.FirstRunTrust> needs 
             if names.is_empty() {
                 details.push(rel.clone())
             } else {
-                let kind = if rel == ".bloodrun/plugins" { "plugins" } else { "commands" }
+                let kind = if rel == ".bloodrun/plugins" { "plugins" } else if rel == ".bloodrun/agents" { "agents" } else { "commands" }
                 details.push("${kind}: ${std.text.join(names, ", ")}")
             }
         }
@@ -1247,6 +1394,43 @@ priv fn set_tool_status_label(mut state: bloodrun_tui.SessionState, call_id: str
     }
 }
 
+/// The workers that have not ended, for the chat's header and side panel.
+priv fn show_workers(mut state: bloodrun_tui.SessionState, view: bloodrun_tui.AgentsState) {
+    let out: Vec<core.Task> = []
+    for t in view.tasks {
+        let st: core.AgentState = match t.state {
+            .Queued => .Queued,
+            .Working => .Working,
+            .NeedsYou => .NeedsYou,
+            .Done | .Stopped | .Failed => continue,
+        }
+        out.push(core.Task {
+            id: t.id.clone(),
+            title: if t.title.is_empty() { t.id.clone() } else { t.title.clone() },
+            brief: "",
+            paths: [],
+            agent: t.agent.clone(),
+            account: .None,
+            needs: [],
+            state: st,
+            worktree: .None,
+            report: .None,
+        })
+    }
+    if out != state.tasks {
+        bloodrun_tui.set_tasks(mut state, out, [])
+        state.input_dirty = true
+    }
+}
+
+priv fn show_jobs(mut state: bloodrun_tui.SessionState, items: Vec<tools.RunningJob>) {
+    let shown: Vec<bloodrun_tui.BackgroundJob> = []
+    for j in items {
+        shown.push(bloodrun_tui.BackgroundJob { id: j.id, command: j.command.clone() })
+    }
+    bloodrun_tui.set_jobs(mut state, shown)
+}
+
 priv fn apply_loop_event_to_state(
     mut state: bloodrun_tui.SessionState,
     ev: LoopEvent,
@@ -1300,7 +1484,12 @@ priv fn apply_loop_event_to_state(
             }
             state.stream_dirty = true
         },
+        LoopEvent.Compacting => {
+            state.status_note = "compacting"
+            state.stream_dirty = true
+        },
         LoopEvent.Compacted { before_tokens, after_tokens } => {
+            state.status_note = "waiting"
             let _ = bloodrun_tui.push_inline_row(mut state, compacted_line(before_tokens, after_tokens), bloodrun_tui.KIND_NOTE)
             state.stream_dirty = true
         },
@@ -1314,6 +1503,9 @@ priv fn apply_loop_event_to_state(
             state.stream_dirty = true
             state.input_dirty = true
         },
+        LoopEvent.Jobs { items } => {
+            show_jobs(mut state, items)
+        },
         LoopEvent.Sizes { system, tools, notes } => {
             state.context_screen.fixed = bloodrun_tui.FixedSizes { system, tools, notes }
         },
@@ -1321,6 +1513,7 @@ priv fn apply_loop_event_to_state(
             let _ = bloodrun_tui.push_inline_row(mut state, plain_text(text), bloodrun_tui.KIND_NOTE)
             state.stream_dirty = true
         },
+        LoopEvent.Subagent { items: _ } => {},
     }
 }
 
@@ -1352,35 +1545,27 @@ priv fn loop_event_relay(
     std.sync.Sink.release(move ui_sink)
 }
 
-priv fn release_sink_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>>) {
-    std.sync.Shared.release_mutex_with(move slot) { move o =>
-        match move o {
-            .Some(s) => std.sync.Sink.release(move s),
-            .None => {},
-        }
-    }
+priv fn release_reply_slot(move slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>>) {
+    std.sync.Shared.release_mutex(move slot)
 }
 
-priv fn set_sink_slot(slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>>, move s: Option<std.sync.Sink<ApprovalReply>>) {
-    let old = std.sync.Shared.with_mutex<Option<std.sync.Sink<ApprovalReply>>, Option<std.sync.Sink<ApprovalReply>>>(slot, { mut o =>
-        std.mem.replace(mut o, move s)
+priv fn clear_reply_slot(slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>>) {
+    std.sync.Shared.with_mutex<Vec<ApprovalReply>, ()>(slot, { mut v =>
+        v.clear()
     })
-    match move old {
-        .Some(prev) => std.sync.Sink.release(move prev),
-        .None => {},
-    }
 }
 
-priv fn send_reply_slot(slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>>, rep: ApprovalReply) {
-    std.sync.Shared.with_mutex<Option<std.sync.Sink<ApprovalReply>>, ()>(slot, { mut o =>
-        if o is .Some(s) {
-            let _ = s.try_send(rep.clone())
+priv fn send_reply_slot(slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>>, rep: ApprovalReply) {
+    std.sync.Shared.with_mutex<Vec<ApprovalReply>, ()>(slot, { mut v =>
+        v.push(rep.clone())
+        while v.len() > 64u64 {
+            let _gone = try { v.remove(0u64)? } catch { std.NotFound { .. } => rep.clone() }
         }
     })
 }
 
 /// Clear and answer an open question with the safe fallback, so the turn goes on.
-priv fn cancel_pending_question(mut state: bloodrun_tui.SessionState, rep_sink_slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>>) {
+priv fn cancel_pending_question(mut state: bloodrun_tui.SessionState, rep_sink_slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>>) {
     match state.pending_question {
         .Some(q) => {
             if q.editing {
@@ -1427,13 +1612,14 @@ priv fn exec_turn(
     mut lp: Loop,
     prompt: str,
     ui_sink: std.sync.Sink<UiEvent>,
-    move reply_ch: std.sync.Channel<ApprovalReply>,
+    move reply_slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>>,
     move cancel_src: std.tasks.CancelSource,
     next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
     cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
     mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>>,
     waker: terminal.Waker,
 ) -> (TurnResult, u64) needs {
+    desktop.Backend,
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Process,
@@ -1472,7 +1658,7 @@ priv fn exec_turn(
             }
             let skill_cat = lp.skill_catalog.clone()
             provide { ManualFiles(skill_cat) } {
-                provide { Approver.Ui(approve_sink, reply_ch, waker_approve, next_qid, cancel_req, mode_now, wait_ns) } {
+                provide { Approver.Ui(approve_sink, reply_slot, waker_approve, next_qid, cancel_req, mode_now, wait_ns) } {
                     result = Loop.run_turn(mut lp, prompt)
                 }
             }
@@ -1490,7 +1676,7 @@ priv fn exec_turn(
         }
     }
     std.sync.Sink.release(move approve_sink)
-    std.sync.Channel.release(move reply_ch)
+    std.sync.Shared.release_mutex(move reply_slot)
     match move std.mem.replace(mut lp.evt_ch, .Some(ch)) {
         .Some(old_ch) => std.sync.Channel.release(move old_ch),
         .None => {},
@@ -1603,7 +1789,7 @@ priv fn ui_worker_loop(
     job_ch: std.sync.Channel<WorkerJob>,
     move lp_init_slot: std.sync.Shared<std.sync.Mutex<Option<Loop>>>,
     move ui_sink: std.sync.Sink<UiEvent>,
-    move rep_sink_slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>>,
+    move rep_sink_slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>>,
     move csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
     move cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
     move next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
@@ -1633,6 +1819,7 @@ priv fn ui_worker_loop(
     transport.Transport,
     wire.MediaSource,
     tools.VirtualFiles,
+    desktop.Backend,
     std.tasks.Tasks,
     terminal.TermWakeSys,
 } {
@@ -1734,13 +1921,12 @@ priv fn ui_worker_loop(
                         let csrc_task = csrc.share()
                         set_csrc_slot(csrc_slot, .Some(move csrc))
                         let had = std.mem.replace(mut lp.queued, queued.share())
-                        let rep_ch = std.sync.Channel.new<ApprovalReply>(4u64)
-                        set_sink_slot(rep_sink_slot, .Some(rep_ch.sink()))
-                        let (result, dur) = exec_turn(mut lp, prompt, ui_sink, move rep_ch, move csrc_task, next_qid, cancel_req, mode_now, waker)
+                        clear_reply_slot(rep_sink_slot)
+                        let (result, dur) = exec_turn(mut lp, prompt, ui_sink, rep_sink_slot.share(), move csrc_task, next_qid, cancel_req, mode_now, waker)
                         // The waiting messages belong to the screen: a model switch must
                         // not close them with this loop.
                         Queued.release(std.mem.replace(mut lp.queued, move had))
-                        set_sink_slot(rep_sink_slot, .None)
+                        clear_reply_slot(rep_sink_slot)
                         set_csrc_slot(csrc_slot, .None)
                         flag_set(cancel_req, false)
                         if result.usage is .Some(u) {
@@ -1862,6 +2048,7 @@ priv fn ui_worker_loop(
                                             } else {
                                                 lp.prov = prov
                                                 lp.model = new_model.clone()
+                                                lp.toolbox.model_takes_images = model_takes_images(new_model.clone())
                                                 lp.model_price = new_price
                                                 lp.ctx.set_model(new_model.clone())
                                                 lp.ctx.set_thinking_level(.None)
@@ -1874,6 +2061,8 @@ priv fn ui_worker_loop(
                                                 }
                                                 let lims = new_model.limits
                                                 let th_support = new_model.thinking
+                                                let _ = config.save_default_model(config.user_config_path() ?? "", sp.clone(), sm.clone())
+                                                settings.default_model = "${sp}/${sm}"
                                                 put_lp_opt(mut lp_opt, move lp)
                                                 let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelSwitched {
                                                     provider: sp.clone(),
@@ -1881,13 +2070,13 @@ priv fn ui_worker_loop(
                                                     limits: lims,
                                                     price: new_price,
                                                     ok: true,
-                                                    message: "switched model to ${sp}/${sm}",
+                                                    message: "switched model to ${provider_message_name(settings.clone(), sp.clone())}/${sm}",
                                                 })
                                                 let _ = std.sync.Sink.send(ui_sink, UiEvent.ThinkingSynced {
                                                     level: saved_lvl,
                                                     support: th_support,
                                                 })
-                                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelInputs { accepts_images: model_takes_images(new_model.clone()) })
+                                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelInputs { accepts_images: model_takes_images(new_model.clone()), accepts_pdf: model_takes_pdf(new_model.clone()) })
                                             }
                                         }
                                     },
@@ -1976,11 +2165,12 @@ priv fn ui_worker_loop(
                 })
                 let _ = waker.wake()
             },
-            WorkerJob.SaveProviderSetup { provider_id, provider_name, wire, url, key_ref, models, all_models, model, key_for_run } => {
-                let save = config.ProviderSave { name: provider_id.clone(), wire, url: url.clone(), key: key_ref.clone(), models: models.clone(), all_models, model: model.clone() }
+            WorkerJob.SaveProviderSetup { provider_id, provider_name, display_name, wire, url, key_ref, models, all_models, model, key_for_run } => {
+                let save = config.ProviderSave { name: provider_id.clone(), display_name: display_name.clone(), wire, url: url.clone(), key: key_ref.clone(), models: models.clone(), all_models, model: model.clone() }
                 let saved = config.save_provider(user_cfg.clone(), save)
                 match move saved {
                     .Err(msg) => {
+                        log_save_failure(settings.log_enabled, "provider settings", msg.clone())
                         let _ = std.sync.Sink.send(ui_sink, UiEvent.ProviderConfigured {
                             provider: provider_id,
                             model,
@@ -1992,7 +2182,7 @@ priv fn ui_worker_loop(
                         })
                     },
                     .Ok(saved_line) => {
-                        let runtime_entry = config.Provider { wire, url: url.clone(), key: key_for_run.clone(), models: models.clone(), all_models, model: model.clone() }
+                        let runtime_entry = config.Provider { wire, url: url.clone(), name: display_name.clone(), key: key_for_run.clone(), models: models.clone(), all_models, model: model.clone() }
                         settings.providers.insert(provider_id.clone(), runtime_entry.clone())
                         let prov = provider.Provider.from_config(provider_id.clone(), runtime_entry)
                         let (new_model, price, _) = build_model(settings, cache, prov.clone(), provider_id.clone(), model.clone(), session.now_ms())
@@ -2016,14 +2206,14 @@ priv fn ui_worker_loop(
                                             limits: new_model.limits,
                                             price,
                                             ok: true,
-                                            message: setup_ready_note(url.clone(), model.clone()),
+                                            message: setup_ready_note(url.clone(), model.clone(), display_name.clone()),
                                             saved_line,
                                         })
                                         let _ = std.sync.Sink.send(ui_sink, UiEvent.ThinkingSynced {
                                             level: saved_lvl,
                                             support: th_support,
                                         })
-                                        let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelInputs { accepts_images: model_takes_images(new_model.clone()) })
+                                        let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelInputs { accepts_images: model_takes_images(new_model.clone()), accepts_pdf: model_takes_pdf(new_model.clone()) })
                                         if plugins_loaded_event(mut lp_opt) is .Some(pev) {
                                             let _ = std.sync.Sink.send(ui_sink, pev)
                                         }
@@ -2075,7 +2265,7 @@ priv fn ui_worker_loop(
                             })
                         } else {
                             let runtime_key = if key.is_empty() { entry_orig.key.clone() } else { key.clone() }
-                            let runtime_entry = config.Provider { wire: entry_orig.wire, url: entry_orig.url.clone(), key: runtime_key, models: entry_orig.models.clone(), all_models: entry_orig.all_models, model: entry_orig.model.clone() }
+                            let runtime_entry = config.Provider { wire: entry_orig.wire, url: entry_orig.url.clone(), name: entry_orig.name.clone(), key: runtime_key, models: entry_orig.models.clone(), all_models: entry_orig.all_models, model: entry_orig.model.clone() }
                             settings.providers.insert(provider_name.clone(), runtime_entry.clone())
                             let prov = provider.Provider.from_config(provider_name.clone(), runtime_entry)
                             let (new_model, price, _) = build_model(settings, cache, prov.clone(), provider_name.clone(), model_id.clone(), session.now_ms())
@@ -2099,14 +2289,14 @@ priv fn ui_worker_loop(
                                                 limits: new_model.limits,
                                                 price,
                                                 ok: true,
-                                                message: setup_ready_note(entry_orig.url.clone(), model_id.clone()),
+                                                message: setup_ready_note(entry_orig.url.clone(), model_id.clone(), entry_orig.name.clone()),
                                                 saved_line: "",
                                             })
                                             let _ = std.sync.Sink.send(ui_sink, UiEvent.ThinkingSynced {
                                                 level: saved_lvl,
                                                 support: th_support,
                                             })
-                                            let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelInputs { accepts_images: model_takes_images(new_model.clone()) })
+                                            let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelInputs { accepts_images: model_takes_images(new_model.clone()), accepts_pdf: model_takes_pdf(new_model.clone()) })
                                             if plugins_loaded_event(mut lp_opt) is .Some(pev) {
                                                 let _ = std.sync.Sink.send(ui_sink, pev)
                                             }
@@ -2171,15 +2361,25 @@ priv fn ui_worker_loop(
                 match config.save_provider_key(user_cfg.clone(), provider_id, key_ref) {
                     .Ok(_) => {},
                     .Err(message) => {
+                        log_save_failure(settings.log_enabled, "key reference", message.clone())
                         let _ = std.sync.Sink.send(ui_sink, UiEvent.KeyNotSaved { message })
                         let _ = waker.wake()
                     },
                 }
             },
-            WorkerJob.SaveModels { provider_id, provider_name, wire, url, key_ref, models, all_models, model, switch_active } => {
-                let save = config.ProviderSave { name: provider_id.clone(), wire, url: url.clone(), key: key_ref.clone(), models: models.clone(), all_models, model: model.clone() }
+            WorkerJob.UpdateProviderName { provider_id, name } => {
+                if settings.providers.lookup(provider_id.clone()) is .Some(entry) {
+                    let updated = entry.clone()
+                    updated.name = name.clone()
+                    settings.providers.insert(provider_id.clone(), updated)
+                }
+                let _ = waker.wake()
+            },
+            WorkerJob.SaveModels { provider_id, provider_name, display_name, wire, url, key_ref, models, all_models, model, switch_active } => {
+                let save = config.ProviderSave { name: provider_id.clone(), display_name: display_name.clone(), wire, url: url.clone(), key: key_ref.clone(), models: models.clone(), all_models, model: model.clone() }
                 match config.save_provider(user_cfg.clone(), save) {
                     .Err(msg) => {
+                        log_save_failure(settings.log_enabled, "provider models", msg.clone())
                         let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelsSaved {
                             provider: provider_id,
                             model,
@@ -2191,7 +2391,8 @@ priv fn ui_worker_loop(
                     .Ok(saved_line) => {
                         match settings.providers.lookup(provider_id.clone()) {
                             .Some(existing) => {
-                                let updated = config.Provider { wire, url: url.clone(), key: existing.key.clone(), models: models.clone(), all_models, model: model.clone() }
+                                let keep_name = if display_name.is_empty() { existing.name.clone() } else { display_name.clone() }
+                                let updated = config.Provider { wire, url: url.clone(), name: keep_name, key: existing.key.clone(), models: models.clone(), all_models, model: model.clone() }
                                 settings.providers.insert(provider_id.clone(), updated)
                             },
                             .None => {},
@@ -2295,7 +2496,7 @@ priv fn ui_worker_loop(
                 let _ = waker.wake()
             },
             WorkerJob.ReloadCatalog => {
-                cache = provider.LimitCache.open(std.path.join(root.clone(), "limits.json"))
+                cache = provider.LimitCache.open(std.path.join(std.path.join(root.clone(), "cache"), "limits.json"))
                 let changed_provider = ""
                 let changed_model = ""
                 let lims: core.Limits = core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 }
@@ -2310,6 +2511,7 @@ priv fn ui_worker_loop(
                                 let p = provider.Provider.from_config(changed_provider.clone(), entry)
                                 let (new_model, new_price, _) = build_model(settings.clone(), cache.clone(), p, changed_provider.clone(), changed_model.clone(), session.now_ms())
                                 lp.model = new_model.clone()
+                                lp.toolbox.model_takes_images = model_takes_images(new_model.clone())
                                 lp.model_price = new_price
                                 lp.ctx.set_model(new_model.clone())
                                 if new_model.thinking is core.ThinkingSupport.Unsupported {
@@ -2318,7 +2520,7 @@ priv fn ui_worker_loop(
                                 lims = new_model.limits
                                 pr = new_price
                                 th = new_model.thinking
-                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelInputs { accepts_images: model_takes_images(new_model.clone()) })
+                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelInputs { accepts_images: model_takes_images(new_model.clone()), accepts_pdf: model_takes_pdf(new_model.clone()) })
                             },
                             .None => {},
                         }
@@ -2431,6 +2633,12 @@ priv fn ui_worker_loop(
                 let _ = std.sync.Sink.send(ui_sink, UiEvent.McpServers { rows, settings_path: mcp_settings_path(), note })
                 let _ = waker.wake()
             },
+            WorkerJob.McpReload => {
+                let (servers, _probs) = load_mcp_for_setup(cwd.clone(), project_trusted)
+                let (rows, note) = mcp_run_job(mut lp_opt, McpJob.Reload { servers })
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.McpServers { rows, settings_path: mcp_settings_path(), note })
+                let _ = waker.wake()
+            },
             WorkerJob.McpRestart { server } => {
                 let (rows, note) = mcp_run_job(mut lp_opt, McpJob.Restart { server: server.clone() })
                 let _ = std.sync.Sink.send(ui_sink, UiEvent.McpServers { rows, settings_path: mcp_settings_path(), note })
@@ -2443,6 +2651,21 @@ priv fn ui_worker_loop(
             },
             WorkerJob.McpTools { server } => {
                 let (rows, note) = mcp_run_job(mut lp_opt, McpJob.Tools { server: server.clone() })
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.McpServers { rows, settings_path: mcp_settings_path(), note })
+                let _ = waker.wake()
+            },
+            WorkerJob.McpSignOut { server } => {
+                let (rows, note) = mcp_run_job(mut lp_opt, McpJob.SignOut { server: server.clone() })
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.McpServers { rows, settings_path: mcp_settings_path(), note })
+                let _ = waker.wake()
+            },
+            WorkerJob.McpSignedIn { server } => {
+                let (rows, note) = mcp_run_job(mut lp_opt, McpJob.SignedIn { server: server.clone() })
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.McpServers { rows, settings_path: mcp_settings_path(), note })
+                let _ = waker.wake()
+            },
+            WorkerJob.McpSignInFailed { server, message } => {
+                let (rows, note) = mcp_run_job(mut lp_opt, McpJob.SignInFailed { server: server.clone(), message: message.clone() })
                 let _ = std.sync.Sink.send(ui_sink, UiEvent.McpServers { rows, settings_path: mcp_settings_path(), note })
                 let _ = waker.wake()
             },
@@ -2473,9 +2696,9 @@ priv fn ui_worker_loop(
             },
         }
     }
-    set_sink_slot(rep_sink_slot, .None)
+    clear_reply_slot(rep_sink_slot)
     set_csrc_slot(csrc_slot, .None)
-    release_sink_slot(move rep_sink_slot)
+    release_reply_slot(move rep_sink_slot)
     release_csrc_slot(move csrc_slot)
     std.sync.Shared.release_mutex(move cancel_req)
     std.sync.Shared.release_mutex(move next_qid)
@@ -2542,10 +2765,11 @@ priv fn orch_handle_host_request(
 
 priv fn render_agents_focused(
     mut agents_rt: tui.Runtime<bloodrun_tui.AgentsMsg>,
+    chat: bloodrun_tui.SessionState,
     view: bloodrun_tui.AgentsState,
     now: u64,
 ) {
-    let _ = agents_rt.render(now) { mut v => bloodrun_tui.draw_agents_screen(view, mut v) }
+    let _ = agents_rt.render(now) { mut v => bloodrun_tui.draw_agents_page(chat, view, mut v) }
 }
 
 priv fn orch_pane_poll(move sp: Option<bloodrun_tui.TermPane>) -> (Option<bloodrun_tui.TermPane>, bool) needs { pty.PtySys, std.os.Libc } {
@@ -2751,9 +2975,77 @@ fn orch_refresh_view(mut ort: OrchRuntime, state: bloodrun_tui.SessionState) {
     ort.refresh_accounts()
 }
 
+priv fn detect_local_tz_offset_s() -> i64 needs { std.sys.Process } {
+    let cmd = std.sys.command("date")
+    cmd.args = ["+%z"]
+    cmd.timeout_ns = 1_000_000_000u64
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let z = out.stdout.trim()
+            if z.len() >= 5u64 {
+                let sign: i64 = if z.starts_with("-") { -1i64 } else { 1i64 }
+                let hh = z[1u64..3u64].parse_u64() ?? 0u64
+                let mm = z[3u64..5u64].parse_u64() ?? 0u64
+                return sign * (hh.to_i64() * 3600i64 + mm.to_i64() * 60i64)
+            }
+            0i64
+        },
+        .Err(_) => 0i64,
+    }
+}
+
+priv fn refresh_ext_skills(
+    mut state: bloodrun_tui.SessionState,
+    cwd: str,
+    trusted: bool,
+    extra_roots: Vec<str>,
+) needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cfg_dir = core.config_dir() ?? ""
+    let opts = context.SkillOptions {
+        home: home.clone(),
+        project: cwd.clone(),
+        trusted,
+        max_listing_bytes: context.DEFAULT_MAX_LISTING_BYTES,
+        max_description: context.DEFAULT_MAX_DESCRIPTION,
+        max_skill_bytes: context.DEFAULT_MAX_SKILL_FILE_BYTES,
+        config_dir: cfg_dir,
+        extra_roots: extra_roots.clone(),
+    }
+    let cat = context.discover(opts)
+    let rows: Vec<bloodrun_tui.SkillItemRow> = []
+    for sk in cat.skills {
+        let scope = if sk.path == context.BUILTIN_HELP_PATH {
+            "built-in".clone()
+        } else if !cwd.is_empty() && sk.path.starts_with(cwd.clone()) {
+            "repo".clone()
+        } else {
+            "user".clone()
+        }
+        let status = if sk.path == context.BUILTIN_HELP_PATH {
+            "built-in".clone()
+        } else if !home.is_empty() && sk.path.starts_with(std.path.join(home.clone(), ".agents/skills")) {
+            "shared (~/.agents)".clone()
+        } else {
+            "ready".clone()
+        }
+        rows.push(bloodrun_tui.SkillItemRow {
+            name: plain_text(sk.name.clone()),
+            description: plain_text(sk.description.clone()),
+            scope,
+            path: core.short_home_text(sk.path.clone()),
+            enabled: true,
+            status,
+            trusted: true,
+        })
+    }
+    state.extensions_screen.skills = rows
+}
+
 /// Interactive terminal screen entrypoint. A folder trusted before the first
 /// message starts the screen again, so its settings apply at once.
-pub fn run_ui(args: Vec<str>, message: str) -> u8 needs {
+pub fn run_ui(args: Vec<str>, message: str, migration_note: str) -> u8 needs {
+    desktop.Backend,
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Process,
@@ -2774,18 +3066,71 @@ pub fn run_ui(args: Vec<str>, message: str) -> u8 needs {
     std.os.Libc,
     std.os.ExitCleanup,
 } {
+    let note = migration_note.clone()
     while true {
         let again = false
-        let code = run_ui_once(args.clone(), message.clone(), mut again)
+        let chat_id = ""
+        let code = run_ui_once(args.clone(), message.clone(), note.clone(), mut again, mut chat_id)
+        note = "".clone()
         if !again {
+            if !chat_id.is_empty() {
+                out_line("\n${resume_line(chat_id)}\n")
+            }
             return code
         }
     }
     0u8
 }
 
+/// A middle press as a left one: controls are only found for left presses.
+fn left_click_of(ev: terminal.Event) -> terminal.Event {
+    match ev {
+        terminal.Event.Mouse { kind, button, col, row, mods, sub_x, sub_y } => {
+            if button != 1u8 { return ev.clone() }
+            terminal.Event.Mouse { kind, button: 0u8, col, row, mods, sub_x, sub_y }
+        },
+        _ => ev.clone(),
+    }
+}
+
+const PDF_JOBS_IN_FLIGHT_MAX: u64 = 1u64;
+
+priv fn dispatch_pdf_jobs(
+    mut state: bloodrun_tui.SessionState,
+    move sys_sink: std.sync.Sink<SysJob>,
+    settings: config.Settings,
+    slots: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let jobs = bloodrun_tui.queue_pdf_jobs(mut state, slots)
+    if jobs.is_empty() {
+        std.sync.Sink.release(move sys_sink)
+        return 0u64
+    }
+    let tb = tools.Toolbox.new(settings.clone(), perm.Context {
+        mode: mode_from_tui(state.mode),
+        project: state.project_dir.clone(),
+    }, "")
+    let sent = 0u64
+    for (pdf_num, pdf_path) in jobs {
+        let args_json = read_path_args(pdf_path.clone())
+        let dec = tools.Toolbox.decide(tb.clone(), "read", args_json)
+        match dec {
+            core.Decision.Allow => {
+                match sys_sink.try_send(SysJob.ReadPdf { number: pdf_num, path: pdf_path.clone() }) {
+                    .Ok(_) => sent += 1u64,
+                    .Err(_) => bloodrun_tui.reset_pdf_job(mut state, pdf_num),
+                }
+            },
+            _ => bloodrun_tui.reset_pdf_job(mut state, pdf_num),
+        }
+    }
+    std.sync.Sink.release(move sys_sink)
+    sent
+}
+
 /// One run of the screen. Always restores the terminal before returning.
-priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
+priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, mut again: bool, mut chat_id: str) -> u8 needs {
+    desktop.Backend,
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Process,
@@ -2867,12 +3212,14 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
         motion: settings.motion,
     }
     let state = bloodrun_tui.SessionState.new(cols, rows, cfg)
+    state.local_tz_offset_s = detect_local_tz_offset_s()
+    state.current_wall_ms = session.now_ms()
     state.panel_open = false
     state.mode = mode_to_tui(settings.mode)
     bloodrun_tui.set_project_context(mut state, cwd, std.sys.Env.var("HOME") ?? "", git_branch_label(cwd))
-    state.model_label = if !setup.model_id.is_empty() { bloodrun_tui.clean_text(setup.model_id) } else { "" }
+    state.model_label = if !setup.model_id.is_empty() { bloodrun_tui.clean_text(provider_model_label(settings.clone(), setup.provider_name.clone(), setup.model_id.clone())) } else { "" }
     match setup.model {
-        .Some(m) => bloodrun_tui.refresh_attachment_support(mut state, model_takes_images(m.clone())),
+        .Some(m) => bloodrun_tui.refresh_attachment_support(mut state, model_takes_images(m.clone()), model_takes_pdf(m.clone())),
         .None => {},
     }
     state.cost_text = ""
@@ -2880,11 +3227,12 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
     state.thinking_level = initial_thinking_level(settings.clone(), setup.provider_name.clone(), setup.model_id.clone(), state.thinking_support)
     state.palette_screen = bloodrun_tui.PaletteState.new(build_palette_commands())
     bloodrun_tui.set_mcp_screen_data(mut state, unstarted_rows(setup.mcp_servers.clone()), mcp_settings_path(), "")
+    refresh_ext_skills(mut state, cwd.clone(), setup.allow_agents_md, settings.skills.paths.clone())
     bloodrun_tui.set_help_pages(mut state, manual_pages())
 
     let lp_init_slot: std.sync.Shared<std.sync.Mutex<Option<Loop>>> = std.sync.Shared.new_mutex<Option<Loop>>(.None)
     let orch_inbox_root = std.sync.Shared.new_mutex<OrchToolInbox>(OrchToolInbox {})
-    let active_tab_title = if !setup.model_id.is_empty() { setup.model_id.clone() } else { "new session" }
+    let active_tab_title = if !setup.model_id.is_empty() { provider_model_label(settings.clone(), setup.provider_name.clone(), setup.model_id.clone()) } else { "new session".clone() }
     let current_sid = ""
     // The chat whose tab goes away once the one beside it is open.
     let closing_tab = ""
@@ -2894,11 +3242,16 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
     let project_trusted = setup.project_trusted
     let own_commands = load_own_commands(cwd.clone(), project_trusted)
     let plugin_palette_cmds: Vec<bloodrun_tui.PaletteCommand> = []
+    let plugin_themes_start: Vec<bloodrun_tui.PluginThemeDef> = []
+    let plugin_keys_start: Vec<bloodrun_tui.PluginKeyBinding> = []
     let plugin_cmd_names: Vec<str> = []
     let plugin_adds: Vec<PluginAdds> = []
     let plugin_broken: Vec<PluginBroken> = []
     let plugin_pending: Vec<str> = []
     let startup_notes: Vec<str> = []
+    if !migration_note.is_empty() {
+        startup_notes.push(migration_note.clone())
+    }
     for n in own_commands.notices.clone() {
         startup_notes.push(n.clone())
     }
@@ -2967,8 +3320,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                     },
                     .Err(_) => {},
                 }
-                active_tab_title = if !sess.meta.title.is_empty() { sess.meta.title.clone() } else { setup.model_id.clone() }
+                active_tab_title = if !sess.meta.title.is_empty() { sess.meta.title.clone() } else { provider_model_label(settings.clone(), setup.provider_name.clone(), setup.model_id.clone()) }
                 current_sid = sess.meta.id.clone()
+                core.log_set_chat(current_sid.clone(), settings.log_enabled)
                 let initial_tools_ok = orch_agents_tool_available(orch_cfg.clone(), trust_opt.is_none())
                 let init_ot_bridge: Option<OrchToolBridge> = if initial_tools_ok { .Some(OrchToolBridge { inbox: orch_inbox_root.share() }) } else { .None }
                 let lp = build_loop(
@@ -2994,6 +3348,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                 configure_loop(mut lp, bang_q, attach_reg)
                 session_catalog = lp.skill_catalog.clone()
                 plugin_palette_cmds = plugin_palette_commands(lp.plugins)
+                plugin_themes_start = plugin_theme_defs(lp.plugins)
+                plugin_keys_start = plugin_key_list(lp.plugins)
                 plugin_cmd_names = plugin_command_names(lp.plugins)
                 plugin_adds = lp.plugins.adds.clone()
                 plugin_broken = lp.plugins.broken.clone()
@@ -3026,7 +3382,11 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
         }
     }
 
+    bloodrun_tui.set_plugin_themes(mut state, plugin_themes_start.clone())
+    let _ = bloodrun_tui.apply_theme_setting(mut state, settings.theme.clone())
+    bloodrun_tui.set_plugin_keys(mut state, plugin_keys_start.clone())
     state.palette_screen = bloodrun_tui.PaletteState.new(build_palette_for_session(session_catalog.clone(), cwd.clone(), plugin_palette_cmds.clone(), own_commands.clone()))
+    bloodrun_tui.apply_plugin_key_hints(mut state)
     // The tab is named after the first message; before that it says what it is.
     let first_message = for r in state.inline_rows {
         if r.kind == bloodrun_tui.KIND_USER {
@@ -3036,12 +3396,16 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
         ""
     }
     let tab_name = if first_message.is_empty() { "new session" } else { bloodrun_tui.tab_title_from_prompt(first_message, 28u64) }
+    bloodrun_tui.set_session_marker(mut state, current_sid)
     state.tabs = [bloodrun_tui.SessionTab { id: if current_sid.is_empty() { "main".clone() } else { current_sid.clone() }, title: tab_name, active: true }]
     for rmsg in config.start_lines(setup.problems.clone(), config.MAX_START_LINES) {
         let _ = bloodrun_tui.push_inline_row(mut state, plain_text(rmsg), bloodrun_tui.KIND_NOTE)
     }
     for wmsg in setup.warnings {
         let _ = bloodrun_tui.push_inline_row(mut state, "warning: ${plain_text(wmsg)}", bloodrun_tui.KIND_NOTE)
+    }
+    if settings.mode == config.Mode.FullAuto {
+        bloodrun_tui.push_full_auto_start_note(mut state)
     }
     for nmsg in startup_notes {
         let _ = bloodrun_tui.push_inline_row(mut state, short_home(plain_text(nmsg), state.home_dir), bloodrun_tui.KIND_NOTE)
@@ -3062,6 +3426,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
     let model_entries = build_model_entries(settings.clone(), cache.clone(), model_lists.clone(), setup.provider_name.clone(), setup.model_id.clone())
     let ms = bloodrun_tui.ModelSwitchState.new(model_entries)
     ms.current_provider = setup.provider_name.clone()
+    ms.current_provider_label = if setup.provider_name.is_empty() { "".clone() } else { provider_shown_name(settings.clone(), setup.provider_name.clone()) }
     ms.current_model = setup.model_id.clone()
     ms.current_price = setup.model_price
     state.model_screen = ms
@@ -3070,13 +3435,15 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
     fr.trust = trust_opt
     fr.listed_url_override = env_or("BLOODRUN_PROVIDER_URL")
     state.first_run_screen = fr
+    sync_provider_name_lists(mut state, settings.clone())
     state.no_model = !has_loop
     if !has_loop {
         state.model_label = ""
         state.thinking_level = ""
     }
     if saved_key_missing {
-        state.no_model_line = missing_key_line(setup.provider_name.clone(), saved_env_name.clone(), saved_key_ref.clone())
+        let shown = provider_row_name(setup.provider_name.clone(), match settings.providers.lookup(setup.provider_name.clone()) { .Some(pe) => pe, .None => config.Provider { wire: core.Wire.OpenAiChat, url: "", key: "" } })
+        state.no_model_line = missing_key_line_for(shown, saved_env_name.trim().clone(), saved_key_ref.clone())
     }
 
     state.context_screen.auto_compact = settings.compact.auto
@@ -3096,6 +3463,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
     }
 
     bloodrun_tui.refresh_viewport_h(mut state)
+    bloodrun_tui.rewrap_transcript(mut state)
     state.vlist.set_follow_tail(true, state.viewport_h.to_i64())
 
     let rt = tui.Runtime.new<bloodrun_tui.UiMsg>(cols, rows, ui.tokens.Theme.Dark, caps, rcfg)
@@ -3109,10 +3477,15 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
     let job_sink = job_ch.sink()
     let cat_ch = std.sync.Channel.new<CatalogCommand>(4u64)
     let cat_sink = cat_ch.sink()
+    let signin_ch = std.sync.Channel.new<SignInCommand>(4u64)
+    let signin_sink = signin_ch.sink()
+    let signin_csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
+    let signin_quit: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    let signin_running = false
     let cat_csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
     let catalog_env_url = env_or("BLOODRUN_CATALOG_URL")
     let catalog_url = if catalog_env_url.is_empty() { provider.CATALOG_URL.clone() } else { catalog_env_url }
-    let rep_sink_slot: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<ApprovalReply>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<ApprovalReply>>>(.None)
+    let rep_sink_slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>> = std.sync.Shared.new_mutex<Vec<ApprovalReply>>(Vec.new())
     let csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
     let cancel_req: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
     let next_qid: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
@@ -3141,6 +3514,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
     let last_notify: Option<(notify.EventKind, u64)> = .None
     let turn_counter: u64 = 0u64
     let active_turn_running = false
+    let pdf_jobs_in_flight = 0u64
     let pending_auto_compact: Option<bool> = .None
     let pending_model_switch: Option<(str, str, bool)> = .None
     let pending_open_chat: Option<(str, str)> = .None
@@ -3150,7 +3524,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
     let model_switch_running = false
     let pending_after_stop: Option<str> = .None
     let last_undo_text = ""
+    let approval_queue: Vec<PendingApprovalItem> = []
 
+    let theme_touched = false
     let settings_w = settings.clone()
     let cwd_w = cwd.clone()
     let root_w = root.clone()
@@ -3170,10 +3546,18 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
         let _ = waker.wake()
     }
     let next_mcp_poll_ns = 0u64
+    // Background commands on the side panel, looked at once a second until they end.
+    let live_jobs: Vec<tools.RunningJob> = []
+    let subagent_items: Vec<SubagentEntry> = []
+    let next_job_look_ns = 0u64
     let agents_rt = tui.Runtime.new<bloodrun_tui.AgentsMsg>(cols, rows, ui.tokens.Theme.Dark, caps, rcfg)
     let orch_inbox_for_rt = orch_inbox_root.share()
     run_orch_with_inbox(orch_cfg, move orch_inbox_for_rt, { move ort =>
         ort.view.palette = state.palette.clone()
+        if !current_sid.is_empty() {
+            subagent_items = load_subagent_entries(root.clone(), current_sid.clone())
+            subagents_apply_items(mut state, subagent_items.clone(), mut ort.view, subagent_now_ms())
+        }
         let signin_pane: Option<bloodrun_tui.TermPane> = .None
         let orch_bridge_for_worker = ort.tool_bridge()
         let orch_tools_on = ort.agents_enabled()
@@ -3232,6 +3616,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
         let catalog_worker = fork {
             catalog_fetch_worker(cat_ch, ui_sink.share(), waker, root.clone(), catalog_url.clone(), move cat_csrc_slot.share())
         }
+        let signin_worker = fork {
+            mcp_signin_worker(signin_ch, ui_sink.share(), waker, signin_csrc_slot.share(), signin_quit.share())
+        }
         let catalog_job_sent = false
         while !state.quit && h.is_tty() {
             match std.sync.Channel.try_recv(files_ch) {
@@ -3246,9 +3633,16 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
             let prev_ag_as = ort.view.accounts.len()
             let prev_ag_ch = ort.view.agent_choices.len()
             ort.tick()
+            if !subagent_items.is_empty() {
+                subagents_merge_view_tasks(mut ort.view, subagent_items.clone(), subagent_now_ms())
+                if agents_open {
+                    agents_dirty = true
+                }
+            }
             if !orch_ready && (ort.socket_path().len() > 0u64 || !ort.agents_enabled() || ort.is_closed_done()) {
                 orch_ready = true
             }
+            show_workers(mut state, ort.view)
             if ort.view.tasks.len() != prev_ag_gs || ort.view.accounts.len() != prev_ag_as || ort.view.agent_choices.len() != prev_ag_ch || ort.view.status_msg != prev_ag_status {
                 if agents_open {
                     agents_dirty = true
@@ -3287,9 +3681,13 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
             // Intercept palette "Show agents" opening the side panel flag.
             if state.panel_open {
                 state.panel_open = false
+                bloodrun_tui.disarm_stop(mut state)
+                bloodrun_tui.refresh_viewport_h(mut state)
+                bloodrun_tui.rewrap_transcript(mut state)
                 agents_open = true
+                let _ = h.write(std.bytes.of_str("\u{1b}[0m\u{1b}[2J").view_of())
                 orch_refresh_view(mut ort, state)
-                ort.resize(state.cols, state.rows)
+                bloodrun_tui.agents_fit(mut ort.view, state, state.cols, state.rows)
                 agents_rt = tui.Runtime.new<bloodrun_tui.AgentsMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
                 agents_dirty = true
             }
@@ -3301,6 +3699,16 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                         state.clock_ns = std.perf.now_ns()
                         match ev {
                             UiEvent.LoopEv(lev) => {
+                                if lev is LoopEvent.Jobs { items } {
+                                    live_jobs = items.clone()
+                                }
+                                if lev is LoopEvent.Subagent { items } {
+                                    subagent_items = items.clone()
+                                    subagents_apply_items(mut state, items.clone(), mut ort.view, subagent_now_ms())
+                                    if agents_open {
+                                        agents_dirty = true
+                                    }
+                                }
                                 apply_loop_event_to_state(mut state, lev, mut turn_counter)
                                 if state.queue_stale {
                                     show_queue(mut state, queued)
@@ -3309,33 +3717,25 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                             UiEvent.ToolStatus { call_id, label } => {
                                 set_tool_status_label(mut state, call_id, label)
                             },
-                            UiEvent.ApprovalAsk { qid, call_id, name, args, why, can_always, allow_rule } => {
-                                let (prompt, target_txt) = approval_question(name.clone(), args.clone(), state.project_dir)
-                                let command = tools.shell_command_from_args(args.clone()) ?? ""
-                                // A command with hidden characters is shown, not edited.
-                                let can_edit = name == "shell" && !command.is_empty() && command == target_txt
-                                let cmd_w = bloodrun_tui.approval_cmd_width(state).to_u64()
-                                let total_l = bloodrun_tui.approval_visual_lines(target_txt, cmd_w).len()
-                                let max_vis = if bloodrun_tui.is_compact(state) { 4u64 } else { bloodrun_tui.APPROVAL_MAX_VISIBLE_LINES }
-                                state.pending_approval = .Some(bloodrun_tui.ApprovalRequest {
-                                    id: qid.clone(),
+                            UiEvent.ApprovalAsk { qid, call_id, name, args, why, can_always, allow_rule, agent, agent_program } => {
+                                let item = PendingApprovalItem {
+                                    qid: qid.clone(),
                                     call_id: call_id.clone(),
-                                    tool_name: bloodrun_tui.visible_multiline(name),
-                                    prompt,
-                                    command: target_txt.clone(),
-                                    allow_rule: if allow_rule.is_empty() { "" } else { bloodrun_tui.clean_text(allow_rule.clone()) },
-                                    why: bloodrun_tui.visible_multiline(why),
-                                    shown_at_ns: std.perf.now_ns(),
-                                    editing: false,
-                                    edit_buf: target_txt,
-                                    allow_always_available: can_always,
-                                    allow_edit: can_edit,
-                                    scroll_y: 0u64,
-                                    saw_end: total_l <= max_vis || !bloodrun_tui.approval_must_be_read(name),
-                                })
-                                bloodrun_tui.refresh_viewport_h(mut state)
-                                state.input_dirty = true
-                                send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", name, why, 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                                    name: name.clone(),
+                                    args: args.clone(),
+                                    why: why.clone(),
+                                    can_always: can_always,
+                                    allow_rule: allow_rule.clone(),
+                                    agent: agent.clone(),
+                                    agent_program: agent_program.clone(),
+                                }
+                                let why_shown = if !agent_program.is_empty() { "It uses its own account and may cost money." } else { why.clone() }
+                                if state.pending_approval.is_none() {
+                                    show_approval_item(mut state, item.clone())
+                                    send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", name, why_shown, 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                                } else {
+                                    approval_queue.push(item)
+                                }
                             },
                             UiEvent.QuestionAsk { qid, call_id: _, question, options, multiple } => {
                                 let opts: Vec<bloodrun_tui.QuestionOption> = []
@@ -3352,11 +3752,49 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 bloodrun_tui.set_mcp_screen_data(mut state, rows, settings_path, note)
                                 state.input_dirty = true
                             },
+                            UiEvent.McpSignInNotice { server: _, message } => {
+                                bloodrun_tui.set_mcp_note(mut state, message.clone())
+                                let _ = bloodrun_tui.push_inline_row(mut state, plain_text("MCP: ${message}"), bloodrun_tui.KIND_NOTE)
+                                state.input_dirty = true
+                            },
+                            UiEvent.McpSignInDone { server, ok, message } => {
+                                signin_running = false
+                                if has_loop {
+                                    if ok {
+                                        let _ = job_sink.try_send(WorkerJob.McpSignedIn { server: server.clone() })
+                                    } else {
+                                        let _ = job_sink.try_send(WorkerJob.McpSignInFailed { server: server.clone(), message: message.clone() })
+                                    }
+                                } else {
+                                    let note: str = if ok { "signed in to ${server}" } else { "MCP sign-in failed for ${server}: ${message}" }.clone()
+                                    bloodrun_tui.set_mcp_screen_data(mut state, unstarted_rows(setup.mcp_servers.clone()), mcp_settings_path(), note)
+                                }
+                                let _ = bloodrun_tui.push_inline_row(mut state, plain_text(if ok { "MCP: ${message}" } else { "MCP sign-in failed for ${server}: ${message}" }.clone()), if ok { bloodrun_tui.KIND_NOTE } else { bloodrun_tui.KIND_ERROR })
+                                state.input_dirty = true
+                            },
+                            UiEvent.McpSignOutDone { server, ok, extra } => {
+                                let note: str = if ok {
+                                    if extra.is_empty() { "signed out of ${server}" } else { "signed out of ${server} (${extra})" }
+                                } else {
+                                    extra.clone()
+                                }
+                                bloodrun_tui.set_mcp_screen_data(mut state, unstarted_rows(setup.mcp_servers.clone()), mcp_settings_path(), note)
+                                state.input_dirty = true
+                            },
                             UiEvent.ApprovalWithdrawn { qid } => {
                                 if state.pending_approval is .Some(req) && req.id == qid {
                                     state.pending_approval = .None
                                     bloodrun_tui.refresh_viewport_h(mut state)
                                     state.input_dirty = true
+                                    match pop_approval_queue(mut approval_queue) {
+                                        .Some(next_item) => {
+                                            show_approval_item(mut state, next_item.clone())
+                                            send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", next_item.name.clone(), next_item.why.clone(), 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                                        },
+                                        .None => {},
+                                    }
+                                } else {
+                                    let _ = remove_queued_approval(mut approval_queue, qid.clone())
                                 }
                             },
                             UiEvent.TurnDone { result, duration_ms } => {
@@ -3370,10 +3808,18 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 if state.pending_approval.is_some() {
                                     state.pending_approval = .None
                                 }
+                                clear_approval_queue(mut approval_queue)
                                 cancel_pending_question(mut state, rep_sink_slot)
                                 bloodrun_tui.refresh_viewport_h(mut state)
                                 state.last_turn = bloodrun_tui.last_turn_label(duration_ms, bloodrun_tui.speed_of(state.speed))
                                 state.cost_text = bloodrun_tui.format_cost(result.session_cost)
+                                let ended = match result.outcome {
+                                    .Done => "done",
+                                    .Cancelled => "stopped",
+                                    .StepLimit => "step limit",
+                                    .Failed { .. } => "failed",
+                                }
+                                bloodrun_tui.finish_turn(mut state, ended, bloodrun_tui.turn_footer_label(state.model_label, state.last_turn, result.usage, bloodrun_tui.format_cost(result.turn_cost)))
                                 match result.outcome {
                                     TurnOutcome.Done => {
                                         send_ui_notification(mut h, notify_enabled, .Finished, "bloodrun", active_tab_title.clone(), "", duration_ms, focus_state, mut last_notify, notify_target, notify_settings.clone())
@@ -3476,8 +3922,30 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 state.context_screen.auto_compact = enabled
                                 state.input_dirty = true
                             },
-                            UiEvent.ModelInputs { accepts_images } => {
-                                bloodrun_tui.refresh_attachment_support(mut state, accepts_images)
+                            UiEvent.ModelInputs { accepts_images, accepts_pdf } => {
+                                bloodrun_tui.refresh_attachment_support(mut state, accepts_images, accepts_pdf)
+                                let slots = if pdf_jobs_in_flight < PDF_JOBS_IN_FLIGHT_MAX { PDF_JOBS_IN_FLIGHT_MAX - pdf_jobs_in_flight } else { 0u64 }
+                                let sent = dispatch_pdf_jobs(mut state, sys_sink.share(), settings.clone(), slots)
+                                pdf_jobs_in_flight += sent
+                                state.input_dirty = true
+                            },
+                            UiEvent.PdfTextReady { number, ok, text, pages, total, cut, scan, error } => {
+                                if pdf_jobs_in_flight > 0u64 {
+                                    pdf_jobs_in_flight -= 1u64
+                                }
+                                bloodrun_tui.apply_pdf_result(mut state, number, bloodrun_tui.PdfExtract {
+                                    ok,
+                                    text: text.clone(),
+                                    pages,
+                                    total,
+                                    cut,
+                                    scan,
+                                    error: error.clone(),
+                                    backend: "".clone(),
+                                })
+                                let slots = if pdf_jobs_in_flight < PDF_JOBS_IN_FLIGHT_MAX { PDF_JOBS_IN_FLIGHT_MAX - pdf_jobs_in_flight } else { 0u64 }
+                                let sent = dispatch_pdf_jobs(mut state, sys_sink.share(), settings.clone(), slots)
+                                pdf_jobs_in_flight += sent
                                 state.input_dirty = true
                             },
                             UiEvent.BangDone { id, command, hidden, ok, cancelled, text, duration_ms } => {
@@ -3531,6 +3999,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 state.input_dirty = true
                             },
                             UiEvent.ModelSwitched { provider: sp, model: sm, limits, price, ok, message } => {
+                                if ok {
+                                    settings.default_model = "${sp}/${sm}"
+                                }
                                 model_switch_running = false
                                 if !active_turn_running {
                                     state.working = false
@@ -3538,8 +4009,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 }
                                 if ok {
                                     bloodrun_tui.set_limits(mut state, limits)
-                                    state.model_label = bloodrun_tui.clean_text(sm)
+                                    state.model_label = bloodrun_tui.clean_text(provider_model_label(settings.clone(), sp.clone(), sm.clone()))
                                     state.model_screen.current_provider = sp.clone()
+                                    state.model_screen.current_provider_label = provider_shown_name(settings.clone(), sp.clone())
                                     state.model_screen.current_model = sm.clone()
                                     state.model_screen.current_price = price
                                     let _ = bloodrun_tui.push_inline_row(mut state, plain_text(message), bloodrun_tui.KIND_NOTE)
@@ -3589,12 +4061,14 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         }
                                     }
                                     bloodrun_tui.set_limits(mut state, limits)
-                                    state.model_label = bloodrun_tui.clean_text(sm)
+                                    state.model_label = bloodrun_tui.clean_text(provider_model_label(settings.clone(), sp.clone(), sm.clone()))
                                     state.model_screen.current_provider = sp.clone()
+                                    state.model_screen.current_provider_label = provider_shown_name(settings.clone(), sp.clone())
                                     state.model_screen.current_model = sm.clone()
                                     state.model_screen.current_price = price
                                     state.first_run_screen.resume_key_for_existing = false
                                     clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
+                                    sync_provider_name_lists(mut state, settings.clone())
                                     if state.active_screen == .FirstRun {
                                         bloodrun_tui.close_screen(mut state, 0u64)
                                     }
@@ -3656,6 +4130,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                             },
                             UiEvent.ChatStarted { id } => {
                                 current_sid = id.clone()
+                                core.log_set_chat(id.clone(), settings.log_enabled)
                                 for t in mut state.tabs {
                                     if t.active { t.id = id.clone() }
                                 }
@@ -3675,8 +4150,12 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         model_switch_running = true
                                         let _ = job_sink.try_send(WorkerJob.SwitchModel { provider: sp.clone(), model: switch_to.clone(), summarize_first: false })
                                     } else if !sm.is_empty() {
-                                        state.model_label = bloodrun_tui.clean_text(sm)
+                                        state.model_label = bloodrun_tui.clean_text(provider_model_label(settings.clone(), sp.clone(), sm.clone()))
+                                        if state.model_screen.current_provider == sp {
+                                            state.model_screen.current_provider_label = provider_shown_name(settings.clone(), sp.clone())
+                                        }
                                     }
+                                    sync_provider_name_lists(mut state, settings.clone())
                                 } else {
                                     let safe = plain_text(message)
                                     if state.active_screen == .FirstRun {
@@ -3753,12 +4232,22 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 bloodrun_tui.refresh_viewport_h(mut state)
                                 state.input_dirty = true
                             },
-                            UiEvent.PluginsLoaded { palette, names, adds, broken, pending, notes, catalog } => {
+                            UiEvent.PluginsLoaded { palette, names, adds, broken, pending, notes, catalog, themes, keys } => {
                                 session_catalog = catalog.clone()
                                 plugin_cmd_names = names.clone()
                                 plugin_adds = adds.clone()
                                 plugin_broken = broken.clone()
+                                bloodrun_tui.set_plugin_themes(mut state, themes)
+                                if !theme_touched {
+                                    let _ = bloodrun_tui.apply_theme_setting(mut state, settings.theme.clone())
+                                }
+                                bloodrun_tui.set_plugin_keys(mut state, keys)
+                                ort.view.palette = state.palette.clone()
+                                if agents_open {
+                                    agents_dirty = true
+                                }
                                 bloodrun_tui.replace_palette_commands(mut state, build_palette_for_session(session_catalog.clone(), cwd.clone(), palette, own_commands.clone()))
+                                bloodrun_tui.apply_plugin_key_hints(mut state)
                                 for n in notes {
                                     let _ = bloodrun_tui.push_inline_row(mut state, short_home(plain_text(n), state.home_dir), bloodrun_tui.KIND_NOTE)
                                 }
@@ -3813,7 +4302,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 state.input_dirty = true
                             },
                             UiEvent.CatalogUpdated { provider: cp, model: cm, limits, price, thinking } => {
-                                cache = provider.LimitCache.open(std.path.join(root.clone(), "limits.json"))
+                                cache = provider.LimitCache.open(std.path.join(std.path.join(root.clone(), "cache"), "limits.json"))
                                 refresh_model_entries_after_catalog(mut state, settings.clone(), cache.clone(), model_lists.clone(), cp, cm, limits, price, thinking)
                                 state.input_dirty = true
                             },
@@ -3822,12 +4311,18 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                     let _ = job_sink.try_send(WorkerJob.ReloadCatalog)
                                 }
                             },
-                            UiEvent.SessionOpened { id, title, cwd: tcwd, provider, model_id, limits, price, thinking, todos, entries, note } => {
+                            UiEvent.SessionOpened { id, title, cwd: tcwd, provider, model_id, limits, price, thinking, todos, entries, note, accepts_images, accepts_pdf } => {
                                 model_switch_running = false
+                                core.log_set_chat(id.clone(), settings.log_enabled)
                                 let draft = drafts.lookup(id.clone()) ?? ""
                                 state.thinking_support = thinking
                                 state.thinking_level = initial_thinking_level(settings.clone(), provider.clone(), model_id.clone(), thinking)
-                                apply_opened(mut state, id.clone(), title.clone(), provider, model_id, limits, price, entries, note, draft, tcwd)
+                                let opened_label = provider_shown_name(settings.clone(), provider.clone())
+                                apply_opened(mut state, id.clone(), title.clone(), provider, model_id, limits, price, entries, note, draft, tcwd, opened_label)
+                                bloodrun_tui.refresh_attachment_support(mut state, accepts_images, accepts_pdf)
+                                let slots = if pdf_jobs_in_flight < PDF_JOBS_IN_FLIGHT_MAX { PDF_JOBS_IN_FLIGHT_MAX - pdf_jobs_in_flight } else { 0u64 }
+                                let sent = dispatch_pdf_jobs(mut state, sys_sink.share(), settings.clone(), slots)
+                                pdf_jobs_in_flight += sent
                                 if !closing_tab.is_empty() && closing_tab != id {
                                     bloodrun_tui.tab_removed(mut state, closing_tab.clone())
                                 }
@@ -3837,6 +4332,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 last_undo_text = ""
                                 let _ = job_sink.try_send(WorkerJob.SyncContext)
                                 current_sid = id.clone()
+                                subagent_items = load_subagent_entries(root.clone(), id.clone())
+                                subagents_apply_items(mut state, subagent_items.clone(), mut ort.view, subagent_now_ms())
                                 active_tab_title = if title.is_empty() { "new session".clone() } else { title.clone() }
                                 state.working = false
                                 state.status_note = "idle"
@@ -3913,8 +4410,15 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
             }
             let _ = bloodrun_tui.expire_copy_status(mut state, now)
             let _ = bloodrun_tui.step_motion(mut state, now)
-            let _ = bloodrun_tui.step_drag_scroll(mut state, now)
-            let _ = bloodrun_tui.step_scroll_anim(mut state, now)
+            let drag_scrolled = bloodrun_tui.step_drag_scroll(mut state, now)
+            let anim_scrolled = bloodrun_tui.step_scroll_anim(mut state, now)
+            if (drag_scrolled || anim_scrolled) && !agents_open && signin_pane.is_none() {
+                let hb = rt.hovered_id()
+                rt.clear_hover()
+                if rt.hovered_id() != hb {
+                    state.input_dirty = true
+                }
+            }
             let do_key_paint = state.input_dirty
             let do_stream_paint = bloodrun_tui.should_stream_paint(state.stream_dirty, state.paints, now, state.next_stream_paint_ns)
 
@@ -3941,7 +4445,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                     agents_dirty = false
                     state.input_dirty = false
                     state.stream_dirty = false
-                    render_agents_focused(mut agents_rt, ort.view, now)
+                    render_agents_focused(mut agents_rt, state, ort.view, now)
                     if !agents_rt.flush(mut h) {
                         exit_code = 1u8
                         break
@@ -3962,8 +4466,11 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                 }
             }
 
-            let wait_ns = bloodrun_tui.compute_wait_ns_full(state.stream_dirty, state.quit_armed_at_ns, rt.keys.deadline, std.perf.now_ns(), state.next_stream_paint_ns)
-            if agents_open || !ort.view.tasks.is_empty() {
+            let wait_ns = bloodrun_tui.compute_wait_ns_full(state.stream_dirty, bloodrun_tui.confirm_armed_at(state), rt.keys.deadline, std.perf.now_ns(), state.next_stream_paint_ns)
+            let orch_tasks_present = for t in ort.view.tasks {
+                if !t.id.starts_with("sa-") { break true }
+            } else { false }
+            if agents_open || orch_tasks_present || subagents_any_live(subagent_items.clone()) {
                 if wait_ns < 0i64 || wait_ns > 50_000_000i64 {
                     wait_ns = 50_000_000i64
                 }
@@ -3985,6 +4492,29 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                 let rwait: i64 = if rnow >= redraw_at_ns { 0i64 } else { (redraw_at_ns - rnow).to_i64() }
                 if wait_ns < 0i64 || rwait < wait_ns {
                     wait_ns = rwait
+                }
+            }
+            if state.jobs.is_empty() {
+                live_jobs = []
+            }
+            if !live_jobs.is_empty() {
+                let now_j = std.perf.now_ns()
+                if now_j >= next_job_look_ns {
+                    let left: Vec<tools.RunningJob> = []
+                    for j in live_jobs {
+                        if !tools.job_has_ended(j) {
+                            left.push(j.clone())
+                        }
+                    }
+                    if left.len() != live_jobs.len() {
+                        show_jobs(mut state, left)
+                        live_jobs = left
+                    }
+                    next_job_look_ns = now_j + 1_000_000_000u64
+                }
+                let jwait: i64 = if state.input_dirty { 0i64 } else { (next_job_look_ns - now_j).to_i64() }
+                if wait_ns < 0i64 || jwait < wait_ns {
+                    wait_ns = jwait
                 }
             }
             let mcp_live = false
@@ -4029,7 +4559,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                 if nws.ws_col > 0u16 && nws.ws_row > 0u16 {
                     rt.resize(nws.ws_col, nws.ws_row)
                     agents_rt.resize(nws.ws_col, nws.ws_row)
-                    ort.resize(nws.ws_col, nws.ws_row)
+                    bloodrun_tui.agents_fit(mut ort.view, state, nws.ws_col, nws.ws_row)
                     bloodrun_tui.resize_session(mut state, nws.ws_col, nws.ws_row)
                     let (sp_after_rsz, sp_rsz_dirty) = orch_pane_resize(move signin_pane, nws.ws_col, nws.ws_row)
                     signin_pane = move sp_after_rsz
@@ -4080,7 +4610,6 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                         .Some(burst) => {
                             let extra_cmds = extra_slash_names(plugin_cmd_names.view_of(), own_commands.commands.view_of())
                             if drag_burst_paths_only(mut state, burst, extra_cmds.view_of()) {
-                                register_from_state(state, attach_reg)
                                 changed = true
                                 events.clear()
                             }
@@ -4146,13 +4675,16 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                         terminal.Event.Key { code, mods, kind, .. } => {
                             if kind != terminal.KEY_RELEASE && (mods & terminal.MOD_CTRL) != 0u8 && (code == 103u32 || code == 71u32) {
                                 agents_open = !agents_open
+                                bloodrun_tui.disarm_stop(mut state)
                                 agents_cmd_buf = ""
                                 if agents_open {
+                                    let _ = h.write(std.bytes.of_str("\u{1b}[0m\u{1b}[2J").view_of())
                                     orch_refresh_view(mut ort, state)
-                                    ort.resize(state.cols, state.rows)
+                                    bloodrun_tui.agents_fit(mut ort.view, state, state.cols, state.rows)
                                     agents_rt = tui.Runtime.new<bloodrun_tui.AgentsMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
                                     agents_dirty = true
                                 } else {
+                                    let _ = h.write(std.bytes.of_str("\u{1b}[0m\u{1b}[2J").view_of())
                                     rt = tui.Runtime.new<bloodrun_tui.UiMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
                                     state.input_dirty = true
                                 }
@@ -4168,6 +4700,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                         match ev {
                             terminal.Event.Key { code, mods, kind, .. } => {
                                 if kind != terminal.KEY_RELEASE {
+                                    bloodrun_tui.disarm_stop(mut state)
                                     let hc = (mods & terminal.MOD_CTRL) != 0u8
                                     let ha = (mods & terminal.MOD_ALT) != 0u8
                                     let hs = (mods & terminal.MOD_SUPER) != 0u8
@@ -4196,6 +4729,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         if kind == terminal.KEY_PRESS {
                                             if code == terminal.KEY_ESCAPE {
                                                 agents_cmd_buf = ""
+                                                state.esc_closed_at_ns = ev_t0
                                                 agents_dirty = true
                                             } else if code == terminal.KEY_ENTER {
                                                 let cmd = agents_cmd_buf.trim()
@@ -4207,7 +4741,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                                 agents_dirty = true
                                             } else if code == terminal.KEY_BACKSPACE {
                                                 if !agents_cmd_buf.is_empty() {
-                                                    agents_cmd_buf = agents_cmd_buf[0..agents_cmd_buf.len() - 1u64].clone()
+                                                    let cut = agents_cmd_buf.floor_char_boundary(agents_cmd_buf.len() - 1u64)
+                                                    agents_cmd_buf = agents_cmd_buf[0..cut].clone()
                                                 }
                                                 agents_dirty = true
                                             } else if code < 128u32 && bloodrun_tui.is_text_code(code) && !hc && !ha && !hs {
@@ -4243,12 +4778,26 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 }
                             },
                             terminal.Event.Mouse { kind, .. } => {
-                                if state.config.mouse && kind == terminal.MOUSE_PRESS {
+                                if state.config.mouse && kind == terminal.MOUSE_MOVE {
+                                    let before = agents_rt.hovered_id()
+                                    let _ = agents_rt.route_event(ev)
+                                    if agents_rt.hovered_id() != before {
+                                        agents_dirty = true
+                                    }
+                                } else if state.config.mouse && kind == terminal.MOUSE_PRESS {
+                                    bloodrun_tui.disarm_stop(mut state)
                                     match agents_rt.route_event(ev) {
                                         .Some(msg_ix) => {
                                             match agents_rt.msg_at(msg_ix) {
                                                 .Some(msg) => {
-                                                    let _ = ort.handle_msg(msg)
+                                                    if msg is .Frame { msg: frame_msg } {
+                                                        // The open chat's own tab, and any other control of
+                                                        // the frame, leads back to the chat screen.
+                                                        agents_open = false
+                                                        let _ = bloodrun_tui.handle_msg(mut state, frame_msg, ev_t0)
+                                                    } else {
+                                                        let _ = ort.handle_msg(msg)
+                                                    }
                                                     agents_dirty = true
                                                     for hr in ort.drain_host_requests() {
                                                         let _ = orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, cwd, state.cols, state.rows)
@@ -4271,12 +4820,19 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                             terminal.Event.Focus { gained } => {
                                 focus_state = if gained { .Focused } else { .Unfocused }
                                 state.focused = gained
+                                if !gained {
+                                    let hb = agents_rt.hovered_id()
+                                    agents_rt.clear_hover()
+                                    if agents_rt.hovered_id() != hb {
+                                        agents_dirty = true
+                                    }
+                                }
                             },
                             _ => (),
                         }
                         if agents_open && agents_dirty {
                             agents_dirty = false
-                            render_agents_focused(mut agents_rt, ort.view, ev_t0)
+                            render_agents_focused(mut agents_rt, state, ort.view, ev_t0)
                             if !agents_rt.flush(mut h) {
                                 exit_code = 1u8
                                 break
@@ -4298,6 +4854,11 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                             focus_state = if gained { .Focused } else { .Unfocused }
                             state.focused = gained
                             if !gained {
+                                let hb = rt.hovered_id()
+                                rt.clear_hover()
+                                if rt.hovered_id() != hb {
+                                    state.input_dirty = true
+                                }
                                 let _ = bloodrun_tui.flush_reveal(mut state)
                             }
                             if state.working {
@@ -4325,24 +4886,43 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 changed = true
                             }
                         },
-                        terminal.Event.Mouse { kind, col, row, .. } => {
-                            if state.config.mouse && kind == terminal.MOUSE_PRESS {
-                                match rt.route_event(ev) {
-                                    .Some(msg_ix) => {
-                                        match rt.msg_at(msg_ix) {
-                                            .Some(msg) => {
-                                                if bloodrun_tui.handle_msg(mut state, msg, ev_t0) {
-                                                    changed = true
-                                                }
-                                            },
-                                            .None => (),
-                                        }
-                                    },
-                                    .None => (),
+                        terminal.Event.Mouse { kind, button, col, row, .. } => {
+                            let drag_sel = state.chat_dragging || state.chat_press_pos is .Some || state.composer.dragging || state.dragging_scrollbar || state.dragging_panel_edge || state.rail_dragging
+                            if state.config.mouse && kind == terminal.MOUSE_MOVE {
+                                if !drag_sel {
+                                    let before = rt.hovered_id()
+                                    let _ = rt.route_event(ev)
+                                    if rt.hovered_id() != before {
+                                        state.input_dirty = true
+                                    }
                                 }
-                            }
-                            if bloodrun_tui.handle_mouse_event_at(mut state, kind, col.to_u16(), row.to_u16(), ev_t0) {
-                                changed = true
+                            } else {
+                                if state.config.mouse && kind == terminal.MOUSE_PRESS {
+                                    match rt.route_event(left_click_of(ev)) {
+                                        .Some(msg_ix) => {
+                                            match rt.msg_at(msg_ix) {
+                                                .Some(msg) => {
+                                                    if bloodrun_tui.msg_for_button(msg, button) is .Some(m) && bloodrun_tui.handle_msg(mut state, m, ev_t0) {
+                                                        changed = true
+                                                    }
+                                                },
+                                                .None => (),
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                                let scroll_before = state.vlist.offset()
+                                if bloodrun_tui.handle_mouse_event_at(mut state, kind, col.to_u16(), row.to_u16(), ev_t0) {
+                                    changed = true
+                                }
+                                if state.vlist.offset() != scroll_before || kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                                    let hb = rt.hovered_id()
+                                    rt.clear_hover()
+                                    if rt.hovered_id() != hb {
+                                        state.input_dirty = true
+                                    }
+                                }
                             }
                         },
                         _ => {
@@ -4353,13 +4933,14 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                             let hc = (mods & terminal.MOD_CTRL) != 0u8
                                             let ha = (mods & terminal.MOD_ALT) != 0u8
                                             let hs = (mods & terminal.MOD_SUPER) != 0u8
-                                            if code == terminal.KEY_ESCAPE {
+                                            if code == terminal.KEY_ESCAPE && kind != terminal.KEY_REPEAT {
                                                 clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
                                                 if state.first_run_screen.updating_key {
                                                     bloodrun_tui.back_to_providers(mut state)
                                                 } else {
                                                     state.first_run_screen.step = .Menu
                                                 }
+                                                state.esc_closed_at_ns = ev_t0
                                                 changed = true
                                             } else if code == terminal.KEY_ENTER {
                                                 let env_name = state.first_run_screen.provider_env_name.clone()
@@ -4384,9 +4965,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                             let hc = (mods & terminal.MOD_CTRL) != 0u8
                                             let ha = (mods & terminal.MOD_ALT) != 0u8
                                             let hs = (mods & terminal.MOD_SUPER) != 0u8
-                                            if code == terminal.KEY_ESCAPE {
+                                            if code == terminal.KEY_ESCAPE && kind != terminal.KEY_REPEAT {
                                                 bloodrun_tui.web_key_clear(mut state, mut web_key_buf)
                                                 state.web_screen.step = bloodrun_tui.WEB_STEP_PICK
+                                                state.esc_closed_at_ns = ev_t0
                                                 changed = true
                                             } else if code == terminal.KEY_ENTER {
                                                 bloodrun_tui.web_key_submit(mut state, mut web_key_buf)
@@ -4409,9 +4991,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                             let hc = (mods & terminal.MOD_CTRL) != 0u8
                                             let ha = (mods & terminal.MOD_ALT) != 0u8
                                             let hs = (mods & terminal.MOD_SUPER) != 0u8
-                                            if code == terminal.KEY_ESCAPE {
+                                            if code == terminal.KEY_ESCAPE && kind != terminal.KEY_REPEAT {
                                                 bloodrun_tui.web_key_clear(mut state, mut web_key_buf)
                                                 state.web_screen.step = bloodrun_tui.WEB_STEP_PICK
+                                                state.esc_closed_at_ns = ev_t0
                                                 changed = true
                                             } else if code == terminal.KEY_ENTER {
                                                 let _ = bloodrun_tui.web_url_submit(mut state)
@@ -4427,12 +5010,28 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                     },
                                     _ => (),
                                 }
-                            } else if bloodrun_tui.handle_event(mut state, ev, ev_t0) {
-                                changed = true
+                            } else {
+                                state.current_wall_ms = session.now_ms()
+                                let scroll_before = state.vlist.offset()
+                                if bloodrun_tui.handle_event(mut state, ev, ev_t0) {
+                                    changed = true
+                                }
+                                if state.vlist.offset() != scroll_before {
+                                    let hb = rt.hovered_id()
+                                    rt.clear_hover()
+                                    if rt.hovered_id() != hb {
+                                        state.input_dirty = true
+                                    }
+                                }
                             }
                         },
                     }
-                    register_from_state(state, attach_reg)
+                    let pdf_slots = if pdf_jobs_in_flight < PDF_JOBS_IN_FLIGHT_MAX { PDF_JOBS_IN_FLIGHT_MAX - pdf_jobs_in_flight } else { 0u64 }
+                    let pdf_sent = dispatch_pdf_jobs(mut state, sys_sink.share(), settings.clone(), pdf_slots)
+                    if pdf_sent > 0u64 {
+                        pdf_jobs_in_flight += pdf_sent
+                        changed = true
+                    }
                     if state.first_run_screen.submit_key_clicked {
                         state.first_run_screen.submit_key_clicked = false
                         if state.active_screen == .FirstRun && state.first_run_screen.step == .ApiKeyInput {
@@ -4446,10 +5045,15 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                         let go_tab: Option<bloodrun_tui.SessionTab> = .None
                         let close_left = false
                         match a {
+                            .RemoveAttachment { number } => {
+                                remove_attachment_record(attach_reg, number)
+                                changed = true
+                            },
                             .SendPrompt { text } => {
+                                let live_atts = state.attachments.clone()
                                 consume_state_attachments(mut state, attach_reg)
                                 let send_text = text.clone()
-                                let shown = text.clone()
+                                let shown = bloodrun_tui.attachment_labels_for_text(text.clone(), live_atts.view_of())
                                 let handled = false
                                 match plan_slash(text.clone(), own_commands.clone(), plugin_cmd_names.clone(), session_catalog.clone()) {
                                     .Plugin { name, args, shown: pshown } => {
@@ -4459,7 +5063,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         }
                                     },
                                     .Prompt { shown: pshown, text: ptext } => {
-                                        shown = pshown
+                                        shown = bloodrun_tui.attachment_labels_for_text(pshown.clone(), live_atts.view_of())
                                         send_text = ptext
                                     },
                                     .Plain => {},
@@ -4482,14 +5086,16 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         let _ = bloodrun_tui.push_inline_row(mut state, "No model connected yet. Connect a provider, then send this again.", bloodrun_tui.KIND_ERROR)
                                         bloodrun_tui.restore_composer_text(mut state, text.clone())
                                         bloodrun_tui.open_first_run(mut state)
+                                        sync_provider_name_lists(mut state, settings.clone())
                                     }
                                 }
                                 changed = true
                             },
                             .QueuePrompt { text } => {
+                                let live_atts = state.attachments.clone()
                                 consume_state_attachments(mut state, attach_reg)
                                 let send_text = text.clone()
-                                let shown = text.clone()
+                                let shown = bloodrun_tui.attachment_labels_for_text(text.clone(), live_atts.view_of())
                                 let handled = false
                                 match plan_slash(text.clone(), own_commands.clone(), plugin_cmd_names.clone(), session_catalog.clone()) {
                                     .Plugin { name, args, shown: pshown } => {
@@ -4499,7 +5105,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         }
                                     },
                                     .Prompt { shown: pshown, text: ptext } => {
-                                        shown = pshown
+                                        shown = bloodrun_tui.attachment_labels_for_text(pshown.clone(), live_atts.view_of())
                                         send_text = ptext
                                     },
                                     .Plain => {},
@@ -4571,11 +5177,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                     pending_open_chat = .None
                                     flag_set(cancel_req, true)
                                     cancel_csrc_slot(csrc_slot)
-                                    if state.pending_approval is .Some(req) {
-                                        send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
-                                        state.pending_approval = .None
-                                        bloodrun_tui.refresh_viewport_h(mut state)
-                                    }
+                                    deny_pending_approvals(mut state, mut approval_queue, rep_sink_slot)
                                     cancel_pending_question(mut state, rep_sink_slot)
                                     let _ = bloodrun_tui.push_inline_row(mut state, "stopping the current turn before starting a new chat", bloodrun_tui.KIND_NOTE)
                                 } else if model_switch_running {
@@ -4597,6 +5199,18 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                             .CloseTab => {
                                 go_tab = bloodrun_tui.tab_beside_active(state)
                                 close_left = true
+                                if active_turn_running && !model_switch_running && go_tab is .Some(next) {
+                                    // Asked twice already: stop the answer, then go to the next tab.
+                                    pending_open_chat = .Some((next.id.clone(), if next.cwd.is_empty() { cwd.clone() } else { next.cwd.clone() }))
+                                    pending_new_chat = false
+                                    closing_tab = current_sid.clone()
+                                    go_tab = .None
+                                    flag_set(cancel_req, true)
+                                    cancel_csrc_slot(csrc_slot)
+                                    deny_pending_approvals(mut state, mut approval_queue, rep_sink_slot)
+                                    cancel_pending_question(mut state, rep_sink_slot)
+                                    changed = true
+                                }
                             },
                             .OpenChat { id, cwd: target_cwd } => {
                                 if id == current_sid {
@@ -4607,11 +5221,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                     pending_new_chat = false
                                     flag_set(cancel_req, true)
                                     cancel_csrc_slot(csrc_slot)
-                                    if state.pending_approval is .Some(req) {
-                                        send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
-                                        state.pending_approval = .None
-                                        bloodrun_tui.refresh_viewport_h(mut state)
-                                    }
+                                    deny_pending_approvals(mut state, mut approval_queue, rep_sink_slot)
                                     cancel_pending_question(mut state, rep_sink_slot)
                                     let _ = bloodrun_tui.push_inline_row(mut state, "stopping the current turn before opening that chat", bloodrun_tui.KIND_NOTE)
                                 } else if model_switch_running {
@@ -4680,11 +5290,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         pending_after_stop = .Some(action.clone())
                                         state.status_note = "stopping"
                                         flag_set(cancel_req, true)
-                                        if state.pending_approval is .Some(req) {
-                                            send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
-                                            state.pending_approval = .None
-                                            bloodrun_tui.refresh_viewport_h(mut state)
-                                        }
+                                        deny_pending_approvals(mut state, mut approval_queue, rep_sink_slot)
                                         cancel_pending_question(mut state, rep_sink_slot)
                                         cancel_csrc_slot(csrc_slot)
                                     } else if has_loop {
@@ -4712,6 +5318,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                     let entries = build_model_entries(settings.clone(), cache.clone(), model_lists.clone(), state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
                                     let ms_new = bloodrun_tui.ModelSwitchState.new(entries.clone())
                                     ms_new.current_provider = state.model_screen.current_provider.clone()
+                                    ms_new.current_provider_label = provider_shown_name(settings.clone(), state.model_screen.current_provider.clone())
                                     ms_new.current_model = state.model_screen.current_model.clone()
                                     ms_new.current_price = state.model_screen.current_price
                                     for e in entries {
@@ -4779,6 +5386,15 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         let _ = bloodrun_tui.push_inline_row(mut state, "No model connected yet. Type /connect to connect a provider.", bloodrun_tui.KIND_ERROR)
                                     }
                                     changed = true
+                                } else if id.starts_with("plugin-theme:") {
+                                    let tname = id[13u64..id.len()].clone()
+                                    let _ = bloodrun_tui.apply_plugin_theme(mut state, tname);
+                                    theme_touched = true
+                                    ort.view.palette = state.palette.clone()
+                                    if agents_open {
+                                        agents_dirty = true
+                                    }
+                                    changed = true
                                 } else if id.starts_with("plugin:") {
                                     let pname = id[7u64..id.len()].clone()
                                     if job_sink.try_send(WorkerJob.RunPluginCommand { name: pname, args: "".clone(), shown: slash.clone() }).is_err() {
@@ -4805,6 +5421,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         let _ = bloodrun_tui.push_inline_row(mut state, "No model connected yet. Type /connect to connect a provider.", bloodrun_tui.KIND_ERROR)
                                         bloodrun_tui.restore_composer_text(mut state, slash.clone())
                                         bloodrun_tui.open_first_run(mut state)
+                                        sync_provider_name_lists(mut state, settings.clone())
                                     }
                                     changed = true
                                 }
@@ -4814,11 +5431,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                     pending_after_stop = .Some("undo".clone())
                                     state.status_note = "stopping"
                                     flag_set(cancel_req, true)
-                                    if state.pending_approval is .Some(req) {
-                                        send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
-                                        state.pending_approval = .None
-                                        bloodrun_tui.refresh_viewport_h(mut state)
-                                    }
+                                    deny_pending_approvals(mut state, mut approval_queue, rep_sink_slot)
                                     cancel_pending_question(mut state, rep_sink_slot)
                                     cancel_csrc_slot(csrc_slot)
                                 } else if has_loop {
@@ -4832,11 +5445,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                             },
                             .StopTurn => {
                                 flag_set(cancel_req, true)
-                                if state.pending_approval is .Some(req) {
-                                    send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
-                                    state.pending_approval = .None
-                                    bloodrun_tui.refresh_viewport_h(mut state)
-                                }
+                                deny_pending_approvals(mut state, mut approval_queue, rep_sink_slot)
                                 cancel_pending_question(mut state, rep_sink_slot)
                                 cancel_csrc_slot(csrc_slot)
                                 changed = true
@@ -4849,12 +5458,13 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 let allow = answer != bloodrun_tui.ApprovalAnswer.Deny
                                 let always = answer is bloodrun_tui.ApprovalAnswer.AlwaysAllow { .. }
                                 let asked = state.answered_approval
-                                if answer is bloodrun_tui.ApprovalAnswer.AlwaysAllow { rule } && (rule.starts_with("mcp(") || rule.starts_with("web_")) {
+                                if answer is bloodrun_tui.ApprovalAnswer.AlwaysAllow { rule } && (rule.starts_with("mcp(") || rule.starts_with("web_") || rule.starts_with("computer(")) {
                                     match config.add_allow_rule(setup.user_cfg.clone(), rule.clone()) {
                                         .Ok(line) => {
                                             let _ = bloodrun_tui.push_inline_row(mut state, plain_text(line), bloodrun_tui.KIND_NOTE)
                                         },
                                         .Err(msg) => {
+                                            log_save_failure(settings.log_enabled, "allow rule", msg.clone())
                                             let _ = bloodrun_tui.push_inline_row(mut state, "allowed for this session; could not save it: ${plain_text(msg)}", bloodrun_tui.KIND_ERROR)
                                         },
                                     }
@@ -4897,12 +5507,22 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 changed = true
                             },
                             .CycleTheme => {
+                                theme_touched = true
                                 state.stream_dirty = true
                                 state.input_dirty = true
+                                ort.view.palette = state.palette.clone()
+                                if agents_open {
+                                    agents_dirty = true
+                                }
                                 changed = true
                             },
                             .SetTheme { theme } => {
+                                theme_touched = true
                                 bloodrun_tui.apply_theme_choice(mut state, theme)
+                                ort.view.palette = state.palette.clone()
+                                if agents_open {
+                                    agents_dirty = true
+                                }
                                 changed = true
                             },
                             .ToggleLite => {
@@ -4946,9 +5566,12 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 bloodrun_tui.open_extensions_screen(mut state, ext_tab)
                                 changed = true
                             },
-                            .OpenAgentTab { id, tab: _ } => {
+                            .OpenAgent { id } | .OpenAgentTab { id, tab: _ } => {
                                 state.panel_open = true
-                                let _ = id
+                                if bloodrun_tui.agents_task_index_by_id(ort.view, id) is .Some(at) {
+                                    ort.view.selected = at
+                                    ort.view.selected_task_id = id.clone()
+                                }
                                 changed = true
                             },
                             .DiscardAgent { id } => {
@@ -4963,12 +5586,52 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 }
                                 changed = true
                             },
-                            .McpAdd { name, scope: _, transport: _, command: _ } => {
-                                state.extensions_screen.status_note = "Added ${plain_text(name)} (restart session or edit mcp settings to persist)"
+                            .McpAdd { name, scope, transport, command } => {
+                                let target_cfg = if scope == "repo" && setup.project_trusted && !core.is_home_project(cwd.clone()) {
+                                    config.project_config_path(cwd.clone())
+                                } else {
+                                    config.user_config_path() ?? ""
+                                }
+                                if scope == "repo" && !setup.project_trusted {
+                                    state.extensions_screen.status_note = "Trust this folder first (/trust) or pick [user] scope."
+                                } else {
+                                    match config.save_mcp_server(target_cfg.clone(), name.clone(), transport.clone(), command.clone()) {
+                                        .Ok(written) => {
+                                            let (servers, _probs) = load_mcp_for_setup(cwd.clone(), setup.allow_agents_md)
+                                            if has_loop {
+                                                let _ = job_sink.try_send(WorkerJob.McpReload)
+                                            } else {
+                                                bloodrun_tui.set_mcp_screen_data(mut state, unstarted_rows(servers), mcp_settings_path(), "")
+                                            }
+                                            state.extensions_screen.status_note = "Saved ${plain_text(name)} to ${core.short_home_text(written)}"
+                                        },
+                                        .Err(err) => {
+                                            state.extensions_screen.status_note = "Could not save ${plain_text(name)}: ${plain_text(err)}"
+                                        },
+                                    }
+                                }
                                 changed = true
                             },
-                            .McpRemove { name, scope: _ } => {
-                                state.extensions_screen.status_note = "Removed ${plain_text(name)} from view (edit mcp settings to persist)"
+                            .McpRemove { name, scope } => {
+                                let target_cfg = if scope == "repo" && setup.project_trusted && !core.is_home_project(cwd.clone()) {
+                                    config.project_config_path(cwd.clone())
+                                } else {
+                                    config.user_config_path() ?? ""
+                                }
+                                match config.remove_mcp_server(target_cfg, name.clone()) {
+                                    .Ok(written) => {
+                                        let (servers, _probs) = load_mcp_for_setup(cwd.clone(), setup.allow_agents_md)
+                                        if has_loop {
+                                            let _ = job_sink.try_send(WorkerJob.McpReload)
+                                        } else {
+                                            bloodrun_tui.set_mcp_screen_data(mut state, unstarted_rows(servers), mcp_settings_path(), "")
+                                        }
+                                        state.extensions_screen.status_note = "Removed ${plain_text(name)} from ${core.short_home_text(written)}"
+                                    },
+                                    .Err(err) => {
+                                        state.extensions_screen.status_note = "Could not remove ${plain_text(name)}: ${plain_text(err)}"
+                                    },
+                                }
                                 changed = true
                             },
                             .SkillToggle { name, scope: _ } => {
@@ -4982,31 +5645,69 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 changed = true
                             },
                             .SkillAdd { name, scope, description } => {
-                                state.extensions_screen.skills.push(bloodrun_tui.SkillItemRow {
-                                    name: plain_text(name),
-                                    description: plain_text(description),
-                                    scope: plain_text(scope),
-                                    path: "",
-                                    enabled: true,
-                                    status: "added (session)",
-                                    trusted: true,
-                                })
-                                state.extensions_screen.status_note = "Added skill ${plain_text(name)} (session)"
+                                let clean_name = name.trim().clone()
+                                if !context.valid_name(clean_name.clone()) {
+                                    state.extensions_screen.status_note = "Invalid skill name '${plain_text(clean_name)}' (letters, digits, -, _, .)"
+                                } else {
+                                    let base_skills = if scope == "repo" && setup.project_trusted && !core.is_home_project(cwd.clone()) {
+                                        std.path.join(cwd.clone(), ".bloodrun/skills")
+                                    } else {
+                                        core.skills_dir() ?? ""
+                                    }
+                                    if scope == "repo" && !setup.project_trusted {
+                                        state.extensions_screen.status_note = "Trust this folder first (/trust) or pick [user] scope."
+                                    } else if base_skills.is_empty() {
+                                        state.extensions_screen.status_note = "No user skills folder available."
+                                    } else {
+                                        let dir = std.path.join(base_skills, clean_name.clone())
+                                        let file = std.path.join(dir.clone(), "SKILL.md")
+                                        let desc = description.trim().clone()
+                                        let safe_desc = if desc.is_empty() { "Custom skill." } else { desc }
+                                        let body = "---\nname: ${clean_name}\ndescription: ${safe_desc}\n---\n\n# ${clean_name}\n\n${safe_desc}\n"
+                                        let _ = try std.sys.Fs.make_dir_all(dir)
+                                        match try std.sys.Fs.write(file.clone(), std.bytes.of_str(body)) {
+                                            .Ok(_) => {
+                                                refresh_ext_skills(mut state, cwd.clone(), setup.allow_agents_md, settings.skills.paths.clone())
+                                                state.extensions_screen.status_note = "Saved skill ${plain_text(clean_name)} to ${core.short_home_text(file)}"
+                                            },
+                                            .Err(_) => {
+                                                state.extensions_screen.status_note = "Could not write skill ${plain_text(clean_name)}"
+                                            },
+                                        }
+                                    }
+                                }
                                 changed = true
                             },
-                            .SkillRemove { name, scope: _ } => {
-                                let kept: Vec<bloodrun_tui.SkillItemRow> = []
-                                for sk in state.extensions_screen.skills {
-                                    if sk.name != name { kept.push(sk.clone()) }
+                            .SkillRemove { name, scope } => {
+                                let clean_name = name.trim().clone()
+                                if clean_name == context.BUILTIN_HELP_NAME {
+                                    state.extensions_screen.status_note = "Built-in skill bloodrun-help cannot be removed."
+                                } else if !context.valid_name(clean_name.clone()) {
+                                    state.extensions_screen.status_note = "Invalid skill name '${plain_text(clean_name)}'"
+                                } else {
+                                    let base_skills = if scope == "repo" && setup.project_trusted && !core.is_home_project(cwd.clone()) {
+                                        std.path.join(cwd.clone(), ".bloodrun/skills")
+                                    } else {
+                                        core.skills_dir() ?? ""
+                                    }
+                                    if !base_skills.is_empty() {
+                                        let dir = std.path.join(base_skills, clean_name.clone())
+                                        let file = std.path.join(dir.clone(), "SKILL.md")
+                                        let _ = try std.sys.Fs.remove(file)
+                                        let _ = try std.sys.Fs.remove(dir)
+                                        refresh_ext_skills(mut state, cwd.clone(), setup.allow_agents_md, settings.skills.paths.clone())
+                                        state.extensions_screen.status_note = "Removed skill ${plain_text(clean_name)} (new chat drops it from prompt)"
+                                    } else {
+                                        state.extensions_screen.status_note = "No skills folder available."
+                                    }
                                 }
-                                state.extensions_screen.skills = kept
-                                state.extensions_screen.status_note = "Removed skill ${plain_text(name)} (session)"
                                 changed = true
                             },
                             .SwitchModel => {
                                 let entries = build_model_entries(settings, cache, model_lists, state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
                                 let ms_new = bloodrun_tui.ModelSwitchState.new(entries)
                                 ms_new.current_provider = state.model_screen.current_provider.clone()
+                                ms_new.current_provider_label = provider_shown_name(settings.clone(), state.model_screen.current_provider.clone())
                                 ms_new.current_model = state.model_screen.current_model.clone()
                                 ms_new.current_price = state.model_screen.current_price
                                 ms_new.cached_tokens = state.usage.cache_read
@@ -5048,7 +5749,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 if has_loop {
                                     if active_turn_running || model_switch_running {
                                         pending_model_switch = .Some((sp.clone(), sm.clone(), summarize_first))
-                                        let _ = bloodrun_tui.push_inline_row(mut state, "model switch to ${plain_text(sp)}/${plain_text(sm)} will apply after this turn", bloodrun_tui.KIND_NOTE)
+                                        let p_show = provider_message_name(settings.clone(), sp.clone())
+                                        let _ = bloodrun_tui.push_inline_row(mut state, "model switch to ${plain_text(p_show)}/${plain_text(sm)} will apply after this turn", bloodrun_tui.KIND_NOTE)
                                     } else {
                                         model_switch_running = true
                                         if summarize_first {
@@ -5069,7 +5771,16 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 changed = true
                             },
                             .McpRestart { server } => {
-                                if has_loop {
+                                if server.is_empty() {
+                                    let (servers, _probs) = load_mcp_for_setup(cwd.clone(), setup.allow_agents_md)
+                                    refresh_ext_skills(mut state, cwd.clone(), setup.allow_agents_md, settings.skills.paths.clone())
+                                    if has_loop {
+                                        let _ = job_sink.try_send(WorkerJob.McpReload)
+                                    } else {
+                                        bloodrun_tui.set_mcp_screen_data(mut state, unstarted_rows(servers), mcp_settings_path(), "Reloaded from config")
+                                    }
+                                    state.extensions_screen.status_note = "Reloaded MCP servers & skills from disk"
+                                } else if has_loop {
                                     let _ = job_sink.try_send(WorkerJob.McpRestart { server: server.clone() })
                                 } else {
                                     bloodrun_tui.set_mcp_note(mut state, "start a session first to run MCP servers")
@@ -5084,10 +5795,55 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 }
                                 changed = true
                             },
+                            .McpSignIn { server } => {
+                                if signin_running {
+                                    bloodrun_tui.mcp_sign_in_not_started(mut state, server.clone(), "a sign-in is already in progress; wait for it to finish")
+                                } else {
+                                    let info: Option<(str, str)> = mcp_signin_target(setup.mcp_servers.clone(), server.clone())
+                                    match info {
+                                        .Some((url, client_id)) => {
+                                            if signin_sink.try_send(SignInCommand.Start { server: server.clone(), url: url.clone(), client_id: client_id.clone() }).is_ok() {
+                                                signin_running = true
+                                                bloodrun_tui.set_mcp_note(mut state, "Opening the browser to sign in to ${plain_text(server.clone())}...")
+                                            } else {
+                                                bloodrun_tui.mcp_sign_in_not_started(mut state, server.clone(), "sign-in could not start; try again")
+                                            }
+                                        },
+                                        .None => {
+                                            bloodrun_tui.mcp_sign_in_not_started(mut state, server.clone(), "this server has no remote address to sign in to")
+                                        },
+                                    }
+                                }
+                                changed = true
+                            },
+                            .McpSignOut { server } => {
+                                if has_loop {
+                                    let _ = job_sink.try_send(WorkerJob.McpSignOut { server: server.clone() })
+                                } else {
+                                    match mcp_signin_target(setup.mcp_servers.clone(), server.clone()) {
+                                        .Some((url, _)) => {
+                                            if signin_sink.try_send(SignInCommand.SignOut { server: server.clone(), url: url.clone() }).is_ok() {
+                                                bloodrun_tui.set_mcp_note(mut state, "Signing out of ${plain_text(server.clone())}...")
+                                            } else {
+                                                bloodrun_tui.set_mcp_note(mut state, "sign-out could not start; try again")
+                                            }
+                                        },
+                                        .None => {
+                                            bloodrun_tui.set_mcp_note(mut state, "this server has no remote address to sign out of")
+                                        },
+                                    }
+                                }
+                                changed = true
+                            },
                             .CloseScreen => {
                                 clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
                                 bloodrun_tui.web_key_clear(mut state, mut web_key_buf)
-                                cancel_csrc_slot(csrc_slot)
+                                // A screen closed by the app also keeps the next Esc from arming stop.
+                                state.esc_closed_at_ns = ev_t0
+                                // Closing a screen stops a model list fetch, never a running turn.
+                                if !active_turn_running {
+                                    cancel_csrc_slot(csrc_slot)
+                                }
                                 changed = true
                             },
                             .WebSearchSave { search, key, url } => {
@@ -5106,6 +5862,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                             key_note = "Key saved in ${short_home(path, state.home_dir.clone())}, readable only by you."
                                         },
                                         .Err(msg) => {
+                                            log_save_failure(settings.log_enabled, "web key", msg.clone())
                                             let env_name = tools.web_env_name(search)
                                             saved_ref = if !env_name.is_empty() { "env:${env_name}" } else { "".clone() }
                                             runtime_key = typed.clone()
@@ -5133,13 +5890,17 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                             let _ = bloodrun_tui.push_inline_row(mut state, plain_text(key_problem), bloodrun_tui.KIND_ERROR)
                                         }
                                     },
-                                    .Err(msg) => state.web_screen.error = plain_text(msg),
+                                    .Err(msg) => {
+                                        log_save_failure(settings.log_enabled, "web settings", msg.clone())
+                                        state.web_screen.error = plain_text(msg)
+                                    },
                                 }
                                 changed = true
                             },
                             .OpenProviders => {
                                 if !open_saved_providers(mut state, settings) {
                                     bloodrun_tui.open_first_run(mut state)
+                                    sync_provider_name_lists(mut state, settings.clone())
                                 }
                                 changed = true
                             },
@@ -5148,6 +5909,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 if pix < state.first_run_screen.saved_providers.len() {
                                     let prov = state.first_run_screen.saved_providers[pix].clone()
                                     state.first_run_screen.provider_id = prov.id.clone()
+                                    state.first_run_screen.provider_display = prov.display_name.clone()
                                     state.first_run_screen.api_key_provider = prov.name.clone()
                                     state.first_run_screen.provider_wire = prov.wire
                                     state.first_run_screen.custom_url = prov.url.clone()
@@ -5180,7 +5942,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                     } else {
                                         match config.save_saved_key(provider_id.clone(), key.clone()) {
                                             .Ok(_) => new_ref = "saved:${provider_id}",
-                                            .Err(msg) => state.first_run_screen.notice = "Nothing changed: could not save the key: ${plain_text(msg)}",
+                                            .Err(msg) => {
+                                                log_save_failure(settings.log_enabled, "saved key", msg.clone())
+                                                state.first_run_screen.notice = "Nothing changed: could not save the key: ${plain_text(msg)}"
+                                            },
                                         }
                                     }
                                     if !new_ref.is_empty() {
@@ -5213,8 +5978,59 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 state.input_dirty = true
                                 changed = true
                             },
+                            .RenameProvider { provider_id, name } => {
+                                match config.save_provider_name(setup.user_cfg.clone(), provider_id.clone(), name.clone()) {
+                                    .Ok(_) => {
+                                        let safe = plain_text(name.clone())
+                                        match settings.providers.lookup(provider_id.clone()) {
+                                            .Some(entry) => {
+                                                let updated = entry.clone()
+                                                updated.name = safe.clone()
+                                                settings.providers.insert(provider_id.clone(), updated)
+                                            },
+                                            .None => {},
+                                        }
+                                        for i in 0u64..state.first_run_screen.saved_providers.len() {
+                                            if state.first_run_screen.saved_providers[i].id == provider_id {
+                                                state.first_run_screen.saved_providers[i].name = safe.clone()
+                                                state.first_run_screen.saved_providers[i].display_name = safe.clone()
+                                            }
+                                        }
+                                        for i in 0u64..state.model_screen.models.len() {
+                                            if state.model_screen.models[i].provider == provider_id {
+                                                state.model_screen.models[i].provider_label = safe.clone()
+                                            }
+                                        }
+                                        if state.model_screen.current_provider == provider_id {
+                                            state.model_screen.current_provider_label = safe.clone()
+                                            if !state.model_screen.current_model.is_empty() {
+                                                state.model_label = bloodrun_tui.clean_text(provider_model_label(settings.clone(), provider_id.clone(), state.model_screen.current_model.clone()))
+                                            }
+                                        }
+                                        sync_provider_name_lists(mut state, settings.clone())
+                                        state.first_run_screen.step = .Providers
+                                        state.first_run_screen.name_editing = false
+                                        state.first_run_screen.name_editing_id = ""
+                                        state.first_run_screen.name_editing_old = ""
+                                        state.first_run_screen.name_error = ""
+                                        state.first_run_screen.provider_display = safe.clone()
+                                        state.first_run_screen.notice = "Renamed to ${safe}."
+                                        let _ = bloodrun_tui.push_inline_row(mut state, "Renamed provider to ${safe}.", bloodrun_tui.KIND_NOTE)
+                                        let _ = job_sink.try_send(WorkerJob.UpdateProviderName { provider_id: provider_id.clone(), name: safe.clone() })
+                                    },
+                                    .Err(msg) => {
+                                        log_save_failure(settings.log_enabled, "provider name", msg.clone())
+                                        state.first_run_screen.step = .NameInput
+                                        state.first_run_screen.name_error = "Could not save the new name.".clone()
+                                        state.first_run_screen.notice = plain_text(msg)
+                                    },
+                                }
+                                state.input_dirty = true
+                                changed = true
+                            },
                             .OpenAddProvider => {
                                 bloodrun_tui.open_first_run(mut state)
+                                sync_provider_name_lists(mut state, settings.clone())
                                 state.input_dirty = true
                                 changed = true
                             },
@@ -5261,6 +6077,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                             }
                                         },
                                         .Err(e) => {
+                                            log_save_failure(settings.log_enabled, "trust", e.path.clone())
                                             let _ = bloodrun_tui.push_inline_row(mut state, "could not save trust: ${plain_text(e.path)}", bloodrun_tui.KIND_ERROR)
                                         },
                                     }
@@ -5315,19 +6132,27 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 changed = true
                             },
                             .FirstRunCancelFetch => {
-                                cancel_csrc_slot(csrc_slot)
+                                // Cancelling a model list fetch never stops a running turn.
+                                if !active_turn_running {
+                                    cancel_csrc_slot(csrc_slot)
+                                }
                                 changed = true
                             },
-                            .FirstRunSaveProvider { fetch_id: _, provider_id, provider_name, wire, url, key_ref, models, all_models, model, editing, switch_active } => {
+                            .FirstRunSaveProvider { fetch_id: _, provider_id, provider_name, display_name, wire, url, key_ref, models, all_models, model, editing, switch_active } => {
                                 if editing {
                                     let keep_key = match settings.providers.lookup(provider_id.clone()) {
                                         .Some(pe) => pe.key.clone(),
                                         .None => key_ref.clone(),
                                     }
-                                    settings.providers.insert(provider_id.clone(), config.Provider { wire, url: url.clone(), key: keep_key, models: models.clone(), all_models, model: model.clone() })
+                                    let keep_name = match settings.providers.lookup(provider_id.clone()) {
+                                        .Some(pe) => if display_name.is_empty() { pe.name.clone() } else { display_name.clone() },
+                                        .None => display_name.clone(),
+                                    }
+                                    settings.providers.insert(provider_id.clone(), config.Provider { wire, url: url.clone(), name: keep_name, key: keep_key, models: models.clone(), all_models, model: model.clone() })
                                     let _ = job_sink.try_send(WorkerJob.SaveModels {
                                         provider_id: provider_id.clone(),
                                         provider_name: provider_name.clone(),
+                                        display_name: display_name.clone(),
                                         wire,
                                         url: url.clone(),
                                         key_ref: key_ref.clone(),
@@ -5352,6 +6177,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                                 pending_key_note = "Key saved in ${short_home(path, state.home_dir.clone())}, readable only by you."
                                             },
                                             .Err(msg) => {
+                                                log_save_failure(settings.log_enabled, "saved key", msg.clone())
                                                 final_ref = if !env_name.is_empty() { "env:${env_name}" } else { key_ref.clone() }
                                                 key_for_run = typed.clone()
                                                 pending_key_problem = "Could not save the key: ${plain_text(msg)} Using it for this run only."
@@ -5372,13 +6198,14 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         }
                                         key_for_run = final_ref.clone()
                                     }
-                                    settings.providers.insert(provider_id.clone(), config.Provider { wire, url: url.clone(), key: final_ref.clone(), models: models.clone(), all_models, model: model.clone() })
+                                    settings.providers.insert(provider_id.clone(), config.Provider { wire, url: url.clone(), name: display_name.clone(), key: final_ref.clone(), models: models.clone(), all_models, model: model.clone() })
                                     if !key_for_run.is_empty() {
                                         runtime_keys.insert(provider_id.clone(), key_for_run.clone())
                                     }
                                     let _ = job_sink.try_send(WorkerJob.SaveProviderSetup {
                                         provider_id: provider_id.clone(),
                                         provider_name: provider_name.clone(),
+                                        display_name: display_name.clone(),
                                         wire,
                                         url: url.clone(),
                                         key_ref: final_ref.clone(),
@@ -5400,27 +6227,27 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         state.first_run_screen.custom_url = parsed_url.clone()
                                         state.first_run_screen.custom_openai_format = openai_format
                                         state.first_run_screen.provider_wire = w
-                                        if !state.first_run_screen.provider_local && !state.first_run_screen.provider_listed {
-                                            let pid = provider_id_for_address(settings, parsed_url.clone(), w)
-                                            state.first_run_screen.provider_id = pid.clone()
-                                            state.first_run_screen.provider_env_name = setup_env_for(pid)
+                                        let base_name = if state.first_run_screen.provider_local { "Local".clone() } else { provider_label("custom".clone(), parsed_url.clone()) }
+                                        let taken_names: Vec<str> = []
+                                        for row in saved_provider_rows(settings.clone()) {
+                                            taken_names.push(row.name.clone())
                                         }
+                                        let suggestion = bloodrun_tui.provider_name_suggestion(base_name, taken_names)
+                                        let pid = provider_id_for_new_address(settings.clone(), parsed_url.clone(), state.first_run_screen.provider_local)
+                                        state.first_run_screen.provider_id = pid.clone()
+                                        state.first_run_screen.provider_env_name = setup_env_for(pid)
+                                        state.first_run_screen.name_input = suggestion.clone()
+                                        state.first_run_screen.name_suggestion = suggestion
+                                        state.first_run_screen.name_suggested_id = pid
+                                        state.first_run_screen.name_editing = false
+                                        state.first_run_screen.name_editing_id = ""
+                                        state.first_run_screen.name_editing_old = ""
+                                        state.first_run_screen.name_error = ""
+                                        state.first_run_screen.name_back_step = .CustomUrlInput
+                                        state.first_run_screen.provider_display = ""
                                         state.first_run_screen.key_error = ""
                                         state.first_run_screen.notice = ""
-                                        if state.first_run_screen.provider_local {
-                                            let fid = bloodrun_tui.start_setup_fetch(mut state, .CustomUrlInput)
-                                            let _ = job_sink.try_send(WorkerJob.FetchModels {
-                                                fetch_id: fid,
-                                                provider_name: state.first_run_screen.api_key_provider.clone(),
-                                                wire: w,
-                                                url: parsed_url,
-                                                key: "".clone(),
-                                                local: true,
-                                            })
-                                        } else {
-                                            state.first_run_screen.step = .ApiKeyInput
-                                            state.first_run_screen.api_key_mask_len = 0u64
-                                        }
+                                        state.first_run_screen.step = .NameInput
                                         state.input_dirty = true
                                     },
                                     .Err(msg) => {
@@ -5451,6 +6278,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                         bloodrun_tui.set_notifications_message(mut state, "Saved.".clone(), false)
                                     },
                                     .Err(msg) => {
+                                        log_save_failure(settings.log_enabled, "notifications", msg.clone())
                                         bloodrun_tui.set_notifications_message(mut state, plain_text(msg), true)
                                     },
                                 }
@@ -5515,7 +6343,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                         if go_tab is .Some(tab) && tab.id != current_sid && !model_switch_running {
                             changed = true
                             if active_turn_running {
-                                let _ = bloodrun_tui.push_inline_row(mut state, "An answer is still coming. Press Esc to stop it, then change tabs.", bloodrun_tui.KIND_NOTE)
+                                let _ = bloodrun_tui.push_inline_row(mut state, "An answer is still coming. Press Esc twice to stop it, then change tabs.", bloodrun_tui.KIND_NOTE)
                             } else {
                                 closing_tab = if close_left { current_sid.clone() } else { "".clone() }
                                 consume_state_attachments(mut state, attach_reg)
@@ -5524,6 +6352,17 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                                 let tab_cwd = if tab.cwd.is_empty() { cwd.clone() } else { tab.cwd.clone() }
                                 model_switch_running = job_sink.try_send(WorkerJob.OpenSession { id: tab.id.clone(), cwd: tab_cwd }).is_ok()
                             }
+                        }
+                    }
+                    // Answering one approval shows the next waiting question, in order.
+                    if state.pending_approval.is_none() {
+                        match pop_approval_queue(mut approval_queue) {
+                            .Some(next_item) => {
+                                show_approval_item(mut state, next_item.clone())
+                                send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", next_item.name.clone(), next_item.why.clone(), 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                                changed = true
+                            },
+                            .None => {},
                         }
                     }
                 }
@@ -5538,7 +6377,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                     changed = true
                 }
 
-                if changed {
+                // The Agents screen is about to open: it paints instead.
+                if changed && !state.panel_open {
                     if state.scroll_anim_active {
                         let _ = bloodrun_tui.step_scroll_anim(mut state, ev_t0)
                     }
@@ -5558,15 +6398,19 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
             }
         }
 
+        // A chat with nothing in it is not kept, so it has no id to show.
+        if bloodrun_tui.has_user_message(state) {
+            for t in state.tabs {
+                if t.active { chat_id = t.id.clone() }
+            }
+        }
+
         // Shutdown: clear secrets, set cancel flag, deny pending approval, cancel active
         // turn/compact, queue Shutdown, and deny ANY new ApprovalAsk arriving during drain.
         clear_first_run_secrets(mut state, mut secret_key_buf, mut pending_api_key, mut pending_api_provider)
         bloodrun_tui.web_key_clear(mut state, mut web_key_buf)
         flag_set(cancel_req, true)
-        if state.pending_approval is .Some(req) {
-            send_reply_slot(rep_sink_slot, ApprovalReply { id: req.id.clone(), allow: false })
-            state.pending_approval = .None
-        }
+        deny_pending_approvals(mut state, mut approval_queue, rep_sink_slot)
         cancel_pending_question(mut state, rep_sink_slot)
         cancel_csrc_slot(csrc_slot)
         if state.queue_edit is .Some(e) {
@@ -5613,14 +6457,21 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
                 },
             }
         }
+        flag_set(signin_quit, true)
         let _ = cat_sink.try_send(CatalogCommand.Stop)
         cancel_csrc_slot(cat_csrc_slot)
+        cancel_csrc_slot(signin_csrc_slot)
+        let _ = signin_sink.try_send(SignInCommand.Stop)
         std.sync.Sink.release(move job_sink)
         match std.tasks.Task.join(move worker) {
             .Ok(_) => {},
             .Err(_) => {},
         }
         match std.tasks.Task.join(move catalog_worker) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match std.tasks.Task.join(move signin_worker) {
             .Ok(_) => {},
             .Err(_) => {},
         }
@@ -5649,9 +6500,11 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
         ort
     })
 
-    release_sink_slot(move rep_sink_slot)
+    release_reply_slot(move rep_sink_slot)
     release_csrc_slot(move csrc_slot)
     release_csrc_slot(move cat_csrc_slot)
+    release_csrc_slot(move signin_csrc_slot)
+    std.sync.Shared.release_mutex(move signin_quit)
     std.sync.Shared.release_mutex(move cancel_req)
     std.sync.Shared.release_mutex(move next_qid)
     std.sync.Shared.release_mutex(move mode_now)
@@ -5665,6 +6518,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, mut again: bool) -> u8 needs {
     std.sync.Channel.release(move job_ch)
     std.sync.Sink.release(move cat_sink)
     std.sync.Channel.release(move cat_ch)
+    std.sync.Sink.release(move signin_sink)
+    std.sync.Channel.release(move signin_ch)
     BangQueue.release(bang_q)
     AttachRegistry.release(attach_reg)
     std.sync.Shared.release_mutex(move orch_inbox_root)

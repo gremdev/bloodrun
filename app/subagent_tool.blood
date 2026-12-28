@@ -1,0 +1,345 @@
+namespace app
+
+priv fn sat_model_default(settings: config.Settings, parent_prov: provider.Provider, parent_model: core.Model, parent_price: Option<core.Price>, requested: str, cache: provider.LimitCache) -> Result<(provider.Provider, core.Model, Option<core.Price>, str), str> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let want = requested.trim()
+    if want.is_empty() {
+        return .Ok((parent_prov.clone(), parent_model.clone(), parent_price, "${parent_model.provider}/${parent_model.id}"))
+    }
+    let (pname, mid_raw) = split_provider_model(want.clone())
+    let mid = mid_raw.trim()
+    if mid.is_empty() {
+        return .Err("model \"${want}\" has no model id")
+    }
+    let pn = pname.trim()
+    let prov = parent_prov.clone()
+    if pn.is_empty() {
+        pn = parent_model.provider.clone()
+        // A bare model id keeps the chat's provider.
+        mid = want.clone()
+    }
+    if pn != parent_model.provider {
+        match settings.providers.lookup(pn.clone()) {
+            .Some(entry) => {
+                prov = provider.Provider.from_config(pn.clone(), entry.clone())
+            },
+            .None => return .Err("unknown provider \"${pn}\" for subagent model \"${want}\""),
+        }
+    }
+    if prov.name.is_empty() {
+        return .Err("no provider for subagent model \"${want}\"")
+    }
+    let (m, p, _) = build_model(settings.clone(), cache.clone(), prov.clone(), pn.clone(), mid.clone(), session.now_ms())
+    .Ok((prov, m, p, "${pn}/${mid}"))
+}
+
+priv fn agent_error(text: str) -> tools.ToolResult {
+    tools.result_error(text)
+}
+
+priv fn agent_ok(text: str) -> tools.ToolResult {
+    tools.result_ok(text)
+}
+
+priv fn agent_action_name(raw: str) -> str {
+    let a = raw.trim().clone()
+    if a == "send" { "message".clone() } else { a }
+}
+
+/// The `agent` tool: start, wait, message, stop, list.
+pub fn run_agent_tool(mut lp: Loop, _call_id: str, args_json: str) -> tools.ToolResult needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.tasks.Tasks,
+} {
+    let args: AgentToolArgs = match try std.json.decode<AgentToolArgs>(args_json) {
+        .Ok(v) => v,
+        .Err(_) => return agent_error("agent: arguments must be a JSON object"),
+    }
+    let action = agent_action_name(args.action.clone())
+    let sh = lp.subagent_shared
+    if action == "list" {
+        return agent_ok(subagent_list_text(subagent_snapshot(sh)))
+    }
+    if action == "start" {
+        let task_text = args.task.trim().clone()
+        if task_text.is_empty() {
+            return agent_error("agent start needs a non-empty task")
+        }
+        let kind = args.kind.trim().clone()
+        if kind.is_empty() {
+            kind = "work".clone()
+        }
+        let cwd = lp.toolbox.context.project.clone()
+        let defs = lp.subagent_defs.clone()
+        let def = match find_subagent_def(defs.clone(), kind.clone()) {
+            .Some(d) => d,
+            .None => {
+                let names: Vec<str> = []
+                for d in defs {
+                    names.push(d.name.clone())
+                }
+                return agent_error("unknown subagent kind \"${kind}\"; available: ${std.text.join(names, ", ")}")
+            },
+        }
+        let settings = lp.toolbox.settings.clone()
+        let cache = match lp.limit_cache.clone() { .Some(c) => c, .None => provider.LimitCache.new("") }
+        let requested_model = if !args.model.trim().is_empty() {
+            args.model.clone()
+        } else if !def.model.trim().is_empty() {
+            def.model.clone()
+        } else {
+            settings.subagents.model.clone()
+        }
+        let resolved = sat_model_default(settings.clone(), lp.prov.clone(), lp.model.clone(), lp.model_price, requested_model, cache.clone())
+        let (prov, model, price, model_label) = match resolved {
+            .Ok(v) => v,
+            .Err(msg) => return agent_error(msg),
+        }
+        let base_prefix = lp.ctx.prefix_of()
+        let base_tools = base_prefix.tools.clone()
+        let work_names: Vec<str> = []
+        for t in base_tools.clone() {
+            let excluded = t.name == "agent" || t.name == "agents" || t.name == "question" || t.name == "computer"
+            if !excluded {
+                work_names.push(t.name.clone())
+            }
+        }
+        let allowed: Vec<str> = if kind == "explore" {
+            let ex = subagent_explore_allowed()
+            let out: Vec<str> = []
+            for t in base_tools.clone() {
+                if ex.contains(t.name.clone()) {
+                    out.push(t.name.clone())
+                }
+            }
+            out
+        } else if kind == "work" {
+            work_names.clone()
+        } else {
+            if !def.tools_specified {
+                work_names.clone()
+            } else {
+                subagent_validate_custom_tools(def.tools.clone(), work_names.clone())
+            }
+        }
+        let tools_for_child = subagent_filter_tools(base_tools.clone(), allowed.clone())
+        let read_only = kind == "explore" || def.read_only
+        let root = session.Session.store_root(lp.store_session)
+        let parent_sid = lp.store_session.meta.id.clone()
+        // Allocate id and entry under the shared lock.
+        let hold = sh.share()
+        let created = std.sync.Shared.with_mutex<SubagentShared, SubagentEntry>(hold, { mut s =>
+            let n = s.next_id
+            s.next_id += 1u64
+            let id = "sa-${n}"
+            let name = "${kind}-${n}"
+            let entry = SubagentEntry {
+                id,
+                name,
+                kind: kind.clone(),
+                model: model_label.clone(),
+                task: task_text.clone(),
+                state: core.AgentState.Queued,
+                activity: "queued".clone(),
+                queued_ms: subagent_now_ms(),
+                session_id: "sa-${s.parent_sid}-sa-${n}",
+            }
+            s.entries.push(entry.clone())
+            while s.entries.len() > SUBAGENT_MAX_STORED {
+                let _gone = try { s.entries.remove(0u64)? } catch { std.NotFound { .. } => entry.clone() }
+            }
+            persist_locked(s)
+            entry
+        })
+        std.sync.Shared.release_mutex(move hold)
+        let id = created.id.clone()
+        let emit_sink = lp.sink.share()
+        subagent_emit(move emit_sink, sh)
+        let mcp_servers: Vec<mcpc.Server> = match lp.mcp {
+            .Some(h) => h.servers.clone(),
+            .None => [],
+        }
+        let job = SubagentJob {
+            id: id.clone(),
+            name: created.name.clone(),
+            kind: kind.clone(),
+            task: task_text.clone(),
+            system_extra: if def.builtin { "" } else { def.body.clone() },
+            tools: tools_for_child,
+            read_only,
+            root: root.clone(),
+            parent_sid: parent_sid.clone(),
+            cwd: cwd.clone(),
+            provider_name: prov.name.clone(),
+            model_id: model.id.clone(),
+            model_label,
+            prov,
+            model,
+            price,
+            settings: settings.clone(),
+            start_mode: lp.toolbox.context.mode,
+            cache,
+            base_ctx: lp.ctx.clone(),
+            originals: lp.toolbox.originals.clone(),
+            compact_auto: lp.cfg.compact_auto,
+            compact_model: lp.cfg.compact_model.clone(),
+            check_reminder: lp.cfg.check_reminder,
+            mcp_servers,
+            plugins_present: lp.plugins.present(),
+            plugin_trusted: lp.project_trusted,
+            skill_opts: lp.skill_opts.clone(),
+            memory_opts: lp.memory_opts.clone(),
+            skill_snapshot: lp.skill_snapshot.clone(),
+            memory_snapshot: lp.memory_snapshot.clone(),
+            resource_warnings: lp.resource_warnings.clone(),
+            summary_provider: lp.summary_provider.clone(),
+            summary_model: lp.summary_model.clone(),
+            summary_price: lp.summary_price,
+        }
+        match lp.subagent_cmds {
+            .Some(cmds) => {
+                let _ = cmds.try_send(SubagentCommand.Job { job: move job })
+            },
+            .None => return agent_error("subagent coordinator is not running"),
+        }
+        return agent_ok("started ${id} (${kind}, model ${created.model})")
+    }
+    if action == "wait" {
+        let want_id = args.id.trim().clone()
+        if !want_id.is_empty() && subagent_find(sh, want_id.clone()) is .None {
+            return agent_error("no subagent ${want_id}")
+        }
+        let timeout_ms = if args.timeout_ms == 0u64 { 600_000u64 } else { args.timeout_ms }
+        let start_ms = subagent_now_ms()
+        loop {
+            if std.tasks.scope_cancelled() {
+                return agent_error("cancelled while waiting for subagents")
+            }
+            let snap = subagent_snapshot(sh)
+            let any_live = false
+            let target_done = true
+            for e in snap.clone() {
+                let live = e.state == .Queued || e.state == .Working || e.state == .NeedsYou
+                if e.id == want_id || want_id.is_empty() {
+                    if live || !e.thread_done {
+                        target_done = false
+                    }
+                    if live {
+                        any_live = true
+                    }
+                }
+            }
+            if target_done {
+                let out: Vec<SubagentEntry> = []
+                for e in snap {
+                    if want_id.is_empty() || e.id == want_id {
+                        out.push(e.clone())
+                    }
+                }
+                if want_id.is_empty() && out.len() > 1u64 {
+                    // Keep the most recent rows first.
+                    let shown = if out.len() > 20u64 { 20u64 } else { out.len() }
+                    let start = out.len() - shown
+                    let text = ""
+                    for i in start..out.len() {
+                        if !text.is_empty() { text.push("\n---\n") }
+                        text.push(subagent_wait_block(out[i].clone()))
+                    }
+                    return if any_live { agent_error("some subagents are still running") } else { agent_ok(text) }
+                }
+                let text = ""
+                for e in out {
+                    if !text.is_empty() { text.push("\n---\n") }
+                    text.push(subagent_wait_block(e))
+                }
+                if want_id.is_empty() {
+                    return agent_ok(if text.is_empty() { "no subagents".clone() } else { text })
+                }
+                return agent_ok(text)
+            }
+            if subagent_now_ms() > start_ms && (subagent_now_ms() - start_ms) > timeout_ms {
+                return agent_error("timed out waiting for subagents: ${subagent_list_text(snap)}")
+            }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+    }
+    if action == "message" {
+        let id = args.id.trim().clone()
+        let text = args.text.trim().clone()
+        if id.is_empty() || text.is_empty() {
+            return agent_error("agent message needs id and text")
+        }
+        let found = match subagent_find(sh, id.clone()) {
+            .Some(e) => e,
+            .None => return agent_error("no subagent ${id}"),
+        }
+        if found.state == .Done || found.state == .Failed || found.state == .Stopped {
+            return agent_error("subagent ${id} is ${subagent_list_state(found.state)}; it cannot take a message")
+        }
+        let _ = subagent_send_message(sh, id.clone(), text)
+        return agent_ok("message queued for ${id}")
+    }
+    if action == "stop" {
+        let id = args.id.trim().clone()
+        if id.is_empty() {
+            return agent_error("agent stop needs id")
+        }
+        let found = match subagent_find(sh, id.clone()) {
+            .Some(e) => e,
+            .None => return agent_error("no subagent ${id}"),
+        }
+        if found.state == .Done || found.state == .Failed || found.state == .Stopped {
+            return agent_ok("subagent ${id} is already ${subagent_list_state(found.state)}")
+        }
+        let was_queued = false
+        let hold = sh.share()
+        std.sync.Shared.with_mutex<SubagentShared, ()>(hold, { mut s =>
+            for i in 0u64..s.entries.len() {
+                if s.entries[i].id == id {
+                    if s.entries[i].state == .Queued {
+                        was_queued = true
+                    }
+                    s.entries[i].state = .Stopped
+                    s.entries[i].activity = if was_queued { "stopped".clone() } else { "stopping".clone() }
+                    s.entries[i].finished_ms = subagent_now_ms()
+                    if was_queued {
+                        s.entries[i].thread_done = true
+                    }
+                }
+            }
+            persist_locked(s)
+        })
+        std.sync.Shared.release_mutex(move hold)
+        if was_queued {
+            let emit_sink = lp.sink.share()
+            subagent_emit(move emit_sink, sh)
+            return agent_ok("stopped ${id}")
+        }
+        let start_ms = subagent_now_ms()
+        loop {
+            match subagent_find(sh, id.clone()) {
+                .Some(e) => {
+                    if e.thread_done || subagent_now_ms() - start_ms > 3000u64 {
+                        return agent_ok("stopped ${id}")
+                    }
+                },
+                .None => return agent_ok("stopped ${id}"),
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    agent_error("unknown agent action \"${args.action}\"; use start, wait, message, stop or list")
+}
+
+priv fn subagent_list_state(st: core.AgentState) -> str {
+    match st {
+        .Queued => "queued",
+        .Working => "working",
+        .NeedsYou => "needs you",
+        .Done => "done",
+        .Failed => "failed",
+        .Stopped => "stopped",
+    }
+}
