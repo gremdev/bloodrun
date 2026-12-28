@@ -219,34 +219,15 @@ pub fn transcript_row_text(s: SessionState, row_i: u64) -> str {
 }
 
 /// Look up the visible text of a transcript row for partial-line copy and mouse hit-testing.
-/// For assistant Markdown rows, returns the rendered visible text (without marks).
+/// Uses the shared `row_layout` so highlight, height, hit testing, and copy always match.
 pub fn transcript_row_visible_text(s: SessionState, row_i: u64) -> str {
-    let raw = transcript_row_text(s, row_i)
-    if row_i >= s.index.len() {
-        return raw
-    }
-    let m = s.index[row_i]
-    if m.kind == KIND_ASST {
-        let (fl, lg) = row_md_state(s, row_i)
-        if fl == MD_TABLE_ROW || fl == MD_TABLE_SEP {
-            let rendered = transcript_row_render_lines(s, row_i)
-            let joined = ""
-            let first = true
-            for rl in rendered {
-                if !first { joined.push("\n") }
-                first = false
-                joined.push(rl.visible_text)
-            }
-            return joined
-        }
-        return md_render_line(raw, fl, lg, transcript_text_width(s)).visible_text
-    }
-    raw
+    row_layout(s, row_i).text
 }
 
 /// Extract selected text from memory (or return `.Err("Copy failed")` if any disk row is missing
 /// or UTF-8 decoding fails). Collapses consecutive empty rows to at most one blank line.
-/// Whole lines copy the original raw Markdown; partial lines copy exactly what is seen on screen.
+/// Always copies the exact rendered visible text that is highlighted on screen (wrapping joined
+/// back into one line, decoration left out).
 pub fn try_chat_selection_text(s: SessionState) -> Result<str, str> {
     let .Some(sel) = s.chat_sel else {
         return .Ok("")
@@ -258,64 +239,43 @@ pub fn try_chat_selection_text(s: SessionState) -> Result<str, str> {
     let last_r = if b.row < s.index.len() { b.row } else { s.index.len() - 1u64 }
     let out = std.bytes.Bytes.new()
     let prev_blank = false
+    let emitted_any = false
     for r in a.row..=last_r {
         let m = s.index[r]
-        if m.kind == KIND_TOOL_HEAD {
-            if tool_group_of_ix(s, m.tool_ix) is .Some(gix) {
-                let g = s.tool_groups[gix.to_u64()]
-                if !g.open && m.tool_ix != g.first_tool {
-                    continue
-                }
+        if m.kind != KIND_TOOL_HEAD {
+            let .Some(raw_check) = try_transcript_row_text(s, r) else {
+                return .Err("Copy failed")
             }
+            let _ = raw_check
         }
-        let .Some(raw_line) = try_transcript_row_text(s, r) else {
-            return .Err("Copy failed")
+        let raw_line = transcript_row_text(s, r)
+        let lay = row_layout_with_text(s, r, raw_line)
+        if lay.lines.is_empty() {
+            continue
         }
-        let is_asst = m.kind == KIND_ASST
-        let (fl, lg) = if is_asst { row_md_state(s, r) } else { (MD_NORMAL, LANG_NONE) }
-        let vis_line = if is_asst {
-            if fl == MD_TABLE_ROW || fl == MD_TABLE_SEP {
-                let rendered = transcript_row_render_lines(s, r)
-                let joined = ""
-                let first2 = true
-                for rl in rendered {
-                    if !first2 { joined.push("\n") }
-                    first2 = false
-                    joined.push(rl.visible_text)
-                }
-                joined
-            } else {
-                md_render_line(raw_line, fl, lg, transcript_text_width(s)).visible_text
-            }
-        } else {
-            raw_line.clone()
-        }
+        let vis_line = lay.text
         let vn = vis_line.len()
         let lo = if r == a.row { if a.byte <= vn { a.byte } else { vn } } else { 0u64 }
         let hi = if r == b.row { if b.byte <= vn { b.byte } else { vn } } else { vn }
-        let is_whole_line = (lo == 0u64 && hi == vn)
-        let piece: str = if is_asst && is_whole_line {
-            // Whole line selected: original Markdown (code block fences stay clean without decoration).
-            if fl == MD_FENCE_OPEN || fl == MD_FENCE_CLOSE {
-                ""
-            } else {
-                raw_line
-            }
-        } else {
-            let c_lo = vis_line.floor_char_boundary(lo)
-            let c_hi = vis_line.floor_char_boundary(hi)
-            if c_hi > c_lo { vis_line[c_lo..c_hi].clone() } else { "" }
-        }
+        let c_lo = vis_line.floor_char_boundary(lo)
+        let c_hi = vis_line.floor_char_boundary(hi)
+        let piece = if c_hi > c_lo { vis_line[c_lo..c_hi].clone() } else { "" }
         let is_blank = piece.is_empty()
         if is_blank && prev_blank {
             continue
         }
-        if r > a.row {
+        if is_blank && !emitted_any && r == a.row && r < last_r {
+            // Skip leading empty row caused by starting past the end of a line.
+            prev_blank = true
+            continue
+        }
+        if emitted_any {
             out.push_byte(10u8)
         }
         if !is_blank {
             out.push_str(piece)
         }
+        emitted_any = true
         prev_blank = is_blank
         if out.len() > CLIP_MAX_BYTES {
             return .Err("Copy too large")
@@ -458,15 +418,16 @@ pub fn queue_copy_active_selection(mut s: SessionState, clear_chat: bool, clear_
     false
 }
 
-/// Compute `(row_i, byte_off)` inside the visible transcript for screen `(col, row)`.
-/// Returns `.None` when outside the transcript viewport (e.g. header, sidebar, approval, composer, status bar).
-pub fn transcript_pos_at_screen(s: SessionState, col: u16, row: u16) -> Option<TextPos> {
-    let top_y: u16 = if is_compact(s) { 1u16 } else { 2u16 }
+/// Compute the grapheme cluster byte range `(start, end)` inside the visible transcript
+/// at screen cell `(col, row)`, using the shared `row_layout` and exact scroll offset.
+/// Returns `.None` when outside the transcript viewport.
+pub fn transcript_cell_at_screen(s: SessionState, col: u16, row: u16) -> Option<(TextPos, TextPos)> {
+    let top_y = transcript_top_y(s)
     let bot_y: u16 = top_y + s.viewport_h
     if row < top_y || row >= bot_y {
         return .None
     }
-    // Never include sidebar or its border!
+    // Never include sidebar or its border.
     if show_side_panel(s) {
         let edge = panel_edge_col(s)
         if col >= edge {
@@ -478,99 +439,80 @@ pub fn transcript_pos_at_screen(s: SessionState, col: u16, row: u16) -> Option<T
     if sb != 65535u16 && col == sb {
         return .None
     }
-    // Left padding is 1 cell inside transcript scroll.
-    let rel_col: u64 = if col > 1u16 { (col - 1u16).to_u64() } else { 0u64 }
-    let vis_y: u64 = (row - top_y).to_u64()
-    let acc: u64 = 0u64
     let n_vis = s.visible_texts.len()
+    if n_vis == 0u64 || s.index.is_empty() {
+        return .None
+    }
+    let vr = s.vlist.visible_range(s.viewport_h.to_i64(), OVERSCAN_ROWS)
+    let first_y = s.vlist.top(s.visible_start)
+    let scroll_off: u64 = if vr.offset_y > first_y { (vr.offset_y - first_y).to_u64() } else { 0u64 }
+    let target_y: u64 = (row - top_y).to_u64() + scroll_off
+    let acc: u64 = 0u64
+    let last_non_empty_row: Option<u64> = .None
+    let last_non_empty_len: u64 = 0u64
     for idx in 0u64..n_vis {
         let row_i = s.visible_start + idx
         if row_i >= s.index.len() {
             break
         }
-        let line = s.visible_texts[idx]
-        let meta = s.index[row_i]
-        let h = row_wrapped_height(s, row_i, line).to_u64()
-        let rh = if h < 1u64 { 1u64 } else { h }
-        if vis_y < acc + rh {
-            // The empty line above a block belongs to its first line.
-            let above = row_gap_before(s, row_i).to_u64()
-            let sub_y = if vis_y - acc > above { vis_y - acc - above } else { 0u64 }
-            if meta.kind == KIND_USER {
-                // scroll_pad(1) + row_pad(1) + ">"(1) + gap(1) = 4
-                let adj_col: u64 = if col > 4u16 { (col - 4u16).to_u64() } else { 0u64 }
-                let lines = composer_layout(line, user_text_width(s).to_u64())
-                let off = composer_offset_from_visual(line, lines, sub_y, adj_col)
-                return .Some(TextPos { row: row_i, byte: off })
+        let lay = row_layout_with_text(s, row_i, s.visible_texts[idx])
+        let rh = lay.lines.len()
+        if rh == 0u64 {
+            continue
+        }
+        last_non_empty_row = .Some(row_i)
+        last_non_empty_len = lay.text.len()
+        if target_y < acc + rh {
+            let sub_y = target_y - acc
+            let vl = lay.lines[sub_y]
+            if vl.is_spacer || vl.role == RL_FENCE_CLOSE {
+                return .Some((TextPos { row: row_i, byte: 0u64 }, TextPos { row: row_i, byte: 0u64 }))
             }
-            if meta.kind == KIND_DIFF_ADD || meta.kind == KIND_DIFF_DEL {
-                // scroll_pad(1) + row_pad(1) = 2
-                let adj_col: u64 = if col > 2u16 { (col - 2u16).to_u64() } else { 0u64 }
-                let lines = composer_layout(line, transcript_text_width(s).to_u64())
-                let off = composer_offset_from_visual(line, lines, sub_y, adj_col)
-                return .Some(TextPos { row: row_i, byte: off })
+            if col < vl.left_col {
+                return .Some((TextPos { row: row_i, byte: vl.byte_start }, TextPos { row: row_i, byte: vl.byte_start }))
             }
-            if meta.kind == KIND_TOOL_HEAD && meta.tool_ix.to_u64() < s.tools.len() {
-                let t = s.tools[meta.tool_ix.to_u64()]
-                let tool_sub_y = sub_y
-                if tool_group_of_ix(s, meta.tool_ix) is .Some(gix) {
-                    let g = s.tool_groups[gix.to_u64()]
-                    if meta.tool_ix == g.first_tool {
-                        if sub_y == 0u64 {
-                            let adj_col: u64 = if col > 4u16 { (col - 4u16).to_u64() } else { 0u64 }
-                            let hdr = tool_group_header_text(g)
-                            let off = if adj_col <= hdr.len() { hdr.floor_char_boundary(adj_col) } else { hdr.len() }
-                            return .Some(TextPos { row: row_i, byte: off })
-                        }
-                        tool_sub_y = sub_y - 1u64
-                    }
-                }
-                if tool_sub_y == 0u64 {
-                    // scroll_pad(1) + row_pad(1) + "▸"(1) + gap(1) = 4
-                    let adj_col: u64 = if col > 4u16 { (col - 4u16).to_u64() } else { 0u64 }
-                    let hdr = tool_header_text(t)
-                    let off = if adj_col <= hdr.len() { hdr.floor_char_boundary(adj_col) } else { hdr.len() }
-                    return .Some(TextPos { row: row_i, byte: off })
-                }
-                let full = tool_block_copy_text(t, !is_compact(s))
-                return .Some(TextPos { row: row_i, byte: full.len() })
-            }
-            if meta.kind == KIND_ASST {
-                let (fl, lg) = row_md_state(s, row_i)
-                let tw = transcript_text_width(s)
-                let rl = md_render_line(line, fl, lg, tw)
-                let vis = rl.visible_text
-                if rl.indent_cols > 0u16 && rl.indent_cols + 4u16 < tw {
-                    let ic = rl.indent_cols.to_u64()
-                    let body_w = (tw - rl.indent_cols).to_u64()
-                    let pfx_len = rl.prefix.len()
-                    let body = if pfx_len < vis.len() { vis[pfx_len..vis.len()] } else { "" }
-                    if rel_col < ic {
-                        let off = if sub_y == 0u64 { 0u64 } else { pfx_len }
-                        return .Some(TextPos { row: row_i, byte: off })
-                    }
-                    let lines = composer_layout(body, body_w)
-                    let body_off = composer_offset_from_visual(body, lines, sub_y, rel_col - ic)
-                    return .Some(TextPos { row: row_i, byte: pfx_len + body_off })
-                }
-                let lines = composer_layout(vis, tw.to_u64())
-                let off = composer_offset_from_visual(vis, lines, sub_y, rel_col)
-                return .Some(TextPos { row: row_i, byte: off })
-            }
-            let lines = composer_layout(line, transcript_text_width(s).to_u64())
-            let off = composer_offset_from_visual(line, lines, sub_y, rel_col)
-            return .Some(TextPos { row: row_i, byte: off })
+            let want_col = (col - vl.left_col).to_u64()
+            let (g_lo, g_hi) = cell_range_at_col(lay.text, vl.byte_start, vl.byte_end, want_col)
+            return .Some((TextPos { row: row_i, byte: g_lo }, TextPos { row: row_i, byte: g_hi }))
         }
         acc += rh
     }
-    if n_vis > 0u64 {
-        let last_r = s.visible_start + n_vis - 1u64
-        if last_r < s.index.len() {
-            let line = s.visible_texts[n_vis - 1u64]
-            return .Some(TextPos { row: last_r, byte: line.len() })
-        }
+    if last_non_empty_row is .Some(last_r) {
+        return .Some((TextPos { row: last_r, byte: last_non_empty_len }, TextPos { row: last_r, byte: last_non_empty_len }))
     }
     .None
+}
+
+/// Compute `(row_i, byte_off)` inside the visible transcript for screen `(col, row)`.
+/// Returns `.None` when outside the transcript viewport (e.g. header, sidebar, approval, composer, status bar).
+pub fn transcript_pos_at_screen(s: SessionState, col: u16, row: u16) -> Option<TextPos> {
+    match transcript_cell_at_screen(s, col, row) {
+        .Some((lo, _)) => .Some(lo),
+        .None => .None,
+    }
+}
+
+/// Return the `(start, end)` cell position at the top or bottom visible edge of the viewport.
+/// Used when auto-scrolling while dragging past the edge (never hits overscan rows).
+pub fn drag_focus_at_edge(s: SessionState, top_edge: bool) -> Option<(TextPos, TextPos)> {
+    let top_y = transcript_top_y(s)
+    if s.viewport_h == 0u16 {
+        return .None
+    }
+    let y = if top_edge { top_y } else { top_y + s.viewport_h - 1u16 }
+    let x: u16 = if top_edge {
+        0u16
+    } else {
+        let right = if show_side_panel(s) {
+            let edge = panel_edge_col(s)
+            if edge > 0u16 { edge - 1u16 } else { 0u16 }
+        } else {
+            if s.cols > 0u16 { s.cols - 1u16 } else { 0u16 }
+        }
+        let sb = scrollbar_col(s)
+        if sb != 65535u16 && right == sb && right > 0u16 { right - 1u16 } else { right }
+    }
+    transcript_cell_at_screen(s, x, y)
 }
 
 /// Select the word around `pos` in transcript row `pos.row`.

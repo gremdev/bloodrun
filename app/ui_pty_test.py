@@ -47,6 +47,10 @@ class Screen:
     def __init__(self, cols, rows):
         self.cols, self.rows = cols, rows
         self.grid = [[" "] * cols for _ in range(rows)]
+        self.bg = [[None] * cols for _ in range(rows)]
+        self.rev = [[False] * cols for _ in range(rows)]
+        self.sgr_bg = None
+        self.sgr_rev = False
         self.r = 0
         self.c = 0
         self.top, self.bot = 0, rows - 1  # scroll region
@@ -62,9 +66,44 @@ class Screen:
             return
         if 0 <= self.r < self.rows and 0 <= self.c < self.cols:
             self.grid[self.r][self.c] = ch
+            self.bg[self.r][self.c] = self.sgr_bg
+            self.rev[self.r][self.c] = self.sgr_rev
             if w == 2 and self.c + 1 < self.cols:
                 self.grid[self.r][self.c + 1] = ""
+                self.bg[self.r][self.c + 1] = self.sgr_bg
+                self.rev[self.r][self.c + 1] = self.sgr_rev
         self.c = min(self.cols - 1, self.c + w)
+
+    def _clear_cell(self, r, c):
+        self.grid[r][c] = " "
+        self.bg[r][c] = None
+        self.rev[r][c] = False
+
+    def _apply_sgr(self, parts):
+        i = 0
+        if not parts:
+            parts = [0]
+        while i < len(parts):
+            code = parts[i]
+            if code == 0:
+                self.sgr_bg = None
+                self.sgr_rev = False
+            elif code == 7:
+                self.sgr_rev = True
+            elif code == 27:
+                self.sgr_rev = False
+            elif code == 49:
+                self.sgr_bg = None
+            elif 40 <= code <= 47 or 100 <= code <= 107:
+                self.sgr_bg = ("ansi", code)
+            elif code == 48 and i + 1 < len(parts):
+                if parts[i + 1] == 5 and i + 2 < len(parts):
+                    self.sgr_bg = ("256", parts[i + 2])
+                    i += 2
+                elif parts[i + 1] == 2 and i + 4 < len(parts):
+                    self.sgr_bg = ("rgb", parts[i + 2], parts[i + 3], parts[i + 4])
+                    i += 4
+            i += 1
 
     def newline(self):
         if self.r == self.bot:
@@ -78,9 +117,17 @@ class Screen:
             if n > 0:
                 self.grid.pop(self.top)
                 self.grid.insert(self.bot, [" "] * self.cols)
+                self.bg.pop(self.top)
+                self.bg.insert(self.bot, [None] * self.cols)
+                self.rev.pop(self.top)
+                self.rev.insert(self.bot, [False] * self.cols)
             else:
                 self.grid.pop(self.bot)
                 self.grid.insert(self.top, [" "] * self.cols)
+                self.bg.pop(self.bot)
+                self.bg.insert(self.top, [None] * self.cols)
+                self.rev.pop(self.bot)
+                self.rev.insert(self.top, [False] * self.cols)
 
     def feed(self, data):
         text = self.pend + self.dec.decode(data)
@@ -172,26 +219,34 @@ class Screen:
             self.c = max(0, min(self.cols - 1, (a or 1) - 1))
         elif final == "d":
             self.r = max(0, min(self.rows - 1, (a or 1) - 1))
+        elif final == "m":
+            self._apply_sgr(parts)
         elif final == "J":
             if a in (2, 3):
                 self.grid = [[" "] * self.cols for _ in range(self.rows)]
+                self.bg = [[None] * self.cols for _ in range(self.rows)]
+                self.rev = [[False] * self.cols for _ in range(self.rows)]
             elif a == 0:
                 for cc in range(self.c, self.cols):
-                    self.grid[self.r][cc] = " "
+                    self._clear_cell(self.r, cc)
                 for rr in range(self.r + 1, self.rows):
                     self.grid[rr] = [" "] * self.cols
+                    self.bg[rr] = [None] * self.cols
+                    self.rev[rr] = [False] * self.cols
         elif final == "K":
             if a == 0:
                 for cc in range(self.c, self.cols):
-                    self.grid[self.r][cc] = " "
+                    self._clear_cell(self.r, cc)
             elif a == 1:
                 for cc in range(0, self.c + 1):
-                    self.grid[self.r][cc] = " "
+                    self._clear_cell(self.r, cc)
             elif a == 2:
                 self.grid[self.r] = [" "] * self.cols
+                self.bg[self.r] = [None] * self.cols
+                self.rev[self.r] = [False] * self.cols
         elif final == "X":
             for cc in range(self.c, min(self.cols, self.c + (a or 1))):
-                self.grid[self.r][cc] = " "
+                self._clear_cell(self.r, cc)
         elif final == "S" and params == p:
             self.scroll(a or 1)
         elif final == "T" and len(parts) < 2 and params == p:
@@ -202,6 +257,8 @@ class Screen:
             self.r = self.c = 0
         elif final == "h" and params.startswith("?") and p == "1049":
             self.grid = [[" "] * self.cols for _ in range(self.rows)]
+            self.bg = [[None] * self.cols for _ in range(self.rows)]
+            self.rev = [[False] * self.cols for _ in range(self.rows)]
             self.r = self.c = 0
 
     def lines(self):
@@ -1016,6 +1073,128 @@ def test_copy_selected_text(srv):
         p.close()
         assert rc == 0
         print("PASS 21-selected-text-is-copied")
+
+
+def test_chat_selection_highlights_and_copies_exact_cells(srv):
+    """Drag over many message shapes at multiple scroll positions and verify both
+    highlighted screen cells and copied OSC 52 text match the dragged cells."""
+    def copied(p, start):
+        raw = p.buf[start:].decode("utf-8", "replace")
+        return [base64.b64decode(x).decode() for x in re.findall(r"\x1b\]52;c;([A-Za-z0-9+/=]+)", raw)]
+
+    def cell_width(ch):
+        return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+    def find_span(p, needle):
+        rows = p.screen.lines()
+        for r in range(1, len(rows)):
+            line = rows[r]
+            idx = line.find(needle)
+            if idx >= 0:
+                c0 = sum(cell_width(ch) for ch in line[:idx])
+                w = sum(cell_width(ch) for ch in needle)
+                return (r, c0, c0 + w - 1)
+        raise AssertionError(f"needle {needle!r} not found in:\n{p.screen_text()}")
+
+    def highlighted_text(p):
+        out = []
+        for r in range(p.screen.rows):
+            chars = []
+            for c in range(p.screen.cols):
+                bg = p.screen.bg[r][c]
+                if bg == ("rgb", 38, 79, 120) or p.screen.rev[r][c]:
+                    ch = p.screen.grid[r][c]
+                    if ch != "":
+                        chars.append(ch)
+            if chars:
+                out.append("".join(chars))
+        return "\n".join(out)
+
+    def drag_check(p, needle, expected_copy=None, reverse=False, label=""):
+        r, c0, c1 = find_span(p, needle)
+        a, b = (c1, c0) if reverse else (c0, c1)
+        m = p.mark()
+        p.send(f"\x1b[<0;{a + 1};{r + 1}M")
+        p.send(f"\x1b[<32;{b + 1};{r + 1}M")
+        # Wait for highlight frame before releasing.
+        end = time.monotonic() + 2.0
+        want_hi = needle if expected_copy is None else expected_copy
+        got_hi = ""
+        while time.monotonic() < end:
+            p.drain(0.03)
+            got_hi = highlighted_text(p)
+            if got_hi == want_hi:
+                break
+        assert got_hi == want_hi, f"[{label}] highlight mismatch: got {got_hi!r}, want {want_hi!r}\n{p.screen_text()}"
+        p.send(f"\x1b[<0;{b + 1};{r + 1}m")
+        end = time.monotonic() + 2.0
+        got_cp = []
+        while time.monotonic() < end:
+            p.drain(0.03)
+            got_cp = copied(p, m)
+            if got_cp:
+                break
+        assert got_cp == [want_hi], f"[{label}] copy mismatch: got {got_cp!r}, want {want_hi!r}"
+        # Clear selection before next drag.
+        p.send("\x1b")
+        p.drain(0.08)
+
+    md_answer = (
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon\n"
+        "\n"
+        "- bullet item here\n"
+        "- inline `codeword` check\n"
+        "\n"
+        "```rs\n"
+        "let answer_val = 42;\n"
+        "```\n"
+        "\n"
+        "| ColA | ColB |\n"
+        "| ---- | ---- |\n"
+        "| cellOne | cellTwo |\n"
+        "\n"
+        "Wide: 你好世界 end\n"
+        "pad1\npad2\npad3\npad4\npad5\npad6\npad7\npad8\npad9\npad10\n"
+        "pad11\npad12\npad13\npad14\npad15\npad16\npad17\npad18\npad19\npad20\n"
+        "TAIL_END"
+    )
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        env["COLORTERM"] = "truecolor"
+        srv.set_script([("fast", reply(md_answer))])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=60, rows=24)
+        assert p.read_until("m1", 5.0)
+        p.send("USER_PROMPT_TEXT\r")
+        assert p.wait_screen("TAIL_END", 6.0), p.screen_text()
+
+        # Scroll up to the top so user message, wrapped paragraph, bullet, inline code, code block, table, wide chars are visible.
+        for _ in range(15):
+            p.send("\x1b[<64;20;10M")
+            p.drain(0.02)
+        assert p.wait_screen("USER_PROMPT_TEXT", 3.0), p.screen_text()
+
+        drag_check(p, "PROMPT", label="user-fwd")
+        drag_check(p, "PROMPT", reverse=True, label="user-rev")
+        drag_check(p, "bullet item", label="bullet")
+        drag_check(p, "codeword", label="inline-code")
+        drag_check(p, "answer_val", label="code-block")
+        drag_check(p, "cellOne", label="table-cell")
+        drag_check(p, "你好世界", label="wide-chars")
+
+        # Scroll down 1 line inside the wrapped paragraph so the top paragraph is half scrolled off.
+        # Verify dragging on the visible second line of the paragraph and on the bullet below matches!
+        p.send("\x1b[<65;20;10M")
+        p.drain(0.15)
+        drag_check(p, "bullet item", label="half-scrolled-bullet")
+        drag_check(p, "inline", label="half-scrolled-inline")
+
+        p.send("\x03")
+        p.drain(0.15)
+        p.send("\x03")
+        rc = p.wait_exit(5.0)
+        p.close()
+        assert rc == 0
+        print("PASS chat-selection-highlights-and-copies-exact-cells")
 
 
 def test_summary_switch_failures(srv):
@@ -6369,6 +6548,7 @@ def main():
         ("test_provider_list", test_provider_list),
         ("test_cancel_during_tool_and_approval", test_cancel_during_tool_and_approval),
         ("test_copy_selected_text", test_copy_selected_text),
+        ("test_chat_selection_highlights_and_copies_exact_cells", test_chat_selection_highlights_and_copies_exact_cells),
         ("test_summary_switch_failures", test_summary_switch_failures),
         ("test_api_key_cleanup", test_api_key_cleanup),
         ("test_reading_needs_no_question", test_reading_needs_no_question),
