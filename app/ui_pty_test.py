@@ -1204,6 +1204,38 @@ def test_reading_needs_no_question(srv):
         print("PASS 29-reading-needs-no-question")
 
 
+def test_clear_chat_and_small_first_message(srv):
+    """/clear empties this tab and the context; a first message stays small."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        srv.set_script([
+            ("fast", reply("FIRST_REPLY", usage=(1000, 50))),
+            ("fast", reply("SECOND_REPLY", usage=(1000, 50))),
+        ])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=30)
+        assert p.wait_screen("m1", 5.0), p.screen_text()
+        p.send("hi alpha\r")
+        assert p.wait_screen("FIRST_REPLY", 10.0), p.screen_text()
+        body = srv.seen[base][1]
+        assert len(body) < 5200, (len(body), body)
+        assert body.count(os.path.realpath(proj)) == 1, body
+        p.drain(0.3)
+        p.send("/clear\r")
+        assert p.wait_gone_screen("FIRST_REPLY", 5.0), p.screen_text()
+        p.drain(0.3)
+        # The old chat gave up its tab, and nothing of it is sent again.
+        assert "hi alpha" not in p.screen_text(), p.screen_text()
+        p.send("beta\r")
+        assert p.wait_screen("SECOND_REPLY", 10.0), p.screen_text()
+        body = srv.seen[base + 1][1]
+        assert "hi alpha" not in body and "FIRST_REPLY" not in body, body
+        p.drain(0.3)
+        p.send("/sessions\r")
+        assert p.wait_screen("hi alpha", 5.0), p.screen_text()
+        p.close()
+
+
 def test_chat_tabs(srv):
     """A new chat leaves the earlier one open as a tab; tabs switch and close by click."""
     def click(p, needle, off=0):
@@ -6338,6 +6370,7 @@ def main():
         ("test_reading_needs_no_question", test_reading_needs_no_question),
         ("test_resize_leaves_nothing_behind", test_resize_leaves_nothing_behind),
         ("test_chat_tabs", test_chat_tabs),
+        ("test_clear_chat_and_small_first_message", test_clear_chat_and_small_first_message),
         ("test_cancelled_shown_after_reopening", test_cancelled_shown_after_reopening),
         ("test_hidden_banner_compact", test_hidden_banner_compact),
         ("test_queued_saved_and_restored", test_queued_saved_and_restored),
