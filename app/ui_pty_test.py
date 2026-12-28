@@ -4403,6 +4403,13 @@ def test_clipboard_image_paste(srv):
         p.send("\x7f")
         assert p.wait_gone_screen("[attachment 1]", 4.0), p.screen_text()
         assert p.wait_gone_screen("clipboard.png", 4.0), p.screen_text()
+        # With text already typed, by Ctrl+V and by Cmd+V where it is passed on.
+        p.send("look at this")
+        p.send("\x16")
+        assert p.wait_screen("look at this [attachment 2]", 5.0), p.screen_text()
+        p.send("\x1b[118;9u")
+        assert p.wait_screen("[attachment 3]", 5.0), p.screen_text()
+        p.send("\x03")
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         p.close()
