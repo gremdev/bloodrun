@@ -3649,6 +3649,87 @@ def test_undo_redo(srv):
         assert rc2 == 0
 
 
+def test_drag_files_into_composer(srv):
+    """Dragged paths (escaped, quoted, file://, unbracketed burst, special chars, outside project) become attachments."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        outside = os.path.join(td, "outside")
+        sub = os.path.join(outside, "my folder")
+        os.makedirs(sub, exist_ok=True)
+        f_quote = os.path.join(outside, "it's (1) ok.txt")
+        f_uni = os.path.join(outside, "café-🎉.txt")
+        f_img = os.path.join(outside, "shot (2).png")
+        open(f_quote, "w").write("QUOTE_CONTENT")
+        open(f_uni, "w").write("UNICODE_CONTENT")
+        open(f_img, "wb").write(bytes([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]))
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=110, rows=30)
+        assert p.read_until("m1", 5.0), p.screen_text()
+
+        # 1. Backslash-escaped path outside project with space, quote and parens.
+        esc_q = f_quote.replace(" ", "\\ ").replace("'", "\\'").replace("(", "\\(").replace(")", "\\)")
+        p.send("\x1b[200~" + esc_q + " \x1b[201~")
+        assert p.wait_screen("[1] it's (1) ok.txt", 4.0), p.screen_text()
+        assert p.wait_screen("[attachment 1]", 4.0), p.screen_text()
+        p.send("\x15")
+        p.drain(0.1)
+
+        # 2. Single-quoted path with embedded single quote.
+        sq_q = "'" + f_quote.replace("'", "'\\''") + "' "
+        p.send("\x1b[200~" + sq_q + "\x1b[201~")
+        assert p.wait_screen("[2] it's (1) ok.txt", 4.0), p.screen_text()
+        p.send("\x15")
+        p.drain(0.1)
+
+        # 3. file:// URL with percent-encoded accents and emoji.
+        enc_uni = "".join(f"%{b:02X}" for b in "café-🎉.txt".encode("utf-8"))
+        p.send("\x1b[200~file://" + outside + "/" + enc_uni + "\x1b[201~")
+        assert p.wait_screen("café-🎉.txt", 4.0), p.screen_text()
+        p.send("\x15")
+        p.drain(0.1)
+
+        # 4. Folder and image together.
+        esc_sub = sub.replace(" ", "\\ ")
+        esc_img = f_img.replace(" ", "\\ ").replace("(", "\\(").replace(")", "\\)")
+        p.send("\x1b[200~" + esc_sub + " " + esc_img + "\x1b[201~")
+        assert p.wait_screen("my folder", 4.0), p.screen_text()
+        assert p.wait_screen("shot (2).png", 4.0), p.screen_text()
+        p.send("\x15")
+        p.drain(0.1)
+
+        # 5. Text already in the box with cursor in the middle.
+        p.send("fix now")
+        p.send("\x1b[D\x1b[D\x1b[D")
+        p.drain(0.1)
+        p.send("\x1b[200~" + esc_q + " \x1b[201~")
+        assert p.wait_screen("fix [attachment 6] now", 4.0), p.screen_text()
+        p.send("\x05\x15")
+        p.drain(0.1)
+
+        # 6. Fast-typed path burst WITHOUT bracketed paste markers.
+        p.send(esc_q + " ")
+        assert p.wait_screen("[attachment 7]", 4.0), p.screen_text()
+        p.send("\x15")
+        p.drain(0.1)
+
+        # 7. Ordinary pasted sentence stays text (not an attachment).
+        p.send("\x1b[200~please check this file now\x1b[201~")
+        assert p.wait_screen("please check this file now", 4.0), p.screen_text()
+        assert "[attachment 8]" not in p.screen_text(), p.screen_text()
+        p.send("\x15")
+        p.drain(0.1)
+
+        # 8. Typed slash command opens help, never becomes an attachment.
+        p.send("/help\r")
+        assert p.wait_screen("Help", 4.0), p.screen_text()
+        p.send("\x1b")
+        p.drain(0.1)
+        p.send("/quit\r")
+        rc = p.wait_exit(4.0)
+        p.close()
+        assert rc == 0
+        print("PASS drag-files-into-composer")
+
+
 def test_undo_during_running_turn(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
@@ -5656,6 +5737,7 @@ def test_question_tool_flow_and_copy(srv):
         assert p.wait_screen("Name it", 8.0), p.screen_text()
         p.send("my draft")
         time.sleep(0.35)
+        assert p.wait_screen("Type your own answer", 3.0), p.screen_text()
         pos = p.screen.find("Type your own answer")
         assert pos is not None, p.screen_text()
         p.mouse_click(pos[1] + 2, pos[0])
@@ -6207,6 +6289,7 @@ def main():
         ("test_chat_history_keeps_undo_and_todo", test_chat_history_keeps_undo_and_todo),
         ("test_chat_history_edges", test_chat_history_edges),
         ("test_at_bang_paste_and_attachments", test_at_bang_paste_and_attachments),
+        ("test_drag_files_into_composer", test_drag_files_into_composer),
         ("test_clipboard_image_paste", test_clipboard_image_paste),
         ("test_mcp_screen_tool_and_always_allow", test_mcp_screen_tool_and_always_allow),
         ("test_mcp_empty_and_failed_screen", test_mcp_empty_and_failed_screen),
