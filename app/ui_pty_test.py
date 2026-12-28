@@ -5593,7 +5593,8 @@ def test_question_tool_flow_and_copy(srv):
         scr_done = p.screen_text()
         assert "asked" in scr_done and "Which database?" in scr_done and "-> SQLite" in scr_done, scr_done
         assert "DB_SQLITE_USED" in scr_done, scr_done
-        assert "m1 · " in scr_done and "$0.004" in scr_done, f"end-of-turn line missing:\n{scr_done}"
+        # Model, time and cost are in the bottom line only, not after each answer.
+        assert scr_done.count("$0.004") == 1 and "$0.004" in scr_done.rstrip().splitlines()[-1], scr_done
         print("--- after first answer ---")
         print(scr_done)
 
