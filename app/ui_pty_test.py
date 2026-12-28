@@ -590,7 +590,7 @@ def test_main_flows(srv):
         assert "1k of 100k tokens" in ctx_screen, f"Context used should be current 1k, not 0:\n{ctx_screen}"
         assert "0 of" not in ctx_screen and "0 used" not in ctx_screen, f"Context showed zero:\n{ctx_screen}"
         assert re.search(r"System +~", ctx_screen) and re.search(r"Conversation +~", ctx_screen), f"Estimated parts must be approximate:\n{ctx_screen}"
-        assert "in use from your setting" in ctx_screen, f"Expected where the limit comes from:\n{ctx_screen}"
+        assert "limit from your setting" in ctx_screen, f"Expected where the limit comes from:\n{ctx_screen}"
         print("PASS 9-context-current-size-and-unknowns + 12-slash-batch")
         p.send("\x1b")
         assert p.wait_gone_screen("Context and cache", 3.0), p.screen_text()
