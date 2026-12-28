@@ -1,0 +1,178 @@
+namespace bloodrun_tui
+
+/// Rows added to the scroll target for one wheel notch.
+pub const WHEEL_STEP_ROWS: i64 = 3i64
+
+/// Smooth scroll frame interval (~60 fps).
+pub const SCROLL_FRAME_NS: u64 = 16666667u64
+
+/// Target duration to finish gliding after the last wheel event (~120 ms).
+pub const SCROLL_DURATION_NS: u64 = 120000000u64
+
+/// Stop any active wheel glide immediately (leaves current offset untouched).
+pub fn cancel_scroll_anim(mut s: SessionState) {
+    s.scroll_anim_active = false
+    s.scroll_next_step_ns = 0u64
+    s.scroll_deadline_ns = 0u64
+    s.scroll_dir = 0i8
+}
+
+/// Queue a wheel scroll delta of `delta_rows` at timestamp `now_ns`.
+///
+/// - Accumulates into `scroll_target_y` so rapid events stay snappy without lag.
+/// - Reversing direction immediately resets the target from the current offset.
+/// - Stops cleanly at both ends (0 and `max_off`).
+/// - With reduced motion (`!motion_allowed(s)`), jumps directly as before.
+/// - Never starts a timer when already at a boundary.
+pub fn queue_wheel_scroll(mut s: SessionState, delta_rows: i64, now_ns: u64) {
+    if delta_rows == 0i64 {
+        return
+    }
+    let _ = flush_reveal(mut s)
+    let vh = s.viewport_h.to_i64()
+    if vh <= 0i64 {
+        return
+    }
+    let total = s.vlist.total_rows()
+    let max_off = if total > vh { total - vh } else { 0i64 }
+    let cur = s.vlist.visible_range(vh, 0u64).offset_y
+
+    if delta_rows < 0i64 {
+        s.vlist.set_follow_tail(false, vh)
+    }
+
+    // Reduced motion, NO_COLOR, plain, mono, or unfocused: jump directly.
+    if !motion_allowed(s) {
+        cancel_scroll_anim(mut s)
+        s.vlist.scroll_by(delta_rows, vh)
+        s.input_dirty = true
+        return
+    }
+
+    let new_dir: i8 = if delta_rows > 0i64 { 1i8 } else { -1i8 }
+    let base: i64 = if s.scroll_anim_active && s.scroll_dir == new_dir {
+        s.scroll_target_y
+    } else {
+        // First notch or immediate direction reversal starts from current position.
+        cur
+    }
+    let raw_target = base + delta_rows
+    let target = if raw_target < 0i64 {
+        0i64
+    } else if raw_target > max_off {
+        max_off
+    } else {
+        raw_target
+    }
+
+    if target == cur {
+        cancel_scroll_anim(mut s)
+        return
+    }
+
+    s.scroll_target_y = target
+    s.scroll_dir = new_dir
+    s.scroll_anim_active = true
+    s.scroll_deadline_ns = now_ns + SCROLL_DURATION_NS
+    // Keep next step ready immediately so the batch finishes with one immediate frame.
+    if s.scroll_next_step_ns == 0u64 || s.scroll_next_step_ns > now_ns {
+        s.scroll_next_step_ns = now_ns
+    }
+    s.input_dirty = true
+}
+
+/// Shift an active wheel glide target when rows strictly above the viewport change height.
+pub fn shift_scroll_anim_target(mut s: SessionState, delta: i64) {
+    if !s.scroll_anim_active || delta == 0i64 {
+        return
+    }
+    let vh = s.viewport_h.to_i64()
+    let total = s.vlist.total_rows()
+    let max_off = if total > vh { total - vh } else { 0i64 }
+    let next_t = s.scroll_target_y + delta
+    s.scroll_target_y = if next_t < 0i64 { 0i64 } else if next_t > max_off { max_off } else { next_t }
+}
+
+/// Advance the active smooth wheel glide by one frame at `now_ns`.
+/// Returns `true` if the viewport offset changed and needs a paint.
+pub fn step_scroll_anim(mut s: SessionState, now_ns: u64) -> bool {
+    if !s.scroll_anim_active {
+        return false
+    }
+    let vh = s.viewport_h.to_i64()
+    if vh <= 0i64 {
+        cancel_scroll_anim(mut s)
+        return false
+    }
+    let total = s.vlist.total_rows()
+    let max_off = if total > vh { total - vh } else { 0i64 }
+    let target = if s.scroll_target_y < 0i64 {
+        0i64
+    } else if s.scroll_target_y > max_off {
+        max_off
+    } else {
+        s.scroll_target_y
+    }
+    s.scroll_target_y = target
+
+    let cur = s.vlist.visible_range(vh, 0u64).offset_y
+    let rem = target - cur
+    if rem == 0i64 {
+        cancel_scroll_anim(mut s)
+        return false
+    }
+
+    if !motion_allowed(s) || (s.scroll_deadline_ns > 0u64 && now_ns >= s.scroll_deadline_ns) {
+        if rem < 0i64 || selection_holds_scroll(s) {
+            s.vlist.set_follow_tail(false, vh)
+        }
+        s.vlist.scroll_to(target, vh)
+        cancel_scroll_anim(mut s)
+        s.input_dirty = true
+        return true
+    }
+
+    if s.scroll_next_step_ns > 0u64 && now_ns < s.scroll_next_step_ns {
+        return false
+    }
+
+    let abs_rem = if rem < 0i64 { -rem } else { rem }
+    let dt_rem = s.scroll_deadline_ns - now_ns
+    let frames_left_u = (dt_rem + SCROLL_FRAME_NS - 1u64) / SCROLL_FRAME_NS
+    let frames_left = if frames_left_u < 1u64 { 1i64 } else { frames_left_u.to_i64() }
+
+    // Single notch glides 1 row per frame; larger flicks ease out (~1/3 remaining per frame)
+    // and never fall behind the deadline.
+    let ease_step = if abs_rem <= 4i64 { 1i64 } else { (abs_rem + 2i64) / 3i64 }
+    let min_step = (abs_rem + frames_left - 1i64) / frames_left
+    let step = if ease_step > min_step { ease_step } else { min_step }
+    let signed = if rem > 0i64 { step } else { -step }
+    let next_y = cur + signed
+    let clamped = if next_y < 0i64 { 0i64 } else if next_y > max_off { max_off } else { next_y }
+
+    if rem < 0i64 || clamped < max_off || selection_holds_scroll(s) {
+        s.vlist.set_follow_tail(false, vh)
+    }
+    s.vlist.scroll_to(clamped, vh)
+    if clamped == target || clamped == 0i64 || clamped == max_off {
+        cancel_scroll_anim(mut s)
+    } else {
+        s.scroll_next_step_ns = now_ns + SCROLL_FRAME_NS
+    }
+    s.input_dirty = true
+    true
+}
+
+/// Include the next smooth-scroll frame deadline in `wait_ns`.
+/// Adds zero wakeups when `scroll_anim_active` is false.
+pub fn scroll_anim_wait_ns(s: SessionState, base_wait_ns: i64, now_ns: u64) -> i64 {
+    if !s.scroll_anim_active {
+        return base_wait_ns
+    }
+    let swait: i64 = if s.scroll_next_step_ns == 0u64 || now_ns >= s.scroll_next_step_ns {
+        0i64
+    } else {
+        (s.scroll_next_step_ns - now_ns).to_i64()
+    }
+    if base_wait_ns < 0i64 || swait < base_wait_ns { swait } else { base_wait_ns }
+}
