@@ -3883,8 +3883,17 @@ def test_empty_state_connect_and_slash_commands(srv):
         srv.set_script([("fast", reply("READY_REPLY"))])
         p = PtyProc([], env, cwd=proj, cols=80, rows=24)
         assert p.wait_screen("No model connected yet", 5.0), p.screen_text()
-        assert p.wait_screen("Type /connect to connect a provider.", 3.0), p.screen_text()
+        assert p.wait_screen("Click it, or type /connect", 3.0), p.screen_text()
+        assert "used" not in p.screen_text(), p.screen_text()
         assert p.wait_screen("no model", 3.0), p.screen_text()
+        # The line on the start page and the model name both open the setup.
+        for label in ("Connect a provider", "no model"):
+            rows = p.screen_text().split("\n")
+            row = next(i for i, r in enumerate(rows) if label in r)
+            p.mouse_click(rows[row].index(label) + 2, row)
+            assert p.wait_screen("Pick how to run models", 3.0), p.screen_text()
+            p.send("\x1b")
+            assert p.wait_screen("Click it, or type /connect", 3.0), p.screen_text()
         # Palette lists the new slash commands and keys.
         p.send("\x0b")
         assert p.wait_screen("Type a command", 3.0), p.screen_text()
