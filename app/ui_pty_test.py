@@ -2264,17 +2264,21 @@ def test_models_change_later_and_switcher(srv):
         p.send("\x0c")  # ctrl+l
         assert p.wait_screen("Switch model", 4.0), p.screen_text()
         scr = p.screen_text()
-        assert "m-one" in scr and "m-two" in scr and "Add a provider" in scr, scr
+        assert "m-one" in scr and "m-two" in scr and "Add or edit providers" in scr, scr
         assert "__add_provider__" not in scr, scr
         p.send("add")
         p.drain(0.2)
         p.send("\r")
+        assert p.wait_screen("Choose the models shown by /model", 4.0), p.screen_text()
+        p.send("a")
         assert p.wait_screen("Pick how to run models", 4.0), p.screen_text()
         p.send("\x1b")
         assert p.wait_gone_screen("Pick how to run models", 3.0), p.screen_text()
 
         # /models opens the same list with present choice ticked, plus refresh.
-        p.send("/models\r")
+        p.send("/providers\r")
+        assert p.wait_screen("Choose the models shown by /model", 4.0), p.screen_text()
+        p.send("\r")
         assert p.wait_screen("Models at 127.0.0.1", 5.0), p.screen_text()
         scr = p.screen_text()
         assert "[x]" in scr and "m-one" in scr and "m-two" in scr, scr
@@ -2310,6 +2314,52 @@ def test_models_change_later_and_switcher(srv):
         p.close()
         assert rc == 0
         print("PASS 28-models-change-later-refresh-replacement")
+
+
+def test_new_key_for_saved_provider(srv):
+    """A rolled key is replaced from the providers screen and used by the open chat."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
+        srv.set_models(["m-one", "m-two"])
+        srv.set_script([("fast", reply("BEFORE_OK")), ("fast", reply("AFTER_OK"))])
+        p = _start_listed_setup(srv, env, proj, "2", "sk-old-key-111")
+        assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        p.send(" \r")
+        assert p.wait_screen("Ready: m-one at 127.0.0.1", 6.0), p.screen_text()
+        p.send("one\r")
+        assert p.wait_screen("BEFORE_OK", 8.0), p.screen_text()
+        # The model list holds the chosen model only.
+        p.send("\x0c")
+        assert p.wait_screen("Switch model", 4.0), p.screen_text()
+        assert "m-one" in p.screen_text() and "m-two" not in p.screen_text(), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Switch model", 3.0), p.screen_text()
+        p.send("/providers\r")
+        assert p.wait_screen("key saved", 4.0), p.screen_text()
+        assert "1 model" in p.screen_text() and "in use" in p.screen_text(), p.screen_text()
+        p.send("k")
+        assert p.wait_screen("New API key for Anthropic", 4.0), p.screen_text()
+        p.send("sk-new-key-222")
+        p.drain(0.3)
+        r, c = p.screen.find("Use key")
+        p.mouse_click(c + 1, r)
+        assert p.wait_screen("New key saved, and it works.", 6.0), p.screen_text()
+        assert "sk-new-key-222" in str(srv.get_seen[-1]), "the check did not use the new key"
+        p.send("\x1b")
+        assert p.wait_gone_screen("Providers", 3.0), p.screen_text()
+        p.send("two\r")
+        assert p.wait_screen("AFTER_OK", 8.0), p.screen_text()
+        assert "sk-new-key-222" in str(srv.seen[-1][0]), "the open chat still used the old key"
+        p.send("/quit\r")
+        p.wait_exit(4.0)
+        p.close()
+        assert json.load(open(os.path.join(data_dir, "keys.json")))["anthropic"] == "sk-new-key-222"
+        cfg = open(_cfg_path(env)).read()
+        assert 'key = "saved:anthropic"' in cfg and "sk-" not in cfg, cfg
+        out = p.buf.decode("utf-8", "replace")
+        assert "sk-new-key-222" not in out and "sk-old-key-111" not in out, "a key was shown"
+        print("PASS new-key-for-saved-provider")
 
 
 def test_next_start_uses_saved_provider(srv):
@@ -2482,7 +2532,7 @@ def test_all_models_switcher_survives_restart_and_refresh(srv):
         p2.send("\x0c")
         assert p2.wait_screen("Switch model", 4.0), p2.screen_text()
         scr = p2.screen_text()
-        assert "m-one" in scr and "m-two" in scr and "Add a provider" in scr, scr
+        assert "m-one" in scr and "m-two" in scr and "Add or edit providers" in scr, scr
         p2.send("\x1b")
         assert p2.wait_gone_screen("Switch model", 3.0), p2.screen_text()
 
@@ -2491,11 +2541,15 @@ def test_all_models_switcher_survives_restart_and_refresh(srv):
         cfg_before = open(_cfg_path(env)).read()
         srv.set_models(["m-one", "m-two", "m-three"])
         p2.send("/models\r")
+        assert p2.wait_screen("Choose the models shown by /model", 4.0), p2.screen_text()
+        p2.send("\r")
         assert p2.wait_screen("Models at 127.0.0.1", 6.0), p2.screen_text()
         assert p2.wait_screen("m-three", 6.0), p2.screen_text()
         assert open(_cfg_path(env)).read() == cfg_before, "refresh changed the config"
         p2.send("\x1b")
         assert p2.wait_gone_screen("Models at 127.0.0.1", 3.0), p2.screen_text()
+        p2.send("\x1b")
+        assert p2.wait_gone_screen("Choose the models shown by /model", 3.0), p2.screen_text()
         assert "m-three" in open(list_path).read()
         p2.send("\x0c")
         assert p2.wait_screen("Switch model", 4.0), p2.screen_text()
@@ -6023,6 +6077,7 @@ def main():
         ("test_first_run_wrong_key_and_no_list", test_first_run_wrong_key_and_no_list),
         ("test_models_change_later_and_switcher", test_models_change_later_and_switcher),
         ("test_next_start_uses_saved_provider", test_next_start_uses_saved_provider),
+        ("test_new_key_for_saved_provider", test_new_key_for_saved_provider),
         ("test_approval_click_guard", test_approval_click_guard),
         ("test_markdown_composer_scrollbar_motion", test_markdown_composer_scrollbar_motion),
         ("test_context_size_from_model_list_reaches_session_switcher_context_and_next_start", test_context_size_from_model_list_reaches_session_switcher_context_and_next_start),
