@@ -2379,6 +2379,45 @@ def test_models_change_later_and_switcher(srv):
         print("PASS 28-models-change-later-refresh-replacement")
 
 
+def test_two_providers_by_address(srv):
+    """Providers added by address are told apart in the model list, and both are kept."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=False)
+        srv.set_models(["same-model"])
+        srv.set_script([("fast", reply("SECOND_OK"))])
+        p = PtyProc([], env, cwd=proj, cols=110, rows=32)
+        open_connect(p)
+        for host, key in (("127.0.0.1", "sk-first-key-1"), ("localhost", "sk-second-key-2")):
+            p.send("3")
+            assert p.wait_screen("Add any other address", 4.0), p.screen_text()
+            p.send("\t")  # the test server speaks the Anthropic format
+            assert p.wait_screen("Format: Anthropic", 3.0), p.screen_text()
+            p.send(f"\x1b[200~http://{host}:{srv.port}\x1b[201~\r")
+            assert p.wait_screen("Enter API key for", 4.0), p.screen_text()
+            p.send(f"\x1b[200~{key}\x1b[201~\r")
+            assert p.wait_screen(f"Pick models at {host}", 5.0), p.screen_text()
+            p.send(" \r")
+            assert p.wait_screen(f"Ready: same-model at {host}", 6.0), p.screen_text()
+            p.drain(0.3)
+            if host == "127.0.0.1":
+                p.send("/connect\r")
+                assert p.wait_screen("any other address", 4.0), p.screen_text()
+        p.send("hello\r")
+        assert p.wait_screen("SECOND_OK", 8.0), p.screen_text()
+        assert "sk-second-key-2" in str(srv.seen[-1][0]), "the second provider's key was not used"
+        p.send("\x0c")
+        assert p.wait_screen("Search models", 4.0), p.screen_text()
+        scr = p.screen_text()
+        assert f"same-model 127.0.0.1:{srv.port}" in scr and f"same-model localhost:{srv.port}" in scr, scr
+        assert "custom" not in scr, scr
+        p.close()
+        cfg = open(_cfg_path(env)).read()
+        assert "[provider.custom]" in cfg and "[provider.custom-2]" in cfg, cfg
+        keys = json.load(open(os.path.join(data_dir, "keys.json")))
+        assert keys["custom"] == "sk-first-key-1" and keys["custom-2"] == "sk-second-key-2"
+    print("PASS two-providers-by-address")
+
+
 def test_new_key_for_saved_provider(srv):
     """A rolled key is replaced from the providers screen and used by the open chat."""
     with tempfile.TemporaryDirectory() as td:
@@ -6143,6 +6182,7 @@ def main():
         ("test_models_change_later_and_switcher", test_models_change_later_and_switcher),
         ("test_next_start_uses_saved_provider", test_next_start_uses_saved_provider),
         ("test_new_key_for_saved_provider", test_new_key_for_saved_provider),
+        ("test_two_providers_by_address", test_two_providers_by_address),
         ("test_approval_click_guard", test_approval_click_guard),
         ("test_markdown_composer_scrollbar_motion", test_markdown_composer_scrollbar_motion),
         ("test_context_size_from_model_list_reaches_session_switcher_context_and_next_start", test_context_size_from_model_list_reaches_session_switcher_context_and_next_start),
