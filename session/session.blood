@@ -62,6 +62,7 @@ pub struct Meta {
     pub model: str
     pub parent: Option<str>
     pub branch_point: Option<str>,
+    pub updated_len: u64 = 0u64,
 }
 
 /// A session folder: sessions, blobs, task snapshots and undo originals.
@@ -110,7 +111,15 @@ pub struct Session {
     priv next_entry: u64,
     priv file_len: u64,
     priv poisoned: bool = false,
+    priv meta_dirty: bool = false,
     priv lock_fd: std.os.Fd,
+}
+
+/// Metadata paired with whether the session history file is non-empty.
+@derive(Eq, Show)
+pub struct SessionSummary {
+    pub meta: Meta
+    pub non_empty: bool,
 }
 
 /// The result of pruning a store back to its size cap.
@@ -784,8 +793,15 @@ pub fn Store.resume(store: Store, id: str) -> Session needs { std.sys.Fs } fails
     Store.open(store, id)?
 }
 
-/// Releases the writer lock and closes the history file.
+/// Releases the writer lock and closes the history file. Persists updated
+/// activity metadata when entries were appended since the last metadata write.
 pub fn Session.close(move s: Session) needs { std.sys.Fs } {
+    if s.meta_dirty {
+        let mpath = meta_path(s.root, s.meta.id)
+        if fs_exists(mpath) ?? false {
+            let _ = try save_meta(s.root, s.meta)
+        }
+    }
     match try std.sys.Fs.lock(s.lock_fd, std.os.FlockMode.Unlock) {
         .Ok(_) => {}
         .Err(_) => {}
@@ -823,26 +839,67 @@ pub fn Session.entries(s: Session) -> Vec<core.Entry> needs { std.sys.Fs } fails
     out
 }
 
-/// All sessions, oldest activity first. Each returned `Meta.updated` is the
-/// later of its saved value and its last valid entry time. Reads only the tail.
-pub fn Store.list(store: Store) -> Vec<Meta> needs { std.sys.Fs } fails { Error } {
-    let metas = list_metas(store.root)?
-    for m in mut metas {
-        let activity = session_activity(store.root, m)?
-        if activity > m.updated {
-            m.updated = activity
-        }
-    }
-    metas.sort_by { a, b =>
-        if a.updated < b.updated {
+/// Loads metadata for one session id without listing the store or reading its
+/// transcript. Accepts the same numeric timestamp prefix as `Store.open`.
+pub fn Store.meta(store: Store, id: str) -> Meta needs { std.sys.Fs } fails { Error } {
+    check_id(id)?
+    let actual_id = resolve_existing_id(store.root.clone(), id.clone())
+    load_meta(store.root, actual_id)?
+}
+
+priv fn sort_summaries(mut items: Vec<SessionSummary>) {
+    items.sort_by { a, b =>
+        if a.meta.updated < b.meta.updated {
             std.Ordering.Less
-        } else if a.updated > b.updated {
+        } else if a.meta.updated > b.meta.updated {
             std.Ordering.Greater
         } else {
-            std.text.cmp(a.id, b.id)
+            std.text.cmp(a.meta.id, b.meta.id)
         }
     }
-    metas
+}
+
+priv fn list_summaries_filtered(store: Store, cwd_filter: Option<str>) -> Vec<SessionSummary> needs { std.sys.Fs } fails { Error } {
+    let metas = list_metas(store.root)?
+    let out: Vec<SessionSummary> = []
+    for m in metas {
+        if cwd_filter is .Some(want) {
+            if m.cwd != want {
+                continue
+            }
+        }
+        let (activity, non_empty) = session_info(store.root, m)?
+        let updated_meta = m.clone()
+        if activity > updated_meta.updated {
+            updated_meta.updated = activity
+        }
+        out.push(SessionSummary { meta: updated_meta, non_empty })
+    }
+    sort_summaries(mut out)
+    out
+}
+
+/// All sessions with non-empty state, oldest activity first. Uses the saved
+/// `updated` timestamp directly when `updated_len` still matches the file size;
+/// otherwise reads only the tail.
+pub fn Store.list_summaries(store: Store) -> Vec<SessionSummary> needs { std.sys.Fs } fails { Error } {
+    list_summaries_filtered(store, .None)?
+}
+
+/// Sessions started in `cwd`, oldest activity first. Filters by folder before
+/// stating or inspecting any history files.
+pub fn Store.list_summaries_for_cwd(store: Store, cwd: str) -> Vec<SessionSummary> needs { std.sys.Fs } fails { Error } {
+    list_summaries_filtered(store, .Some(cwd.clone()))?
+}
+
+/// All sessions, oldest activity first. Each returned `Meta.updated` is the
+/// later of its saved value and its last valid entry time.
+pub fn Store.list(store: Store) -> Vec<Meta> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Meta> = []
+    for s in Store.list_summaries(store)? {
+        out.push(s.meta.clone())
+    }
+    out
 }
 
 /// Finds the largest newline index strictly below `limit`.
@@ -866,29 +923,36 @@ priv fn newline_before(fd: std.os.Fd, limit: u64) -> Option<u64> needs { std.sys
     .None
 }
 
-priv fn session_activity(root: str, meta: Meta) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn session_info(root: str, meta: Meta) -> (u64, bool) needs { std.sys.Fs } fails { Error } {
     let path = session_path(root, meta.id)
-    if !fs_exists(path)? {
-        return meta.updated
+    let lst = match try std.sys.Fs.lstat(path) {
+        .Ok(v) => v,
+        .Err(_) => return (meta.updated, false),
+    }
+    if lst.kind != std.sys.FileKind.File || lst.len == 0u64 {
+        return (meta.updated, false)
+    }
+    if meta.updated_len > 0u64 && lst.len == meta.updated_len {
+        return (meta.updated, true)
     }
     let fd = match try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) {
         .Ok(f) => f,
-        .Err(_) => return meta.updated,
+        .Err(_) => return (meta.updated, true),
     }
     defer std.sys.Fs.close_quiet(move fd)
     let st = match try std.sys.Fs.stat_fd(fd) {
         .Ok(v) => v,
-        .Err(_) => return meta.updated,
+        .Err(_) => return (meta.updated, true),
     }
-    if st.kind != std.sys.FileKind.File {
-        return meta.updated
+    if st.kind != std.sys.FileKind.File || st.len == 0u64 {
+        return (meta.updated, false)
     }
     // Walk backward over complete lines until a valid one gives its time; a
     // single corrupt line cannot hide earlier activity.
     let len = st.len
     let last_nl = match newline_before(fd, len)? {
         .Some(p) => p,
-        .None => return meta.updated,
+        .None => return (meta.updated, true),
     }
     let line_end = last_nl
     let guard: u64 = 0
@@ -902,14 +966,14 @@ priv fn session_activity(root: str, meta: Meta) -> u64 needs { std.sys.Fs } fail
         if line_end > start {
             let line = match try std.sys.Fs.read_exact_at(fd, start, line_end - start) {
                 .Ok(v) => v,
-                .Err(_) => return meta.updated,
+                .Err(_) => return (meta.updated, true),
             }
             if parse_line(line.view_of()) is .Some(entry) {
                 if valid_component(entry.id) {
                     if entry.time > meta.updated {
-                        return entry.time
+                        return (entry.time, true)
                     }
-                    return meta.updated
+                    return (meta.updated, true)
                 }
             }
         }
@@ -918,7 +982,7 @@ priv fn session_activity(root: str, meta: Meta) -> u64 needs { std.sys.Fs } fail
             .None => break,
         }
     }
-    meta.updated
+    (meta.updated, true)
 }
 
 /// Appends one entry as a single JSON line and syncs it before returning.
@@ -980,6 +1044,11 @@ pub fn Session.append(mut s: Session, move entry: core.Entry) -> () needs { std.
     let _ = s.ids.insert(entry.id.clone())
     s.next_entry = next_after(s.next_entry, entry.id)
     s.file_len = offset + line.len()
+    if entry.time > s.meta.updated {
+        s.meta.updated = entry.time
+    }
+    s.meta.updated_len = s.file_len
+    s.meta_dirty = true
 }
 
 /// Appends a new entry with a generated id, current time and the previous
@@ -1078,6 +1147,9 @@ pub fn Store.branch(store: Store, source_id: str, at_entry: Option<str>, title: 
                             .Some(e) => e,
                             .None => fail Error.Corrupt { what: "entry line is not valid JSON" },
                         }
+                        if entry.time > meta.updated {
+                            meta.updated = entry.time
+                        }
                         match try std.sys.Fs.write_at(fd, offset, raw.view_of()) {
                             .Ok(_) => {}
                             .Err(e) => fail io_fail(e),
@@ -1093,6 +1165,7 @@ pub fn Store.branch(store: Store, source_id: str, at_entry: Option<str>, title: 
                         copied_ids.push(entry.id.clone())
                         next_entry = next_after(next_entry, entry.id)
                     }
+                    meta.updated_len = offset
                     match try std.sys.Fs.sync(fd, std.os.SyncMode.Stable) {
                         .Ok(_) => {}
                         .Err(e) => fail io_fail(e),
@@ -1243,12 +1316,14 @@ pub fn Session.load_tasks(s: Session) -> Vec<core.Task> needs { std.sys.Fs } fai
 pub fn Session.set_model(mut s: Session, model: str) -> () needs { std.sys.Fs } fails { Error } {
     s.meta.model = model.clone()
     save_meta(s.root, s.meta)?
+    s.meta_dirty = false
 }
 
 /// Updates the title in metadata.
 pub fn Session.set_title(mut s: Session, title: str) -> () needs { std.sys.Fs } fails { Error } {
     s.meta.title = title.clone()
     save_meta(s.root, s.meta)?
+    s.meta_dirty = false
 }
 
 /// Saves the original contents of files before a turn changes them. `files`
