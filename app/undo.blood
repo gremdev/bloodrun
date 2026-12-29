@@ -63,61 +63,94 @@ priv fn find_active_index(active: [core.Entry], id: str) -> Option<u64> {
     .None
 }
 
-pub fn effective_history(entries: [core.Entry]) -> History {
-    let active: Vec<core.Entry> = []
-    let redo: Vec<RedoFrame> = []
-    for e in entries {
-        match e.kind {
-            core.EntryKind.Undo { target } => {
-                if target == REDO_TARGET {
-                    let n = redo.len()
-                    if n > 0u64 {
-                        let frame = redo[n - 1u64].clone()
-                        let kept: Vec<RedoFrame> = []
-                        for i in 0..(n - 1u64) {
-                            kept.push(redo[i].clone())
+/// Apply one session entry to `hist` without cloning the entry itself.
+pub fn effective_history_step(mut hist: History, move e: core.Entry) {
+    match e.kind {
+        core.EntryKind.Undo { target } => {
+            if target == REDO_TARGET {
+                match try hist.redo.pop() {
+                    .Ok(frame) => {
+                        for r in move frame.entries {
+                            hist.active.push(r)
                         }
-                        redo = kept
-                        for r in frame.entries {
-                            active.push(r.clone())
-                        }
-                    }
-                } else {
-                    match find_active_index(active.view_of(), target.clone()) {
-                        .Some(pos) => {
-                            let removed: Vec<core.Entry> = []
-                            for i in pos..active.len() {
-                                removed.push(active[i].clone())
-                            }
-                            let kept: Vec<core.Entry> = []
-                            for i in 0..pos {
-                                kept.push(active[i].clone())
-                            }
-                            active = kept
-                            redo.push(RedoFrame {
-                                entries: removed,
-                                undo_id: e.id.clone(),
-                                target: target.clone(),
-                            })
-                        },
-                        .None => {},
-                    }
+                    },
+                    .Err(_) => {},
                 }
-            },
-            core.EntryKind.User { .. } => {
-                redo.clear()
-                active.push(e.clone())
-            },
-            _ => {
-                active.push(e.clone())
-            },
-        }
+            } else {
+                match find_active_index(hist.active.view_of(), target.clone()) {
+                    .Some(pos) => {
+                        let old = std.mem.take(mut hist.active)
+                        let kept: Vec<core.Entry> = []
+                        let removed: Vec<core.Entry> = []
+                        let i = 0u64
+                        for item in move old {
+                            if i < pos {
+                                kept.push(item)
+                            } else {
+                                removed.push(item)
+                            }
+                            i += 1u64
+                        }
+                        hist.active = kept
+                        hist.redo.push(RedoFrame {
+                            entries: removed,
+                            undo_id: e.id.clone(),
+                            target: target.clone(),
+                        })
+                    },
+                    .None => {},
+                }
+            }
+        },
+        core.EntryKind.User { .. } => {
+            hist.redo.clear()
+            hist.active.push(e)
+        },
+        _ => {
+            hist.active.push(e)
+        },
     }
-    History { active, redo }
+}
+
+pub fn effective_history(entries: [core.Entry]) -> History {
+    let hist = History { active: [], redo: [] }
+    for e in entries {
+        effective_history_step(mut hist, e.clone())
+    }
+    hist
+}
+
+/// Owned variant of `effective_history` that moves entries instead of cloning.
+pub fn effective_history_owned(move entries: Vec<core.Entry>) -> History {
+    let hist = History { active: [], redo: [] }
+    for e in move entries {
+        effective_history_step(mut hist, e)
+    }
+    hist
 }
 
 pub fn effective_entries(entries: [core.Entry]) -> Vec<core.Entry> {
     effective_history(entries).active
+}
+
+pub fn effective_entries_owned(move entries: Vec<core.Entry>) -> Vec<core.Entry> {
+    effective_history_owned(move entries).active
+}
+
+/// Replay a session from disk one entry at a time so raw and active copies
+/// are never held in memory together.
+pub fn load_effective_history(s: session.Session) -> History needs { std.sys.Fs } fails { session.Error } {
+    let hist = History { active: [], redo: [] }
+    let n = session.Session.count(s)
+    for i in 0u64..n {
+        let e = session.Session.entry(s, i)?
+        effective_history_step(mut hist, move e)
+    }
+    hist
+}
+
+pub fn load_effective_entries(s: session.Session) -> Vec<core.Entry> needs { std.sys.Fs } fails { session.Error } {
+    load_effective_history(s)?.active
 }
 
 pub fn pending_of(outcome: UndoOutcome) -> Option<PendingConflict> {
@@ -773,14 +806,17 @@ priv fn apply_restore_items(project: str, items: [RestoreItem]) -> Result<(), st
 
 priv fn append_command(mut lp: Loop, target: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
     match try session.Session.add(mut lp.store_session, core.EntryKind.Undo { target: target.clone() }) {
-        .Ok(_) => .Ok(()),
+        .Ok(_) => {
+            lp.entries_cache_valid = false
+            .Ok(())
+        },
         .Err(e) => .Err(session_text(e)),
     }
 }
 
 priv fn read_active(mut lp: Loop) -> Result<Vec<core.Entry>, str> needs { std.sys.Fs } {
-    match try session.Session.entries(lp.store_session) {
-        .Ok(raw) => .Ok(effective_entries(raw.view_of())),
+    match try load_effective_entries(lp.store_session) {
+        .Ok(v) => .Ok(v),
         .Err(e) => .Err(session_text(e)),
     }
 }
@@ -790,11 +826,10 @@ priv fn read_active(mut lp: Loop) -> Result<Vec<core.Entry>, str> needs { std.sy
 /// only the conversation. `want_target` / `want_undo_id` pin a conflict the
 /// UI is asking about so a changed history cannot undo the wrong step.
 pub fn undo_run(mut lp: Loop, action: str, choice: UndoChoice, want_target: str, want_undo_id: str) -> UndoOutcome needs { std.sys.Fs, std.sys.Clock } {
-    let raw = match try session.Session.entries(lp.store_session) {
+    let hist = match try load_effective_history(lp.store_session) {
         .Ok(v) => v,
         .Err(e) => return .Failed { message: "could not read the session: ${session_text(e)}" },
     }
-    let hist = effective_history(raw.view_of())
     let project = tools.resolved_project(lp.toolbox)
     let store = session.Store.new(session.Session.store_root(lp.store_session))
     let sid = lp.store_session.meta.id.clone()

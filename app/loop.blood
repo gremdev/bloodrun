@@ -377,10 +377,13 @@ pub struct Loop {
     pub project_trusted: bool
     /// Other agent programs the user allowed for this chat only.
     pub agent_chat_allowed: Vec<str>
-    /// Session entries loaded since the last external append, so a model step
-    /// or a tool result does not re-read and parse the whole history each time.
+    /// Active entries from the last Compact entry's kept part onward. Older
+    /// entries stay on disk and are reloaded on demand (e.g. after undo).
     priv active_cache: Vec<core.Entry>
     priv tool_result_cache: Map<str, bool>
+    /// All user message texts in the active chat, including before any Compact,
+    /// kept separately for security checks without holding full entry history.
+    priv user_messages_cache: Vec<str>
     priv entries_cache_count: u64
     priv entries_cache_valid: bool
 }
@@ -459,6 +462,7 @@ pub fn Loop.new(
         agent_chat_allowed: Vec.new(),
         active_cache: [],
         tool_result_cache: Map.new(),
+        user_messages_cache: [],
         entries_cache_count: 0u64,
         entries_cache_valid: false,
     }
@@ -592,17 +596,12 @@ priv fn open_calls_at_end(entries: [core.Entry]) -> Vec<(str, str, str)> {
 }
 
 /// Every tool call id already used in this session.
-priv fn used_call_ids(entries: [core.Entry]) -> Vec<str> {
+/// Every tool call id in this chat, also from before the last compaction:
+/// undoing past it sends the old calls again, and an id may not repeat.
+priv fn used_call_ids(lp: Loop) -> Vec<str> {
     let out: Vec<str> = []
-    for e in entries {
-        match e.kind {
-            core.EntryKind.Assistant { blocks } => {
-                for (id, _name, _args) in tool_calls_of(blocks) {
-                    out.push(id.clone())
-                }
-            },
-            _ => {},
-        }
+    for (id, _done) in lp.tool_result_cache.entries() {
+        out.push(id.clone())
     }
     out
 }
@@ -651,17 +650,61 @@ priv fn note_tool_result_state(mut m: Map<str, bool>, kind: core.EntryKind) {
     }
 }
 
+/// Keep only entries needed to build requests: from the last Compact entry's
+/// kept suffix onward, including the Compact entry itself.
+priv fn trim_to_last_compact(move active: Vec<core.Entry>) -> Vec<core.Entry> {
+    let latest: Option<u64> = .None
+    let latest_summary: str = ""
+    for i in 0u64..active.len() {
+        if active[i].kind is core.EntryKind.Compact { summary } {
+            latest = .Some(i)
+            latest_summary = summary.clone()
+        }
+    }
+    let start_idx: u64 = match latest {
+        .Some(c) => match context.parse_kept_from(latest_summary) {
+            .Some(kid) => {
+                let found: Option<u64> = .None
+                for i in 0u64..c {
+                    if active[i].id == kid {
+                        found = .Some(i)
+                    }
+                }
+                found ?? c
+            },
+            .None => c,
+        },
+        .None => return active,
+    }
+    if start_idx == 0u64 {
+        return active
+    }
+    let kept: Vec<core.Entry> = []
+    let idx = 0u64
+    for e in move active {
+        if idx >= start_idx {
+            kept.push(e)
+        }
+        idx += 1u64
+    }
+    kept
+}
+
 priv fn reload_entries_cache(mut lp: Loop) -> Result<(), session.Error> needs { std.sys.Fs } {
-    match try session.Session.entries(lp.store_session) {
-        .Ok(raw) => {
-            let count = raw.len()
-            let active = effective_entries(raw.view_of())
+    let count = session.Session.count(lp.store_session)
+    match try load_effective_entries(lp.store_session) {
+        .Ok(active) => {
             let results: Map<str, bool> = Map.new()
+            let user_msgs: Vec<str> = []
             for e in active {
                 note_tool_result_state(mut results, e.kind)
+                if e.kind is core.EntryKind.User { blocks } {
+                    user_msgs.push(bloodrun_tui.display_user_blocks(blocks.view_of()))
+                }
             }
-            lp.active_cache = active
+            lp.active_cache = trim_to_last_compact(move active)
             lp.tool_result_cache = results
+            lp.user_messages_cache = user_msgs
             lp.entries_cache_count = count
             lp.entries_cache_valid = true
             .Ok(())
@@ -677,9 +720,16 @@ priv fn refresh_entries_cache(mut lp: Loop) -> Result<(), session.Error> needs {
     reload_entries_cache(mut lp)
 }
 
-priv fn fresh_entries(mut lp: Loop) -> Result<Vec<core.Entry>, session.Error> needs { std.sys.Fs } {
-    refresh_entries_cache(mut lp)?
-    .Ok(lp.active_cache.clone())
+/// Preview the estimated input token count using the trimmed active cache.
+pub fn Loop.preview_tokens(mut lp: Loop, now_ms: u64) -> Option<u64> needs { std.sys.Fs, wire.MediaSource } {
+    match refresh_entries_cache(mut lp) {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    match try lp.ctx.preview(lp.active_cache.view_of(), now_ms) {
+        .Ok(built) => .Some(built.estimated_input_tokens),
+        .Err(_) => .None,
+    }
 }
 
 priv fn has_tool_result_now(mut lp: Loop, call_id: str) -> Result<bool, session.Error> needs { std.sys.Fs } {
@@ -693,8 +743,16 @@ priv fn add_entry(mut lp: Loop, move kind: core.EntryKind) -> Result<core.Entry,
     match try session.Session.add(mut lp.store_session, move kind) {
         .Ok(v) => {
             if was_cached && !(v.kind is core.EntryKind.Undo { .. }) {
-                lp.active_cache.push(v.clone())
+                if v.kind is core.EntryKind.User { blocks } {
+                    lp.user_messages_cache.push(bloodrun_tui.display_user_blocks(blocks.view_of()))
+                }
                 note_tool_result_state(mut lp.tool_result_cache, v.kind)
+                let is_compact = v.kind is core.EntryKind.Compact { .. }
+                lp.active_cache.push(v.clone())
+                if is_compact {
+                    let old = std.mem.take(mut lp.active_cache)
+                    lp.active_cache = trim_to_last_compact(move old)
+                }
                 lp.entries_cache_count = before + 1u64
             } else {
                 lp.entries_cache_valid = false
@@ -998,7 +1056,6 @@ priv fn save_learned_limit(mut lp: Loop, limit: Option<u64>, now_ms: u64) needs 
 /// session's request state and only credits spent usage.
 priv fn run_compaction(
     mut lp: Loop,
-    entries: [core.Entry],
     plan: context.CompactPlan,
     focus: str,
     before_tokens: u64,
@@ -1012,7 +1069,18 @@ priv fn run_compaction(
     transport.Transport,
     wire.MediaSource,
 } {
-    let pending = lp.ctx.pending_tool_calls(entries)
+    match refresh_entries_cache(mut lp) {
+        .Ok(_) => {},
+        .Err(se) => return CompactOutcome {
+            ok: false,
+            message: "could not read the session: ${session.Error.message(se)}",
+            before_tokens: before_tokens,
+            after_tokens: before_tokens,
+            usage: .None,
+            cost: .None,
+        },
+    }
+    let pending = lp.ctx.pending_tool_calls(lp.active_cache.view_of())
     if !pending.is_empty() {
         return CompactOutcome {
             ok: false,
@@ -1065,7 +1133,7 @@ priv fn run_compaction(
     let att = SummaryAttempt { ok: false, message: "", text: "", usage: .None, cost: .None }
     let less = refused
     loop {
-        let scope = match start_ctx.summary_scope(entries, plan.cut_entry.clone(), before_tokens, prompt_tokens, less) {
+        let scope = match start_ctx.summary_scope(lp.active_cache.view_of(), plan.cut_entry.clone(), before_tokens, prompt_tokens, less) {
             .Some(sc) => sc,
             .None => {
                 att.message = "the conversation is too long to summarize with this model; switch to a model with a larger context window"
@@ -1074,7 +1142,7 @@ priv fn run_compaction(
         }
         cut_entry = scope.cut_entry.clone()
         work_ctx = start_ctx.clone()
-        att = summary_attempts(mut work_ctx, entries[0..scope.end], focus, stream_prov, stream_price, now_ms)
+        att = summary_attempts(mut work_ctx, lp.active_cache[0..scope.end], focus, stream_prov, stream_price, now_ms)
         if !att.too_long || less {
             break
         }
@@ -1097,7 +1165,13 @@ priv fn run_compaction(
     } else {
         lp.history_path.clone()
     }
-    let summary = context.compose_summary(att.text.trim().clone(), entries, cut_entry, history_ref, focus)
+    // The list of changed files and attachments covers the whole chat, not
+    // only what is kept in memory since the last compaction.
+    let whole = match try load_effective_entries(lp.store_session) {
+        .Ok(v) => v,
+        .Err(_) => lp.active_cache.clone(),
+    }
+    let summary = context.compose_summary(att.text.trim().clone(), whole.view_of(), cut_entry, history_ref, focus)
     match add_entry(mut lp, core.EntryKind.Compact { summary: summary }) {
         .Err(se) => {
             credit_summary_usage(mut lp, att.usage, att.cost)
@@ -1125,17 +1199,16 @@ priv fn run_compaction(
     lp.ctx.note_compacted()
     credit_summary_usage(mut lp, att.usage, att.cost)
     emit_summary_usage(mut lp, att.usage)
-    let entries_after = match fresh_entries(mut lp) {
-        .Ok(v) => v,
-        .Err(_) => Vec.new(),
-    }
-    let after_tokens: u64 = if entries_after.len() > 0u64 {
-        match try lp.ctx.preview(entries_after.view_of(), now_ms) {
-            .Ok(b) => b.estimated_input_tokens,
-            .Err(_) => plan.kept_tokens,
-        }
-    } else {
-        plan.kept_tokens
+    let after_tokens: u64 = match refresh_entries_cache(mut lp) {
+        .Ok(_) => if lp.active_cache.len() > 0u64 {
+            match try lp.ctx.preview(lp.active_cache.view_of(), now_ms) {
+                .Ok(b) => b.estimated_input_tokens,
+                .Err(_) => plan.kept_tokens,
+            }
+        } else {
+            plan.kept_tokens
+        },
+        .Err(_) => plan.kept_tokens,
     }
     if !lp.quiet_compact {
         emit(mut lp, LoopEvent.Compacted { before_tokens: before_tokens, after_tokens: after_tokens })
@@ -1163,7 +1236,7 @@ priv fn run_compaction(
 /// Before sending a request at a safe point, compact if auto compact is due.
 /// A second round runs only when the first one helped but was not enough.
 /// Returns Some(error) only when the request itself cannot be built.
-priv fn auto_compact_before_request(mut lp: Loop, entries: [core.Entry], now_ms: u64) -> Option<str> needs {
+priv fn auto_compact_before_request(mut lp: Loop, now_ms: u64) -> Option<str> needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Process,
@@ -1174,19 +1247,19 @@ priv fn auto_compact_before_request(mut lp: Loop, entries: [core.Entry], now_ms:
     if !lp.cfg.compact_auto || lp.compact_blocked is .Some(_) {
         return .None
     }
-    let now_entries: Vec<core.Entry> = []
-    for e in entries {
-        now_entries.push(e.clone())
-    }
     let last_size: Option<u64> = .None
     let rounds: u64 = 0
     loop {
-        let preview = match try lp.ctx.preview(now_entries.view_of(), now_ms) {
+        match refresh_entries_cache(mut lp) {
+            .Ok(_) => {},
+            .Err(_) => return .None,
+        }
+        let preview = match try lp.ctx.preview(lp.active_cache.view_of(), now_ms) {
             .Ok(b) => b,
             .Err(ce) => return .Some("could not build the request: ${context.Error.message(ce)}"),
         }
         let size = preview.estimated_input_tokens
-        let plan = lp.ctx.compact_plan_for(now_entries.view_of(), size)
+        let plan = lp.ctx.compact_plan_for(lp.active_cache.view_of(), size)
         if !plan.due {
             return .None
         }
@@ -1205,7 +1278,7 @@ priv fn auto_compact_before_request(mut lp: Loop, entries: [core.Entry], now_ms:
                 emit_notice(mut lp, msg)
             }
         }
-        let outcome = run_compaction(mut lp, now_entries.view_of(), plan.clone(), "", size, now_ms)
+        let outcome = run_compaction(mut lp, plan.clone(), "", size, now_ms)
         if !outcome.ok {
             lp.compact_blocked = .Some(outcome.message.clone())
             emit_notice(mut lp, "compaction failed: ${outcome.message}")
@@ -1213,10 +1286,6 @@ priv fn auto_compact_before_request(mut lp: Loop, entries: [core.Entry], now_ms:
         }
         rounds += 1
         last_size = .Some(size)
-        match fresh_entries(mut lp) {
-            .Ok(v) => now_entries = v,
-            .Err(_) => return .None,
-        }
     }
     .None
 }
@@ -1233,8 +1302,8 @@ pub fn Loop.compact(mut lp: Loop, focus: str) -> CompactOutcome needs {
     wire.MediaSource,
 } {
     let now = now_ms()
-    let entries = match fresh_entries(mut lp) {
-        .Ok(v) => v,
+    match refresh_entries_cache(mut lp) {
+        .Ok(_) => {},
         .Err(se) => return CompactOutcome {
             ok: false,
             message: "could not read the session: ${session.Error.message(se)}",
@@ -1244,7 +1313,7 @@ pub fn Loop.compact(mut lp: Loop, focus: str) -> CompactOutcome needs {
             cost: .None,
         },
     }
-    let before = match try lp.ctx.preview(entries.view_of(), now) {
+    let before = match try lp.ctx.preview(lp.active_cache.view_of(), now) {
         .Ok(b) => b,
         .Err(ce) => return CompactOutcome {
             ok: false,
@@ -1255,11 +1324,11 @@ pub fn Loop.compact(mut lp: Loop, focus: str) -> CompactOutcome needs {
             cost: .None,
         },
     }
-    let plan = lp.ctx.compact_plan_for(entries.view_of(), before.estimated_input_tokens)
+    let plan = lp.ctx.compact_plan_for(lp.active_cache.view_of(), before.estimated_input_tokens)
     if plan.lowered_message is .Some(msg) {
         emit_notice(mut lp, msg)
     }
-    let outcome = run_compaction(mut lp, entries.view_of(), plan, focus, before.estimated_input_tokens, now)
+    let outcome = run_compaction(mut lp, plan, focus, before.estimated_input_tokens, now)
     if !outcome.ok {
         if !lp.quiet_compact {
             emit_notice(mut lp, "compaction failed: ${outcome.message}")
@@ -1274,21 +1343,23 @@ pub fn Loop.compact(mut lp: Loop, focus: str) -> CompactOutcome needs {
 /// smaller than any useful summary of it.
 pub fn Loop.compact_helps(mut lp: Loop) -> bool needs { std.sys.Fs, std.sys.Clock, wire.MediaSource } {
     let now = now_ms()
-    let entries = match fresh_entries(mut lp) {
-        .Ok(v) => v,
+    match refresh_entries_cache(mut lp) {
+        .Ok(_) => {},
         .Err(_) => return true,
     }
-    let before = match try lp.ctx.preview(entries.view_of(), now) {
+    let before = match try lp.ctx.preview(lp.active_cache.view_of(), now) {
         .Ok(b) => b.estimated_input_tokens,
         .Err(_) => return true,
     }
     let text = ""
     for _ in 0u64..400u64 { text.push("word ") }
-    entries.push(core.Entry { id: "compact-size-check", parent: .None, time: now, kind: core.EntryKind.Compact { summary: text } })
-    match try lp.ctx.preview(entries.view_of(), now) {
+    lp.active_cache.push(core.Entry { id: "compact-size-check", parent: .None, time: now, kind: core.EntryKind.Compact { summary: text } })
+    let helps = match try lp.ctx.preview(lp.active_cache.view_of(), now) {
         .Ok(b) => b.estimated_input_tokens + before / 10u64 < before,
         .Err(_) => true,
     }
+    let _ = try lp.active_cache.pop()
+    helps
 }
 
 /// Alias with an explicit name for callers that prefer it.
@@ -1460,8 +1531,8 @@ priv fn save_one_result(mut lp: Loop, blk: core.Block, err: bool) -> Result<(), 
 /// in the last assistant entry that never got a result gets an error result
 /// saying it may have run, so the next request is well formed.
 pub fn repair_pending(mut lp: Loop) -> Result<u64, session.Error> needs { std.sys.Fs, std.sys.Clock } {
-    let entries = fresh_entries(mut lp)?
-    let calls = open_calls_at_end(entries.view_of())
+    refresh_entries_cache(mut lp)?
+    let calls = open_calls_at_end(lp.active_cache.view_of())
     let blocks: Vec<core.Block> = []
     for (id, name, args) in calls {
         blocks.push(core.Block.ToolUse { id: id.clone(), name: name.clone(), args: args.clone() })
@@ -1621,21 +1692,10 @@ priv fn edit_problem(lp: Loop, name: str, args: str, why: str) -> Option<str> ne
 
 /// The user's own text in this chat, never file contents or tool output.
 priv fn user_messages_in_chat(mut lp: Loop) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    match fresh_entries(mut lp) {
-        .Ok(entries) => {
-            for e in entries {
-                match e.kind {
-                    core.EntryKind.User { blocks } => {
-                        out.push(bloodrun_tui.display_user_blocks(blocks.view_of()))
-                    },
-                    _ => {},
-                }
-            }
-        },
-        .Err(_) => {},
+    match refresh_entries_cache(mut lp) {
+        .Ok(_) => lp.user_messages_cache.clone(),
+        .Err(_) => [],
     }
-    out
 }
 
 priv fn agent_guard_denied_text(headless: bool, has_agent_tool: bool, program: str) -> str {
@@ -2455,7 +2515,7 @@ priv fn settle_text(pe: provider.Error) -> str {
 
 priv struct StepSend {
     failure: Option<str>
-    entries_before: Vec<core.Entry>
+    used_ids: Vec<str>
     reply_blocks: Vec<core.Block>
     reply_failed: Option<str>
     reply_usage: Option<core.Usage>
@@ -2467,7 +2527,7 @@ priv struct StepSend {
 
 /// Check auto compact at the safe point, build and stream one request, and on
 /// a provider overflow learn the real limit, compact, and retry exactly once.
-priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64) -> StepSend needs {
+priv fn send_step_request(mut lp: Loop) -> StepSend needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Process,
@@ -2475,19 +2535,14 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
     transport.Transport,
     wire.MediaSource,
 } {
-    let entries: Vec<core.Entry> = []
-    for e in entries_in {
-        entries.push(e.clone())
-    }
     let overflow_retried = false
-    let now = start_now
     loop {
         if lp.cfg.compact_auto && !overflow_retried && lp.compact_blocked is .None {
-            match auto_compact_before_request(mut lp, entries.view_of(), now_ms()) {
+            match auto_compact_before_request(mut lp, now_ms()) {
                 .Some(fm) => {
                     return StepSend {
                         failure: .Some(fm),
-                        entries_before: entries.clone(),
+                        used_ids: used_call_ids(lp),
                         reply_blocks: [],
                         reply_failed: .None,
                         reply_usage: .None,
@@ -2499,17 +2554,29 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
                 },
                 .None => {},
             }
-            match fresh_entries(mut lp) {
-                .Ok(v) => entries = v,
-                .Err(_) => {},
-            }
         }
-        let built = match try lp.ctx.build(entries.view_of(), now_ms()) {
+        match refresh_entries_cache(mut lp) {
+            .Ok(_) => {},
+            .Err(se) => {
+                return StepSend {
+                    failure: .Some("could not read the session: ${session.Error.message(se)}"),
+                    used_ids: [],
+                    reply_blocks: [],
+                    reply_failed: .None,
+                    reply_usage: .None,
+                    reply_cost: .None,
+                    seen_reason: .None,
+                    stream_error: .None,
+                    partial_blocks: [],
+                }
+            },
+        }
+        let built = match try lp.ctx.build(lp.active_cache.view_of(), now_ms()) {
             .Ok(b) => b,
             .Err(ce) => {
                 return StepSend {
                     failure: .Some("could not build the request: ${context.Error.message(ce)}"),
-                    entries_before: entries.clone(),
+                    used_ids: used_call_ids(lp),
                     reply_blocks: [],
                     reply_failed: .None,
                     reply_usage: .None,
@@ -2528,7 +2595,8 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
         let partial_blocks: Vec<core.Block> = []
         let partial_text: str = ""
         let has_partial_text = false
-        let taken: Vec<str> = used_call_ids(entries.view_of())
+        let used_ids: Vec<str> = used_call_ids(lp)
+        let taken: Vec<str> = used_ids.clone()
         let given: Vec<(str, str)> = []
         let req_thinking: Option<wire.ThinkingLevel> = built.request.thinking
         let got = try provider.stream(lp.prov, built.request.clone(), lp.model_price, { move raw => {
@@ -2603,7 +2671,7 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
                 let carried: Vec<core.Block> = if reply.blocks.is_empty() { std.mem.take(mut partial_blocks) } else { Vec.new() }
                 return StepSend {
                     failure: .None,
-                    entries_before: entries.clone(),
+                    used_ids,
                     reply_blocks: reply.blocks.clone(),
                     reply_failed: rf,
                     reply_usage: ru,
@@ -2620,7 +2688,7 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
                         lp.ctx.set_thinking_level(.None)
                         return StepSend {
                             failure: .Some(msg),
-                            entries_before: entries.clone(),
+                            used_ids,
                             reply_blocks: [],
                             reply_failed: .None,
                             reply_usage: reply_usage,
@@ -2637,23 +2705,19 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
                         save_learned_limit(mut lp, limit, now2)
                         if lp.cfg.compact_auto && !overflow_retried && lp.compact_blocked is .None {
                             overflow_retried = true
-                            let plan = lp.ctx.compact_plan_for(entries.view_of(), built.estimated_input_tokens)
+                            let plan = lp.ctx.compact_plan_for(lp.active_cache.view_of(), built.estimated_input_tokens)
                             if plan.lowered_message is .Some(msg) {
                                 emit_notice(mut lp, msg)
                             }
-                            let out = run_compaction(mut lp, entries.view_of(), plan, "", built.estimated_input_tokens, now2, true)
+                            let out = run_compaction(mut lp, plan, "", built.estimated_input_tokens, now2, true)
                             if out.ok {
-                                match fresh_entries(mut lp) {
-                                    .Ok(v) => entries = v,
-                                    .Err(_) => {},
-                                }
                                 continue
                             }
                             lp.compact_blocked = .Some(out.message.clone())
                             let fm = "context window exceeded and compaction failed: ${out.message}"
                             return StepSend {
                                 failure: .Some(fm),
-                                entries_before: entries.clone(),
+                                used_ids,
                                 reply_blocks: [],
                                 reply_failed: .None,
                                 reply_usage: reply_usage,
@@ -2668,7 +2732,7 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
                         let fm = "context window exceeded${suffix}: ${detail}"
                         return StepSend {
                             failure: .Some(fm),
-                            entries_before: entries.clone(),
+                            used_ids,
                             reply_blocks: [],
                             reply_failed: .None,
                             reply_usage: reply_usage,
@@ -2681,7 +2745,7 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
                     other => {
                         return StepSend {
                             failure: .None,
-                            entries_before: entries.clone(),
+                            used_ids,
                             reply_blocks: [],
                             reply_failed: reply_failed,
                             reply_usage: reply_usage,
@@ -2697,7 +2761,7 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
     }
     StepSend {
         failure: .Some("unreachable request loop"),
-        entries_before: entries.clone(),
+        used_ids: [],
         reply_blocks: [],
         reply_failed: .None,
         reply_usage: .None,
@@ -2770,26 +2834,23 @@ priv fn step_limit_summary(mut lp: Loop, max_steps: u64) needs {
     if std.tasks.scope_cancelled() {
         return
     }
-    let entries = match fresh_entries(mut lp) {
-        .Ok(v) => v,
+    match refresh_entries_cache(mut lp) {
+        .Ok(_) => {},
         .Err(_) => return,
     }
-    let temp: Vec<core.Entry> = []
-    for e in entries {
-        temp.push(e.clone())
-    }
     let prompt = "The step limit (${max_steps} steps in this turn) was reached. Do not call any tools. Summarize briefly: what is done, what is left, and the next step. The user can say \"continue\" to resume."
-    temp.push(core.Entry {
+    lp.active_cache.push(core.Entry {
         id: "__step_limit_prompt_${lp.tool_seq}__",
         parent: .None,
         time: 0,
         kind: core.EntryKind.Note { text: prompt },
     })
     let tmp_ctx = lp.ctx.clone()
-    let built: Option<context.Built> = match try tmp_ctx.build_no_tools(temp.view_of(), now_ms()) {
+    let built: Option<context.Built> = match try tmp_ctx.build_no_tools(lp.active_cache.view_of(), now_ms()) {
         .Ok(b) => .Some(b),
         .Err(_) => .None,
     }
+    let _ = try lp.active_cache.pop()
     match built {
         .None => {},
         .Some(b) => {
@@ -3003,21 +3064,21 @@ priv fn Loop.run_turn_body(mut lp: Loop, text: str) -> TurnResult needs {
                 break
             },
         }
-        let entries = match fresh_entries(mut lp) {
-            .Ok(v) => v,
+        match refresh_entries_cache(mut lp) {
+            .Ok(_) => {},
             .Err(se) => {
                 failed_message = "could not read the session: ${session.Error.message(se)}"
                 outcome = .Failed { message: failed_message.clone() }
                 break
             },
         }
-        let sent = send_step_request(mut lp, entries.view_of(), now_ms())
+        let sent = send_step_request(mut lp)
         if sent.failure is .Some(fm) {
             failed_message = fm.clone()
             outcome = .Failed { message: fm }
             break
         }
-        let entries_before = sent.entries_before.clone()
+        let used_ids = sent.used_ids.clone()
         let reply_blocks: Vec<core.Block> = sent.reply_blocks.clone()
         let reply_failed: Option<str> = sent.reply_failed
         let reply_usage: Option<core.Usage> = sent.reply_usage
@@ -3031,7 +3092,7 @@ priv fn Loop.run_turn_body(mut lp: Loop, text: str) -> TurnResult needs {
         if reply_blocks.is_empty() && partial_blocks.len() > 0 {
             reply_blocks = partial_blocks.clone()
         }
-        let (plain_blocks, bad_args) = normalize_blocks(reply_blocks.view_of(), used_call_ids(entries_before.view_of()).view_of())
+        let (plain_blocks, bad_args) = normalize_blocks(reply_blocks.view_of(), used_ids.view_of())
         let norm_blocks = mark_reasoning(plain_blocks.view_of(), lp.model)
 
         if reply_usage is .Some(u) {

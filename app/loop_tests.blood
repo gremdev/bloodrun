@@ -1592,11 +1592,10 @@ test "streamed partial text accumulates in one block" {
         let root = std.path.join(dir.clone(), "data")
         let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 5)?
         let _ = session.Session.add(mut lp.store_session, core.EntryKind.User { blocks: [core.Block.Text { text: "hi" }] }) ?? shadow_entry(core.EntryKind.Note { text: "" })
-        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
         transport.FakeControl.reset()
         transport.FakeControl.push(sse(200, partial_text_sse(20u64)))
         lp.cfg.compact_auto = false
-        let sent = send_step_request(mut lp, entries.view_of(), now_ms())
+        let sent = send_step_request(mut lp)
         assert sent.failure is .None
         assert sent.stream_error is .Some(_)
         assert sent.partial_blocks.len() == 1u64
@@ -1956,6 +1955,189 @@ test "stuck chat with a missing media blob continues with a note" {
             let first_body = std.text.from_utf8_lossy(reqs[0].body.view_of())
             assert first_body.contains("[image no longer available]")
             close_loop_session(move lp)
+        }
+    }
+}
+
+priv fn req_json_bytes(req: wire.Request) -> Vec<u8> needs { wire.MediaSource } fails { wire.Error } {
+    std.bytes.of_str(wire.encode(core.Wire.AnthropicMessages, req)?)
+}
+
+priv fn must_add_entry(mut lp: Loop, move kind: core.EntryKind) -> core.Entry needs { std.sys.Fs, std.sys.Clock } fails { session.Error } {
+    match add_entry(mut lp, move kind) {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+test "trimmed active cache builds byte-identical requests and preserves security list" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, desktop.Backend.Platform, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-cachetrim-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 5)?
+        defer close_loop_session(move lp)
+        let fixed_now = 1_700_000_000_000u64
+
+        // Add several turns before compaction.
+        let _ = must_add_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: "first secret phrase from user" }] })?
+        let _ = must_add_entry(mut lp, core.EntryKind.Assistant { blocks: [core.Block.Text { text: "answer one" }] })?
+        let _ = must_add_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: "second message" }] })?
+        let _ = must_add_entry(mut lp, core.EntryKind.Assistant { blocks: [core.Block.Text { text: "answer two" }] })?
+        let kept_u = must_add_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: "kept message" }] })?
+        let _ = must_add_entry(mut lp, core.EntryKind.Assistant { blocks: [core.Block.Text { text: "kept answer" }] })?
+
+        // Without Compact: request bytes match full effective history.
+        let _ = refresh_entries_cache(mut lp)
+        let full_no_compact = load_effective_entries(lp.store_session)?
+        let b_full_1 = lp.ctx.preview(full_no_compact.view_of(), fixed_now)?
+        let b_trim_1 = lp.ctx.preview(lp.active_cache.view_of(), fixed_now)?
+        assert req_json_bytes(b_full_1.request)? == req_json_bytes(b_trim_1.request)?
+        assert lp.active_cache.len() == full_no_compact.len()
+
+        // Append a Compact entry keeping from kept_u onward.
+        let summary = "Full history is saved in chat.jsonl. ${context.KEPT_MARKER}${kept_u.id}.\n\n## Goal\nKeep going."
+        let _ = must_add_entry(mut lp, core.EntryKind.Compact { summary: summary.clone() })?
+        let _ = must_add_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: "after compact" }] })?
+        let _ = must_add_entry(mut lp, core.EntryKind.Assistant { blocks: [core.Block.Text { text: "reply after compact" }] })?
+
+        let _ = refresh_entries_cache(mut lp)
+        let full_with_compact = load_effective_entries(lp.store_session)?
+        // Cache is trimmed: kept_u, kept answer, compact, after compact, reply = 5 entries (< 9 full).
+        assert lp.active_cache.len() == 5u64
+        assert full_with_compact.len() == 9u64
+
+        // Request bytes with trimmed cache match full history byte-for-byte.
+        let b_full_2 = lp.ctx.preview(full_with_compact.view_of(), fixed_now)?
+        let b_trim_2 = lp.ctx.preview(lp.active_cache.view_of(), fixed_now)?
+        assert req_json_bytes(b_full_2.request)? == req_json_bytes(b_trim_2.request)?
+
+        // Force a cold reload from disk and re-check bounds, request bytes, and security list.
+        lp.entries_cache_valid = false
+        let _ = refresh_entries_cache(mut lp)
+        assert lp.active_cache.len() == 5u64
+        let b_trim_reload = lp.ctx.preview(lp.active_cache.view_of(), fixed_now)?
+        assert req_json_bytes(b_full_2.request)? == req_json_bytes(b_trim_reload.request)?
+
+        let msgs = user_messages_in_chat(mut lp)
+        assert msgs.len() == 4u64
+        assert msgs[0] == "first secret phrase from user"
+        assert msgs[1] == "second message"
+        assert msgs[2] == "kept message"
+        assert msgs[3] == "after compact"
+
+        // Undo the message after Compact: still compacted, request bytes match.
+        let u1 = undo_run(mut lp, "undo", UndoChoice.Keep, "", "")
+        assert u1 is UndoOutcome.Done { .. }
+        let _ = refresh_entries_cache(mut lp)
+        let full_u1 = load_effective_entries(lp.store_session)?
+        assert lp.active_cache.len() == 3u64
+        let b_full_u1 = lp.ctx.preview(full_u1.view_of(), fixed_now)?
+        let b_trim_u1 = lp.ctx.preview(lp.active_cache.view_of(), fixed_now)?
+        assert req_json_bytes(b_full_u1.request)? == req_json_bytes(b_trim_u1.request)?
+
+        // Redo: back to post-compact state, request bytes match.
+        let r1 = undo_run(mut lp, "redo", UndoChoice.Keep, "", "")
+        assert r1 is UndoOutcome.Done { .. }
+        let _ = refresh_entries_cache(mut lp)
+        let full_r1 = load_effective_entries(lp.store_session)?
+        assert lp.active_cache.len() == 5u64
+        let b_full_r1 = lp.ctx.preview(full_r1.view_of(), fixed_now)?
+        let b_trim_r1 = lp.ctx.preview(lp.active_cache.view_of(), fixed_now)?
+        assert req_json_bytes(b_full_r1.request)? == req_json_bytes(b_trim_r1.request)?
+
+        // Undo past the Compact (back to kept_u): cache must rebuild from disk!
+        let u2 = undo_run(mut lp, "undo", UndoChoice.Keep, "", "")
+        assert u2 is UndoOutcome.Done { .. }
+        let u3 = undo_run(mut lp, "undo", UndoChoice.Keep, "", "")
+        assert u3 is UndoOutcome.Done { .. }
+        let _ = refresh_entries_cache(mut lp)
+        let full_u3 = load_effective_entries(lp.store_session)?
+        assert full_u3.len() == 4u64
+        assert lp.active_cache.len() == 4u64
+        let b_full_u3 = lp.ctx.preview(full_u3.view_of(), fixed_now)?
+        let b_trim_u3 = lp.ctx.preview(lp.active_cache.view_of(), fixed_now)?
+        assert req_json_bytes(b_full_u3.request)? == req_json_bytes(b_trim_u3.request)?
+        let msgs_after_undo = user_messages_in_chat(mut lp)
+        assert msgs_after_undo.len() == 2u64
+        assert msgs_after_undo[0] == "first secret phrase from user"
+        assert msgs_after_undo[1] == "second message"
+
+        // Redo back past the Compact: cache trims again and request bytes match.
+        let r2 = undo_run(mut lp, "redo", UndoChoice.Keep, "", "")
+        assert r2 is UndoOutcome.Done { .. }
+        let _ = refresh_entries_cache(mut lp)
+        let full_r2 = load_effective_entries(lp.store_session)?
+        assert lp.active_cache.len() == 3u64
+        let b_full_r2 = lp.ctx.preview(full_r2.view_of(), fixed_now)?
+        let b_trim_r2 = lp.ctx.preview(lp.active_cache.view_of(), fixed_now)?
+        assert req_json_bytes(b_full_r2.request)? == req_json_bytes(b_trim_r2.request)?
+
+        // load_effective_history matches effective_history over the raw log.
+        let raw = session.Session.entries(lp.store_session)?
+        let h_slice = effective_history(raw.view_of())
+        let h_stream = load_effective_history(lp.store_session)?
+        assert h_slice == h_stream
+        let h_owned = effective_history_owned(move raw)
+        assert h_slice == h_owned
+    }
+}
+
+test "cache length stays bounded after a Compact without kept marker" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, desktop.Backend.Platform, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-cachebound-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = make_loop(dir.clone(), root.clone(), config.Mode.AutoEdit, ["read(*)"], 5)?
+        defer close_loop_session(move lp)
+        let fixed_now = 1_700_000_000_000u64
+
+        for i in 0u64..40u64 {
+            let _ = must_add_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: "msg ${i}" }] })?
+            let _ = must_add_entry(mut lp, core.EntryKind.Assistant { blocks: [core.Block.Text { text: "rep ${i}" }] })?
+        }
+        let _ = must_add_entry(mut lp, core.EntryKind.Compact { summary: "## Goal\nAll done so far." })?
+        let _ = must_add_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: "new turn" }] })?
+
+        let _ = refresh_entries_cache(mut lp)
+        assert lp.active_cache.len() == 2u64
+        let full = load_effective_entries(lp.store_session)?
+        assert full.len() == 82u64
+        let b_full = lp.ctx.preview(full.view_of(), fixed_now)?
+        let b_trim = lp.ctx.preview(lp.active_cache.view_of(), fixed_now)?
+        assert req_json_bytes(b_full.request)? == req_json_bytes(b_trim.request)?
+        let msgs = user_messages_in_chat(mut lp)
+        assert msgs.len() == 41u64
+        assert msgs[0] == "msg 0"
+        assert msgs[40] == "new turn"
+    }
+}
+
+test "a second compaction still lists files changed before the first, and old call ids stay taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, desktop.Backend.Platform, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brcompact-twice-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path().clone())?
+        let root = std.path.join(dir.clone(), "data")
+        let (lp, _store) = big_history_loop(dir.clone(), root.clone(), "80%", 500, true, core.Wire.AnthropicMessages, 200_000, 0)?
+        defer close_loop_session(move lp)
+        let _ = must_add_entry(mut lp, core.EntryKind.User { blocks: [core.Block.Text { text: "change the file" }] })?
+        let _ = must_add_entry(mut lp, core.EntryKind.Assistant { blocks: [core.Block.ToolUse { id: "call_0", name: "write", args: "{\"path\":\"early_file.txt\",\"content\":\"x\"}" }] })?
+        let _ = must_add_entry(mut lp, core.EntryKind.Tool { call: "call_0", blocks: [core.Block.Text { text: "ok" }], error: false })?
+        let _ = must_add_entry(mut lp, core.EntryKind.Compact { summary: "## Goal\nFirst part done." })?
+        seed_big_history(mut lp, dir.clone())
+        let _ = refresh_entries_cache(mut lp)
+        assert used_call_ids(lp).contains("call_0")
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, json_text_sse(good_summary(), "end_turn")))
+        let out = Loop.compact(mut lp, "")
+        assert out.ok
+        let entries = session.Session.entries(lp.store_session)?
+        match entries[entries.len() - 1u64].kind {
+            core.EntryKind.Compact { summary } => assert summary.contains("early_file.txt"),
+            _ => assert false,
         }
     }
 }
