@@ -1546,6 +1546,46 @@ priv fn loop_event_relay(
     std.sync.Sink.release(move ui_sink)
 }
 
+/// Forward any loop events queued outside a turn so they reach the UI and
+/// never fill the bounded loop channel.
+priv fn drain_loop_events_to(
+    mut lp: Loop,
+    ui_sink: std.sync.Sink<UiEvent>,
+) -> u64 {
+    let ch = lp.evt_ch_take()
+    let count = 0u64
+    loop {
+        match std.sync.Channel.try_recv(ch) {
+            .Ok(ev) => {
+                count += 1u64
+                match std.sync.Sink.send(ui_sink, UiEvent.LoopEv(ev)) {
+                    .Ok(_) => {},
+                    .Err(_) => break,
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    match move std.mem.replace(mut lp.evt_ch, .Some(ch)) {
+        .Some(old_ch) => std.sync.Channel.release(move old_ch),
+        .None => {},
+    }
+    count
+}
+
+priv fn exec_undo(
+    mut lp: Loop,
+    action: str,
+    choice: UndoChoice,
+    want_target: str,
+    want_undo_id: str,
+    ui_sink: std.sync.Sink<UiEvent>,
+) -> UndoOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let outcome = undo_run(mut lp, action, choice, want_target, want_undo_id)
+    let _ = drain_loop_events_to(mut lp, ui_sink)
+    outcome
+}
+
 priv fn release_reply_slot(move slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>>) {
     std.sync.Shared.release_mutex(move slot)
 }
@@ -1695,11 +1735,14 @@ priv fn exec_turn(
     (result, dur)
 }
 
-/// Run `Loop.compact` with a cancel watcher so Esc and Quit interrupt compaction promptly.
+/// Run `Loop.compact` with a cancel watcher and event relay so Esc and Quit
+/// interrupt compaction promptly and loop events never stall the worker.
 priv fn exec_compact(
     mut lp: Loop,
     focus: str,
     needed: bool,
+    ui_sink: std.sync.Sink<UiEvent>,
+    waker: terminal.Waker,
     move cancel_src: std.tasks.CancelSource,
     cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
 ) -> CompactOutcome needs {
@@ -1710,32 +1753,55 @@ priv fn exec_compact(
     transport.Transport,
     wire.MediaSource,
     std.tasks.Tasks,
+    terminal.TermWakeSys,
 } {
     let outcome = CompactOutcome { ok: false, message: "cancelled", before_tokens: 0, after_tokens: 0, usage: .None, cost: .None }
     if !needed && !Loop.compact_helps(mut lp) {
+        let _ = drain_loop_events_to(mut lp, ui_sink)
         std.tasks.CancelSource.close(move cancel_src)
         return CompactOutcome { ok: false, message: COMPACT_TOO_SHORT, ..outcome }
     }
+    let ch = lp.evt_ch_take()
+    let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+    let waker_relay = waker
     lp.quiet_compact = true
     scope {
-        let comp_tok = std.tasks.scope_token()
-        let cwatch = fork {
-            let csrc_w = cancel_src.share()
-            let ctok = csrc_w.token()
-            let _ = std.tasks.CancelToken.wait(ctok)
-            std.tasks.CancelToken.cancel(comp_tok)
-            std.tasks.CancelSource.close(move csrc_w)
+        let relay = fork {
+            let relay_sink = ui_sink.share()
+            let stop_w = stop_flag.share()
+            loop_event_relay(ch, move relay_sink, waker_relay, move stop_w)
         }
-        if flag_get(cancel_req) {
+        scope {
+            let comp_tok = std.tasks.scope_token()
+            let cwatch = fork {
+                let csrc_w = cancel_src.share()
+                let ctok = csrc_w.token()
+                let _ = std.tasks.CancelToken.wait(ctok)
+                std.tasks.CancelToken.cancel(comp_tok)
+                std.tasks.CancelSource.close(move csrc_w)
+            }
+            if flag_get(cancel_req) {
+                cancel_src.cancel()
+            }
+            outcome = Loop.compact(mut lp, focus)
             cancel_src.cancel()
+            match std.tasks.Task.join(move cwatch) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
         }
-        outcome = Loop.compact(mut lp, focus)
-        cancel_src.cancel()
-        match std.tasks.Task.join(move cwatch) {
+        lp.flush_unsent()
+        std.sync.Shared.with_mutex<bool, ()>(stop_flag, { mut b => b = true })
+        match std.tasks.Task.join(move relay) {
             .Ok(_) => {},
             .Err(_) => {},
         }
     }
+    match move std.mem.replace(mut lp.evt_ch, .Some(ch)) {
+        .Some(old_ch) => std.sync.Channel.release(move old_ch),
+        .None => {},
+    }
+    std.sync.Shared.release_mutex(move stop_flag)
     std.tasks.CancelSource.close(move cancel_src)
     lp.quiet_compact = false
     outcome
@@ -1847,7 +1913,7 @@ priv fn ui_worker_loop(
             WorkerJob.Undo { action } => {
                 match move std.mem.replace(mut lp_opt, .None) {
                     .Some(lp) => {
-                        let outcome = undo_run(mut lp, action.clone(), UndoChoice.Auto, "", "")
+                        let outcome = exec_undo(mut lp, action.clone(), UndoChoice.Auto, "", "", ui_sink)
                         pending_conflict = pending_of(outcome.clone())
                         last_usage = .None
                         put_lp_opt(mut lp_opt, move lp)
@@ -1870,7 +1936,7 @@ priv fn ui_worker_loop(
                         match move std.mem.replace(mut lp_opt, .None) {
                             .Some(lp) => {
                                 let choice = if restore { UndoChoice.Restore } else { UndoChoice.Keep }
-                                let outcome = undo_run(mut lp, p.action.clone(), choice, p.target.clone(), p.undo_id.clone())
+                                let outcome = exec_undo(mut lp, p.action.clone(), choice, p.target.clone(), p.undo_id.clone(), ui_sink)
                                 last_usage = .None
                                 put_lp_opt(mut lp_opt, move lp)
                                 let _ = std.sync.Sink.send(ui_sink, UiEvent.UndoDone { outcome })
@@ -1964,7 +2030,7 @@ priv fn ui_worker_loop(
                         let csrc = std.tasks.CancelSource.new()
                         let csrc_task = csrc.share()
                         set_csrc_slot(csrc_slot, .Some(move csrc))
-                        let outcome = exec_compact(mut lp, focus, false, move csrc_task, cancel_req)
+                        let outcome = exec_compact(mut lp, focus, false, ui_sink, waker, move csrc_task, cancel_req)
                         set_csrc_slot(csrc_slot, .None)
                         flag_set(cancel_req, false)
                         put_lp_opt(mut lp_opt, move lp)
@@ -2006,7 +2072,7 @@ priv fn ui_worker_loop(
                                             let csrc = std.tasks.CancelSource.new()
                                             let csrc_task = csrc.share()
                                             set_csrc_slot(csrc_slot, .Some(move csrc))
-                                            let out = exec_compact(mut lp, "", true, move csrc_task, cancel_req)
+                                            let out = exec_compact(mut lp, "", true, ui_sink, waker, move csrc_task, cancel_req)
                                             set_csrc_slot(csrc_slot, .None)
                                             flag_set(cancel_req, false)
                                             if !out.ok {
