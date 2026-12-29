@@ -62,6 +62,7 @@ pub enum UiEvent {
     ChatStarted { id: str }
     PluginsLoaded { palette: Vec<bloodrun_tui.PaletteCommand>, names: Vec<str>, adds: Vec<PluginAdds>, broken: Vec<PluginBroken>, pending: Vec<str>, notes: Vec<str>, catalog: context.Catalog, themes: Vec<bloodrun_tui.PluginThemeDef>, keys: Vec<bloodrun_tui.PluginKeyBinding> }
     PluginCommandDone { name: str, args: str, shown: str, text: str, error: bool, notices: Vec<str> }
+    NotificationDone { delivery: notify.Delivery, kind: notify.EventKind, duration_ms: u64, is_test: bool }
 }
 
 /// One approval question waiting its turn while another is on screen.
@@ -3146,23 +3147,19 @@ priv fn send_ui_notification(
     mut last_notify: Option<(notify.EventKind, u64)>,
     target: notify.Target,
     nsettings: notify.Settings,
-) needs { std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    notify_sink: std.sync.Sink<NotificationJob>,
+) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     if !enabled {
         return
     }
-    let ncfg = nsettings.clone()
-    let ev = notify.Event {
-        kind,
-        agent: agent_name.clone(),
-        task: task_name.clone(),
-        reason: reason.clone(),
-        duration_ms,
+    let (out_seq, new_last) = dispatch_notification(
+        enabled, kind, agent_name, task_name, reason, duration_ms,
+        focus, last_notify, target, nsettings, notify_sink,
+    )
+    if !out_seq.is_empty() {
+        let _ = h.write(std.bytes.of_str(out_seq).view_of())
     }
-    let del = notify.deliver(ev, ncfg, focus, last_notify, target)
-    if !del.seq.is_empty() {
-        let _ = h.write(std.bytes.of_str(del.seq).view_of())
-        last_notify = .Some((kind, duration_ms))
-    }
+    last_notify = new_last
 }
 
 pub fn queued_text_from_entry(entry: core.Entry) -> Option<str> {
@@ -3769,6 +3766,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     let queued = Queued.new()
     let sys_ch = std.sync.Channel.new<SysJob>(8u64)
     let sys_sink = sys_ch.sink()
+    let notify_ch = std.sync.Channel.new<NotificationJob>(0u64)
+    let notify_sink = notify_ch.sink()
     let sys_cancel_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
     let files_ch = std.sync.Channel.new<Vec<bloodrun_tui.FilePickEntry>>(2u64)
     let files_sink = files_ch.sink()
@@ -3846,6 +3845,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         let sys_worker = fork {
             let sw_ui = ui_sink.share()
             system_worker_loop(sys_ch, move sw_ui, waker, sys_settings, sys_cwd, sys_root, sys_cancel_w)
+        }
+        let notify_worker = fork {
+            notification_worker_loop(notify_ch, ui_sink.share(), waker)
         }
         let files_worker = fork {
             let f_sink = files_sink.share()
@@ -4008,7 +4010,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 let why_shown = if !agent_program.is_empty() { "It uses its own account and may cost money." } else { why.clone() }
                                 if state.pending_approval.is_none() {
                                     show_approval_item(mut state, item.clone())
-                                    send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", name, why_shown, 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                                    send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", name, why_shown, 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone(), notify_sink)
                                 } else {
                                     approval_queue.push(item)
                                 }
@@ -4022,7 +4024,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     })
                                 }
                                 bloodrun_tui.question_open(mut state, qid.clone(), question.clone(), opts, multiple, std.perf.now_ns())
-                                send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", "question", question, 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                                send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", "question", question, 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone(), notify_sink)
                             },
                             UiEvent.McpServers { rows, settings_path, note } => {
                                 bloodrun_tui.set_mcp_screen_data(mut state, rows, settings_path, note)
@@ -4065,7 +4067,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     match pop_approval_queue(mut approval_queue) {
                                         .Some(next_item) => {
                                             show_approval_item(mut state, next_item.clone())
-                                            send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", next_item.name.clone(), next_item.why.clone(), 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                                            send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", next_item.name.clone(), next_item.why.clone(), 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone(), notify_sink)
                                         },
                                         .None => {},
                                     }
@@ -4100,14 +4102,14 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 match result.outcome {
                                     TurnOutcome.Done => {
                                         if queued.len() == 0u64 && !state.quit {
-                                            send_ui_notification(mut h, notify_enabled, .Finished, "bloodrun", active_tab_title.clone(), "", duration_ms, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                                            send_ui_notification(mut h, notify_enabled, .Finished, "bloodrun", active_tab_title.clone(), "", duration_ms, focus_state, mut last_notify, notify_target, notify_settings.clone(), notify_sink)
                                         }
                                     },
                                     TurnOutcome.Cancelled => {
                                         let _ = bloodrun_tui.push_inline_row(mut state, CANCELLED_NOTE, bloodrun_tui.KIND_NOTE)
                                     },
                                     TurnOutcome.StepLimit => {
-                                        send_ui_notification(mut h, notify_enabled, .Failed, "bloodrun", active_tab_title.clone(), "step limit reached", duration_ms, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                                        send_ui_notification(mut h, notify_enabled, .Failed, "bloodrun", active_tab_title.clone(), "step limit reached", duration_ms, focus_state, mut last_notify, notify_target, notify_settings.clone(), notify_sink)
                                     },
                                     TurnOutcome.Failed { message } => {
                                         let safe = plain_text(message)
@@ -4120,7 +4122,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                             let _ = bloodrun_tui.push_inline_row(mut state, "error: ${safe}", bloodrun_tui.KIND_ERROR)
                                         }
                                         state.last_error = ""
-                                        send_ui_notification(mut h, notify_enabled, .Failed, "bloodrun", active_tab_title.clone(), safe, duration_ms, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                                        send_ui_notification(mut h, notify_enabled, .Failed, "bloodrun", active_tab_title.clone(), safe, duration_ms, focus_state, mut last_notify, notify_target, notify_settings.clone(), notify_sink)
                                     },
                                 }
                                 state.speed = bloodrun_tui.SpeedMeter {}
@@ -4150,6 +4152,18 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     show_queue(mut state, queued)
                                 }
                                 state.input_dirty = true
+                            },
+                            UiEvent.NotificationDone { delivery, kind, duration_ms, is_test } => {
+                                if !delivery.seq.is_empty() {
+                                    let _ = h.write(std.bytes.of_str(delivery.seq.clone()).view_of())
+                                }
+                                if is_test {
+                                    let (msg, err) = notification_test_result(delivery, notify_enabled)
+                                    bloodrun_tui.set_notifications_message(mut state, msg, err)
+                                    state.input_dirty = true
+                                } else if !delivery.seq.is_empty() {
+                                    last_notify = .Some((kind, duration_ms))
+                                }
                             },
                             UiEvent.CompactDone { outcome } => {
                                 let _ = bloodrun_tui.flush_reveal(mut state)
@@ -6565,13 +6579,18 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     let (msg, err) = notification_test_result(blank, notify_enabled)
                                     bloodrun_tui.set_notifications_message(mut state, msg, err)
                                 } else {
-                                    let ev = notification_test_event()
-                                    let del = notify.deliver(ev, notify_settings.clone(), notify.FocusState.Unfocused, .None, notify_target.clone())
-                                    if !del.seq.is_empty() {
-                                        let _ = h.write(std.bytes.of_str(del.seq.clone()).view_of())
+                                    match dispatch_test_notification(notify_enabled, notify_settings.clone(), notify_target.clone(), notify_sink) {
+                                        .Some(del) => {
+                                            if !del.seq.is_empty() {
+                                                let _ = h.write(std.bytes.of_str(del.seq.clone()).view_of())
+                                            }
+                                            let (msg, err) = notification_test_result(del, notify_enabled)
+                                            bloodrun_tui.set_notifications_message(mut state, msg, err)
+                                        },
+                                        .None => {
+                                            bloodrun_tui.set_notifications_message(mut state, "Sending test notification...".clone(), false)
+                                        },
                                     }
-                                    let (msg, err) = notification_test_result(del, notify_enabled)
-                                    bloodrun_tui.set_notifications_message(mut state, msg, err)
                                 }
                                 changed = true
                             },
@@ -6634,7 +6653,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                         match pop_approval_queue(mut approval_queue) {
                             .Some(next_item) => {
                                 show_approval_item(mut state, next_item.clone())
-                                send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", next_item.name.clone(), next_item.why.clone(), 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone())
+                                send_ui_notification(mut h, notify_enabled, .NeedsYou, "bloodrun", next_item.name.clone(), next_item.why.clone(), 0u64, focus_state, mut last_notify, notify_target, notify_settings.clone(), notify_sink)
                                 changed = true
                             },
                             .None => {},
@@ -6705,6 +6724,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         cancel_bang_slot(sys_cancel_slot)
         let _ = sys_sink.try_send(SysJob.Shutdown)
         std.sync.Sink.release(move sys_sink)
+        let _ = notify_sink.try_send(NotificationJob.Shutdown)
+        std.sync.Sink.release(move notify_sink)
         while active_turn_running || model_switch_running {
             match std.sync.Channel.recv_timeout(ui_ch, 50_000_000u64) {
                 .Ok(UiEvent.ApprovalAsk { qid, .. }) => {
@@ -6754,6 +6775,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
             .Ok(_) => {},
             .Err(_) => {},
         }
+        match std.tasks.Task.join(move notify_worker) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
         std.sync.Shared.release_mutex_with(move sys_cancel_w) { move o =>
             match move o {
                 .Some(cs) => std.tasks.CancelSource.close(move cs),
@@ -6766,6 +6791,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         }
         std.sync.Sink.release(move files_sink)
         std.sync.Channel.release(move sys_ch)
+        std.sync.Channel.release(move notify_ch)
         std.sync.Channel.release(move files_ch)
         release_bang_cancel(sys_cancel_slot)
         orch_tool_bridge_close(orch_bridge_for_worker)
