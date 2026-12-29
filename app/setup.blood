@@ -253,6 +253,146 @@ pub fn reload_skills(res: SessionResources, added_skill_folders: Vec<str>) -> Se
     next
 }
 
+/// Snapshot returned after `/reload` refreshes plugins, skills, MCP servers,
+/// and the session prefix in place.
+pub struct ReloadSummary {
+    pub resources: SessionResources
+    pub mcp_servers: Vec<mcpc.Server>
+    pub mcp_rows: Vec<bloodrun_tui.McpServerRow>
+    pub prefix_changed: bool
+    pub palette: Vec<bloodrun_tui.PaletteCommand>
+    pub names: Vec<str>
+    pub adds: Vec<PluginAdds>
+    pub broken: Vec<PluginBroken>
+    pub pending: Vec<str>
+    pub notes: Vec<str>
+    pub catalog: context.Catalog
+    pub themes: Vec<bloodrun_tui.PluginThemeDef>
+    pub keys: Vec<bloodrun_tui.PluginKeyBinding>
+    pub plugin_count: u64
+    pub skill_count: u64
+    pub mcp_count: u64
+    pub theme_count: u64
+}
+
+/// Reload plugins, skills, subagent definitions, and MCP servers into the live
+/// `Loop`, rebuilding the system prompt and tool list in place without losing
+/// the conversation history.
+pub fn reload_loop_extensions(
+    mut lp: Loop,
+    res: SessionResources,
+    settings: config.Settings,
+    cwd: str,
+    root: str,
+    project_trusted: bool,
+    screen: bool,
+    added_skills: Vec<str>,
+) -> ReloadSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let next_res = reload_skills(res, added_skills)
+    let host = load_plugin_host(cwd.clone(), project_trusted)
+    if settings.log_enabled {
+        for b in host.broken.clone() {
+            core.log_event("ERROR", APP_VERSION, "PLUGIN", "plugin=${b.name} failed to start: ${b.why}", true)
+        }
+    }
+    let plugin_prompt = host.start_session(cwd.clone())
+    let plugin_tools = host.tools()
+    let (mcp_servers, _mcp_probs) = load_mcp_for_setup(cwd.clone(), project_trusted)
+    let (subagent_defs, _sub_warn) = load_subagent_defs(cwd.clone(), project_trusted)
+
+    let current_tools: Vec<wire.Tool> = []
+    for d in tools.definitions() {
+        current_tools.push(wire.Tool.new(d.name.clone(), d.description.clone(), d.parameters.clone()))
+    }
+    for d in tools.web_definitions(settings.clone()) {
+        current_tools.push(wire.Tool.new(d.name.clone(), d.description.clone(), d.parameters.clone()))
+    }
+    if should_offer_computer(settings.clone(), screen, desktop.helper_installed()) {
+        let cd = tools.computer_definition()
+        current_tools.push(wire.Tool.new(cd.name.clone(), cd.description.clone(), cd.parameters.clone()))
+    }
+    if screen {
+        let qd = tools.question_definition()
+        current_tools.push(wire.Tool.new(qd.name.clone(), qd.description.clone(), qd.parameters.clone()))
+    }
+    let ad = agent_definition()
+    current_tools.push(wire.Tool.new(ad.name.clone(), ad.description.clone(), ad.parameters.clone()))
+    if lp.orch_tool.is_some() {
+        current_tools.push(wire.Tool.new(orch_tool_name(), orch_tool_description(), orch_tool_schema()))
+    }
+    if !mcp_servers.is_empty() {
+        let mcp_names: Vec<str> = []
+        for ms in mcp_servers.clone() {
+            mcp_names.push(ms.name.clone())
+        }
+        let md: tools.ToolDef = tools.mcp_definition_for(mcp_names)
+        current_tools.push(wire.Tool.new(md.name.clone(), md.description.clone(), md.parameters.clone()))
+    }
+    for pt in plugin_tools {
+        current_tools.push(wire.Tool.new(pt.name.clone(), pt.description.clone(), pt.input_schema.clone()))
+    }
+
+    let system_used = next_res.frozen_system.clone()
+    if !plugin_prompt.trim().is_empty() {
+        if !system_used.is_empty() {
+            system_used.push("\n\n")
+        }
+        system_used.push(plugin_prompt.clone())
+    }
+    let defs_block = subagent_prompt_block(subagent_defs.clone())
+    if !defs_block.is_empty() {
+        if !system_used.is_empty() {
+            system_used.push("\n\n")
+        }
+        system_used.push(defs_block)
+    }
+
+    let prefix_changed = lp.ctx.replace_prefix(context.Prefix { system: system_used.clone(), tools: current_tools.clone() })
+    if prefix_changed {
+        save_saved_prefix(root.clone(), lp.store_session.meta.id.clone(), system_used, next_res.catalog.clone(), current_tools)
+    }
+
+    // Replace plugins and permission rules (keep user settings rules + fresh plugin rules).
+    lp.toolbox.settings = settings_with_plugin_rules(settings.clone(), host)
+    let plugin_count = host.adds.len()
+    lp.plugins = host
+    lp.skill_catalog = next_res.catalog.clone()
+    lp.skill_opts = .Some(next_res.skill_opts.clone())
+    lp.skill_snapshot = .Some(next_res.catalog.clone())
+    lp.subagent_defs = subagent_defs
+
+    // Replace MCP host.
+    let spill_dir = std.path.join(root.clone(), "spill")
+    let fresh_mcp = McpHost.new(mcp_servers.clone(), spill_dir)
+    let mcp_rows = fresh_mcp.ui_rows()
+    let old_mcp: Option<McpHost> = std.mem.replace(mut lp.mcp, .Some(move fresh_mcp))
+    match old_mcp {
+        .Some(h) => McpHost.close(move h),
+        .None => {},
+    }
+
+    let themes = plugin_theme_defs(lp.plugins)
+    ReloadSummary {
+        resources: next_res.clone(),
+        mcp_servers: mcp_servers.clone(),
+        mcp_rows,
+        prefix_changed,
+        palette: plugin_palette_commands(lp.plugins),
+        names: plugin_command_names(lp.plugins),
+        adds: lp.plugins.adds.clone(),
+        broken: lp.plugins.broken.clone(),
+        pending: lp.plugins.pending.clone(),
+        notes: lp.plugins.take_startup_notices(),
+        catalog: lp.skill_catalog.clone(),
+        themes: themes.clone(),
+        keys: plugin_key_list(lp.plugins),
+        plugin_count,
+        skill_count: next_res.catalog.skills.len(),
+        mcp_count: mcp_servers.len(),
+        theme_count: themes.len(),
+    }
+}
+
 /// The prefix sidecar beside a session file; resume reads this instead of
 /// today's AGENTS.md, skills or memory files.
 pub fn prefix_sidecar_path(root: str, session_id: str) -> str {
