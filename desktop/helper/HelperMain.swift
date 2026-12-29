@@ -94,13 +94,37 @@ func isSecureElement(_ el: AXUIElement) -> Bool {
     return isSecureRole(role: role, subrole: sub)
 }
 
+/// The app that owns the top window. NSWorkspace's own answer can be old here.
+func frontApp() -> NSRunningApplication? {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    for w in list where (w[kCGWindowLayer as String] as? Int) == 0 {
+        if let pid = w[kCGWindowOwnerPID as String] as? pid_t, let app = NSRunningApplication(processIdentifier: pid),
+           app.activationPolicy == .regular { return app }
+    }
+    return NSWorkspace.shared.frontmostApplication
+}
+
+/// Running apps, including ones opened a moment ago: NSWorkspace's list can be
+/// behind, so the owners of all windows are added to it.
+func runningApps() -> [NSRunningApplication] {
+    var out = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && kill($0.processIdentifier, 0) == 0 }
+    var seen = Set(out.map { $0.processIdentifier })
+    let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    for w in list {
+        guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, seen.insert(pid).inserted,
+              let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { continue }
+        out.append(app)
+    }
+    return out
+}
+
 func findRunningApp(_ key: String) -> NSRunningApplication? {
     let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
     if k.isEmpty {
-        return NSWorkspace.shared.frontmostApplication
+        return frontApp()
     }
     let low = k.lowercased()
-    let apps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+    let apps = runningApps()
     for a in apps {
         if (a.bundleIdentifier ?? "").lowercased() == low { return a }
     }
@@ -751,9 +775,17 @@ func checkInputTarget(isFrontmost: Bool, focusedSecure: Bool, checkSecure: Bool,
 
 func activateForInput(_ app: NSRunningApplication, checkSecure: Bool, nothingDone: String, secureAction: String = "types") -> String? {
     activate(app)
-    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    let front = isInFront(app)
     let secure = front && checkSecure ? focusedIsSecure(in: app) : false
     return checkInputTarget(isFrontmost: front, focusedSecure: secure, checkSecure: checkSecure, nothingDone: nothingDone, secureAction: secureAction)
+}
+
+/// Asks the app itself, so the answer is current: keys must never go to
+/// another app because of an old one.
+func isInFront(_ app: NSRunningApplication) -> Bool {
+    let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    if let front = axAttr(appEl, kAXFrontmostAttribute as String) as? Bool { return front }
+    return NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
 }
 
 func activate(_ app: NSRunningApplication) {
@@ -761,6 +793,16 @@ func activate(_ app: NSRunningApplication) {
         AXUIElementPerformAction(win, kAXRaiseAction as CFString)
     }
     app.activate(options: [])
+    usleep(90_000)
+    if isInFront(app) { return }
+    // macOS 14 and later may ignore that request from a background app. The
+    // Accessibility permission allows asking the app itself to come forward.
+    let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    for _ in 0..<20 {
+        usleep(50_000)
+        if isInFront(app) { break }
+    }
     usleep(90_000)
 }
 
@@ -962,9 +1004,9 @@ func handleRequest(_ req: [String: Any]) -> [String: Any] {
     }
     InputMonitor.shared.start()
     if op == "apps" {
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let front = frontApp()?.processIdentifier
         var list: [[String: Any]] = []
-        for a in NSWorkspace.shared.runningApplications where !a.isTerminated {
+        for a in runningApps() {
             guard a.activationPolicy == .regular else { continue }
             guard let name = a.localizedName, !name.isEmpty else { continue }
             let bundle = a.bundleIdentifier ?? ""
