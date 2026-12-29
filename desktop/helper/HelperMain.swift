@@ -82,10 +82,16 @@ func axFrame(_ el: AXUIElement) -> CGRect? {
     return CGRect(origin: pt, size: sz)
 }
 
+func isSecureRole(role: String, subrole: String) -> Bool {
+    let r = role.lowercased()
+    let s = subrole.lowercased()
+    return r.contains("securetextfield") || s.contains("securetextfield") || r.contains("password") || s.contains("password")
+}
+
 func isSecureElement(_ el: AXUIElement) -> Bool {
-    let role = (axString(el, kAXRoleAttribute as String) ?? "").lowercased()
-    let sub = (axString(el, kAXSubroleAttribute as String) ?? "").lowercased()
-    return role.contains("securetextfield") || sub.contains("securetextfield") || role.contains("password") || sub.contains("password")
+    let role = axString(el, kAXRoleAttribute as String) ?? ""
+    let sub = axString(el, kAXSubroleAttribute as String) ?? ""
+    return isSecureRole(role: role, subrole: sub)
 }
 
 func findRunningApp(_ key: String) -> NSRunningApplication? {
@@ -521,7 +527,7 @@ func walkAX(_ root: AXUIElement, winFrame: CGRect?, maxDepth: Int, maxNodes: Int
         let subrole = axString(el, kAXSubroleAttribute as String) ?? ""
         let title = axString(el, kAXTitleAttribute as String) ?? ""
         let desc = axString(el, kAXDescriptionAttribute as String) ?? ""
-        let secure = role.lowercased().contains("securetextfield") || subrole.lowercased().contains("securetextfield")
+        let secure = isSecureRole(role: role, subrole: subrole)
         let name = !title.isEmpty ? title : desc
         let frame = axFrame(el)
         let visible = frame.map { f in
