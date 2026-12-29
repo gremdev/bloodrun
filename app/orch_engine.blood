@@ -905,11 +905,20 @@ priv fn orch_engine_dispatch(
 
 /// How long the engine rests between two looks. With no agent running and
 /// nothing under way it looks ten times a second, not a hundred and twenty.
-priv fn orch_pause(slots: Vec<OrchWorkerSlot>, waits: Vec<OrchToolWaitEntry>, git: Vec<OrchGitJob>, trees: Set<u64>) -> std.time.Duration {
-    if slots.is_empty() && waits.is_empty() && git.is_empty() && trees.is_empty() {
+priv fn orch_pause(live_slots: u64, waits: Vec<OrchToolWaitEntry>, git: Vec<OrchGitJob>, trees: Set<u64>) -> std.time.Duration {
+    if live_slots == 0u64 && waits.is_empty() && git.is_empty() && trees.is_empty() {
         return std.time.millis(100)
     }
     std.time.millis(8)
+}
+
+priv fn orch_graph_has_working_tasks(g: agents.TaskGraph) -> bool {
+    for t in g.tasks {
+        if t.state == core.AgentState.Working {
+            return true
+        }
+    }
+    false
 }
 
 priv fn orch_run_without_agents_loop(job_ch: std.sync.Channel<OrchJob>, sh: std.sync.Shared<std.sync.Mutex<OrchShared>>) -> () needs { std.sys.Clock } {
@@ -1118,7 +1127,6 @@ priv fn orch_engine_loop(
     }
 
     let loop_done = false
-    let last_pub_seq: u64 = 0u64
     let last_pub_ms: u64 = 0u64
     let last_sweep_ms: u64 = 0u64
     let last_agents_ms: u64 = 0u64
@@ -1140,12 +1148,12 @@ priv fn orch_engine_loop(
             cfg, sh, mut cat, store_opt,
             is_outside_lead, is_builtin_lead, has_git_repo,
             mut recover_held, mut lead_spawned, mut builtin_busy, mut loop_done,
-            mut last_tick_ms, mut last_pub_seq, mut last_pub_ms,
+            mut last_tick_ms, mut last_pub_ms,
             mut last_sweep_ms, mut last_agents_ms, mut last_mem_ms, mut last_slot_count,
             now_ms,
         )
         if !loop_done && !need_git && !orch_shared_closing(sh) {
-            std.time.sleep(orch_pause(slots, tool_waits, pending_git, inflight_wt))
+            std.time.sleep(orch_pause(orch_live_slot_count(slots), tool_waits, pending_git, inflight_wt))
         }
     }
 
@@ -1177,12 +1185,12 @@ priv fn orch_engine_loop(
                     cfg, sh, mut cat, store_opt,
                     is_outside_lead, is_builtin_lead, has_git_repo,
                     mut recover_held, mut lead_spawned, mut builtin_busy, mut loop_done,
-                    mut last_tick_ms, mut last_pub_seq, mut last_pub_ms,
+                    mut last_tick_ms, mut last_pub_ms,
                     mut last_sweep_ms, mut last_agents_ms, mut last_mem_ms, mut last_slot_count,
                     now_ms,
                 )
                 if !loop_done && !orch_shared_closing(sh) {
-                    std.time.sleep(orch_pause(slots, tool_waits, pending_git, inflight_wt))
+                    std.time.sleep(orch_pause(orch_live_slot_count(slots), tool_waits, pending_git, inflight_wt))
                 }
             }
             std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s => s.closing = true })
@@ -1233,7 +1241,6 @@ priv fn orch_engine_tick(
     mut builtin_busy: bool,
     mut loop_done: bool,
     mut last_tick_ms: u64,
-    mut last_pub_seq: u64,
     mut last_pub_ms: u64,
     mut last_sweep_ms: u64,
     mut last_agents_ms: u64,
@@ -1556,6 +1563,7 @@ priv fn orch_engine_tick(
         for s in mut slots {
             orch_poll_slot(mut s, mut srv, cfg, cfg.graph_dir, sh)
         }
+        orch_prune_retired_workers(mut slots)
         if now_ms - last_sweep_ms > 5_000u64 {
             last_sweep_ms = now_ms
             for s in mut slots {
@@ -1565,14 +1573,26 @@ priv fn orch_engine_tick(
             }
         }
         let cur_n = slots.len()
+        let live_workers = orch_has_live_workers(slots)
         let mem_interval = if cfg.limits_check_interval_ms < 100u64 { 100u64 } else { cfg.limits_check_interval_ms }
-        if last_mem_ms == 0u64 || now_ms - last_mem_ms >= mem_interval || cur_n != last_slot_count {
+        if live_workers {
+            if last_mem_ms == 0u64 || now_ms - last_mem_ms >= mem_interval || cur_n != last_slot_count {
+                last_mem_ms = now_ms
+                last_slot_count = cur_n
+                let mlabels = orch_check_slot_memory(mut slots, mut srv, cfg)
+                std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+                    sh_v.mem_labels = mlabels
+                    sh_v.mem_seq += 1u64
+                })
+            }
+        } else {
             last_mem_ms = now_ms
             last_slot_count = cur_n
-            let mlabels = orch_check_slot_memory(mut slots, mut srv, cfg)
             std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
-                sh_v.mem_labels = mlabels
-                sh_v.mem_seq += 1u64
+                if !sh_v.mem_labels.is_empty() {
+                    sh_v.mem_labels = []
+                    sh_v.mem_seq += 1u64
+                }
             })
         }
 
@@ -1634,21 +1654,23 @@ priv fn orch_engine_tick(
             srv.set_agents(infos)
         }
 
-        // 10. Publish view snapshot.
+        // 10. Publish only changed view state; refresh live elapsed labels at
+        // most every 40 ms.
         let g_now = srv.runner.graph
-        if g_now.seq != last_pub_seq || now_ms - last_pub_ms >= 40u64 {
-            last_pub_seq = g_now.seq
-            last_pub_ms = now_ms
-            let lead_busy_flag = if is_outside_lead { orch_lead_busy_in_slots(slots) } else { builtin_busy }
-            let lead_note = if is_outside_lead {
-                if lead_busy_flag { "working" } else { "asleep until a task reports" }
-            } else if is_builtin_lead {
-                if lead_busy_flag { "working" } else { "asleep (waits for task)" }
-            } else {
-                "leadless run: you direct tasks from this screen"
-            }
-            orch_publish_view_state(sh, g_now, slots, lead_busy_flag, lead_note)
+        let lead_busy_flag = if is_outside_lead { orch_lead_busy_in_slots(slots) } else { builtin_busy }
+        let lead_note = if is_outside_lead {
+            if lead_busy_flag { "working" } else { "asleep until a task reports" }
+        } else if is_builtin_lead {
+            if lead_busy_flag { "working" } else { "asleep (waits for task)" }
+        } else {
+            "leadless run: you direct tasks from this screen"
         }
+        let active = orch_live_slot_count(slots) > 0u64 || orch_graph_has_working_tasks(g_now)
+        let refresh_elapsed = active && (last_pub_ms == 0u64 || now_ms - last_pub_ms >= 40u64)
+        if refresh_elapsed {
+            last_pub_ms = now_ms
+        }
+        orch_publish_view_state(sh, g_now, slots, lead_busy_flag, lead_note, refresh_elapsed)
 
         !git_pool_started && !pending_git.is_empty()
 }
@@ -1692,6 +1714,7 @@ priv fn orch_publish_view_state(
     slots: Vec<OrchWorkerSlot>,
     lead_busy: bool,
     lead_note: str,
+    refresh_elapsed: bool,
 ) {
     let acts: Vec<(str, str)> = []
     for s in slots {
@@ -1699,13 +1722,24 @@ priv fn orch_publish_view_state(
             acts.push((s.task_id.clone(), s.activity.clone()))
         }
     }
-    let g_copy = g.clone()
     std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
-        sh_v.graph = .Some(g_copy)
-        sh_v.graph_seq += 1u64
-        sh_v.activities = acts
-        sh_v.lead_busy = lead_busy
-        sh_v.lead_note = lead_note.clone()
-        sh_v.lead_seq += 1u64
+        let graph_stale = match sh_v.graph {
+            .Some(prev) => prev.seq != g.seq || (refresh_elapsed && prev.now_ms != g.now_ms),
+            .None => true,
+        }
+        if graph_stale {
+            let g_copy = g.clone()
+            sh_v.graph = .Some(g_copy)
+            sh_v.graph_seq += 1u64
+        }
+        if sh_v.activities != acts {
+            sh_v.activities = acts
+            sh_v.activities_seq += 1u64
+        }
+        if sh_v.lead_busy != lead_busy || sh_v.lead_note != lead_note {
+            sh_v.lead_busy = lead_busy
+            sh_v.lead_note = lead_note.clone()
+            sh_v.lead_seq += 1u64
+        }
     })
 }
