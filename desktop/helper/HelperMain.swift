@@ -680,6 +680,23 @@ func postTagged(_ event: CGEvent?) {
     event.post(tap: .cghidEventTap)
 }
 
+func checkInputTarget(isFrontmost: Bool, focusedSecure: Bool, checkSecure: Bool, nothingDone: String, secureAction: String = "types") -> String? {
+    if !isFrontmost {
+        return "the app did not come to the front; \(nothingDone)"
+    }
+    if checkSecure && focusedSecure {
+        return "the focused field is a password field; Bloodrun never \(secureAction) into password fields"
+    }
+    return nil
+}
+
+func activateForInput(_ app: NSRunningApplication, checkSecure: Bool, nothingDone: String, secureAction: String = "types") -> String? {
+    activate(app)
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+    let secure = front && checkSecure ? focusedIsSecure(in: app) : false
+    return checkInputTarget(isFrontmost: front, focusedSecure: secure, checkSecure: checkSecure, nothingDone: nothingDone, secureAction: secureAction)
+}
+
 func activate(_ app: NSRunningApplication) {
     if let (win, _) = frontWindowOf(app) {
         AXUIElementPerformAction(win, kAXRaiseAction as CFString)
@@ -1036,7 +1053,9 @@ func handleRequest(_ req: [String: Any]) -> [String: Any] {
         let n = (req["n"] as? Int) ?? 0
         if let (node, el) = elementFor(n) {
             _ = el
-            activate(app)
+            if let e = activateForInput(app, checkSecure: false, nothingDone: "nothing was clicked") {
+                return ["ok": false, "error": e]
+            }
             let rolesWithPress: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXLink", "AXMenuItem", "AXTab", "AXPopUpButton", "AXDisclosureTriangle"]
             var pressed = false
             if rolesWithPress.contains(node.role) && axActions(node.element).contains(kAXPressAction as String) {
@@ -1051,7 +1070,9 @@ func handleRequest(_ req: [String: Any]) -> [String: Any] {
             return ["ok": true]
         }
         if let p = stableStore.ocrPoint(tableKey: ocrTableKey, id: n) {
-            activate(app)
+            if let e = activateForInput(app, checkSecure: false, nothingDone: "nothing was clicked") {
+                return ["ok": false, "error": e]
+            }
             if let e = postMouseClick(p, count: 1) { return ["ok": false, "error": e] }
             return ["ok": true]
         }
@@ -1063,19 +1084,17 @@ func handleRequest(_ req: [String: Any]) -> [String: Any] {
         let toId = (req["to"] as? Int) ?? 0
         guard let p1 = pointForControl(fromId) else { return ["ok": false, "error": "control \(fromId) is gone; use look again"] }
         guard let p2 = pointForControl(toId) else { return ["ok": false, "error": "control \(toId) is gone; use look again"] }
-        activate(app)
+        if let e = activateForInput(app, checkSecure: false, nothingDone: "nothing was dragged") {
+            return ["ok": false, "error": e]
+        }
         if let e = postDrag(from: p1, to: p2) { return ["ok": false, "error": e] }
         return ["ok": true]
     }
 
     if op == "type" {
         let text = (req["text"] as? String) ?? ""
-        activate(app)
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-            return ["ok": false, "error": "the app did not come to the front; nothing was typed"]
-        }
-        if focusedIsSecure(in: app) {
-            return ["ok": false, "error": "the focused field is a password field; Bloodrun never types into password fields"]
+        if let e = activateForInput(app, checkSecure: true, nothingDone: "nothing was typed", secureAction: "types") {
+            return ["ok": false, "error": e]
         }
         if let e = postText(text) { return ["ok": false, "error": e] }
         return ["ok": true]
@@ -1083,7 +1102,9 @@ func handleRequest(_ req: [String: Any]) -> [String: Any] {
 
     if op == "key" {
         let chord = (req["key"] as? String) ?? ""
-        activate(app)
+        if let e = activateForInput(app, checkSecure: true, nothingDone: "no key was pressed", secureAction: "sends keys") {
+            return ["ok": false, "error": e]
+        }
         if let e = postKey(chord) { return ["ok": false, "error": e] }
         return ["ok": true]
     }
@@ -1097,7 +1118,9 @@ func handleRequest(_ req: [String: Any]) -> [String: Any] {
             guard let p = pointForControl(n) else { return ["ok": false, "error": "control \(n) is gone; use look again"] }
             point = p
         }
-        activate(app)
+        if let e = activateForInput(app, checkSecure: false, nothingDone: "nothing was scrolled") {
+            return ["ok": false, "error": e]
+        }
         postMouse(.mouseMoved, point, .left)
         usleep(20_000)
         let src = CGEventSource(stateID: .hidSystemState)
@@ -1207,6 +1230,7 @@ func serve(socketPath: String) -> Never {
     }
 }
 
+#if !HELPER_TEST
 @main
 enum BloodrunHelperMain {
     static func main() {
@@ -1231,3 +1255,4 @@ enum BloodrunHelperMain {
         serve(socketPath: socketPath)
     }
 }
+#endif
