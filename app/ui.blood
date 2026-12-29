@@ -50,8 +50,10 @@ pub enum UiEvent {
     ThinkingSaveFailed { message: str }
     CatalogUpdated { provider: str, model: str, limits: core.Limits, price: Option<core.Price>, thinking: core.ThinkingSupport }
     CatalogFetched { ok: bool }
-    SessionOpened { id: str, title: str, cwd: str, provider: str, model_id: str, limits: core.Limits, price: Option<core.Price>, thinking: core.ThinkingSupport, todos: Vec<core.TodoItem>, entries: Vec<core.Entry>, note: str, accepts_images: bool, accepts_pdf: bool }
+    SessionOpened { id: str, title: str, cwd: str, provider: str, model_id: str, limits: core.Limits, price: Option<core.Price>, thinking: core.ThinkingSupport, todos: Vec<core.TodoItem>, transcript: TranscriptTail, note: str, accepts_images: bool, accepts_pdf: bool }
     SessionOpenFailed { message: str }
+    EarlierLoaded { session_id: str, expected_before: u64, entries: Vec<core.Entry>, earlier_entries: u64, earlier_turns: u32 }
+    EarlierLoadFailed { session_id: str, message: str }
     ChatAction { ok: bool, message: str, new_title: str }
     BangDone { id: str, command: str, hidden: bool, ok: bool, cancelled: bool, text: str, duration_ms: u64 }
     ClipboardImage { ok: bool, blob: str, mime: str, size: u64, message: str }
@@ -3733,9 +3735,13 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         match try open_or_create(store.clone(), setup.sess_id.clone(), cwd.clone(), setup.model_id.clone()) {
             .Ok(sess) => {
                 let _ = try session.Session.set_model(mut sess, "${setup.provider_name}/${setup.model_id}")
-                match try load_effective_entries(sess) {
-                    .Ok(visible) => {
-                        for e in visible {
+                match try load_transcript_tail(sess) {
+                    .Ok(TranscriptTail { entries: visible, earlier_entries, earlier_turns, next_attachment }) => {
+                        bloodrun_tui.set_earlier_info(mut state, earlier_entries, earlier_turns)
+                        if next_attachment > state.next_attachment_number {
+                            state.next_attachment_number = next_attachment
+                        }
+                        for e in move visible {
                             match queued_text_from_entry(e.clone()) {
                                 .Some(q) => {
                                     if !restored_queue.is_empty() {
@@ -3745,7 +3751,6 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 },
                                 .None => {},
                             }
-                            bloodrun_tui.raise_next_attachment_number(mut state, e.clone())
                             bloodrun_tui.apply_entry(mut state, e)
                         }
                     },
@@ -4661,12 +4666,13 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                         })
                                         bloodrun_tui.refresh_viewport_h(mut state)
                                     },
-                                    UndoOutcome.Done { action, message, shell_note: _, not_undone, in_git, restored_text, files: _, entries } => {
+                                    UndoOutcome.Done { action, message, shell_note: _, not_undone, in_git, restored_text, files: _, transcript } => {
                                         if state.pending_approval is .Some(req) && req.tool_name == "undo-conflict" {
                                             state.pending_approval = .None
                                         }
                                         bloodrun_tui.reset_transcript(mut state)
-                                        for e in entries {
+                                        bloodrun_tui.set_earlier_info(mut state, transcript.earlier_entries, transcript.earlier_turns)
+                                        for e in transcript.entries {
                                             bloodrun_tui.apply_entry(mut state, e)
                                         }
                                         bloodrun_tui.refresh_viewport_h(mut state)
@@ -4767,14 +4773,14 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     let _ = job_sink.try_send(WorkerJob.ReloadCatalog)
                                 }
                             },
-                            UiEvent.SessionOpened { id, title, cwd: tcwd, provider, model_id, limits, price, thinking, todos, entries, note, accepts_images, accepts_pdf } => {
+                            UiEvent.SessionOpened { id, title, cwd: tcwd, provider, model_id, limits, price, thinking, todos, transcript, note, accepts_images, accepts_pdf } => {
                                 model_switch_running = false
                                 core.log_set_chat(id.clone(), settings.log_enabled)
                                 let draft = drafts.lookup(id.clone()) ?? ""
                                 state.thinking_support = thinking
                                 state.thinking_level = initial_thinking_level(settings.clone(), provider.clone(), model_id.clone(), thinking)
                                 let opened_label = provider_shown_name(settings.clone(), provider.clone())
-                                apply_opened(mut state, id.clone(), title.clone(), provider, model_id, limits, price, entries, note, draft, tcwd, opened_label)
+                                apply_opened(mut state, id.clone(), title.clone(), provider, model_id, limits, price, transcript.entries.clone(), note, draft, tcwd, opened_label, transcript.earlier_entries, transcript.earlier_turns, transcript.next_attachment)
                                 bloodrun_tui.refresh_attachment_support(mut state, accepts_images, accepts_pdf)
                                 let slots = if pdf_jobs_in_flight < PDF_JOBS_IN_FLIGHT_MAX { PDF_JOBS_IN_FLIGHT_MAX - pdf_jobs_in_flight } else { 0u64 }
                                 let sent = dispatch_pdf_jobs(mut state, sys_sink.share(), settings.clone(), slots)
@@ -4804,6 +4810,15 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 model_switch_running = false
                                 closing_tab = ""
                                 apply_open_failed(mut state, message)
+                            },
+                            UiEvent.EarlierLoaded { session_id, expected_before, entries, earlier_entries, earlier_turns } => {
+                                let _ = apply_earlier_loaded(mut state, current_sid.clone(), session_id, expected_before, entries.clone(), earlier_entries, earlier_turns)
+                            },
+                            UiEvent.EarlierLoadFailed { session_id, message: _ } => {
+                                if session_id == current_sid {
+                                    state.earlier_loading = false
+                                    state.input_dirty = true
+                                }
                             },
                             UiEvent.ChatAction { ok, message, new_title } => {
                                 if ok && !new_title.is_empty() {
@@ -5769,6 +5784,17 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                             },
                             .ExportSession => {
                                 let _ = job_sink.try_send(WorkerJob.ExportSession)
+                                changed = true
+                            },
+                            .LoadEarlier { load_all } => {
+                                if sys_sink.try_send(SysJob.LoadEarlier {
+                                    store: store.clone(),
+                                    session_id: current_sid.clone(),
+                                    before_count: state.earlier_entries,
+                                    load_all,
+                                }).is_err() {
+                                    state.earlier_loading = false
+                                }
                                 changed = true
                             },
                             .RunCommand { id, slash } => {

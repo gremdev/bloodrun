@@ -9,6 +9,27 @@ namespace app
 // A new user message clears the redo chain.
 
 pub const REDO_TARGET: str = "@redo"
+pub const TRANSCRIPT_MIN_CHUNK_ENTRIES: u64 = 200u64
+pub const TRANSCRIPT_MAX_CHUNK_BYTES: u64 = 1024u64 * 1024u64
+
+@derive(Eq, Show)
+pub struct ActiveEntryRef {
+    pub index: u64
+    pub id: str
+    pub is_user: bool
+    pub size: u64
+    /// The first attachment number still free after this entry.
+    pub next_attachment: u32 = 1u32,
+}
+
+/// The newest part of a chat, plus what is known about the part left on disk.
+@derive(Eq, Show)
+pub struct TranscriptTail {
+    pub entries: Vec<core.Entry>
+    pub earlier_entries: u64 = 0u64
+    pub earlier_turns: u32 = 0u32
+    pub next_attachment: u32 = 1u32,
+}
 
 @derive(Eq, Show)
 pub struct RedoFrame {
@@ -50,7 +71,7 @@ pub enum UndoOutcome {
         in_git: bool,
         restored_text: str,
         files: Vec<str>,
-        entries: Vec<core.Entry>,
+        transcript: TranscriptTail,
     },
 }
 
@@ -151,6 +172,152 @@ pub fn load_effective_history(s: session.Session) -> History needs { std.sys.Fs 
 
 pub fn load_effective_entries(s: session.Session) -> Vec<core.Entry> needs { std.sys.Fs } fails { session.Error } {
     load_effective_history(s)?.active
+}
+
+priv fn find_active_ref_index(active: [ActiveEntryRef], id: str) -> Option<u64> {
+    for i in 0u64..active.len() {
+        if active[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Replay a session from disk keeping only entry ids, positions, user flags,
+/// and byte lengths so undone messages are skipped without holding entry text.
+pub fn load_active_entry_refs(s: session.Session) -> Vec<ActiveEntryRef> needs { std.sys.Fs } fails { session.Error } {
+    let active: Vec<ActiveEntryRef> = []
+    let redo: Vec<Vec<ActiveEntryRef>> = []
+    let n = session.Session.count(s)
+    for i in 0u64..n {
+        let e = session.Session.entry(s, i)?
+        let size = session.Session.entry_len(s, i)
+        match e.kind {
+            core.EntryKind.Undo { target } => {
+                if target == REDO_TARGET {
+                    match try redo.pop() {
+                        .Ok(frame) => {
+                            for r in move frame {
+                                active.push(r)
+                            }
+                        },
+                        .Err(_) => {},
+                    }
+                } else {
+                    match find_active_ref_index(active.view_of(), target) {
+                        .Some(pos) => {
+                            let old = std.mem.take(mut active)
+                            let kept: Vec<ActiveEntryRef> = []
+                            let removed: Vec<ActiveEntryRef> = []
+                            let idx = 0u64
+                            for item in move old {
+                                if idx < pos {
+                                    kept.push(item)
+                                } else {
+                                    removed.push(item)
+                                }
+                                idx += 1u64
+                            }
+                            active = kept
+                            redo.push(removed)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            core.EntryKind.User { .. } => {
+                redo.clear()
+                let next_attachment = bloodrun_tui.next_attachment_after(e)
+                active.push(ActiveEntryRef { index: i, id: e.id, is_user: true, size, next_attachment })
+            },
+            _ => {
+                active.push(ActiveEntryRef { index: i, id: e.id, is_user: false, size })
+            },
+        }
+    }
+    active
+}
+
+/// Choose where a transcript chunk ending at `end_pos` should start:
+/// at least `min_entries` entries extended back to a user message,
+/// capped near `max_bytes` unless a single turn is bigger.
+pub fn transcript_chunk_start(
+    active: [ActiveEntryRef],
+    end_pos: u64,
+    min_entries: u64 = TRANSCRIPT_MIN_CHUNK_ENTRIES,
+    max_bytes: u64 = TRANSCRIPT_MAX_CHUNK_BYTES,
+) -> u64 {
+    let end = if end_pos < active.len() { end_pos } else { active.len() }
+    if end == 0u64 {
+        return 0u64
+    }
+    let pos = end
+    let count: u64 = 0u64
+    let bytes: u64 = 0u64
+    let saw_user = false
+    let best_user: u64 = 0u64
+    while pos > 0u64 {
+        pos -= 1u64
+        let r = active[pos]
+        if saw_user && max_bytes > 0u64 && bytes + r.size > max_bytes {
+            return best_user
+        }
+        bytes += r.size
+        count += 1u64
+        if r.is_user {
+            saw_user = true
+            best_user = pos
+            if count >= min_entries {
+                return pos
+            }
+        }
+    }
+    0u64
+}
+
+/// Number of user turns strictly before `start_pos`.
+pub fn count_turns_before(active: [ActiveEntryRef], start_pos: u64) -> u32 {
+    let end = if start_pos < active.len() { start_pos } else { active.len() }
+    let n: u32 = 0u32
+    for i in 0u64..end {
+        if active[i].is_user {
+            n += 1u32
+        }
+    }
+    n
+}
+
+/// Load only the active entries in `[start_pos, end_pos)` from disk.
+pub fn load_entries_range(
+    s: session.Session,
+    active: [ActiveEntryRef],
+    start_pos: u64,
+    end_pos: u64,
+) -> Vec<core.Entry> needs { std.sys.Fs } fails { session.Error } {
+    let out: Vec<core.Entry> = []
+    let end = if end_pos < active.len() { end_pos } else { active.len() }
+    let start = if start_pos < end { start_pos } else { end }
+    for i in start..end {
+        out.push(session.Session.entry(s, active[i].index)?)
+    }
+    out
+}
+
+/// Load only the most recent transcript chunk, plus how many active entries
+/// and user turns remain before it.
+pub fn load_transcript_tail(s: session.Session) -> TranscriptTail needs { std.sys.Fs } fails { session.Error } {
+    let refs = load_active_entry_refs(s)?
+    let total = refs.len()
+    let start = transcript_chunk_start(refs.view_of(), total)
+    let turns_before = count_turns_before(refs.view_of(), start)
+    let next_attachment = 1u32
+    for r in refs {
+        if r.next_attachment > next_attachment {
+            next_attachment = r.next_attachment
+        }
+    }
+    let entries = load_entries_range(s, refs.view_of(), start, total)?
+    TranscriptTail { entries, earlier_entries: start, earlier_turns: turns_before, next_attachment }
 }
 
 pub fn pending_of(outcome: UndoOutcome) -> Option<PendingConflict> {
@@ -945,6 +1112,10 @@ priv fn undo_step(
         .Err(msg) => return .Failed { message: "could not read the session: ${msg}" },
     }
     follow_todos(mut lp, entries.view_of())
+    let transcript = match try load_transcript_tail(lp.store_session) {
+        .Ok(v) => v,
+        .Err(e) => return .Failed { message: "could not read the session: ${session_text(e)}" },
+    }
     let messages = count_users(removed.view_of())
     let mut_message = plural(messages, "message")
     let names: Vec<str> = []
@@ -969,7 +1140,7 @@ priv fn undo_step(
         in_git,
         restored_text: text,
         files: names,
-        entries,
+        transcript,
     }
 }
 
@@ -1062,6 +1233,10 @@ priv fn redo_step(
         .Err(msg) => return .Failed { message: "could not read the session: ${msg}" },
     }
     follow_todos(mut lp, entries.view_of())
+    let transcript = match try load_transcript_tail(lp.store_session) {
+        .Ok(v) => v,
+        .Err(e) => return .Failed { message: "could not read the session: ${session_text(e)}" },
+    }
     let messages = count_users(frame.entries.view_of())
     let msg_text = plural(messages, "message")
     let names: Vec<str> = []
@@ -1085,6 +1260,6 @@ priv fn redo_step(
         in_git,
         restored_text: "",
         files: names,
-        entries,
+        transcript,
     }
 }
