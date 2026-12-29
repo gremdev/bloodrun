@@ -72,6 +72,22 @@ pub fn max_json_depth() -> u64 {
     60u64
 }
 
+/// Maximum keys/items in one JSON object or array decoded by `json_value_of_str`.
+pub fn max_json_table_items() -> u64 {
+    plugin.MAX_JSON_TABLE_ITEMS
+}
+
+/// Maximum total JSON nodes decoded in one value by `json_value_of_str`.
+pub fn max_json_nodes() -> u64 {
+    plugin.MAX_JSON_NODES
+}
+
+@derive(Copy, Eq, Show)
+priv enum JsonConvError {
+    TableLimit
+    NodeLimit
+}
+
 priv fn exceeds_json_depth(view: [u8], max_depth: u64) -> bool {
     let depth: u64 = 0u64
     let in_str = false
@@ -110,8 +126,11 @@ pub fn json_value_of_str(text: str) -> plugin.Value fails { Error } {
         fail jerr(.BadValue, "JSON nesting reaches the ${max_json_depth()}-level limit (Lua table boundary limit is 64)")
     }
     let cur = std.json.Cursor.new(bytes.view_of())
-    let v = cursor_to_value(mut cur, 0u64) catch {
-        std.json.Bad { .. } => fail jerr(.BadValue, "malformed JSON")
+    let budget: u64 = max_json_nodes()
+    let v = cursor_to_value(mut cur, 0u64, mut budget) catch {
+        std.json.Bad { .. } => fail jerr(.BadValue, "malformed JSON"),
+        JsonConvError.TableLimit => fail jerr(.BadValue, "JSON container exceeds the ${max_json_table_items()}-item limit"),
+        JsonConvError.NodeLimit => fail jerr(.BadValue, "JSON value exceeds the ${max_json_nodes()}-node limit"),
     }
     if !cur.at_end() {
         fail jerr(.BadValue, "trailing data after JSON value")
@@ -119,10 +138,14 @@ pub fn json_value_of_str(text: str) -> plugin.Value fails { Error } {
     v
 }
 
-priv fn cursor_to_value(mut cur: std.json.Cursor, depth: u64) -> plugin.Value fails { std.json.Bad } {
+priv fn cursor_to_value(mut cur: std.json.Cursor, depth: u64, mut budget: u64) -> plugin.Value fails { JsonConvError, std.json.Bad } {
     if depth >= max_json_depth() {
         return .Nil
     }
+    if budget == 0u64 {
+        fail JsonConvError.NodeLimit
+    }
+    budget -= 1u64
     match cur.kind()? {
         .Null => {
             cur.as_null()?
@@ -136,8 +159,11 @@ priv fn cursor_to_value(mut cur: std.json.Cursor, depth: u64) -> plugin.Value fa
             while true {
                 match cur.next_elem()? {
                     .Some(child) => {
+                        if items.len() >= max_json_table_items() {
+                            fail JsonConvError.TableLimit
+                        }
                         let mut_child = child
-                        items.push(cursor_to_value(mut mut_child, depth + 1u64)?)
+                        items.push(cursor_to_value(mut mut_child, depth + 1u64, mut budget)?)
                     },
                     .None => break,
                 }
@@ -149,11 +175,14 @@ priv fn cursor_to_value(mut cur: std.json.Cursor, depth: u64) -> plugin.Value fa
             while true {
                 match cur.next_field()? {
                     .Some(f) => {
+                        if entries.len() >= max_json_table_items() {
+                            fail JsonConvError.TableLimit
+                        }
                         let key = std.json.Field.key_str(f)?
                         let mut_child = f.value
                         entries.push(plugin.Entry {
                             key: plugin.Value.Str(key),
-                            value: cursor_to_value(mut mut_child, depth + 1u64)?,
+                            value: cursor_to_value(mut mut_child, depth + 1u64, mut budget)?,
                         })
                     },
                     .None => break,
@@ -198,27 +227,20 @@ priv fn json_of_value_at(v: plugin.Value, depth: u64) -> str {
             if entries.is_empty() {
                 return "{}"
             }
-            if is_numeric_keys(entries) {
-                let out = std.bytes.Bytes.new()
-                out.push_byte(91u8)
-                let count = entries.len()
-                let i: u64 = 1u64
-                while i <= count {
-                    if i > 1u64 {
-                        out.push_byte(44u8)
-                    }
-                    let want = i.to_f64()
-                    for e in entries {
-                        if e.key is .Num(kn) {
-                            if kn == want {
-                                out.push_str(json_of_value_at(e.value, depth + 1u64))
-                            }
+            if is_array_table(entries) {
+                let parts: Vec<str> = Vec.with_capacity(entries.len())
+                for _ in 0u64..entries.len() {
+                    parts.push("".clone())
+                }
+                for e in entries {
+                    if e.key is .Num(kn) {
+                        let idx = kn.to_u64() - 1u64
+                        if idx < parts.len() {
+                            parts[idx] = json_of_value_at(e.value, depth + 1u64)
                         }
                     }
-                    i += 1u64
                 }
-                out.push_byte(93u8)
-                return out.to_str() ?? "[]"
+                return "[${std.text.join(parts, ",")}]"
             }
             let out = std.bytes.Bytes.new()
             out.push_byte(123u8)
@@ -240,17 +262,27 @@ priv fn json_of_value_at(v: plugin.Value, depth: u64) -> str {
     }
 }
 
-priv fn is_numeric_keys(entries: Vec<plugin.Entry>) -> bool {
-    if entries.is_empty() {
+priv fn is_array_table(entries: Vec<plugin.Entry>) -> bool {
+    let n = entries.len()
+    if n == 0u64 {
         return false
     }
-    let count = entries.len().to_f64()
+    let nf = n.to_f64()
+    let seen: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        seen.push(0u8)
+    }
     for e in entries {
         match e.key {
-            .Num(n) => {
-                if n < 1.0 || n > count || n != std.f64.trunc(n) {
+            .Num(k) => {
+                if !std.f64.is_finite(k) || k < 1.0 || k > nf || k != std.f64.trunc(k) {
                     return false
                 }
+                let idx = k.to_u64() - 1u64
+                if idx >= n || seen[idx] != 0u8 {
+                    return false
+                }
+                seen[idx] = 1u8
             },
             _ => return false,
         }
