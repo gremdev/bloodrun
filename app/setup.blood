@@ -254,9 +254,10 @@ pub fn reload_skills(res: SessionResources, added_skill_folders: Vec<str>) -> Se
 }
 
 /// Snapshot returned after `/reload` refreshes plugins, skills, MCP servers,
-/// and the session prefix in place.
+/// safe config settings, and the session prefix in place.
 pub struct ReloadSummary {
     pub resources: SessionResources
+    pub settings: config.Settings
     pub mcp_servers: Vec<mcpc.Server>
     pub mcp_rows: Vec<bloodrun_tui.McpServerRow>
     pub prefix_changed: bool
@@ -275,9 +276,60 @@ pub struct ReloadSummary {
     pub theme_count: u64
 }
 
-/// Reload plugins, skills, subagent definitions, and MCP servers into the live
-/// `Loop`, rebuilding the system prompt and tool list in place without losing
-/// the conversation history.
+/// Re-read only safe, non-security settings from the given config paths.
+/// Permissions (`mode`, `allow`, `ask`, `deny`), credentials, provider URLs,
+/// and folder trust stay untouched. When `allow_user_limits` is `false`
+/// (agent-triggered reload), `max_steps` and `check_reminder` also stay frozen.
+pub fn reload_safe_settings_from(
+    current: config.Settings,
+    user_path: str,
+    proj_path: str,
+    project_trusted: bool,
+    allow_user_limits: bool,
+) -> (config.Settings, Vec<str>) needs { std.sys.Fs } {
+    let notes: Vec<str> = []
+    let flags = config.Flags {
+        mode: .None,
+        mouse: .None,
+        theme: .None,
+        model: .None,
+        provider: .None,
+        help: false,
+        json: false,
+        prompt: .None,
+    }
+    let loaded = match try config.load(user_path, proj_path, flags, project_trusted) {
+        .Ok(l) => l.settings,
+        .Err(bc) => {
+            notes.push("Could not reload config.toml (${bc.message}); keeping current settings.")
+            return (current.clone(), notes)
+        },
+    }
+    let next = current.clone()
+    next.compact = loaded.compact.clone()
+    next.skills.added = loaded.skills.added.clone()
+    next.models = loaded.models.clone()
+    if allow_user_limits {
+        next.max_steps = loaded.max_steps
+        next.check_reminder = loaded.check_reminder
+    }
+    (next, notes)
+}
+
+pub fn reload_safe_settings(
+    current: config.Settings,
+    cwd: str,
+    project_trusted: bool,
+    allow_user_limits: bool,
+) -> (config.Settings, Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let user_path = config.user_config_path() ?? ""
+    let proj_path = config.project_config_path(cwd)
+    reload_safe_settings_from(current, user_path, proj_path, project_trusted, allow_user_limits)
+}
+
+/// Reload plugins, skills, subagent definitions, MCP servers, and safe config
+/// settings into the live `Loop`, rebuilding the system prompt and tool list
+/// in place without losing the conversation history.
 pub fn reload_loop_extensions(
     mut lp: Loop,
     res: SessionResources,
@@ -287,10 +339,17 @@ pub fn reload_loop_extensions(
     project_trusted: bool,
     screen: bool,
     added_skills: Vec<str>,
+    allow_user_limits: bool = true,
 ) -> ReloadSummary needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
-    let next_res = reload_skills(res, added_skills)
+    let (eff_settings, cfg_notes) = reload_safe_settings(settings.clone(), cwd.clone(), project_trusted, allow_user_limits)
+    let eff_added = if !eff_settings.skills.added.is_empty() || allow_user_limits {
+        eff_settings.skills.added.clone()
+    } else {
+        added_skills
+    }
+    let next_res = reload_skills(res, eff_added)
     let host = load_plugin_host(cwd.clone(), project_trusted)
-    if settings.log_enabled {
+    if eff_settings.log_enabled {
         for b in host.broken.clone() {
             core.log_event("ERROR", APP_VERSION, "PLUGIN", "plugin=${b.name} failed to start: ${b.why}", true)
         }
@@ -304,10 +363,10 @@ pub fn reload_loop_extensions(
     for d in tools.definitions() {
         current_tools.push(wire.Tool.new(d.name.clone(), d.description.clone(), d.parameters.clone()))
     }
-    for d in tools.web_definitions(settings.clone()) {
+    for d in tools.web_definitions(eff_settings.clone()) {
         current_tools.push(wire.Tool.new(d.name.clone(), d.description.clone(), d.parameters.clone()))
     }
-    if should_offer_computer(settings.clone(), screen, desktop.helper_installed()) {
+    if should_offer_computer(eff_settings.clone(), screen, desktop.helper_installed()) {
         let cd = tools.computer_definition()
         current_tools.push(wire.Tool.new(cd.name.clone(), cd.description.clone(), cd.parameters.clone()))
     }
@@ -317,6 +376,8 @@ pub fn reload_loop_extensions(
     }
     let ad = agent_definition()
     current_tools.push(wire.Tool.new(ad.name.clone(), ad.description.clone(), ad.parameters.clone()))
+    let hd = harness_definition()
+    current_tools.push(wire.Tool.new(hd.name.clone(), hd.description.clone(), hd.parameters.clone()))
     if lp.orch_tool.is_some() {
         current_tools.push(wire.Tool.new(orch_tool_name(), orch_tool_description(), orch_tool_schema()))
     }
@@ -347,15 +408,36 @@ pub fn reload_loop_extensions(
         system_used.push(defs_block)
     }
 
+    // Apply safe config settings live to the Loop and Context session.
+    lp.cfg.compact_auto = eff_settings.compact.auto
+    lp.cfg.compact_model = eff_settings.compact.model.clone()
+    lp.ctx.set_compact_at(eff_settings.compact.at.clone())
+    lp.ctx.set_compact_keep(eff_settings.compact.keep)
+    if allow_user_limits {
+        lp.cfg.max_steps = if eff_settings.max_steps == 0u64 { 1_000_000u64 } else { eff_settings.max_steps }
+        lp.cfg.check_reminder = eff_settings.check_reminder
+    }
+    let active_mk = "${lp.prov.name}/${lp.model.id}"
+    let active_ml = eff_settings.models.get(active_mk) ?? config.ModelLimit { context: .None, input: .None, output: .None, thinking: .None }
+    match active_ml.context {
+        .Some(w) if w > 0u64 => {
+            lp.ctx.update_limits(core.Limits { window: .Some(w), input: active_ml.input, output: active_ml.output, source: .Setting, checked_at: 0u64 })
+        },
+        _ => {},
+    }
+
     let prefix_changed = lp.ctx.replace_prefix(context.Prefix { system: system_used.clone(), tools: current_tools.clone() })
     if prefix_changed {
         save_saved_prefix(root.clone(), lp.store_session.meta.id.clone(), system_used, next_res.catalog.clone(), current_tools)
     }
 
     // Replace plugins and permission rules (keep user settings rules + fresh plugin rules).
-    lp.toolbox.settings = settings_with_plugin_rules(settings.clone(), host)
+    lp.toolbox.settings = settings_with_plugin_rules(eff_settings.clone(), host)
     let plugin_count = host.adds.len()
     lp.plugins = host
+    lp.data_root = root.clone()
+    lp.screen_mode = screen
+    lp.harness_resources = .Some(next_res.clone())
     lp.skill_catalog = next_res.catalog.clone()
     lp.skill_opts = .Some(next_res.skill_opts.clone())
     lp.skill_snapshot = .Some(next_res.catalog.clone())
@@ -371,9 +453,14 @@ pub fn reload_loop_extensions(
         .None => {},
     }
 
+    let out_notes = lp.plugins.take_startup_notices()
+    for cn in cfg_notes {
+        out_notes.push(cn.clone())
+    }
     let themes = plugin_theme_defs(lp.plugins)
     ReloadSummary {
         resources: next_res.clone(),
+        settings: eff_settings,
         mcp_servers: mcp_servers.clone(),
         mcp_rows,
         prefix_changed,
@@ -382,7 +469,7 @@ pub fn reload_loop_extensions(
         adds: lp.plugins.adds.clone(),
         broken: lp.plugins.broken.clone(),
         pending: lp.plugins.pending.clone(),
-        notes: lp.plugins.take_startup_notices(),
+        notes: out_notes,
         catalog: lp.skill_catalog.clone(),
         themes: themes.clone(),
         keys: plugin_key_list(lp.plugins),
@@ -1285,6 +1372,8 @@ pub fn build_loop(
     }
     let ad = agent_definition()
     current_tools.push(wire.Tool.new(ad.name.clone(), ad.description.clone(), ad.parameters.clone()))
+    let hd = harness_definition()
+    current_tools.push(wire.Tool.new(hd.name.clone(), hd.description.clone(), hd.parameters.clone()))
     if orch_tool_bridge.is_some() {
         current_tools.push(wire.Tool.new(orch_tool_name(), orch_tool_description(), orch_tool_schema()))
     }
@@ -1379,6 +1468,9 @@ pub fn build_loop(
     subagents_load_into(lp.subagent_shared)
     subagents_set_usage_baseline(mut lp)
     lp.plugins = host
+    lp.data_root = root.clone()
+    lp.screen_mode = screen
+    lp.harness_resources = .Some(resources.clone())
     match move std.mem.replace(mut lp.orch_tool, move orch_tool_bridge) {
         .Some(old_b) => orch_tool_bridge_close(old_b),
         .None => {},

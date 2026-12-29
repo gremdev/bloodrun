@@ -1,0 +1,281 @@
+namespace app
+
+// Tiny built-in agent-only tool (`harness`): lets the model inspect the live
+// Bloodrun session (model/provider, context usage, compact settings, loaded
+// plugins/themes/skills/MCP/subagents) without putting volatile values in the
+// frozen system prompt, and safely request `compact` or `reload`.
+// Never exposes API keys, tokens, URLs, or credentials, and never changes
+// permissions, approvals, trust, or step limits.
+
+pub const HARNESS_TOOL_NAME: str = "harness"
+
+pub const HARNESS_DESCRIPTION: str = "Inspect this session (status/models/extensions) or compact/reload. Never exposes secrets or changes permissions."
+
+pub const HARNESS_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["status","models","extensions","compact","reload"]},"focus":{"type":"string"}},"required":["action"]}"#
+
+pub fn harness_definition() -> tools.ToolDef {
+    tools.ToolDef { name: HARNESS_TOOL_NAME, description: HARNESS_DESCRIPTION, parameters: HARNESS_SCHEMA }
+}
+
+@derive(std.Json, Eq, Show)
+struct HarnessArgs {
+    pub action: str
+    pub focus: str = "",
+}
+
+fn harness_limit_source_label(src: core.LimitSource) -> str {
+    match src {
+        core.LimitSource.Setting => "setting",
+        core.LimitSource.Learned => "learned",
+        core.LimitSource.Server => "server",
+        core.LimitSource.Catalog => "catalog",
+        core.LimitSource.Assumed => "assumed",
+        core.LimitSource.Unknown => "unknown",
+    }
+}
+
+fn harness_mode_label(m: config.Mode) -> str {
+    match m {
+        config.Mode.Ask => "ask",
+        config.Mode.AutoEdit => "auto",
+        config.Mode.FullAuto => "full",
+    }
+}
+
+fn harness_thinking_label(lp: Loop) -> str {
+    match lp.ctx.requested_thinking() {
+        .Some(lvl) => lvl.name(),
+        .None => "off",
+    }
+}
+
+fn harness_used_tokens(lp: Loop) -> u64 {
+    match lp.last_usage {
+        .Some(u) => u.fresh + u.cache_read + u.cache_write + u.output,
+        .None => 0u64,
+    }
+}
+
+fn harness_wire_label(w: core.Wire) -> str {
+    match w {
+        core.Wire.AnthropicMessages => "anthropic-messages",
+        core.Wire.OpenAiResponses => "openai-responses",
+        core.Wire.OpenAiChat => "openai-chat",
+        core.Wire.Gemini => "gemini",
+    }
+}
+
+fn harness_status_text(lp: Loop) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let out = "Session: ${lp.store_session.meta.id}\n"
+    out.push("Provider: ${lp.prov.name}\n")
+    out.push("Model: ${lp.model.id} (wire=${harness_wire_label(lp.prov.wire)}, thinking=${harness_thinking_label(lp)})\n")
+    out.push("Capabilities: images=${model_takes_images(lp.model.clone())}, pdf=${model_takes_pdf(lp.model.clone())}\n")
+    let lims = lp.ctx.current_limits()
+    let used = harness_used_tokens(lp)
+    match lims.window {
+        .Some(win) if win > 0u64 => {
+            let pct = (used * 100u64) / win
+            let headroom = if win > used { win - used } else { 0u64 }
+            out.push("Context: ${used} / ${win} tokens (${pct}%, headroom=${headroom}, source=${harness_limit_source_label(lims.source)})\n")
+        },
+        _ => out.push("Context: ${used} tokens used (window unknown)\n"),
+    }
+    match lp.last_usage {
+        .Some(u) => {
+            let total_in = u.fresh + u.cache_read + u.cache_write
+            if total_in > 0u64 {
+                let hit = (u.cache_read * 100u64) / total_in
+                out.push("Cache hit (last call): ${hit}% (read=${u.cache_read}, fresh=${u.fresh})\n")
+            }
+        },
+        .None => {},
+    }
+    match lp.session_cost {
+        .Some(c) => out.push("Session cost: $$${c}\n"),
+        .None => {},
+    }
+    let cs = lp.toolbox.settings.compact
+    let blocked = match lp.compact_blocked {
+        .Some(why) => ", blocked=${why}",
+        .None => "",
+    }
+    out.push("Compact: auto=${lp.cfg.compact_auto}, at=${cs.at}, keep=${cs.keep}, model=${lp.cfg.compact_model}${blocked}\n")
+    let max_s = if lp.cfg.max_steps == 0u64 { DEFAULT_MAX_STEPS } else { lp.cfg.max_steps }
+    out.push("Mode: ${harness_mode_label(lp.toolbox.context.mode)} | Steps this turn: ${lp.step_count}/${max_s} | Trusted: ${lp.project_trusted}\n")
+    let helper_ok = desktop.helper_installed()
+    out.push("Computer helper installed: ${helper_ok}")
+    out
+}
+
+fn harness_models_text(lp: Loop) -> str {
+    let settings = lp.toolbox.settings.clone()
+    let keys: Vec<str> = []
+    for k in settings.providers.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    if keys.is_empty() {
+        return "No providers configured."
+    }
+    let out = "Configured providers (secrets omitted):\n"
+    for pname in keys {
+        let pe = match settings.providers.lookup(pname.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let shown = if !pe.name.is_empty() { pe.name.clone() } else { pname.clone() }
+        out.push("- ${pname} (${shown}, wire=${harness_wire_label(pe.wire)}): ")
+        let list: Vec<str> = []
+        if !pe.model.is_empty() {
+            list.push(pe.model.clone())
+        }
+        for m in pe.models {
+            if !list.contains(m.clone()) {
+                list.push(m.clone())
+            }
+        }
+        if list.is_empty() {
+            out.push("(no models listed)\n")
+        } else {
+            let parts: Vec<str> = []
+            for m in list {
+                let mk = "${pname}/${m}"
+                let mark = if pname == lp.prov.name && m == lp.model.id { "*" } else { "" }
+                let ctx_note = match (settings.models.get(mk) ?? config.ModelLimit { context: .None, input: .None, output: .None, thinking: .None }).context {
+                    .Some(w) => " [${w}]",
+                    .None => "",
+                }
+                parts.push("${m}${mark}${ctx_note}")
+            }
+            out.push("${std.text.join(parts, ", ")}\n")
+        }
+    }
+    out.push("* = active model for this session")
+    out
+}
+
+fn harness_extensions_text(mut lp: Loop) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let out = ""
+    // Plugins
+    let p_count = lp.plugins.adds.len()
+    out.push("Plugins loaded: ${p_count}\n")
+    for a in lp.plugins.adds.clone() {
+        let tail = if a.lines.is_empty() { "" } else { " (${std.text.join(a.lines, "; ")})" }
+        out.push("  - ${a.name}${tail}\n")
+    }
+    if !lp.plugins.pending.is_empty() {
+        out.push("Plugins awaiting approval: ${std.text.join(lp.plugins.pending, ", ")}\n")
+    }
+    for b in lp.plugins.broken.clone() {
+        out.push("  ! broken plugin ${b.name}: ${b.why}\n")
+    }
+    // Themes
+    let themes = plugin_theme_defs(lp.plugins)
+    if themes.is_empty() {
+        out.push("Plugin themes: none\n")
+    } else {
+        let tnames: Vec<str> = []
+        for th in themes { tnames.push(th.name.clone()) }
+        out.push("Plugin themes: ${std.text.join(tnames, ", ")}\n")
+    }
+    // Skills
+    let snames: Vec<str> = []
+    for sk in lp.skill_catalog.skills {
+        snames.push(sk.name.clone())
+    }
+    out.push("Skills loaded (${snames.len()}): ${if snames.is_empty() { "none".clone() } else { std.text.join(snames, ", ") }}\n")
+    // MCP servers
+    match move std.mem.replace(mut lp.mcp, .None) {
+        .Some(host) => {
+            let rows = host.ui_rows()
+            out.push("MCP servers (${rows.len()}):\n")
+            for r in rows {
+                let extra = if r.needs_sign_in { " [needs sign-in]" } else if r.disabled { " [off]" } else { "" }
+                let err = if !r.error_text.is_empty() && r.state == "failed" { " (${r.error_text})" } else { "" }
+                out.push("  - ${r.name}: ${r.state}, ${r.tool_count} tools${extra}${err}\n")
+            }
+            match move std.mem.replace(mut lp.mcp, .Some(move host)) {
+                .Some(prev) => McpHost.close(move prev),
+                .None => {},
+            }
+        },
+        .None => out.push("MCP servers: none\n"),
+    }
+    // Subagents
+    let defs: Vec<str> = []
+    for d in lp.subagent_defs {
+        defs.push(d.name.clone())
+    }
+    out.push("Subagent kinds: ${std.text.join(defs, ", ")}\n")
+    out.push("Computer helper installed: ${desktop.helper_installed()}")
+    out
+}
+
+pub fn run_harness_tool(mut lp: Loop, args_json: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let parsed = match try std.json.decode<HarnessArgs>(args_json) {
+        .Ok(v) => v,
+        .Err(_) => return ("harness: invalid arguments (expected action: status, models, extensions, compact, or reload)", true),
+    }
+    let act = std.text.lower(parsed.action.trim().clone())
+    if act == "status" {
+        return (harness_status_text(lp), false)
+    }
+    if act == "models" {
+        return (harness_models_text(lp), false)
+    }
+    if act == "extensions" {
+        return (harness_extensions_text(mut lp), false)
+    }
+    if act == "compact" {
+        if !lp.agent_id.is_empty() {
+            return ("harness: compact is not allowed inside a subagent", true)
+        }
+        lp.compact_requested = .Some(parsed.focus.trim().clone())
+        return ("compaction queued: will run after this step before the next model request.", false)
+    }
+    if act == "reload" {
+        if !lp.agent_id.is_empty() {
+            return ("harness: reload is not allowed inside a subagent", true)
+        }
+        let res = match lp.harness_resources {
+            .Some(r) => r.clone(),
+            .None => return ("harness: reload is unavailable in this session context", true),
+        }
+        if lp.data_root.is_empty() {
+            return ("harness: reload is unavailable (missing data root)", true)
+        }
+        let summary = reload_loop_extensions(
+            mut lp,
+            res,
+            lp.toolbox.settings.clone(),
+            lp.toolbox.context.project.clone(),
+            lp.data_root.clone(),
+            lp.project_trusted,
+            lp.screen_mode,
+            lp.toolbox.settings.skills.added.clone(),
+            false,
+        )
+        lp.harness_resources = .Some(summary.resources.clone())
+        emit(mut lp, LoopEvent.Reloaded)
+        let out = "Reloaded ${summary.plugin_count} plugin(s), ${summary.theme_count} theme(s), ${summary.skill_count} skill(s), ${summary.mcp_count} MCP server(s); safe config refreshed (compact.at=${summary.settings.compact.at}, compact.auto=${summary.settings.compact.auto})."
+        if summary.prefix_changed {
+            out.push(" Prompt cache will refresh on the next request.")
+        }
+        for n in summary.notes {
+            out.push("\nNote: ${n}")
+        }
+        if !summary.pending.is_empty() {
+            out.push("\nAwaiting approval: ${std.text.join(summary.pending, ", ")}")
+        }
+        for b in summary.broken.clone() {
+            out.push("\nBroken plugin ${b.name}: ${b.why}")
+        }
+        let tnames: Vec<str> = []
+        for th in summary.themes { tnames.push(th.name.clone()) }
+        if !tnames.is_empty() {
+            out.push("\nPlugin themes: ${std.text.join(tnames, ", ")}")
+        }
+        return (out, false)
+    }
+    ("harness: unknown action \"${parsed.action}\" (expected status, models, extensions, compact, or reload)", true)
+}
