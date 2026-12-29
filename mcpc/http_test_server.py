@@ -42,6 +42,7 @@ STATE = {
     "insufficient_scope": False,
     "delay_ms": 0,
     "token_redirect_to": "",
+    "client_secret_len": 0,
 }
 
 
@@ -168,8 +169,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(404, {"error": "not_found"})
             cid = "client-" + base64.urlsafe_b64encode(os.urandom(9)).decode().rstrip("=")
             STATE["clients"][cid] = {"redirect_uris": obj.get("redirect_uris", [])}
-            return self._json(201, {"client_id": cid, "client_name": obj.get("client_name", ""),
-                                    "redirect_uris": obj.get("redirect_uris", [])})
+            out = {"client_id": cid, "client_name": obj.get("client_name", ""),
+                   "redirect_uris": obj.get("redirect_uris", [])}
+            if STATE["client_secret_len"] > 0:
+                out["client_secret"] = "s" * STATE["client_secret_len"]
+            return self._json(201, out)
         if u.path == "/token":
             if STATE["token_redirect_to"]:
                 return self._send(302, "text/plain", "", [("Location", STATE["token_redirect_to"])])
@@ -252,6 +256,8 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["delay_ms"] = int(cfg["delay_ms"])
             if "token_redirect_to" in cfg:
                 STATE["token_redirect_to"] = str(cfg["token_redirect_to"])
+            if "client_secret_len" in cfg:
+                STATE["client_secret_len"] = int(cfg["client_secret_len"])
             if cfg.get("expire_access"):
                 for t in list(STATE["tokens"].keys()):
                     STATE["tokens"].pop(t, None)
