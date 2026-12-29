@@ -174,35 +174,6 @@ bloodrun.key = function(key, command)
 end
 bloodrun.key_binding = bloodrun.key
 
-function __bloodrun_plugin_call(kind, index, arg)
-  local fn = nil
-  if kind == 'hook' then
-    local h = hooks[index]
-    if h == nil then return nil end
-    fn = h.fn
-  elseif kind == 'command' then
-    local c = commands[index]
-    if c == nil then return nil end
-    fn = c.fn
-  elseif kind == 'tool' then
-    local t = tools[index]
-    if t == nil then return nil end
-    if type(t.fn) == 'function' then fn = t.fn else return nil end
-  elseif kind == 'status' then
-    local s = statuses[index]
-    if s == nil then return nil end
-    if type(s.value) == 'function' then fn = s.value else return s.value end
-  end
-  if type(fn) ~= 'function' then return nil end
-  return fn(arg)
-end
-"""
-
-/// Manifest reader kept as a Lua local declared AFTER `init.lua` has run
-/// inside its own shadowed `do` block: `init.lua` can neither overwrite it
-/// through the global table nor reach it (or the bridge's registration
-/// tables) as an upvalue.
-const MANIFEST_LUA: str = """
 local function __br_manifest_local()
   local hc = {}
   for i = 1, #hooks do hc[i] = { event = hooks[i].event } end
@@ -227,8 +198,54 @@ local function __br_manifest_local()
   for i = 1, #errs do ec[i] = errs[i] end
   return { hooks = hc, commands = cc, tools = tc, rules = rc, statuses = sc, themes = thc, keys = kc, errors = ec }
 end
-return __br_manifest_local()
+
+function __bloodrun_plugin_call(kind, index, arg)
+  local fn = nil
+  if kind == 'hook' then
+    local h = hooks[index]
+    if h == nil then return nil end
+    fn = h.fn
+  elseif kind == 'command' then
+    local c = commands[index]
+    if c == nil then return nil end
+    fn = c.fn
+  elseif kind == 'tool' then
+    local t = tools[index]
+    if t == nil then return nil end
+    if type(t.fn) == 'function' then fn = t.fn else return nil end
+  elseif kind == 'status' then
+    local s = statuses[index]
+    if s == nil then return nil end
+    if type(s.value) == 'function' then fn = s.value else return s.value end
+  end
+  if type(fn) ~= 'function' then return nil end
+  return fn(arg)
+end
+
+local __br_real_globals = _G
+__br_real_globals["__br:manifest"] = __br_manifest_local
+local __br_proxy = {}
+for __br_k, __br_v in pairs(__br_real_globals) do
+  if __br_k ~= "__br:manifest" then __br_proxy[__br_k] = __br_v end
+end
+__br_proxy._G = __br_proxy
+setmetatable(__br_proxy, {
+  __index = function(_, k)
+    if k == "__br:manifest" then return nil end
+    return __br_real_globals[k]
+  end,
+  __newindex = function(_, k, v)
+    if k == "__br:manifest" then return end
+    __br_real_globals[k] = v
+  end,
+  __metatable = false,
+})
+__br_real_globals._G = __br_proxy
 """
+
+/// Host-callable name of the manifest reader. It contains a colon so normal
+/// Lua global assignment cannot name it, and `_G` is a proxy that hides it.
+const MANIFEST_GLOBAL: str = "__br:manifest"
 
 /// Fixed precompiled wrapper chunk; reads `__br_args` set right before each
 /// call and returns exactly one value.
@@ -238,18 +255,19 @@ const DISPATCH_LUA: str = "local r = __bloodrun_plugin_call(__br_args[1], __br_a
 /// hashed into the approved folder fingerprint). Returns a compiled dispatch
 /// script on success, or an `Error` from the sandbox.
 pub fn setup_plugin_vm(mut host: Host, init_src: str) -> SetupVm fails { Error } {
-    // One combined chunk: bridge locals live at outer scope; `init_src` runs
-    // inside a `do` block that shadows every bridge local name with nil so
-    // user code cannot reach registration tables. The manifest reader local
-    // is declared only AFTER that block, so `init_src` has no lexical access
-    // to it and cannot redefine it via `_G`. The final `return` yields the
-    // manifest table from the private local call.
-    let shadow_locals = "do local hooks, commands, tools, rules, statuses, themes, keys, errs = nil, nil, nil, nil, nil, nil, nil, nil\n"
-    let src = "${BRIDGE_LUA}\n${shadow_locals}${init_src}\nend\n${MANIFEST_LUA}"
-    let chunk = host.compile(src)?
-    let values = host.run_all(chunk)?
+    // Run the bridge as its own chunk first: its registration tables live in
+    // chunk-local upvalues that `init_src` can never name or reach. Then run
+    // `init_src` as a separate chunk in the same VM; it only sees `bloodrun`
+    // and the other globals, and a stray `end` cannot escape into the bridge.
+    let bridge = host.compile(BRIDGE_LUA)?
+    let _ = host.run_all(bridge)?
+    let init_script = host.compile(init_src)?
+    let _ = host.run_all(init_script)?
     let _ = host.take_output()
-    let manifest_value = if values.is_empty() { Value.Nil } else { values[0].clone() }
+    let manifest_value = host.call(MANIFEST_GLOBAL, [])?
+    if !value_shape_ok(manifest_value.clone()) {
+        fail Error.Limit { message: "plugin manifest values are too large or deeply nested" }
+    }
     let dispatch = host.compile(DISPATCH_LUA)?
     SetupVm { manifest: manifest_value, dispatch: dispatch }
 }
@@ -390,18 +408,24 @@ priv fn is_array_table(entries: Vec<Entry>) -> bool {
     if n == 0 {
         return false
     }
-    for want in 1..=n {
-        let wf = want.to_f64()
-        let mut_found = false
-        for e in entries {
-            if e.key is .Num(k) {
-                if k == wf {
-                    mut_found = true
+    let nf = n.to_f64()
+    let seen: Vec<u8> = []
+    for _ in 0..n {
+        seen.push(0u8)
+    }
+    for e in entries {
+        match e.key {
+            .Num(k) => {
+                if k < 1.0 || k > nf || k != std.f64.trunc(k) {
+                    return false
                 }
-            }
-        }
-        if !mut_found {
-            return false
+                let idx = k.to_u64() - 1u64
+                if idx >= n || seen[idx] != 0u8 {
+                    return false
+                }
+                seen[idx] = 1u8
+            },
+            _ => return false,
         }
     }
     true
@@ -450,13 +474,14 @@ priv fn encode_json_at(v: Value, depth: u64) -> str {
             }
             if is_array_table(entries) {
                 let parts: Vec<str> = []
-                for i in 1..=entries.len() {
-                    let wf = i.to_f64()
-                    for e in entries {
-                        if e.key is .Num(k) {
-                            if k == wf {
-                                parts.push(encode_json_at(e.value, depth + 1))
-                            }
+                for _ in 0..entries.len() {
+                    parts.push("".clone())
+                }
+                for e in entries {
+                    if e.key is .Num(k) {
+                        let idx = k.to_u64() - 1u64
+                        if idx < parts.len() {
+                            parts[idx] = encode_json_at(e.value, depth + 1)
                         }
                     }
                 }
