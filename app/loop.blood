@@ -351,6 +351,12 @@ pub struct Loop {
     pub project_trusted: bool
     /// Other agent programs the user allowed for this chat only.
     pub agent_chat_allowed: Vec<str>
+    /// Session entries loaded since the last external append, so a model step
+    /// or a tool result does not re-read and parse the whole history each time.
+    priv active_cache: Vec<core.Entry>
+    priv tool_result_cache: Map<str, bool>
+    priv entries_cache_count: u64
+    priv entries_cache_valid: bool
 }
 
 /// Build a loop ready to run turns against `prov`/`model` in session `sess`.
@@ -424,6 +430,10 @@ pub fn Loop.new(
         read_only_force: false,
         project_trusted: false,
         agent_chat_allowed: Vec.new(),
+        active_cache: [],
+        tool_result_cache: Map.new(),
+        entries_cache_count: 0u64,
+        entries_cache_valid: false,
     }
 }
 
@@ -587,16 +597,75 @@ priv fn unique_call_id(used: [str], id: str) -> str {
     "${base}_${n}"
 }
 
-priv fn fresh_entries(lp: Loop) -> Result<Vec<core.Entry>, session.Error> needs { std.sys.Fs } {
+priv fn note_tool_result_state(mut m: Map<str, bool>, kind: core.EntryKind) {
+    match kind {
+        core.EntryKind.Assistant { blocks } => {
+            for b in blocks {
+                match b {
+                    core.Block.ToolUse { id, name: _, args: _ } => {
+                        let _ = m.insert(id.clone(), false)
+                    },
+                    _ => {},
+                }
+            }
+        },
+        core.EntryKind.Tool { call, blocks: _, error: _ } => {
+            let _ = m.insert(call.clone(), true)
+        },
+        _ => {},
+    }
+}
+
+priv fn reload_entries_cache(mut lp: Loop) -> Result<(), session.Error> needs { std.sys.Fs } {
     match try session.Session.entries(lp.store_session) {
-        .Ok(raw) => .Ok(effective_entries(raw.view_of())),
+        .Ok(raw) => {
+            let count = raw.len()
+            let active = effective_entries(raw.view_of())
+            let results: Map<str, bool> = Map.new()
+            for e in active {
+                note_tool_result_state(mut results, e.kind)
+            }
+            lp.active_cache = active
+            lp.tool_result_cache = results
+            lp.entries_cache_count = count
+            lp.entries_cache_valid = true
+            .Ok(())
+        },
         .Err(e) => .Err(e.clone()),
     }
 }
 
+priv fn refresh_entries_cache(mut lp: Loop) -> Result<(), session.Error> needs { std.sys.Fs } {
+    if lp.entries_cache_valid && lp.entries_cache_count == session.Session.count(lp.store_session) {
+        return .Ok(())
+    }
+    reload_entries_cache(mut lp)
+}
+
+priv fn fresh_entries(mut lp: Loop) -> Result<Vec<core.Entry>, session.Error> needs { std.sys.Fs } {
+    refresh_entries_cache(mut lp)?
+    .Ok(lp.active_cache.clone())
+}
+
+priv fn has_tool_result_now(mut lp: Loop, call_id: str) -> Result<bool, session.Error> needs { std.sys.Fs } {
+    refresh_entries_cache(mut lp)?
+    .Ok(lp.tool_result_cache.lookup(call_id) ?? false)
+}
+
 priv fn add_entry(mut lp: Loop, move kind: core.EntryKind) -> Result<core.Entry, session.Error> needs { std.sys.Fs, std.sys.Clock } {
+    let before = session.Session.count(lp.store_session)
+    let was_cached = lp.entries_cache_valid && lp.entries_cache_count == before
     match try session.Session.add(mut lp.store_session, move kind) {
-        .Ok(v) => .Ok(v),
+        .Ok(v) => {
+            if was_cached && !(v.kind is core.EntryKind.Undo { .. }) {
+                lp.active_cache.push(v.clone())
+                note_tool_result_state(mut lp.tool_result_cache, v.kind)
+                lp.entries_cache_count = before + 1u64
+            } else {
+                lp.entries_cache_valid = false
+            }
+            .Ok(v)
+        },
         .Err(e) => .Err(e),
     }
 }
@@ -608,8 +677,7 @@ priv fn save_note(mut lp: Loop, text: str) -> Result<core.Entry, session.Error> 
 /// Append one tool result for `call_id` unless the session already has one.
 /// Err means the save failed and the turn must stop with that error.
 priv fn ensure_result(mut lp: Loop, call_id: str, text: str, error: bool) -> Result<bool, session.Error> needs { std.sys.Fs, std.sys.Clock } {
-    let fresh = fresh_entries(lp)?
-    if has_tool_result(fresh.view_of(), call_id) {
+    if has_tool_result_now(mut lp, call_id.clone())? {
         return .Ok(false)
     }
     let kind = core.EntryKind.Tool {
@@ -1022,7 +1090,7 @@ priv fn run_compaction(
     lp.ctx.note_compacted()
     credit_summary_usage(mut lp, att.usage, att.cost)
     emit_summary_usage(mut lp, att.usage)
-    let entries_after = match fresh_entries(lp) {
+    let entries_after = match fresh_entries(mut lp) {
         .Ok(v) => v,
         .Err(_) => Vec.new(),
     }
@@ -1110,7 +1178,7 @@ priv fn auto_compact_before_request(mut lp: Loop, entries: [core.Entry], now_ms:
         }
         rounds += 1
         last_size = .Some(size)
-        match fresh_entries(lp) {
+        match fresh_entries(mut lp) {
             .Ok(v) => now_entries = v,
             .Err(_) => return .None,
         }
@@ -1130,7 +1198,7 @@ pub fn Loop.compact(mut lp: Loop, focus: str) -> CompactOutcome needs {
     wire.MediaSource,
 } {
     let now = now_ms()
-    let entries = match fresh_entries(lp) {
+    let entries = match fresh_entries(mut lp) {
         .Ok(v) => v,
         .Err(se) => return CompactOutcome {
             ok: false,
@@ -1171,7 +1239,7 @@ pub fn Loop.compact(mut lp: Loop, focus: str) -> CompactOutcome needs {
 /// smaller than any useful summary of it.
 pub fn Loop.compact_helps(mut lp: Loop) -> bool needs { std.sys.Fs, std.sys.Clock, wire.MediaSource } {
     let now = now_ms()
-    let entries = match fresh_entries(lp) {
+    let entries = match fresh_entries(mut lp) {
         .Ok(v) => v,
         .Err(_) => return true,
     }
@@ -1335,8 +1403,7 @@ priv fn save_one_result(mut lp: Loop, blk: core.Block, err: bool) -> Result<(), 
         core.Block.ToolResult { id, blocks, error: _ } => (id.clone(), blocks.clone()),
         _ => return .Ok(()),
     }
-    let fresh = fresh_entries(lp)?
-    if has_tool_result(fresh.view_of(), cid.clone()) {
+    if has_tool_result_now(mut lp, cid.clone())? {
         return .Ok(())
     }
     match add_entry(mut lp, core.EntryKind.Tool { call: cid.clone(), blocks, error: err }) {
@@ -1349,7 +1416,7 @@ priv fn save_one_result(mut lp: Loop, blk: core.Block, err: bool) -> Result<(), 
 /// in the last assistant entry that never got a result gets an error result
 /// saying it may have run, so the next request is well formed.
 pub fn repair_pending(mut lp: Loop) -> Result<u64, session.Error> needs { std.sys.Fs, std.sys.Clock } {
-    let entries = fresh_entries(lp)?
+    let entries = fresh_entries(mut lp)?
     let calls = open_calls_at_end(entries.view_of())
     let blocks: Vec<core.Block> = []
     for (id, name, args) in calls {
@@ -1509,9 +1576,9 @@ priv fn edit_problem(lp: Loop, name: str, args: str, why: str) -> Option<str> ne
 }
 
 /// The user's own text in this chat, never file contents or tool output.
-priv fn user_messages_in_chat(lp: Loop) -> Vec<str> needs { std.sys.Fs } {
+priv fn user_messages_in_chat(mut lp: Loop) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    match fresh_entries(lp) {
+    match fresh_entries(mut lp) {
         .Ok(entries) => {
             for e in entries {
                 match e.kind {
@@ -1920,7 +1987,7 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
     if name == "shell" {
         let guard_cmd: str = tools.shell_command_from_args(args.clone()) ?? ""
         if !guard_cmd.is_empty() {
-            lp.toolbox.agent_user_messages = user_messages_in_chat(lp)
+            lp.toolbox.agent_user_messages = user_messages_in_chat(mut lp)
             lp.toolbox.agent_chat_allowed = lp.agent_chat_allowed.clone()
             match perm.agent_program_to_ask(guard_cmd, lp.toolbox.agent_user_messages.clone(), lp.toolbox.agent_chat_allowed.clone()) {
                 .Some(prog) => agent_guard_program = prog,
@@ -2309,7 +2376,7 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
                 },
                 .None => {},
             }
-            match fresh_entries(lp) {
+            match fresh_entries(mut lp) {
                 .Ok(v) => entries = v,
                 .Err(_) => {},
             }
@@ -2453,7 +2520,7 @@ priv fn send_step_request(mut lp: Loop, entries_in: [core.Entry], start_now: u64
                             }
                             let out = run_compaction(mut lp, entries.view_of(), plan, "", built.estimated_input_tokens, now2, true)
                             if out.ok {
-                                match fresh_entries(lp) {
+                                match fresh_entries(mut lp) {
                                     .Ok(v) => entries = v,
                                     .Err(_) => {},
                                 }
@@ -2580,7 +2647,7 @@ priv fn step_limit_summary(mut lp: Loop, max_steps: u64) needs {
     if std.tasks.scope_cancelled() {
         return
     }
-    let entries = match fresh_entries(lp) {
+    let entries = match fresh_entries(mut lp) {
         .Ok(v) => v,
         .Err(_) => return,
     }
@@ -2821,7 +2888,7 @@ priv fn Loop.run_turn_body(mut lp: Loop, text: str) -> TurnResult needs {
                 break
             },
         }
-        let entries = match fresh_entries(lp) {
+        let entries = match fresh_entries(mut lp) {
             .Ok(v) => v,
             .Err(se) => {
                 failed_message = "could not read the session: ${session.Error.message(se)}"
