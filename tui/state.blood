@@ -233,6 +233,7 @@ priv fn press_stop(mut s: SessionState, now_ns: u64) {
     s.stop_armed_at_ns = 0u64
     s.stop_sent_at_ns = now_ns
     s.status_note = "stopping"
+    finish_active_think(mut s)
     if s.working {
         s.actions.push(.StopTurn)
     }
@@ -1451,6 +1452,8 @@ pub fn rewrap_transcript(mut s: SessionState) {
             let gap = effective_row_gap(s, r)
             let body_h = if m.kind == KIND_TOOL_HEAD && m.tool_ix.to_u64() < s.tools.len() {
                 tool_row_height(s, r) - gap - asst_chrome_rows(s, r)
+            } else if m.kind == KIND_THINK {
+                think_body_height(s, m.tool_ix)
             } else if m.offset < s.inline_rows.len() {
                 if m.kind == KIND_USER {
                     card_pad + wrapped_height(s.inline_rows[m.offset].text, uw)
@@ -1531,6 +1534,8 @@ pub fn push_inline_row(mut s: SessionState, raw_text: str, kind: u8, tool_ix: u3
     }
     let body_h = if kind == KIND_TOOL_HEAD && tool_ix.to_u64() < s.tools.len() {
         tool_block_height(s, tool_ix)
+    } else if kind == KIND_THINK {
+        think_body_height(s, tool_ix)
     } else if kind == KIND_USER {
         let pad_h: i64 = if user_card_pad(s) { 4i64 } else { 0i64 }
         pad_h + wrapped_height(text, layout_user_width(s).to_u64())
@@ -1732,6 +1737,68 @@ pub fn push_tool_block(mut s: SessionState, block: ToolBlock) -> u32 {
     s.tool_group_of.push(NO_TOOL_GROUP)
     let _ = push_inline_row(mut s, "", KIND_TOOL_HEAD, t_ix, block.file_path, block.file_line)
     t_ix
+}
+
+/// Append a collapsible thinking block and its row. Returns its index in `think_blocks`.
+pub fn push_think_block(mut s: SessionState, text: str, duration_ms: u64, tokens: u64) -> u32 {
+    let tix = s.think_blocks.len().to_u32()
+    s.think_blocks.push(ThinkBlock {
+        text: clean_multiline(text),
+        duration_ms,
+        tokens,
+        open: false,
+    })
+    let _ = push_inline_row(mut s, "", KIND_THINK, tix)
+    tix
+}
+
+/// Finish the live thinking stretch, recording how long it took.
+pub fn finish_active_think(mut s: SessionState) {
+    if s.live_think is .Some(ix) {
+        let i = ix.to_u64()
+        if i < s.think_blocks.len() {
+            let started = s.live_think_started_ns
+            if s.clock_ns >= started {
+                s.think_blocks[i].duration_ms = (s.clock_ns - started) / 1000000u64
+            }
+        }
+        s.live_think = .None
+        s.live_think_started_ns = 0u64
+        s.stream_dirty = true
+    }
+}
+
+/// Update just the height of a thinking row when opened text changes.
+fn refresh_think_row_height(mut s: SessionState, think_ix: u32) {
+    let i = think_ix.to_u64()
+    if i >= s.think_blocks.len() {
+        return
+    }
+    let r = s.index.len()
+    while r > 0u64 {
+        r -= 1u64
+        let m = s.index[r]
+        if m.kind == KIND_THINK && m.tool_ix == think_ix {
+            let h = row_wrapped_height(s, r, "")
+            set_row_height_keep_scroll(mut s, r, h)
+            return
+        }
+    }
+}
+
+/// Toggle one thinking block open or closed.
+pub fn toggle_think(mut s: SessionState, think_ix: u32) -> bool {
+    let i = think_ix.to_u64()
+    if i >= s.think_blocks.len() {
+        return false
+    }
+    s.think_blocks[i].open = !s.think_blocks[i].open
+    s.focused_think = .Some(think_ix)
+    s.focused_tool = .None
+    refresh_think_row_height(mut s, think_ix)
+    s.stream_dirty = true
+    s.input_dirty = true
+    true
 }
 
 /// Rebuild the per-row list-wrap cache for every row at the current width.
@@ -2122,12 +2189,22 @@ pub fn toggle_all_tools(mut s: SessionState) {
     } else {
         false
     }
-    let target_open = any_closed || any_group_closed
+    let any_think_closed = for th in s.think_blocks {
+        if !th.open {
+            break true
+        }
+    } else {
+        false
+    }
+    let target_open = any_closed || any_group_closed || any_think_closed
     for t in mut s.tools {
         t.open = target_open
     }
     for g in mut s.tool_groups {
         g.open = target_open
+    }
+    for th in mut s.think_blocks {
+        th.open = target_open
     }
     rewrap_transcript(mut s)
     s.actions.push(.ToggleAllTools)
@@ -2482,6 +2559,9 @@ pub fn append_text_delta_immediate(mut s: SessionState, text: str) {
 pub fn apply_event(mut s: SessionState, ev: core.Event) {
     match ev {
         .TextDelta { text } => {
+            if !text.is_empty() {
+                finish_active_think(mut s)
+            }
             s.working = true
             s.status_note = "streaming"
             if motion_active(s) && !text.is_empty() {
@@ -2494,11 +2574,31 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
         .ThinkDelta { text } => {
             s.working = true
             s.status_note = "thinking"
-            let _ = text
+            let safe = clean_multiline(text)
+            if !safe.is_empty() {
+                if s.live_think is .Some(ix) {
+                    let i = ix.to_u64()
+                    if i < s.think_blocks.len() {
+                        s.think_blocks[i].text.push(safe)
+                        if s.think_blocks[i].open {
+                            refresh_think_row_height(mut s, ix)
+                        }
+                    }
+                } else {
+                    let _ = flush_reveal(mut s)
+                    // A thought after reply text starts a row of its own after it.
+                    s.streaming_row_ix = .None
+                    s.streaming_buf = ""
+                    let tix = push_think_block(mut s, safe, 0u64, 0u64)
+                    s.live_think = .Some(tix)
+                    s.live_think_started_ns = s.clock_ns
+                }
+            }
             s.stream_dirty = true
         },
         .ToolStart { id, name } => {
             let _ = flush_reveal(mut s)
+            finish_active_think(mut s)
             s.working = true
             s.streaming_row_ix = .None
             s.streaming_buf = ""
@@ -2563,6 +2663,7 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
         },
         .Done { reason } => {
             let _ = flush_reveal(mut s)
+            finish_active_think(mut s)
             // The turn is still working until app emits TurnDone (tools/approval may follow).
             s.status_note = "running"
             s.streaming_row_ix = .None
@@ -2574,6 +2675,7 @@ pub fn apply_event(mut s: SessionState, ev: core.Event) {
         },
         .Failed { message } => {
             let _ = flush_reveal(mut s)
+            finish_active_think(mut s)
             s.status_note = "failed"
             s.streaming_row_ix = .None
             s.streaming_buf = ""
@@ -2645,8 +2747,10 @@ pub fn apply_entry(mut s: SessionState, entry: core.Entry) {
                         })
                     },
                     .Thinking { text, .. } => {
-                        // Shown only while it happens, like in a live turn.
-                        let _ = text
+                        let safe = clean_multiline(text)
+                        if !safe.trim().is_empty() {
+                            let _ = push_think_block(mut s, safe, 0u64, 0u64)
+                        }
                     },
                     _ => (),
                 }
@@ -3059,6 +3163,7 @@ pub fn record_turn_checkpoint(mut s: SessionState, row_ix: u64, preview: str) {
 
 /// Keep how the last turn ended, for the line under its answer.
 pub fn finish_turn(mut s: SessionState, outcome: str, footer: str) {
+    finish_active_think(mut s)
     s.stop_armed_at_ns = 0u64
     s.active_tool_id = ""
     s.thinking_buf = ""
@@ -3558,17 +3663,7 @@ pub fn handle_msg(mut s: SessionState, msg: UiMsg, now_ns: u64) -> bool {
                 .None => false,
             }
         },
-        .ToggleThink { think_ix } => {
-            let i = think_ix.to_u64()
-            if i < s.think_blocks.len() {
-                s.think_blocks[i].open = !s.think_blocks[i].open
-                s.stream_dirty = true
-                s.input_dirty = true
-                true
-            } else {
-                false
-            }
-        },
+        .ToggleThink { think_ix } => toggle_think(mut s, think_ix),
         .ToggleDiffViewMode => {
             s.diff_view_mode = match s.diff_view_mode {
                 .Unified => .SideBySide,
@@ -3882,6 +3977,7 @@ priv fn handle_key_event_inner(mut s: SessionState, code: u32, mods: u8, kind: u
         }
         if s.working {
             s.status_note = "stopping"
+            finish_active_think(mut s)
             s.actions.push(.StopTurn)
         }
         s.quit_armed_at_ns = if now_ns == 0u64 { 1u64 } else { now_ns }
@@ -4402,6 +4498,9 @@ priv fn handle_key_event_inner(mut s: SessionState, code: u32, mods: u8, kind: u
                 }
             }
             return toggle_tool(mut s, ti)
+        }
+        if s.focused_think is .Some(tix) {
+            return toggle_think(mut s, tix)
         }
         return false
     }
