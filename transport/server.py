@@ -265,6 +265,18 @@ class OriginHandler(BaseHTTPRequestHandler):
                 pass
             self.close_connection = True
             return
+        if parsed.path == "/truncated":
+            try:
+                self.wfile.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                    b"Content-Length: 1000\r\nConnection: close\r\n\r\n"
+                    + b"x" * 100
+                )
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            self.close_connection = True
+            return
         if parsed.path == "/status":
             code = int(query.get("code", ["429"])[0])
             retry = query.get("retry", [None])[0]
