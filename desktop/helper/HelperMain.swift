@@ -154,13 +154,28 @@ func forbiddenTarget(_ app: NSRunningApplication, callerTerminal: String) -> Str
     return nil
 }
 
+func permissionsMissing() -> Bool {
+    !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted()
+}
+
+/// Shows the macOS prompts, which also adds this app to both lists in
+/// System Settings. Checking alone does neither.
+func askPermissions() {
+    if !AXIsProcessTrusted() {
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+    if !CGPreflightScreenCaptureAccess() {
+        _ = CGRequestScreenCaptureAccess()
+    }
+}
+
 func requirePermissions() -> String? {
     var missing: [String] = []
     if !CGPreflightScreenCaptureAccess() {
-        missing.append("Bloodrun Helper needs Screen Recording: open System Settings > Privacy & Security > Screen & System Audio Recording, turn on Bloodrun Helper, then restart Bloodrun Helper.")
+        missing.append("Bloodrun Helper needs Screen Recording: open System Settings > Privacy & Security > Screen & System Audio Recording, turn on Bloodrun Helper, then try again.")
     }
     if !AXIsProcessTrusted() {
-        missing.append("Bloodrun Helper needs Accessibility: open System Settings > Privacy & Security > Accessibility, turn on Bloodrun Helper, then restart Bloodrun Helper.")
+        missing.append("Bloodrun Helper needs Accessibility: open System Settings > Privacy & Security > Accessibility, turn on Bloodrun Helper, then try again.")
     }
     return missing.isEmpty ? nil : missing.joined(separator: "\n")
 }
@@ -892,7 +907,13 @@ func focusedIsSecure(in app: NSRunningApplication) -> Bool {
 
 func handleRequest(_ req: [String: Any]) -> [String: Any] {
     let op = (req["op"] as? String) ?? ""
-    if op == "status" {
+    if op == "quit" {
+        return ["ok": true]
+    }
+    if op == "ask" {
+        askPermissions()
+    }
+    if op == "status" || op == "ask" {
         return ["ok": true, "ax": AXIsProcessTrusted(), "screen": CGPreflightScreenCaptureAccess(),
                 "pid": Int(getpid()), "stamp": kHelperBuildStamp]
     }
@@ -1225,7 +1246,17 @@ func serve(socketPath: String) -> Never {
         do {
             if let obj = try JSONSerialization.jsonObject(with: Data(lineData)) as? [String: Any] {
                 let reply = handleRequest(obj)
+                let op = (obj["op"] as? String) ?? ""
+                // macOS applies a new permission only to a fresh process, so
+                // stop while one is missing; the next request starts a new one.
+                // The socket goes first so nobody connects to a stopping helper.
+                let stop = op == "quit" || (op != "ask" && permissionsMissing())
+                if stop { unlink(socketPath) }
                 sendJSON(client, reply)
+                if stop {
+                    close(client)
+                    exit(0)
+                }
             } else {
                 sendError(client, "request must be a JSON object")
             }

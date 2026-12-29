@@ -1,0 +1,230 @@
+namespace app
+
+/// Requests to the background computer setup task. Runs beside the UI worker
+/// so building Bloodrun Helper.app or probing permissions never blocks painting.
+pub enum ComputerCommand {
+    Refresh { enabled: bool }
+    Install { enabled: bool, rebuild: bool }
+    Stop
+}
+
+/// Snapshot returned to the UI thread when a background check or build finishes.
+pub struct ComputerStatusResult {
+    pub supported: bool
+    pub enabled: bool
+    pub installed: bool
+    pub app_path: str
+    pub accessibility: Option<bool>
+    pub screen_recording: Option<bool>
+    pub message: str
+    pub message_error: bool
+}
+
+/// User-facing note after installing Bloodrun Helper.app.
+pub fn computer_installed_note(path: str, rebuild: bool) -> str {
+    if rebuild {
+        "Rebuilt ${path}. macOS drops old permissions after a signature change, so allow Accessibility and Screen Recording again, then choose Refresh status.".clone()
+    } else {
+        "Installed ${path}. Allow Accessibility and Screen Recording for Bloodrun Helper, then choose Refresh status.".clone()
+    }
+}
+
+priv fn read_computer_status_inner(enabled: bool) -> ComputerStatusResult needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    desktop.Backend,
+} {
+    let supported = desktop.mac_platform()
+    let app_path = if supported { desktop.helper_app_path() } else { "".clone() }
+    let installed = !app_path.is_empty()
+    let ax: Option<bool> = .None
+    let scr: Option<bool> = .None
+    let msg = "".clone()
+    let err = false
+    if supported && installed {
+        match desktop.Backend.permissions() {
+            .Ok(p) => {
+                ax = .Some(p.accessibility)
+                scr = .Some(p.screen)
+            },
+            .Err(e) => {
+                msg = plain_text(e.why)
+                err = true
+            },
+        }
+    }
+    ComputerStatusResult {
+        supported,
+        enabled,
+        installed,
+        app_path,
+        accessibility: ax,
+        screen_recording: scr,
+        message: msg,
+        message_error: err,
+    }
+}
+
+priv fn install_computer_inner(enabled: bool, rebuild: bool) -> ComputerStatusResult needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    desktop.Backend,
+} {
+    let supported = desktop.mac_platform()
+    if !supported {
+        return ComputerStatusResult {
+            supported: false,
+            enabled,
+            installed: false,
+            app_path: "".clone(),
+            accessibility: .None,
+            screen_recording: .None,
+            message: "computer use is only supported on macOS".clone(),
+            message_error: true,
+        }
+    }
+    match desktop.install_helper() {
+        .Ok(path) => {
+            let ax: Option<bool> = .None
+            let scr: Option<bool> = .None
+            if !std.tasks.scope_cancelled() {
+                match desktop.Backend.permissions() {
+                    .Ok(p) => {
+                        ax = .Some(p.accessibility)
+                        scr = .Some(p.screen)
+                    },
+                    .Err(_) => {},
+                }
+            }
+            ComputerStatusResult {
+                supported: true,
+                enabled,
+                installed: true,
+                app_path: path.clone(),
+                accessibility: ax,
+                screen_recording: scr,
+                message: computer_installed_note(path, rebuild),
+                message_error: false,
+            }
+        },
+        .Err(e) => {
+            let app_path = desktop.helper_app_path()
+            ComputerStatusResult {
+                supported: true,
+                enabled,
+                installed: !app_path.is_empty(),
+                app_path,
+                accessibility: .None,
+                screen_recording: .None,
+                message: plain_text(e.why),
+                message_error: true,
+            }
+        },
+    }
+}
+
+priv fn run_computer_cancelled(
+    move cancel_src: std.tasks.CancelSource,
+    enabled: bool,
+    install: bool,
+    rebuild: bool,
+) -> ComputerStatusResult needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    desktop.Backend,
+    std.tasks.Tasks,
+} {
+    let out = ComputerStatusResult {
+        supported: desktop.mac_platform(),
+        enabled,
+        installed: false,
+        app_path: "".clone(),
+        accessibility: .None,
+        screen_recording: .None,
+        message: "computer setup cancelled".clone(),
+        message_error: true,
+    }
+    scope {
+        let tok = std.tasks.scope_token()
+        let cwatch = fork {
+            let csrc_w = cancel_src.share()
+            let ctok = csrc_w.token()
+            let _ = std.tasks.CancelToken.wait(ctok)
+            std.tasks.CancelToken.cancel(tok)
+            std.tasks.CancelSource.close(move csrc_w)
+        }
+        out = if install {
+            install_computer_inner(enabled, rebuild)
+        } else {
+            read_computer_status_inner(enabled)
+        }
+        cancel_src.cancel()
+        match std.tasks.Task.join(move cwatch) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+    out
+}
+
+/// Background task: run /computer status checks and helper builds one at a
+/// time so the UI stays responsive and quitting cancels promptly.
+pub fn computer_worker(
+    requests: std.sync.Channel<ComputerCommand>,
+    move ui_sink: std.sync.Sink<UiEvent>,
+    waker: terminal.Waker,
+    move cancel_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Unix,
+    std.sys.Net,
+    desktop.Backend,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    loop {
+        let cmd = match try std.sync.Channel.recv(requests) {
+            .Ok(c) => c,
+            .Err(_) => break,
+        }
+        match cmd {
+            ComputerCommand.Stop => break,
+            ComputerCommand.Refresh { enabled } => {
+                let csrc = std.tasks.CancelSource.new()
+                let slot_handle = csrc.share()
+                set_csrc_slot(cancel_slot, .Some(move slot_handle))
+                let res = run_computer_cancelled(move csrc, enabled, false, false)
+                set_csrc_slot(cancel_slot, .None)
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.ComputerDone { res })
+                let _ = waker.wake()
+            },
+            ComputerCommand.Install { enabled, rebuild } => {
+                let csrc = std.tasks.CancelSource.new()
+                let slot_handle = csrc.share()
+                set_csrc_slot(cancel_slot, .Some(move slot_handle))
+                let res = run_computer_cancelled(move csrc, enabled, true, rebuild)
+                set_csrc_slot(cancel_slot, .None)
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.ComputerDone { res })
+                let _ = waker.wake()
+            },
+        }
+    }
+    std.sync.Sink.release(move ui_sink)
+    release_csrc_slot(move cancel_slot)
+}

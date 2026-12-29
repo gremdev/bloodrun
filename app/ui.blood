@@ -63,6 +63,7 @@ pub enum UiEvent {
     PluginsLoaded { palette: Vec<bloodrun_tui.PaletteCommand>, names: Vec<str>, adds: Vec<PluginAdds>, broken: Vec<PluginBroken>, pending: Vec<str>, notes: Vec<str>, catalog: context.Catalog, themes: Vec<bloodrun_tui.PluginThemeDef>, keys: Vec<bloodrun_tui.PluginKeyBinding> }
     PluginCommandDone { name: str, args: str, shown: str, text: str, error: bool, notices: Vec<str> }
     NotificationDone { delivery: notify.Delivery, kind: notify.EventKind, duration_ms: u64, is_test: bool }
+    ComputerDone { res: ComputerStatusResult }
 }
 
 /// One approval question waiting its turn while another is on screen.
@@ -308,12 +309,30 @@ pub layer Approver.Ui(
     wait_ns: std.sync.Shared<std.sync.Mutex<u64>>,
     chat: str,
     grants: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
-): Approver needs { std.sys.Clock, terminal.TermWakeSys } {
+): Approver needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, terminal.TermWakeSys } {
     fn has_user() -> bool {
         true
     }
     fn mode() -> Option<config.Mode> {
         .Some(mode_get(mode_now))
+    }
+    fn computer_helper_ready() -> bool {
+        if !(std.os.target() is std.os.Os.MacOs) {
+            return true
+        }
+        desktop.helper_installed()
+    }
+    fn install_computer_helper(call_id: str) -> Result<str, str> {
+        let _ = std.sync.Sink.send(ask_sink, UiEvent.ToolStatus { call_id: call_id.clone(), label: "building Bloodrun Helper.app" })
+        let _ = waker.wake()
+        match desktop.install_helper() {
+            .Ok(path) => {
+                let _ = std.sync.Sink.send(ask_sink, UiEvent.ToolStatus { call_id: call_id.clone(), label: "running" })
+                let _ = waker.wake()
+                .Ok(path)
+            },
+            .Err(e) => .Err(e.why),
+        }
     }
     // The screen answers through `ask`, which can also end without an answer.
     fn decide(req: ApprovalRequest) -> bool {
@@ -517,7 +536,7 @@ pub fn build_palette_commands() -> Vec<bloodrun_tui.PaletteCommand> {
                 key_hint: "/redo",
                 slash: "/redo",
             })
-        } else if c.id == "model" || c.id == "models" || c.id == "context" || c.id == "compact" || c.id == "agents" || c.id == "mcp" || c.id == "plugins" || c.id == "quit" || c.id == "connect" || c.id == "trust" || c.id == "thinking" || c.id == "websearch" || c.id == "help" || c.id == "notifications" || c.id == "theme-dark" || c.id == "theme-light" || c.id == "theme-ansi16" || c.id == "theme-plain" || c.id == "lite" || c.id == "rail" || c.id == "find" || c.id == "next-alert" || c.id == "mode-ask" || c.id == "mode-auto-edit" || c.id == "mode-full-auto" || c.id == "extensions" || c.id == "skills" {
+        } else if c.id == "model" || c.id == "models" || c.id == "context" || c.id == "compact" || c.id == "agents" || c.id == "mcp" || c.id == "plugins" || c.id == "quit" || c.id == "connect" || c.id == "trust" || c.id == "thinking" || c.id == "websearch" || c.id == "help" || c.id == "notifications" || c.id == "computer" || c.id == "theme-dark" || c.id == "theme-light" || c.id == "theme-ansi16" || c.id == "theme-plain" || c.id == "lite" || c.id == "rail" || c.id == "find" || c.id == "next-alert" || c.id == "mode-ask" || c.id == "mode-auto-edit" || c.id == "mode-full-auto" || c.id == "extensions" || c.id == "skills" {
             out.push(c.clone())
         }
     }
@@ -1716,6 +1735,8 @@ priv fn exec_turn(
     std.sys.Clock,
     std.sys.Process,
     std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
     transport.Transport,
     wire.MediaSource,
     tools.VirtualFiles,
@@ -2091,6 +2112,8 @@ priv fn ui_worker_loop(
     waker: terminal.Waker,
     mcp_servers_init: Vec<mcpc.Server>,
 ) needs {
+    std.sys.Unix,
+    std.sys.Net,
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Process,
@@ -3133,6 +3156,71 @@ pub fn notifications_enabled_for(val: str) -> bool {
 }
 
 /// Map the `[notify]` config table into the notify library's settings.
+priv fn queue_computer_refresh(
+    mut state: bloodrun_tui.SessionState,
+    sink: std.sync.Sink<ComputerCommand>,
+    enabled: bool,
+) -> bool {
+    if !bloodrun_tui.begin_computer_refresh(mut state) {
+        return false
+    }
+    match sink.try_send(ComputerCommand.Refresh { enabled }) {
+        .Ok(_) => true,
+        .Err(_) => {
+            state.computer_screen.busy = false
+            state.computer_screen.checking = false
+            bloodrun_tui.set_computer_screen_message(mut state, "could not start computer status check".clone(), true)
+            true
+        },
+    }
+}
+
+priv fn queue_computer_install(
+    mut state: bloodrun_tui.SessionState,
+    sink: std.sync.Sink<ComputerCommand>,
+    enabled: bool,
+) -> bool {
+    let rebuild = state.computer_screen.installed
+    if !bloodrun_tui.begin_computer_install(mut state) {
+        return false
+    }
+    match sink.try_send(ComputerCommand.Install { enabled, rebuild }) {
+        .Ok(_) => true,
+        .Err(_) => {
+            state.computer_screen.busy = false
+            state.computer_screen.checking = false
+            bloodrun_tui.set_computer_screen_message(mut state, "could not start computer setup".clone(), true)
+            true
+        },
+    }
+}
+
+priv fn open_computer_settings_pane(pane: str) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    if !desktop.mac_platform() {
+        return .Err("computer use is only supported on macOS".clone())
+    }
+    let (url, label) = if pane == "accessibility" {
+        ("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility".clone(), "Accessibility".clone())
+    } else {
+        ("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture".clone(), "Screen & System Audio Recording".clone())
+    }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = [url]
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 5_000_000_000u64
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(r) => {
+            if r.status == (std.sys.Exit.Code { code: 0u8 }) {
+                .Ok(label)
+            } else {
+                .Err("could not open System Settings > ${label}".clone())
+            }
+        },
+        .Err(_) => .Err("could not open System Settings > ${label}".clone()),
+    }
+}
+
 /// Notifications stay quiet while focus is unknown unless the terminal is
 /// known not to report focus events (Apple Terminal) and config allows it.
 pub fn notification_settings_for_config(target: notify.Target, n: config.Notify) -> notify.Settings {
@@ -3794,6 +3882,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     let job_sink = job_ch.sink()
     let cat_ch = std.sync.Channel.new<CatalogCommand>(4u64)
     let cat_sink = cat_ch.sink()
+    let computer_ch = std.sync.Channel.new<ComputerCommand>(4u64)
+    let computer_sink = computer_ch.sink()
+    let computer_csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
     let signin_ch = std.sync.Channel.new<SignInCommand>(4u64)
     let signin_sink = signin_ch.sink()
     let signin_csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
@@ -3945,6 +4036,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         }
         let catalog_worker = fork {
             catalog_fetch_worker(cat_ch, ui_sink.share(), waker, root.clone(), catalog_url.clone(), move cat_csrc_slot.share())
+        }
+        let computer_worker = fork {
+            computer_worker(computer_ch, ui_sink.share(), waker, move computer_csrc_slot.share())
         }
         let signin_worker = fork {
             mcp_signin_worker(signin_ch, ui_sink.share(), waker, signin_csrc_slot.share(), signin_quit.share())
@@ -4218,6 +4312,19 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 } else if !delivery.seq.is_empty() {
                                     last_notify = .Some((kind, duration_ms))
                                 }
+                            },
+                            UiEvent.ComputerDone { res } => {
+                                bloodrun_tui.finish_computer_job(
+                                    mut state,
+                                    res.supported,
+                                    res.enabled,
+                                    res.installed,
+                                    res.app_path,
+                                    res.accessibility,
+                                    res.screen_recording,
+                                    res.message,
+                                    res.message_error,
+                                )
                             },
                             UiEvent.CompactDone { outcome } => {
                                 let _ = bloodrun_tui.flush_reveal(mut state)
@@ -5687,6 +5794,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     bloodrun_tui.set_notifications_data(mut state, nrows, nnotes, npath)
                                     changed = true
                                 }
+                                if id == "computer" {
+                                    let _ = queue_computer_refresh(mut state, computer_sink, settings.computer.enabled)
+                                    changed = true
+                                }
                                 if id == "help" || id == "manual" {
                                     changed = true
                                 }
@@ -6627,6 +6738,23 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 }
                                 changed = true
                             },
+                            .ComputerRefresh => {
+                                if queue_computer_refresh(mut state, computer_sink, settings.computer.enabled) {
+                                    changed = true
+                                }
+                            },
+                            .ComputerInstall => {
+                                if queue_computer_install(mut state, computer_sink, settings.computer.enabled) {
+                                    changed = true
+                                }
+                            },
+                            .ComputerOpenPane { pane } => {
+                                match open_computer_settings_pane(pane) {
+                                    .Ok(label) => bloodrun_tui.set_computer_screen_message(mut state, "Opened System Settings > ${label}.".clone(), false),
+                                    .Err(why) => bloodrun_tui.set_computer_screen_message(mut state, plain_text(why), true),
+                                }
+                                changed = true
+                            },
                             .NotifyTest => {
                                 if !notify_enabled {
                                     let blank = notify.Delivery { seq: "", desktop_ok: false, desktop_used_local: false, sound_ok: false, used_bell: false, reason: "".clone() }
@@ -6809,8 +6937,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         }
         flag_set(signin_quit, true)
         let _ = cat_sink.try_send(CatalogCommand.Stop)
+        let _ = computer_sink.try_send(ComputerCommand.Stop)
         let _ = files_req_sink.try_send(FileListCommand.Stop)
         cancel_csrc_slot(cat_csrc_slot)
+        cancel_csrc_slot(computer_csrc_slot)
         cancel_csrc_slot(signin_csrc_slot)
         let _ = signin_sink.try_send(SignInCommand.Stop)
         std.sync.Sink.release(move job_sink)
@@ -6819,6 +6949,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
             .Err(_) => {},
         }
         match std.tasks.Task.join(move catalog_worker) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match std.tasks.Task.join(move computer_worker) {
             .Ok(_) => {},
             .Err(_) => {},
         }
@@ -6846,10 +6980,12 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         }
         std.sync.Sink.release(move files_sink)
         std.sync.Sink.release(move files_req_sink)
+        std.sync.Sink.release(move computer_sink)
         std.sync.Channel.release(move sys_ch)
         std.sync.Channel.release(move notify_ch)
         std.sync.Channel.release(move files_ch)
         std.sync.Channel.release(move files_req_ch)
+        std.sync.Channel.release(move computer_ch)
         release_bang_cancel(sys_cancel_slot)
         orch_tool_bridge_close(orch_bridge_for_worker)
         }
@@ -6861,6 +6997,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     release_reply_slot(move rep_sink_slot)
     release_csrc_slot(move csrc_slot)
     release_csrc_slot(move cat_csrc_slot)
+    release_csrc_slot(move computer_csrc_slot)
     release_csrc_slot(move signin_csrc_slot)
     std.sync.Shared.release_mutex(move signin_quit)
     std.sync.Shared.release_mutex(move cancel_req)

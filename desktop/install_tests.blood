@@ -1,0 +1,187 @@
+namespace desktop
+
+priv struct FakeRunnerState {
+    pub swiftc_exists: bool
+    pub compile_res: ToolRun
+    pub sign_res: ToolRun
+    pub programs: Vec<str>
+    pub args_seen: Vec<Vec<str>>
+    pub write_bin: bool
+}
+
+priv fn fake_runner_new(swiftc_exists: bool, compile_res: ToolRun, sign_res: ToolRun, write_bin: bool) -> std.sync.Shared<std.sync.Mutex<FakeRunnerState>> {
+    std.sync.Shared.new_mutex(FakeRunnerState {
+        swiftc_exists,
+        compile_res: compile_res.clone(),
+        sign_res: sign_res.clone(),
+        programs: [],
+        args_seen: [],
+        write_bin,
+    })
+}
+
+priv layer HelperRunner.Fake(st: std.sync.Shared<std.sync.Mutex<FakeRunnerState>>): HelperRunner needs { std.sys.Fs } {
+    fn exists(path: str) -> bool {
+        let s = st.share()
+        let out = std.sync.Shared.with_mutex<FakeRunnerState, bool>(s, { mut state =>
+            let _ = path
+            state.swiftc_exists
+        })
+        std.sync.Shared.release_mutex(move s)
+        out
+    }
+    fn run(program: str, args: Vec<str>, deadline_ns: u64) -> ToolRun {
+        let _ = deadline_ns
+        let s = st.share()
+        let (res, make_bin) = std.sync.Shared.with_mutex<FakeRunnerState, (ToolRun, bool)>(s, { mut state =>
+            state.programs.push(program.clone())
+            state.args_seen.push(args.clone())
+            if state.programs.len() == 1u64 {
+                (state.compile_res.clone(), state.write_bin)
+            } else {
+                (state.sign_res.clone(), false)
+            }
+        })
+        std.sync.Shared.release_mutex(move s)
+        if make_bin && res is ToolRun.Ok {
+            let i = 0u64
+            while i + 1u64 < args.len() {
+                if args[i] == "-o" {
+                    let _ = try std.sys.Fs.write(args[i + 1u64].clone(), std.bytes.of_str("fakebin"))
+                }
+                i += 1u64
+            }
+        }
+        res
+    }
+}
+
+priv fn test_install_cfg(root: str, dest: str) -> InstallConfig {
+    InstallConfig {
+        swiftc_path: "/usr/bin/swiftc".clone(),
+        codesign_path: "/usr/bin/codesign".clone(),
+        dest_app: dest.clone(),
+        tmp_root: root.clone(),
+        timeout_ns: 30_000_000_000u64,
+        swift_source: HELPER_MAIN_SWIFT.clone(),
+        info_plist: HELPER_INFO_PLIST.clone(),
+        stamp: HELPER_BUILD_STAMP.clone(),
+    }
+}
+
+priv fn helper_source_path(rel: str) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists(rel.clone()) ?? false {
+        return rel.clone()
+    }
+    let trimmed = rel.strip_prefix("desktop/") ?? rel.clone()
+    trimmed
+}
+
+test "embedded helper sources are byte-identical to repo files" {
+    provide { std.sys.Host } {
+        let swift_bytes = std.sys.Fs.read_text(helper_source_path("desktop/helper/HelperMain.swift"))?
+        let plist_bytes = std.sys.Fs.read_text(helper_source_path("desktop/helper/Info.plist"))?
+        assert HELPER_MAIN_SWIFT.len() == swift_bytes.len()
+        assert HELPER_MAIN_SWIFT == swift_bytes
+        assert HELPER_INFO_PLIST.len() == plist_bytes.len()
+        assert HELPER_INFO_PLIST == plist_bytes
+    }
+}
+
+test "install_helper_with reports missing compiler with xcode-select hint" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brinst-miss")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let stage_root = std.path.join(tmp.path(), "stage")
+        let dest = std.path.join(tmp.path(), "Bloodrun Helper.app")
+        let st = fake_runner_new(false, ToolRun.Ok, ToolRun.Ok, false)
+        defer std.sync.Shared.release_mutex(move st)
+        let st_layer = st.share()
+        defer std.sync.Shared.release_mutex(move st_layer)
+        let st_check = st.share()
+        defer std.sync.Shared.release_mutex(move st_check)
+        provide { HelperRunner.Fake(st_layer) } {
+            let res = install_helper_with(test_install_cfg(stage_root.clone(), dest.clone()))
+            assert res.is_err()
+            if res.err() is .Some(e) {
+                assert e.why.contains("xcode-select --install")
+            }
+        }
+        assert !(std.sys.Fs.exists(dest) ?? true)
+        let ran = std.sync.Shared.with_mutex<FakeRunnerState, u64>(st_check, { mut s => s.programs.len() })
+        assert ran == 0u64
+    }
+}
+
+test "install_helper_with builds, signs with ad-hoc, moves into place and cleans temp" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brinst-ok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let stage_root = std.path.join(tmp.path(), "stage")
+        let dest = std.path.join(tmp.path(), "Bloodrun Helper.app")
+        let st = fake_runner_new(true, ToolRun.Ok, ToolRun.Ok, true)
+        defer std.sync.Shared.release_mutex(move st)
+        let st_layer = st.share()
+        defer std.sync.Shared.release_mutex(move st_layer)
+        let st_check = st.share()
+        defer std.sync.Shared.release_mutex(move st_check)
+        provide { HelperRunner.Fake(st_layer) } {
+            let res = install_helper_with(test_install_cfg(stage_root.clone(), dest.clone()))
+            match res {
+                .Ok(p) => assert p == dest,
+                .Err(e) => assert false && e.why.is_empty(),
+            }
+        }
+        assert std.sys.Fs.exists(std.path.join(dest.clone(), "Contents/Info.plist")) ?? false
+        assert std.sys.Fs.exists(std.path.join(dest.clone(), "Contents/MacOS/Bloodrun Helper")) ?? false
+        let plist = std.sys.Fs.read_text(std.path.join(dest, "Contents/Info.plist"))?
+        assert plist.contains("<string>v1</string>")
+        let left = std.sys.Fs.list(stage_root)?
+        assert left.is_empty()
+        let (progs, args0, args1) = std.sync.Shared.with_mutex<FakeRunnerState, (Vec<str>, Vec<str>, Vec<str>)>(st_check, { mut s =>
+            (s.programs.clone(), s.args_seen[0].clone(), s.args_seen[1].clone())
+        })
+        assert progs.len() == 2u64
+        assert progs[0] == "/usr/bin/swiftc"
+        assert progs[1] == "/usr/bin/codesign"
+        assert args0.contains("-O".clone())
+        assert args0.contains("-parse-as-library".clone())
+        assert args0.contains("ScreenCaptureKit".clone())
+        assert args0.contains("Vision".clone())
+        assert args1[0] == "--force" && args1[1] == "--sign" && args1[2] == "-"
+    }
+}
+
+test "install_helper_with keeps existing app and cleans temp when build or sign fails" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "brinst-fail")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let stage_root = std.path.join(tmp.path(), "stage")
+        let dest = std.path.join(tmp.path(), "Bloodrun Helper.app")
+        let marker = std.path.join(dest.clone(), "marker.txt")
+        std.sys.Fs.make_dir_all(dest.clone())?
+        std.sys.Fs.write(marker.clone(), std.bytes.of_str("old"))?
+
+        let st_b = fake_runner_new(true, ToolRun.Failed { detail: "syntax error".clone() }, ToolRun.Ok, false)
+        defer std.sync.Shared.release_mutex(move st_b)
+        let st_b_layer = st_b.share()
+        defer std.sync.Shared.release_mutex(move st_b_layer)
+        provide { HelperRunner.Fake(st_b_layer) } {
+            let res = install_helper_with(test_install_cfg(stage_root.clone(), dest.clone()))
+            assert res.is_err()
+        }
+        assert std.sys.Fs.read_text(marker.clone())? == "old"
+        assert (std.sys.Fs.list(stage_root.clone())?).is_empty()
+
+        let st_s = fake_runner_new(true, ToolRun.Ok, ToolRun.Failed { detail: "codesign error".clone() }, true)
+        defer std.sync.Shared.release_mutex(move st_s)
+        let st_s_layer = st_s.share()
+        defer std.sync.Shared.release_mutex(move st_s_layer)
+        provide { HelperRunner.Fake(st_s_layer) } {
+            let res = install_helper_with(test_install_cfg(stage_root.clone(), dest.clone()))
+            assert res.is_err()
+        }
+        assert std.sys.Fs.read_text(marker)? == "old"
+        assert (std.sys.Fs.list(stage_root)?).is_empty()
+    }
+}

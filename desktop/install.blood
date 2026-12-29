@@ -1,0 +1,344 @@
+namespace desktop
+
+// In-app installer for Bloodrun Helper.app. It builds the helper from the
+// embedded Swift source and Info.plist inside a private temp folder, signs it
+// ad-hoc, and moves it into ~/Applications/Bloodrun Helper.app as the last
+// step so a failed build never leaves a broken app behind.
+
+pub const HELPER_COMPILER_PATH: str = "/usr/bin/swiftc"
+pub const HELPER_CODESIGN_PATH: str = "/usr/bin/codesign"
+pub const HELPER_BUNDLE_ID: str = "com.bloodrun.helper"
+pub const HELPER_BUILD_STAMP: str = "v1"
+pub const HELPER_INSTALL_TIMEOUT_SECS: u64 = 120u64
+pub const HELPER_COMPILER_MISSING_MSG: str = "macOS command-line tools are not installed; run xcode-select --install, then try again"
+
+/// Where the installer places the built app by default (`~/Applications/Bloodrun Helper.app`).
+pub fn default_helper_install_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        return "".clone()
+    }
+    std.path.join(std.path.join(home, "Applications"), "Bloodrun Helper.app")
+}
+
+/// The exact `swiftc` flags used by `desktop/build_helper.sh`.
+pub fn helper_swiftc_args(src_path: str, out_bin: str) -> Vec<str> {
+    [
+        "-O".clone(),
+        "-parse-as-library".clone(),
+        "-framework".clone(), "AppKit".clone(),
+        "-framework".clone(), "ApplicationServices".clone(),
+        "-framework".clone(), "CoreGraphics".clone(),
+        "-framework".clone(), "ScreenCaptureKit".clone(),
+        "-framework".clone(), "ImageIO".clone(),
+        "-framework".clone(), "UniformTypeIdentifiers".clone(),
+        "-framework".clone(), "Vision".clone(),
+        src_path.clone(),
+        "-o".clone(), out_bin.clone(),
+    ]
+}
+
+/// The `codesign` arguments for ad-hoc signing the built app bundle.
+pub fn helper_codesign_args(app_path: str) -> Vec<str> {
+    ["--force".clone(), "--sign".clone(), "-".clone(), app_path.clone()]
+}
+
+/// Set CFBundleVersion inside the embedded Info.plist without calling PlistBuddy.
+pub fn plist_with_version(plist: str, stamp: str) -> str {
+    let needle = "<key>CFBundleVersion</key>\n    <string>1</string>"
+    let repl = "<key>CFBundleVersion</key>\n    <string>${stamp}</string>"
+    if plist.contains(needle) {
+        plist.replace(needle, repl)
+    } else {
+        plist
+    }
+}
+
+/// Result of running one build tool (`swiftc` or `codesign`).
+@derive(Eq, Show)
+pub enum ToolRun {
+    Ok
+    Missing
+    Cancelled
+    TimedOut
+    Failed { detail: str }
+}
+
+/// Service that runs compiler/signing commands for `install_helper_with`.
+/// Production uses `HelperRunner.System`; tests provide a fake layer.
+pub service HelperRunner default HelperRunner.System {
+    fn exists(path: str) -> bool;
+    fn run(program: str, args: Vec<str>, deadline_ns: u64) -> ToolRun;
+}
+
+pub layer HelperRunner.System: HelperRunner needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn exists(path: str) -> bool {
+        std.sys.Fs.exists(path) ?? false
+    }
+    fn run(program: str, args: Vec<str>, deadline_ns: u64) -> ToolRun {
+        run_tool_bounded(program, args, deadline_ns)
+    }
+}
+
+fn run_tool_bounded(program: str, args: Vec<str>, deadline_ns: u64) -> ToolRun needs { std.sys.Process, std.sys.Clock } {
+    if std.tasks.scope_cancelled() {
+        return ToolRun.Cancelled
+    }
+    if std.perf.now_ns() >= deadline_ns {
+        return ToolRun.TimedOut
+    }
+    let cmd = std.sys.command(program.clone())
+    cmd.args = args.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.MergeStdout
+    cmd.timeout_ns = 0u64
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.MergeStdout,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let child = match move spawned {
+        .Ok(c) => c,
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.NotFound {
+                return ToolRun.Missing
+            }
+            return ToolRun.Failed { detail: io_why(e) }
+        },
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let scratch = std.bytes.Bytes.with_capacity(4096u64)
+    let cap: u64 = 16u64 * 1024u64
+    loop {
+        if std.tasks.scope_cancelled() {
+            let _ = child.abort()
+            return ToolRun.Cancelled
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            let _ = child.abort()
+            return ToolRun.TimedOut
+        }
+        let w: Result<std.Option<std.sys.Exit>, std.sys.IoError> = try child.try_wait()
+        match move w {
+            .Ok(.Some(ex)) => {
+                // Drain a small tail of output for error messages.
+                scratch.clear()
+                let _ = try child.read_stdout_within(mut scratch, 20_000_000u64)
+                if scratch.len() > 0u64 && out.len() < cap {
+                    let room = cap - out.len()
+                    let take = if scratch.len() < room { scratch.len() } else { room }
+                    out.push_bytes(scratch.view_of()[0..take])
+                }
+                let _ = try child.close()
+                match ex {
+                    std.sys.Exit.Code { code: 0u8 } => return ToolRun.Ok,
+                    std.sys.Exit.Code { code } => {
+                        let msg = match try out.to_str() { .Ok(v) => v.trim().clone(), .Err(_) => "".clone() }
+                        let detail = if msg.is_empty() { "exited with code ${code}".clone() } else { "exited with code ${code}: ${msg}".clone() }
+                        return ToolRun.Failed { detail }
+                    },
+                    std.sys.Exit.Signal { number } => return ToolRun.Failed { detail: "killed by signal ${number}".clone() },
+                    std.sys.Exit.Unknown => return ToolRun.Failed { detail: "unknown exit status".clone() },
+                }
+            },
+            _ => {},
+        }
+        scratch.clear()
+        let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut scratch, 25_000_000u64)
+        match move r {
+            .Ok(n) => {
+                if n > 0u64 && out.len() < cap {
+                    let room = cap - out.len()
+                    let take = if n < room { n } else { room }
+                    out.push_bytes(scratch.view_of()[0..take])
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+/// Configuration for `install_helper_with`.
+pub struct InstallConfig {
+    pub swiftc_path: str
+    pub codesign_path: str
+    pub dest_app: str
+    pub tmp_root: str
+    pub timeout_ns: u64
+    pub swift_source: str
+    pub info_plist: str
+    pub stamp: str
+}
+
+pub fn InstallConfig.default_mac() -> InstallConfig needs { std.sys.Env } {
+    let dest = default_helper_install_path()
+    let parent = std.path.parent(dest.clone()) ?? ""
+    InstallConfig {
+        swiftc_path: HELPER_COMPILER_PATH.clone(),
+        codesign_path: HELPER_CODESIGN_PATH.clone(),
+        dest_app: dest,
+        tmp_root: parent,
+        timeout_ns: HELPER_INSTALL_TIMEOUT_SECS * 1_000_000_000u64,
+        swift_source: HELPER_MAIN_SWIFT.clone(),
+        info_plist: HELPER_INFO_PLIST.clone(),
+        stamp: HELPER_BUILD_STAMP.clone(),
+    }
+}
+
+fn make_private_stage(tmp_root: str) -> Result<str, Error> needs { std.sys.Fs } {
+    match try std.sys.Fs.make_dir_all(tmp_root.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(Error { why: "could not create ${tmp_root}: ${io_why(e)}" }),
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("br-helper")
+    for attempt in 0..8u64 {
+        let name = ".bloodrun-helper-build-${pid}-${nonce + attempt}"
+        let dir = std.path.join(tmp_root.clone(), name)
+        match try std.sys.Fs.create_dir_mode(dir.clone(), 448u32) {
+            .Ok(_) => return .Ok(dir),
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.Exists {
+                    continue
+                }
+                return .Err(Error { why: "could not create private temp folder in ${tmp_root}: ${io_why(e)}" })
+            },
+        }
+    }
+    .Err(Error { why: "could not create private temp folder in ${tmp_root}" })
+}
+
+fn tool_error(step: str, r: ToolRun, missing_msg: str) -> Error {
+    match r {
+        ToolRun.Missing => Error { why: missing_msg.clone() },
+        ToolRun.Cancelled => Error { why: "computer setup cancelled".clone() },
+        ToolRun.TimedOut => Error { why: "Bloodrun Helper ${step} timed out".clone() },
+        ToolRun.Failed { detail } => Error { why: "Bloodrun Helper ${step} failed: ${detail}".clone() },
+        ToolRun.Ok => Error { why: "".clone() },
+    }
+}
+
+/// Build, sign and install `Bloodrun Helper.app` using `HelperRunner`.
+/// Returns the installed app path on success. Always removes its private temp
+/// folder before returning, and never replaces an existing app until the new
+/// bundle is compiled and signed.
+pub fn install_helper_with(cfg: InstallConfig) -> Result<str, Error> needs { std.sys.Fs, std.sys.Clock, HelperRunner } {
+    if cfg.dest_app.trim().is_empty() {
+        return .Err(Error { why: "cannot install Bloodrun Helper.app: HOME is not set".clone() })
+    }
+    if std.tasks.scope_cancelled() {
+        return .Err(Error { why: "computer setup cancelled".clone() })
+    }
+    if !HelperRunner.exists(cfg.swiftc_path.clone()) {
+        return .Err(Error { why: HELPER_COMPILER_MISSING_MSG.clone() })
+    }
+    let dest_parent = std.path.parent(cfg.dest_app.clone()) ?? ""
+    if !dest_parent.is_empty() {
+        match try std.sys.Fs.make_dir_all(dest_parent.clone()) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(Error { why: "could not create ${dest_parent}: ${io_why(e)}" }),
+        }
+    }
+    let tmp_root = if cfg.tmp_root.trim().is_empty() { dest_parent.clone() } else { cfg.tmp_root.clone() }
+    let stage = make_private_stage(tmp_root)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(stage.clone())
+    }
+
+    let src_dir = std.path.join(stage.clone(), "src")
+    let src_path = std.path.join(src_dir.clone(), "HelperMain.swift")
+    let staged_app = std.path.join(stage.clone(), "Bloodrun Helper.app")
+    let contents_dir = std.path.join(staged_app.clone(), "Contents")
+    let macos_dir = std.path.join(contents_dir.clone(), "MacOS")
+    let plist_path = std.path.join(contents_dir.clone(), "Info.plist")
+    let out_bin = std.path.join(macos_dir.clone(), "Bloodrun Helper")
+
+    match try std.sys.Fs.make_dir_all(src_dir) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(Error { why: "could not prepare build folder: ${io_why(e)}" }),
+    }
+    match try std.sys.Fs.make_dir_all(macos_dir) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(Error { why: "could not prepare app bundle: ${io_why(e)}" }),
+    }
+    match try std.sys.Fs.write(src_path.clone(), std.bytes.of_str(cfg.swift_source)) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(Error { why: "could not write HelperMain.swift: ${io_why(e)}" }),
+    }
+    let plist = plist_with_version(cfg.info_plist, cfg.stamp)
+    match try std.sys.Fs.write(plist_path, std.bytes.of_str(plist)) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(Error { why: "could not write Info.plist: ${io_why(e)}" }),
+    }
+
+    let deadline_ns = std.perf.now_ns() + cfg.timeout_ns
+    if std.tasks.scope_cancelled() {
+        return .Err(Error { why: "computer setup cancelled".clone() })
+    }
+    let compile_res = HelperRunner.run(cfg.swiftc_path.clone(), helper_swiftc_args(src_path, out_bin), deadline_ns)
+    if !(compile_res is ToolRun.Ok) {
+        return .Err(tool_error("build".clone(), compile_res, HELPER_COMPILER_MISSING_MSG.clone()))
+    }
+    if std.tasks.scope_cancelled() {
+        return .Err(Error { why: "computer setup cancelled".clone() })
+    }
+    let sign_res = HelperRunner.run(cfg.codesign_path.clone(), helper_codesign_args(staged_app.clone()), deadline_ns)
+    if !(sign_res is ToolRun.Ok) {
+        return .Err(tool_error("signing".clone(), sign_res, "codesign was not found at ${cfg.codesign_path}; run xcode-select --install, then try again".clone()))
+    }
+    if std.tasks.scope_cancelled() {
+        return .Err(Error { why: "computer setup cancelled".clone() })
+    }
+
+    // Move into place as the last step. If an older app exists, keep it in
+    // the private stage folder until the new rename succeeds so a failure
+    // never leaves a missing or half-written bundle.
+    let had_old = std.sys.Fs.exists(cfg.dest_app.clone()) ?? false
+    let backup_app = std.path.join(stage.clone(), "Bloodrun Helper.old.app")
+    if had_old {
+        match try std.sys.Fs.rename(cfg.dest_app.clone(), backup_app.clone()) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(Error { why: "could not replace existing Bloodrun Helper.app: ${io_why(e)}" }),
+        }
+    }
+    match try std.sys.Fs.rename(staged_app, cfg.dest_app.clone()) {
+        .Ok(_) => .Ok(cfg.dest_app.clone()),
+        .Err(e) => {
+            if had_old {
+                let _ = try std.sys.Fs.rename(backup_app, cfg.dest_app.clone())
+            }
+            .Err(Error { why: "could not move Bloodrun Helper.app to ${cfg.dest_app}: ${io_why(e)}" })
+        },
+    }
+}
+
+/// Build, sign and install `Bloodrun Helper.app` into `~/Applications`, then
+/// have the new helper ask macOS for its permissions.
+pub fn install_helper() -> Result<str, Error> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    if !mac_platform() {
+        return .Err(not_supported())
+    }
+    let cfg = InstallConfig.default_mac()
+    let rebuild = std.sys.Fs.exists(cfg.dest_app.clone()) ?? false
+    let path = provide { HelperRunner.System } {
+        install_helper_with(cfg)
+    }?
+    mac_stop_helper()
+    if rebuild {
+        // The old entries belong to the old signature: they look switched on
+        // in System Settings but no longer count. Clear only this app's own.
+        for what in ["Accessibility", "ScreenCapture"] {
+            let _ = run_tool_bounded("/usr/bin/tccutil", ["reset".clone(), what.clone(), HELPER_BUNDLE_ID.clone()], std.perf.now_ns() + 5_000_000_000u64)
+        }
+    }
+    let _ = mac_ask_permissions()
+    .Ok(path)
+}
+
+/// True when `Bloodrun Helper.app` is installed in any searched location.
+pub fn helper_installed() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    !helper_app_path().is_empty()
+}
