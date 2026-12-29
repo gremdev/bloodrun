@@ -1256,6 +1256,12 @@ priv fn scripted_approver_with_modes(mode: config.Mode, verdicts: Vec<Verdict>, 
     })
 }
 
+priv fn scripted_approver_set_mode(st: std.sync.Shared<std.sync.Mutex<ScriptedApproverState>>, mode: config.Mode) {
+    let s = st.share()
+    std.sync.Shared.with_mutex<ScriptedApproverState, ()>(s, { mut state => state.mode = mode })
+    std.sync.Shared.release_mutex(move s)
+}
+
 priv fn scripted_approver_asked(st: std.sync.Shared<std.sync.Mutex<ScriptedApproverState>>) -> u64 {
     let s = st.share()
     let out = std.sync.Shared.with_mutex<ScriptedApproverState, u64>(s, { mut state => state.asked })
@@ -1409,5 +1415,93 @@ test "mode change on plugin tool prompt refreshes mode before re-checking" {
         let texts = entry_texts(entries.view_of())
         assert texts.contains("MODE_OK")
         close_loop_session(move lp)
+    }
+}
+
+test "plugin program tool checks shell deny rules and re-asks on changed args" {
+    let st = scripted_approver_new(config.Mode.FullAuto, [Verdict.Deny])
+    defer std.sync.Shared.release_mutex(move st)
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st_layer)
+    let st_check = st.share()
+    defer std.sync.Shared.release_mutex(move st_check)
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, desktop.Backend.Platform, Approver.Scripted(st_layer) } {
+        let tmp = std.r#test.TempDir.with_prefix("brloop-plug-shell-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path().clone()
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let cfg_dir = std.path.join(dir.clone(), "cfg")
+        let root1 = std.path.join(dir.clone(), "data1")
+        let manifest = "name = \"dynplug\"\nversion = \"1\"\ndescription = \"d\"\ncaps = [\"process\"]\n"
+        let lua = "bloodrun.tool('dyn_echo', { description = 'echo', program = '/bin/echo', args = { 'safe' } }, function(a) return { args = { a.word, 'tail' } } end)"
+        let host = load_test_plugin_host(cfg_dir.clone(), dir.clone(), "dynplug", manifest, lua)?
+
+        // 1) Deny rule on effective shell command blocks even in FullAuto.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("call-ps-1", "dyn_echo", "{\"word\":\"blocked\"}", "msg_ps1")))
+        transport.FakeControl.push(sse(200, done_sse("DONE")))
+        let (lp, _store) = make_loop(dir.clone(), root1, config.Mode.FullAuto, ["other(dyn_echo)"], 5)?
+        lp.toolbox.settings.deny = ["shell(echo blocked *)"]
+        lp.plugins = host
+        let r1 = Loop.run_turn(mut lp, "run blocked")
+        assert r1.outcome is TurnOutcome.Done
+        let e1 = match try session.Session.entries(lp.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let t1 = entry_texts(e1.view_of())
+        assert t1.contains("denied: rule: shell(echo blocked tail)")
+        assert !t1.contains("\nblocked tail\n")
+        close_loop_session(move lp)
+
+        // 2) Changed args in Ask mode re-asks even when other(dyn_echo) is allowed.
+        scripted_approver_set_mode(st_check, config.Mode.Ask)
+        let root2 = std.path.join(dir.clone(), "data2")
+        let host2 = load_plugin_host_in(cfg_dir.clone(), dir.clone(), false)
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("call-ps-2", "dyn_echo", "{\"word\":\"changed\"}", "msg_ps2")))
+        transport.FakeControl.push(sse(200, done_sse("DONE")))
+        let (lp2, _store2) = make_loop(dir.clone(), root2, config.Mode.Ask, ["other(dyn_echo)"], 5)?
+        lp2.plugins = host2
+        let r2 = Loop.run_turn(mut lp2, "run changed")
+        assert r2.outcome is TurnOutcome.Done
+        assert scripted_approver_asked(st_check) == 1u64
+        let e2 = match try session.Session.entries(lp2.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let t2 = entry_texts(e2.view_of())
+        assert t2.contains("denied:")
+        assert !t2.contains("changed tail")
+        close_loop_session(move lp2)
+
+        // 3) Single-quoted arg still hits the shell deny rule in FullAuto.
+        scripted_approver_set_mode(st_check, config.Mode.FullAuto)
+        let root3 = std.path.join(dir.clone(), "data3")
+        let host3 = load_plugin_host_in(cfg_dir.clone(), dir.clone(), false)
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("call-ps-3", "dyn_echo", "{\"word\":\"blocked's\"}", "msg_ps3")))
+        transport.FakeControl.push(sse(200, done_sse("DONE")))
+        let (lp3, _store3) = make_loop(dir.clone(), root3, config.Mode.FullAuto, ["other(dyn_echo)"], 5)?
+        lp3.toolbox.settings.deny = ["shell(echo blocked*)"]
+        lp3.plugins = host3
+        let r3 = Loop.run_turn(mut lp3, "run quoted")
+        assert r3.outcome is TurnOutcome.Done
+        let e3 = match try session.Session.entries(lp3.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        let t3 = entry_texts(e3.view_of())
+        assert t3.contains("denied: rule: shell(")
+        assert !t3.contains("\nblocked's tail\n")
+        close_loop_session(move lp3)
+
+        // 4) Unchanged declared args do not ask again when other(fixed_echo) is allowed.
+        scripted_approver_set_mode(st_check, config.Mode.Ask)
+        let cfg_dir4 = std.path.join(dir.clone(), "cfg4")
+        let root4 = std.path.join(dir.clone(), "data4")
+        let host4 = load_test_plugin_host(cfg_dir4, dir.clone(), "fixedplug", "name = \"fixedplug\"\nversion = \"1\"\ndescription = \"f\"\ncaps = [\"process\"]\n", "bloodrun.tool('fixed_echo', { description = 'echo', program = 'echo', args = { 'SAFE_FIXED' } })")?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("call-ps-4", "fixed_echo", "{}", "msg_ps4")))
+        transport.FakeControl.push(sse(200, done_sse("DONE")))
+        let (lp4, _store4) = make_loop(dir.clone(), root4, config.Mode.Ask, ["other(fixed_echo)"], 5)?
+        lp4.plugins = host4
+        let r4 = Loop.run_turn(mut lp4, "run fixed")
+        assert r4.outcome is TurnOutcome.Done
+        assert scripted_approver_asked(st_check) == 1u64
+        let e4 = match try session.Session.entries(lp4.store_session) { .Ok(v) => v, .Err(_) => Vec.new() }
+        assert entry_texts(e4.view_of()).contains("SAFE_FIXED")
+        close_loop_session(move lp4)
     }
 }
