@@ -17,7 +17,7 @@ Use Bloodrun's built-in manual (`read` tool on `docs:index`, `docs:settings`, `d
 ## Common requests
 - **Where are my files / logs?** Run `bloodrun paths` and report the real locations.
 - **Change a setting (theme, default model, computer use, log):** Show the exact TOML edit for `~/.bloodrun/config.toml` and ask before changing it.
-- **Create a skill:** Create `~/.bloodrun/skills/<name>/SKILL.md` (with `name:` and `description:` front matter), or point `[skills] paths = [...]` at an existing folder. Skills in `~/.agents/skills` are also found automatically.
+- **Create a skill:** Create `~/.bloodrun/skills/<name>/SKILL.md` (with `name:` and `description:` front matter), or point `[skills] paths = [...]` at an existing folder. Skills in `~/.agents/skills` or a project's `.claude/skills` or `.agents/skills` are found, not loaded; add the ones you want in `/skills`.
 - **Add an MCP server:** Add `[mcp_servers.<name>]` (`command` or `url`) to `~/.bloodrun/config.toml`. For remote OAuth servers, tell the user to open `/mcp` and press `s` (Sign in).
 - **Add a plugin:** Place it under `~/.bloodrun/plugins/<name>/` (or list its parent folder under `[plugins] paths = [...]`). Leave approval to the user in `/plugins`.
 - **Create a subagent:** Write `~/.bloodrun/agents/<name>.md` with `name`, `description`, optional `tools`, `mode`.
@@ -40,12 +40,14 @@ pub fn builtin_help_skill() -> Skill {
 }
 
 // Roots, lowest priority first (a later root wins on a name clash):
+//   ~/.bloodrun/skills                              (user, loaded)
+//   [skills] paths                                  (user custom folders, loaded)
+//   <project>/.bloodrun/skills                      (project, trusted only, loaded)
+// Shared roots are found, not loaded, until their skill folder is in
+// `[skills] added`:
 //   ~/.agents/skills                                (shared user skills)
-//   ~/.bloodrun/skills                              (user)
-//   [skills] paths                                  (user custom folders)
 //   <project>/.claude/skills                        (project, trusted only)
 //   <project>/.agents/skills                        (project, trusted only)
-//   <project>/.bloodrun/skills                      (project, trusted only)
 // Project folders are read only when `SkillOptions.trusted` is true. Inside one
 // root the first folder with a given name wins; clashes are reported as
 // warnings, never silently hidden.
@@ -67,6 +69,8 @@ pub struct Skill {
     pub root: str
     pub path: str
     pub digest: str,
+    /// True when loaded because its folder was added in the user config.
+    pub added: bool = false,
 }
 
 /// Name and (sanitized) description parsed from one SKILL.md front block.
@@ -131,6 +135,7 @@ pub struct SkillOptions {
     pub max_skill_bytes: u64 = DEFAULT_MAX_SKILL_FILE_BYTES,
     pub config_dir: str = "",
     pub extra_roots: Vec<str> = [],
+    pub added: Vec<str> = [],
 }
 
 pub fn SkillOptions.new(home: str, project: str, trusted: bool) -> SkillOptions {
@@ -147,15 +152,14 @@ pub struct Catalog {
     pub shown: u64
     pub omitted: u64
     pub warnings: Vec<str>,
+    /// Shared-folder skills that are not added yet.
+    pub found: Vec<Skill> = [],
 }
 
-/// Skill roots in `{home}`, `{project}`, `trusted` order, lowest priority
-/// first. Project roots appear only when trusted and project is non-empty.
+/// Automatically loaded skill roots in priority order, lowest first.
+/// Project roots appear only when trusted and project is non-empty.
 pub fn roots(opts: SkillOptions) -> Vec<str> {
     let out: Vec<str> = []
-    if !opts.home.is_empty() {
-        out.push(std.path.join(opts.home.clone(), ".agents/skills"))
-    }
     if !opts.home.is_empty() || !opts.config_dir.is_empty() {
         let base = if !opts.config_dir.is_empty() { opts.config_dir.clone() } else { core.config_dir_with(opts.home.clone(), "", "") }
         let dir = core.skills_path_in(base)
@@ -170,9 +174,21 @@ pub fn roots(opts: SkillOptions) -> Vec<str> {
         }
     }
     if opts.trusted && !opts.project.is_empty() {
+        out.push(std.path.join(opts.project.clone(), ".bloodrun/skills"))
+    }
+    out
+}
+
+/// Shared skill roots that are only found, never loaded automatically.
+/// Project roots appear only when trusted and project is non-empty.
+pub fn shared_roots(opts: SkillOptions) -> Vec<str> {
+    let out: Vec<str> = []
+    if !opts.home.is_empty() {
+        out.push(std.path.join(opts.home.clone(), ".agents/skills"))
+    }
+    if opts.trusted && !opts.project.is_empty() {
         out.push(std.path.join(opts.project.clone(), ".claude/skills"))
         out.push(std.path.join(opts.project.clone(), ".agents/skills"))
-        out.push(std.path.join(opts.project.clone(), ".bloodrun/skills"))
     }
     out
 }
@@ -736,77 +752,230 @@ fn all_names(skills: [Skill]) -> Vec<str> {
     out
 }
 
-/// Discover skills under every root in `opts`. Missing roots are fine.
-/// A broken, oversized or unparseable SKILL.md is skipped with a warning.
-/// The catalog is sorted by name and its listing is frozen at this moment.
+fn real_path(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.resolve(path.clone()) {
+        .Ok(v) => v,
+        .Err(_) => std.path.normalize(path),
+    }
+}
+
+fn in_any_root(path: str, roots: Vec<str>) -> bool {
+    let p = std.path.normalize(path)
+    for r in roots {
+        if !r.is_empty() && is_under(p.clone(), std.path.normalize(r.clone())) {
+            return true
+        }
+    }
+    false
+}
+
+fn load_skill_at(skill_root: str, max_bytes: u64, mut warnings: Vec<str>) -> Option<Skill> needs { std.sys.Fs } {
+    let path = std.path.join(skill_root.clone(), "SKILL.md")
+    let text = match read_skill_file(path.clone(), max_bytes) {
+        .Some(t) => t,
+        .None => {
+            push_warning(mut warnings, "skills: skipped ${path} (missing, unreadable or over ${max_bytes} bytes)")
+            return .None
+        },
+    }
+    let meta = match parse_front_block(text.clone()) {
+        .Some(m) => m,
+        .None => {
+            push_warning(mut warnings, "skills: skipped ${path} (no usable name/description front block)")
+            return .None
+        },
+    }
+    .Some(Skill {
+        name: meta.name.clone(),
+        description: meta.description.clone(),
+        root: skill_root.clone(),
+        path: path.clone(),
+        digest: digest_of(text.clone()),
+    })
+}
+
+fn scan_root(root: str, max_bytes: u64, mut warnings: Vec<str>) -> Vec<Skill> needs { std.sys.Fs } {
+    let out: Vec<Skill> = []
+    let listed: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(root.clone()) { .Ok(v) => v, .Err(_) => return out }
+    let dir_names: Vec<str> = []
+    for e in listed {
+        if e.kind == std.sys.FileKind.Dir || e.kind == std.sys.FileKind.Symlink {
+            dir_names.push(e.name.clone())
+        }
+    }
+    dir_names.sort()
+    let count: u64 = 0
+    for dir_name in dir_names {
+        if count >= MAX_ROOT_ENTRIES {
+            push_warning(mut warnings, "skills: too many entries in ${root}; the rest are ignored")
+            break
+        }
+        count += 1
+        let skill_root = std.path.join(root.clone(), dir_name.clone())
+        match load_skill_at(skill_root, max_bytes, mut warnings) {
+            .Some(sk) => out.push(sk),
+            .None => {},
+        }
+    }
+    out
+}
+
+fn add_loaded(mut by_name: Vec<Skill>, skill: Skill, mut warnings: Vec<str>) {
+    let replaced: Option<str> = .None
+    let idx: u64 = 0
+    let found = false
+    while idx < by_name.len() {
+        if by_name[idx].name == skill.name {
+            replaced = .Some(by_name[idx].path.clone())
+            by_name[idx] = skill.clone()
+            found = true
+            break
+        }
+        idx += 1
+    }
+    if !found {
+        by_name.push(skill.clone())
+    }
+    if replaced is .Some(old) {
+        push_warning(mut warnings, "skills: \"${skill.name}\" from ${skill.path} replaces ${old} (name already used)")
+    }
+}
+
+fn add_found(mut found: Vec<Skill>, skill: Skill, mut warnings: Vec<str>) {
+    let replaced: Option<str> = .None
+    let idx: u64 = 0
+    let exists = false
+    while idx < found.len() {
+        if found[idx].name == skill.name {
+            replaced = .Some(found[idx].path.clone())
+            found[idx] = skill.clone()
+            exists = true
+            break
+        }
+        idx += 1
+    }
+    if !exists {
+        found.push(skill.clone())
+    }
+    if replaced is .Some(old) {
+        push_warning(mut warnings, "skills: \"${skill.name}\" from ${skill.path} replaces ${old} (name already used)")
+    }
+}
+
+/// Discover loaded skills under automatic roots plus added shared skills.
+/// Shared roots are only found unless a skill folder's resolved real path is
+/// in `opts.added`. A broken, oversized or unparseable SKILL.md is skipped
+/// with a warning. The catalog is sorted by name and its listing is frozen.
 pub fn discover(opts: SkillOptions) -> Catalog needs { std.sys.Fs } {
     let max_bytes = if opts.max_skill_bytes == 0 { DEFAULT_MAX_SKILL_FILE_BYTES } else { opts.max_skill_bytes }
     let by_name: Vec<Skill> = [builtin_help_skill()]
+    let found_by_name: Vec<Skill> = []
     let warnings: Vec<str> = []
-    for root in roots(opts.clone()) {
-        let listed: Vec<std.sys.DirEntry> = match try std.sys.Fs.list(root.clone()) { .Ok(v) => v, .Err(_) => continue }
-        let dir_names: Vec<str> = []
-        for e in listed {
-            if e.kind == std.sys.FileKind.Dir || e.kind == std.sys.FileKind.Symlink {
-                dir_names.push(e.name.clone())
-            }
+    let added_paths: Vec<str> = []
+    let added_real: Vec<str> = []
+    for a in opts.added.clone() {
+        let t = a.trim().clone()
+        if !t.is_empty() {
+            added_paths.push(t.clone())
+            added_real.push(real_path(t))
         }
-        dir_names.sort()
-        let count: u64 = 0
-        for dir_name in dir_names {
-            if count >= MAX_ROOT_ENTRIES {
-                push_warning(mut warnings, "skills: too many entries in ${root}; the rest are ignored")
-                break
-            }
-            count += 1
-            let skill_root = std.path.join(root, dir_name.clone())
-            let path = std.path.join(skill_root.clone(), "SKILL.md")
-            let text = match read_skill_file(path.clone(), max_bytes) {
-                .Some(t) => t,
-                .None => {
-                    push_warning(mut warnings, "skills: skipped ${path} (missing, unreadable or over ${max_bytes} bytes)")
-                    continue
-                },
-            }
-            let meta = match parse_front_block(text.clone()) {
-                .Some(m) => m,
-                .None => {
-                    push_warning(mut warnings, "skills: skipped ${path} (no usable name/description front block)")
-                    continue
-                },
-            }
-            let skill = Skill {
-                name: meta.name.clone(),
-                description: meta.description.clone(),
-                root: skill_root.clone(),
-                path: path.clone(),
-                digest: digest_of(text.clone()),
-            }
-            // Later roots win: replace any same-named skill already found.
-            let replaced: Option<str> = .None
-            let idx: u64 = 0
-            let found = false
-            while idx < by_name.len() {
-                if by_name[idx].name == skill.name {
-                    replaced = .Some(by_name[idx].path.clone())
-                    by_name[idx] = skill.clone()
-                    found = true
-                    break
-                }
-                idx += 1
-            }
-            if !found {
-                by_name.push(skill.clone())
-            }
-            if replaced is .Some(old) {
-                push_warning(mut warnings, "skills: \"${skill.name}\" from ${skill.path} replaces ${old} (name already used)")
+    }
+    let home = opts.home.clone()
+    let project = opts.project.clone()
+    let shared_user = if !home.is_empty() { std.path.join(home.clone(), ".agents/skills") } else { "" }
+    let shared_claude = if opts.trusted && !project.is_empty() { std.path.join(project.clone(), ".claude/skills") } else { "" }
+    let shared_agents = if opts.trusted && !project.is_empty() { std.path.join(project.clone(), ".agents/skills") } else { "" }
+    let shared_paths: Vec<str> = []
+    if !shared_user.is_empty() { shared_paths.push(shared_user.clone()) }
+    if !shared_claude.is_empty() { shared_paths.push(shared_claude.clone()) }
+    if !shared_agents.is_empty() { shared_paths.push(shared_agents.clone()) }
+    let seen: Vec<str> = []
+
+    // Shared user skills have the lowest priority.
+    if !shared_user.is_empty() {
+        for sk in scan_root(shared_user.clone(), max_bytes, mut warnings) {
+            seen.push(real_path(sk.root.clone()))
+            if added_real.contains(real_path(sk.root.clone())) {
+                let s = sk.clone()
+                s.added = true
+                add_loaded(mut by_name, s, mut warnings)
+            } else {
+                add_found(mut found_by_name, sk, mut warnings)
             }
         }
     }
+
+    let project_own = if opts.trusted && !project.is_empty() { std.path.join(project.clone(), ".bloodrun/skills") } else { "" }
+    for root in roots(opts.clone()) {
+        if !project_own.is_empty() && root == project_own {
+            continue
+        }
+        for sk in scan_root(root.clone(), max_bytes, mut warnings) {
+            seen.push(real_path(sk.root.clone()))
+            add_loaded(mut by_name, sk, mut warnings)
+        }
+    }
+
+    // Added folders outside the shared roots are loaded too, before project
+    // shared roots so priority stays the same as today.
+    for a in added_paths.clone() {
+        let real_a = real_path(a.clone())
+        if seen.contains(real_a.clone()) {
+            continue
+        }
+        if in_any_root(a.clone(), shared_paths.clone()) {
+            continue
+        }
+        let project_is_home = !home.is_empty() && std.path.normalize(project.clone()) == std.path.normalize(home.clone())
+        if !opts.trusted && !project.is_empty() && !project_is_home && is_under(std.path.normalize(a.clone()), std.path.normalize(project.clone())) {
+            continue
+        }
+        match load_skill_at(a.clone(), max_bytes, mut warnings) {
+            .Some(sk) => {
+                let s = sk.clone()
+                s.added = true
+                seen.push(real_a)
+                add_loaded(mut by_name, s, mut warnings)
+            },
+            .None => {},
+        }
+    }
+
+    for root in [shared_claude.clone(), shared_agents.clone()] {
+        if root.is_empty() {
+            continue
+        }
+        for sk in scan_root(root.clone(), max_bytes, mut warnings) {
+            seen.push(real_path(sk.root.clone()))
+            if added_real.contains(real_path(sk.root.clone())) {
+                let s = sk.clone()
+                s.added = true
+                add_loaded(mut by_name, s, mut warnings)
+            } else {
+                add_found(mut found_by_name, sk, mut warnings)
+            }
+        }
+    }
+
+    if !project_own.is_empty() {
+        for sk in scan_root(project_own.clone(), max_bytes, mut warnings) {
+            seen.push(real_path(sk.root.clone()))
+            add_loaded(mut by_name, sk, mut warnings)
+        }
+    }
+
+    // Loaded skills always win over a found skill with the same name.
+    let found: Vec<Skill> = []
+    for sk in found_by_name {
+        if find_skill(by_name.view_of(), sk.name.clone()) is .None {
+            found.push(sk.clone())
+        }
+    }
+    found.sort_by { a, b => std.text.cmp(a.name, b.name) }
     by_name.sort_by { a, b => std.text.cmp(a.name, b.name) }
     let (listing, omitted) = render_listing(by_name.view_of(), opts.max_listing_bytes)
     let shown = by_name.len() - omitted
-    Catalog { skills: by_name, listing, shown, omitted, warnings }
+    Catalog { skills: by_name, listing, shown, omitted, warnings, found }
 }
 
 /// The shown skills as `SkillRef`s, ready for `frozen_system`/`Prefix.new`.
@@ -973,4 +1142,39 @@ pub fn changes(cat: Catalog, opts: SkillOptions) -> Vec<SkillChange> needs { std
     }
     out.sort_by { a, b => std.text.cmp(a.name(), b.name()) }
     out
+}
+
+/// Quiet upgrade notice text when shared skills exist and none is added.
+pub fn found_notice(found_count: u64, added_count: u64) -> str {
+    if found_count == 0u64 || added_count > 0u64 {
+        return ""
+    }
+    if found_count == 1u64 {
+        return "1 skill from other agents found. Add it in /skills."
+    }
+    "${found_count} skills from other agents found. Add the ones you want in /skills."
+}
+
+/// Show the shared-skills notice once, recording that it was shown at
+/// `marker_path`.
+pub fn take_found_notice(marker_path: str, found_count: u64, added_count: u64) -> str needs { std.sys.Fs } {
+    let text = found_notice(found_count, added_count)
+    if text.is_empty() {
+        return ""
+    }
+    if std.sys.Fs.exists(marker_path.clone()) ?? false {
+        return ""
+    }
+    let parent = std.path.parent(marker_path.clone()) ?? ""
+    if !parent.is_empty() {
+        match try std.sys.Fs.make_dir_all(parent.clone()) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    match try std.sys.Fs.write(marker_path.clone(), std.bytes.of_str("1\n")) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    text
 }
