@@ -175,7 +175,7 @@ func requirePermissions() -> String? {
         missing.append("Bloodrun Helper needs Screen Recording: open System Settings > Privacy & Security > Screen & System Audio Recording, turn on Bloodrun Helper, then try again.")
     }
     if !AXIsProcessTrusted() {
-        missing.append("Bloodrun Helper needs Accessibility: open System Settings > Privacy & Security > Accessibility, turn on Bloodrun Helper, then try again.")
+        missing.append("Bloodrun Helper needs Accessibility: open System Settings > Privacy & Security > Accessibility (macOS 27 and later: Device Control and Data Access), turn on Bloodrun Helper, then try again.")
     }
     return missing.isEmpty ? nil : missing.joined(separator: "\n")
 }
