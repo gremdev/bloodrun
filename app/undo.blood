@@ -698,6 +698,72 @@ priv fn capture_for_redo(project: str, path: str) -> Result<(Option<Vec<u8>>, u3
     }
 }
 
+priv struct RestoreItem {
+    path: str
+    existed: bool
+    bytes: Option<Vec<u8>>
+    mode: u32
+    prev_bytes: Option<Vec<u8>>
+    prev_mode: u32
+}
+
+priv fn rollback_restored(project: str, items: [RestoreItem], count: u64) needs { std.sys.Fs } {
+    let i = count
+    while i > 0u64 {
+        i -= 1u64
+        let it = items[i].clone()
+        let prev_existed = it.prev_bytes is .Some(_)
+        let _ = restore_one(project.clone(), it.path.clone(), prev_existed, it.prev_bytes.clone(), it.prev_mode)
+    }
+}
+
+priv fn preflight_restore_items(
+    project: str,
+    store: session.Store,
+    files: [session.UndoFile],
+    label: str,
+) -> Result<Vec<RestoreItem>, str> needs { std.sys.Fs } {
+    let items: Vec<RestoreItem> = []
+    for f in files {
+        let captured = match capture_for_redo(project.clone(), f.path.clone()) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        let bytes: Option<Vec<u8>> = if f.existed {
+            match try session.Store.original_bytes(store.clone(), f.clone()) {
+                .Ok(.Some(b)) => .Some(b),
+                .Ok(.None) => return .Err("missing ${label} for ${f.path}"),
+                .Err(e) => return .Err("could not read ${label} for ${f.path}: ${session_text(e)}"),
+            }
+        } else {
+            .None
+        }
+        items.push(RestoreItem {
+            path: f.path.clone(),
+            existed: f.existed,
+            bytes,
+            mode: f.mode,
+            prev_bytes: captured.0,
+            prev_mode: captured.1,
+        })
+    }
+    .Ok(items)
+}
+
+priv fn apply_restore_items(project: str, items: [RestoreItem]) -> Result<(), str> needs { std.sys.Fs } {
+    let applied: u64 = 0u64
+    for it in items {
+        match restore_one(project.clone(), it.path.clone(), it.existed, it.bytes.clone(), it.mode) {
+            .Ok(_) => applied += 1u64,
+            .Err(msg) => {
+                rollback_restored(project.clone(), items, applied)
+                return .Err("could not restore ${display_path(it.path.clone(), project.clone())}: ${msg}")
+            },
+        }
+    }
+    .Ok(())
+}
+
 priv fn append_command(mut lp: Loop, target: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
     match try session.Session.add(mut lp.store_session, core.EntryKind.Undo { target: target.clone() }) {
         .Ok(_) => .Ok(()),
@@ -804,37 +870,33 @@ priv fn undo_step(
     }
     let keep_files = choice == UndoChoice.Keep || conflict_paths.len() > 0u64 && choice == UndoChoice.Keep
     let restore_files = !keep_files && snap.files.len() > 0u64
+    let planned: Vec<RestoreItem> = []
     if restore_files {
+        planned = match preflight_restore_items(project.clone(), store.clone(), snap.files.view_of(), "saved original") {
+            .Ok(v) => v,
+            .Err(msg) => return .Failed { message: msg },
+        }
         // Save the state from before this undo for redo.
         let redo_key = "redo-${undo_id}"
-        for f in snap.files.clone() {
-            let captured = match capture_for_redo(project.clone(), f.path.clone()) {
-                .Ok(v) => v,
-                .Err(msg) => return .Failed { message: msg },
-            }
-            match try session.Store.save_original_meta(store.clone(), sid.clone(), redo_key.clone(), f.path.clone(), captured.0, captured.1) {
+        for it in planned.clone() {
+            match try session.Store.save_original_meta(store.clone(), sid.clone(), redo_key.clone(), it.path.clone(), it.prev_bytes.clone(), it.prev_mode) {
                 .Ok(_) => {},
                 .Err(e) => return .Failed { message: "could not save redo state: ${session_text(e)}" },
             }
         }
-        for f in snap.files.clone() {
-            let bytes: Option<Vec<u8>> = if f.existed {
-                match try session.Store.original_bytes(store.clone(), f.clone()) {
-                    .Ok(b) => b,
-                    .Err(e) => return .Failed { message: "could not read saved original for ${f.path}: ${session_text(e)}" },
-                }
-            } else {
-                .None
-            }
-            match restore_one(project.clone(), f.path.clone(), f.existed, bytes, f.mode) {
-                .Ok(_) => {},
-                .Err(msg) => return .Failed { message: "could not restore ${display_path(f.path.clone(), project.clone())}: ${msg}" },
-            }
+        match apply_restore_items(project.clone(), planned.view_of()) {
+            .Ok(_) => {},
+            .Err(msg) => return .Failed { message: msg },
         }
     }
     match append_command(mut lp, target.clone()) {
         .Ok(_) => {},
-        .Err(msg) => return .Failed { message: "could not save the undo: ${msg}" },
+        .Err(msg) => {
+            if restore_files {
+                rollback_restored(project.clone(), planned.view_of(), planned.len())
+            }
+            return .Failed { message: "could not save the undo: ${msg}" }
+        },
     }
     let entries = match read_active(mut lp) {
         .Ok(v) => v,
@@ -933,25 +995,25 @@ priv fn redo_step(
         }
     }
     let keep_files = choice == UndoChoice.Keep
+    let planned: Vec<RestoreItem> = []
     if !keep_files && redo_snap.files.len() > 0u64 {
-        for rf in redo_snap.files.clone() {
-            let bytes: Option<Vec<u8>> = if rf.existed {
-                match try session.Store.original_bytes(store.clone(), rf.clone()) {
-                    .Ok(b) => b,
-                    .Err(e) => return .Failed { message: "could not read redo state for ${rf.path}: ${session_text(e)}" },
-                }
-            } else {
-                .None
-            }
-            match restore_one(project.clone(), rf.path.clone(), rf.existed, bytes, rf.mode) {
-                .Ok(_) => {},
-                .Err(msg) => return .Failed { message: "could not restore ${display_path(rf.path.clone(), project.clone())}: ${msg}" },
-            }
+        planned = match preflight_restore_items(project.clone(), store.clone(), redo_snap.files.view_of(), "redo state") {
+            .Ok(v) => v,
+            .Err(msg) => return .Failed { message: msg },
+        }
+        match apply_restore_items(project.clone(), planned.view_of()) {
+            .Ok(_) => {},
+            .Err(msg) => return .Failed { message: msg },
         }
     }
     match append_command(mut lp, REDO_TARGET.clone()) {
         .Ok(_) => {},
-        .Err(msg) => return .Failed { message: "could not save the redo: ${msg}" },
+        .Err(msg) => {
+            if !keep_files && planned.len() > 0u64 {
+                rollback_restored(project.clone(), planned.view_of(), planned.len())
+            }
+            return .Failed { message: "could not save the redo: ${msg}" }
+        },
     }
     let entries = match read_active(mut lp) {
         .Ok(v) => v,
