@@ -55,6 +55,38 @@ pub struct DiffParsed {
     pub lines: Vec<DiffLine>
 }
 
+/// Parser state carried across rows so streaming can extend a cached diff
+/// parse one row at a time instead of reparsing the whole block.
+@derive(std.Eq, std.Show)
+pub struct DiffParseState {
+    pub has_code: bool,
+    pub cur_path: str,
+    pub cur_old: str,
+    pub cur_note: u8,
+    pub cur_note_text: str,
+    pub cur_header: u64,
+    pub cur_first: u64,
+    pub have_file: bool,
+    pub adds: u64,
+    pub dels: u64,
+    pub old_num: u64,
+    pub new_num: u64,
+    pub old_left: u64,
+    pub new_left: u64,
+    pub in_hunk: bool,
+    pub pending_header: bool,
+    pub files_done: Vec<DiffFile>,
+}
+
+pub fn DiffParseState.empty() -> DiffParseState {
+    DiffParseState {
+        has_code: false, cur_path: "", cur_old: "", cur_note: DIFF_NOTE_NONE,
+        cur_note_text: "", cur_header: 0u64, cur_first: 0u64, have_file: false,
+        adds: 0u64, dels: 0u64, old_num: 0u64, new_num: 0u64, old_left: 0u64,
+        new_left: 0u64, in_hunk: false, pending_header: false, files_done: [],
+    }
+}
+
 /// Cached diff drawing per block. `row_kind` etc. mirror the parse;
 /// `heights[i]` is the visual wrapped count of logical row `i` at `tw`.
 @derive(std.Eq, std.Show)
@@ -74,6 +106,11 @@ pub struct DiffCache {
     pub heights: Vec<u64>
     pub parse_calls: u64
     pub parse_lines: u64
+    pub parse_state: DiffParseState
+    pub tail_state: DiffParseState
+    pub parsed_rows: u64
+    pub max_num: u64
+    pub num_cols: u64
 }
 
 pub fn DiffCache.empty() -> DiffCache {
@@ -81,6 +118,8 @@ pub fn DiffCache.empty() -> DiffCache {
         valid: false, start: 0u64, tw: 0u16, n_rows: 0u64, kind_ok: false,
         has_code: false, files: [], row_kind: [], row_num: [], row_has_num: [],
         row_sign: [], row_ctx: [], heights: [], parse_calls: 0u64, parse_lines: 0u64,
+        parse_state: DiffParseState.empty(), tail_state: DiffParseState.empty(),
+        parsed_rows: 0u64, max_num: 0u64, num_cols: 0u64,
     }
 }
 
@@ -268,196 +307,162 @@ fn diff_payload4(line: str) -> str {
     } else { "" }
 }
 
+/// Parse one cleaned body line, advancing the streaming parser state.
+pub fn diff_parse_step(mut st: DiffParseState, raw: str, row_ix: u64, next_is_plus: bool) -> DiffLine {
+    let t = raw.clone()
+
+    if t.starts_with("diff --git") {
+        if st.have_file {
+            st.files_done.push(DiffFile { path: st.cur_path.clone(), old_path: st.cur_old.clone(), note: st.cur_note, note_text: st.cur_note_text.clone(), adds: st.adds, dels: st.dels, header_row: st.cur_header, first_line: st.cur_first })
+        }
+        let (a, b) = diff_git_paths(t.clone())
+        st.cur_path = if !b.is_empty() { diff_strip_ab(b.clone()) } else { diff_strip_ab(a.clone()) }
+        st.cur_old = diff_strip_ab(a.clone())
+        st.cur_note = DIFF_NOTE_NONE
+        st.cur_note_text = ""
+        st.cur_header = row_ix
+        st.cur_first = row_ix
+        st.have_file = true
+        st.adds = 0u64
+        st.dels = 0u64
+        st.in_hunk = false
+        st.pending_header = false
+        st.old_left = 0u64
+        st.new_left = 0u64
+        return DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() }
+    }
+
+    if t.starts_with("\\ No newline at end of file") {
+        return DiffLine { line_kind: DIFF_LINE_NONEWLINE, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() }
+    }
+
+    if t.starts_with("@@") {
+        match diff_parse_hunk(t.clone()) {
+            .Some((os, oc, ns, nc, ctx)) => {
+                st.old_num = os
+                st.new_num = ns
+                st.old_left = oc
+                st.new_left = nc
+                st.in_hunk = true
+                st.has_code = true
+                return DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: ctx }
+            },
+            .None => {
+                return DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() }
+            },
+        }
+    }
+
+    if (t.starts_with("--- ") || t.starts_with("---\t")) && !st.in_hunk {
+        if next_is_plus {
+            if !st.have_file {
+                st.cur_header = row_ix
+                st.cur_first = row_ix
+                st.have_file = true
+                st.adds = 0u64
+                st.dels = 0u64
+                st.cur_note = DIFF_NOTE_NONE
+                st.cur_note_text = ""
+                st.cur_path = ""
+                st.cur_old = diff_strip_ab(diff_payload4(t.clone()))
+            }
+            st.pending_header = true
+            return DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() }
+        }
+        return DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() }
+    }
+
+    if (t.starts_with("+++ ") || t.starts_with("+++\t")) && st.pending_header {
+        let new_p = diff_strip_ab(diff_payload4(t.clone()))
+        let old_p = st.cur_old.clone()
+        if st.cur_path.is_empty() { st.cur_path = new_p.clone() }
+        if old_p == "/dev/null" { st.cur_note = DIFF_NOTE_NEW; st.cur_note_text = "new" }
+        if new_p == "/dev/null" { st.cur_note = DIFF_NOTE_DELETED; st.cur_note_text = "deleted"; st.cur_path = old_p.clone() }
+        st.pending_header = false
+        return DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() }
+    }
+
+    if diff_is_git_meta(t.clone()) && st.have_file && !st.in_hunk {
+        let (note, note_text) = diff_note_of_meta(t.clone())
+        if note != DIFF_NOTE_NONE {
+            if st.cur_note == DIFF_NOTE_NONE { st.cur_note = note }
+            if !note_text.is_empty() { st.cur_note_text = note_text }
+            if t.starts_with("rename from ") { st.cur_old = diff_strip_ab(t[12u64..t.len()].clone()) }
+            if t.starts_with("rename to ") { st.cur_path = diff_strip_ab(t[10u64..t.len()].clone()) }
+            if t.starts_with("copy from ") { st.cur_old = diff_strip_ab(t[10u64..t.len()].clone()) }
+            if t.starts_with("copy to ") { st.cur_path = diff_strip_ab(t[8u64..t.len()].clone()) }
+        }
+        return DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() }
+    }
+
+    if t.starts_with("Binary files ") || t.starts_with("Binary file ") || t.starts_with("GIT binary patch") {
+        if st.have_file && st.cur_note == DIFF_NOTE_NONE { st.cur_note = DIFF_NOTE_BINARY; st.cur_note_text = "binary" }
+        return DiffLine { line_kind: DIFF_LINE_BIN, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() }
+    }
+
+    if st.in_hunk {
+        let c0 = if t.len() > 0u64 { t.byte(0u64) } else { 32u8 }
+        if st.old_left == 0u64 && st.new_left == 0u64 {
+            st.in_hunk = false
+        } else if c0 == 43u8 {
+            let num = if st.new_left > 0u64 { st.new_num } else { 0u64 }
+            let has = st.new_left > 0u64
+            st.adds += 1u64
+            if st.new_left > 0u64 { st.new_num += 1u64; st.new_left -= 1u64 }
+            return DiffLine { line_kind: DIFF_LINE_ADD, text: diff_body_of(t.clone()), num, has_num: has, sign: 43u8, hunk_ctx: "".clone() }
+        } else if c0 == 45u8 {
+            let num = if st.old_left > 0u64 { st.old_num } else { 0u64 }
+            let has = st.old_left > 0u64
+            st.dels += 1u64
+            if st.old_left > 0u64 { st.old_num += 1u64; st.old_left -= 1u64 }
+            return DiffLine { line_kind: DIFF_LINE_DEL, text: diff_body_of(t.clone()), num, has_num: has, sign: 45u8, hunk_ctx: "".clone() }
+        } else if c0 == 32u8 || t.is_empty() {
+            let use_num = if st.new_left > 0u64 { st.new_num } else { st.old_num }
+            let has = st.old_left > 0u64 || st.new_left > 0u64
+            if st.old_left > 0u64 { st.old_num += 1u64; st.old_left -= 1u64 }
+            if st.new_left > 0u64 { st.new_num += 1u64; st.new_left -= 1u64 }
+            return DiffLine { line_kind: DIFF_LINE_CTX, text: diff_body_of(t.clone()), num: use_num, has_num: has, sign: 32u8, hunk_ctx: "".clone() }
+        } else {
+            return DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() }
+        }
+    }
+
+    DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() }
+}
+
+/// Files recorded in a streaming parser state, including the current file.
+pub fn diff_state_files(st: DiffParseState) -> Vec<DiffFile> {
+    let files = st.files_done.clone()
+    if st.have_file {
+        files.push(DiffFile { path: st.cur_path.clone(), old_path: st.cur_old.clone(), note: st.cur_note, note_text: st.cur_note_text.clone(), adds: st.adds, dels: st.dels, header_row: st.cur_header, first_line: st.cur_first })
+    }
+    files
+}
+
 /// Parse `lines` (first body line first) into files/lines. Truncated input
 /// keeps every line: anything unrecognised becomes an OTHER line.
 pub fn diff_parse(lines: Vec<str>) -> DiffParsed {
     let out = DiffParsed { kind_ok: false, has_code: false, files: [], lines: [] }
     if lines.is_empty() { return out }
     out.kind_ok = diff_block_is_diff(lines.clone())
-    let files: Vec<DiffFile> = []
+    let st = DiffParseState.empty()
     let plines: Vec<DiffLine> = []
-    let cur_path = ""
-    let cur_old = ""
-    let cur_note: u8 = DIFF_NOTE_NONE
-    let cur_note_text = ""
-    let cur_header: u64 = 0u64
-    let cur_first: u64 = 0u64
-    let have_file = false
-    let adds: u64 = 0u64
-    let dels: u64 = 0u64
-    let old_num: u64 = 0u64
-    let new_num: u64 = 0u64
-    let old_left: u64 = 0u64
-    let new_left: u64 = 0u64
-    let in_hunk = false
-    let pending_header = false
     let i: u64 = 0u64
     while i < lines.len() {
         let raw = clean_text(lines[i].clone())
-        let t = raw.clone()
-
-        if t.starts_with("diff --git") {
-            if have_file {
-                files.push(DiffFile { path: cur_path.clone(), old_path: cur_old.clone(), note: cur_note, note_text: cur_note_text.clone(), adds, dels, header_row: cur_header, first_line: cur_first })
-            }
-            let (a, b) = diff_git_paths(t.clone())
-            cur_path = if !b.is_empty() { diff_strip_ab(b.clone()) } else { diff_strip_ab(a.clone()) }
-            cur_old = diff_strip_ab(a.clone())
-            cur_note = DIFF_NOTE_NONE
-            cur_note_text = ""
-            cur_header = i
-            cur_first = i
-            have_file = true
-            adds = 0u64
-            dels = 0u64
-            in_hunk = false
-            pending_header = false
-            old_left = 0u64
-            new_left = 0u64
-            plines.push(DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() })
-            i += 1u64
-            continue
+        let next_is_plus = if i + 1u64 < lines.len() {
+            let nt = clean_text(lines[i + 1u64].clone())
+            nt.starts_with("+++ ") || nt.starts_with("+++\t")
+        } else {
+            false
         }
-
-        if t.starts_with("\\ No newline at end of file") {
-            plines.push(DiffLine { line_kind: DIFF_LINE_NONEWLINE, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() })
-            i += 1u64
-            continue
-        }
-
-        if t.starts_with("@@") {
-            match diff_parse_hunk(t.clone()) {
-                .Some((os, oc, ns, nc, ctx)) => {
-                    // A file headed only by ---/+++ gets its heading row set
-                    // when the +++ line was seen; a bare hunk with no file
-                    // still renders (separator + numbered lines).
-                    old_num = os
-                    new_num = ns
-                    old_left = oc
-                    new_left = nc
-                    in_hunk = true
-                    out.has_code = true
-                    plines.push(DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: ctx })
-                    i += 1u64
-                    continue
-                },
-                .None => {
-                    plines.push(DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() })
-                    i += 1u64
-                    continue
-                },
-            }
-        }
-
-        if (t.starts_with("--- ") || t.starts_with("---\t")) && !in_hunk {
-            let next_is_plus = i + 1u64 < lines.len() && {
-                let nt = clean_text(lines[i + 1u64].clone())
-                nt.starts_with("+++ ") || nt.starts_with("+++\t")
-            }
-            if next_is_plus {
-                if !have_file {
-                    cur_header = i
-                    cur_first = i
-                    have_file = true
-                    adds = 0u64
-                    dels = 0u64
-                    cur_note = DIFF_NOTE_NONE
-                    cur_note_text = ""
-                    cur_path = ""
-                    cur_old = diff_strip_ab(diff_payload4(t.clone()))
-                }
-                pending_header = true
-                plines.push(DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() })
-                i += 1u64
-                continue
-            }
-            // Not a header: fall through to OTHER below.
-            plines.push(DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() })
-            i += 1u64
-            continue
-        }
-
-        if (t.starts_with("+++ ") || t.starts_with("+++\t")) && pending_header {
-            let new_p = diff_strip_ab(diff_payload4(t.clone()))
-            let old_p = cur_old.clone()
-            if cur_path.is_empty() { cur_path = new_p.clone() }
-            if old_p == "/dev/null" { cur_note = DIFF_NOTE_NEW; cur_note_text = "new" }
-            if new_p == "/dev/null" { cur_note = DIFF_NOTE_DELETED; cur_note_text = "deleted"; cur_path = old_p.clone() }
-            pending_header = false
-            plines.push(DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() })
-            i += 1u64
-            continue
-        }
-
-        if diff_is_git_meta(t.clone()) && have_file && !in_hunk {
-            let (note, note_text) = diff_note_of_meta(t.clone())
-            if note != DIFF_NOTE_NONE {
-                if cur_note == DIFF_NOTE_NONE { cur_note = note }
-                if !note_text.is_empty() { cur_note_text = note_text }
-                if t.starts_with("rename from ") { cur_old = diff_strip_ab(t[12u64..t.len()].clone()) }
-                if t.starts_with("rename to ") { cur_path = diff_strip_ab(t[10u64..t.len()].clone()) }
-                if t.starts_with("copy from ") { cur_old = diff_strip_ab(t[10u64..t.len()].clone()) }
-                if t.starts_with("copy to ") { cur_path = diff_strip_ab(t[8u64..t.len()].clone()) }
-            }
-            plines.push(DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() })
-            i += 1u64
-            continue
-        }
-
-        if t.starts_with("Binary files ") || t.starts_with("Binary file ") || t.starts_with("GIT binary patch") {
-            if have_file && cur_note == DIFF_NOTE_NONE { cur_note = DIFF_NOTE_BINARY; cur_note_text = "binary" }
-            plines.push(DiffLine { line_kind: DIFF_LINE_BIN, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() })
-            i += 1u64
-            continue
-        }
-
-        if in_hunk {
-            let c0 = if t.len() > 0u64 { t.byte(0u64) } else { 32u8 }
-            if old_left == 0u64 && new_left == 0u64 {
-                // Hunk exhausted: this line starts whatever comes next.
-                in_hunk = false
-            } else if c0 == 43u8 {
-                // Added line. A `+++ ` header is handled above via
-                // pending_header; inside a hunk `+++x` is content too.
-                let num = if new_left > 0u64 { new_num } else { 0u64 }
-                plines.push(DiffLine { line_kind: DIFF_LINE_ADD, text: diff_body_of(t.clone()), num, has_num: new_left > 0u64, sign: 43u8, hunk_ctx: "".clone() })
-                adds += 1u64
-                if new_left > 0u64 { new_num += 1u64; new_left -= 1u64 }
-                i += 1u64
-                continue
-            } else if c0 == 45u8 {
-                // Removed line (its text may itself start with `--`).
-                let num = if old_left > 0u64 { old_num } else { 0u64 }
-                plines.push(DiffLine { line_kind: DIFF_LINE_DEL, text: diff_body_of(t.clone()), num, has_num: old_left > 0u64, sign: 45u8, hunk_ctx: "".clone() })
-                dels += 1u64
-                if old_left > 0u64 { old_num += 1u64; old_left -= 1u64 }
-                i += 1u64
-                continue
-            } else if c0 == 32u8 || t.is_empty() {
-                let use_num = if new_left > 0u64 { new_num } else { old_num }
-                let has = old_left > 0u64 || new_left > 0u64
-                plines.push(DiffLine { line_kind: DIFF_LINE_CTX, text: diff_body_of(t.clone()), num: use_num, has_num: has, sign: 32u8, hunk_ctx: "".clone() })
-                if old_left > 0u64 { old_num += 1u64; old_left -= 1u64 }
-                if new_left > 0u64 { new_num += 1u64; new_left -= 1u64 }
-                i += 1u64
-                continue
-            } else {
-                plines.push(DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() })
-                i += 1u64
-                continue
-            }
-        }
-
-        // Outside a hunk: shown as-is, never dropped.
-        plines.push(DiffLine { line_kind: DIFF_LINE_OTHER, text: raw.clone(), num: 0u64, has_num: false, sign: 0u8, hunk_ctx: "".clone() })
+        plines.push(diff_parse_step(mut st, raw, i, next_is_plus))
         i += 1u64
     }
-    if have_file {
-        files.push(DiffFile { path: cur_path.clone(), old_path: cur_old.clone(), note: cur_note, note_text: cur_note_text.clone(), adds, dels, header_row: cur_header, first_line: cur_first })
-    }
-    out.files = files
+    let files = diff_state_files(st)
+    out.files = files.clone()
     out.lines = plines
-    out.has_code = out.has_code || !out.files.is_empty()
+    out.has_code = st.has_code || !files.is_empty()
     out
 }
 
@@ -1013,44 +1018,232 @@ pub fn diff_should_render(lang: u8, info: str, lines: Vec<str>) -> bool {
     diff_block_is_diff(lines)
 }
 
-/// Cache from a full parse (used on first sight / resize / non-streaming).
-fn diff_cache_from_parse(start: u64, parsed: DiffParsed, n_rows: u64, tw: u16) -> DiffCache {
-    let c = DiffCache.empty()
-    c.valid = true
-    c.start = start
-    c.tw = tw
-    c.n_rows = n_rows
-    c.kind_ok = parsed.kind_ok
-    c.has_code = parsed.has_code
-    c.files = parsed.files.clone()
-    for ln in parsed.lines.clone() {
-        c.row_kind.push(ln.line_kind)
-        c.row_num.push(ln.num)
-        c.row_has_num.push(ln.has_num)
-        c.row_sign.push(ln.sign)
-        c.row_ctx.push(ln.hunk_ctx.clone())
-    }
-    c.parse_calls = 1u64
-    c.parse_lines = n_rows
-    c
-}
-
 /// Recompute heights for rows `from..` at width `tw` from the live parse
 /// `parsed` (which carries the real line texts). Heights for rows before
-/// `from` are kept as already stored in `c.heights` (seeded from the
-/// previous entry by the caller on the streaming fast path).
-fn diff_recompute_heights(mut c: DiffCache, parsed: DiffParsed, lines: Vec<str>, tw: u16, from: u64) {
+/// `from` are kept as already stored in `c.heights`.
+fn diff_recompute_heights(mut c: DiffCache, parsed: DiffParsed, total: u64, tw: u16, from: u64) {
     let w = tw.to_u64()
-    let total = lines.len()
     while c.heights.len() < total { c.heights.push(1u64) }
     if c.heights.len() > total { c.heights = c.heights[0u64..total].to_vec() }
     let start = if from < total { from } else { 0u64 }
-    let num_cols = diff_num_cols(w, diff_max_num(parsed.lines.clone()))
+    let num_cols = c.num_cols
     let r: u64 = start
     while r < total {
         c.heights[r] = diff_row_height_nc(parsed, r, w, num_cols)
         r += 1u64
     }
+}
+
+/// Full parse of a diff block into its cache entry.
+pub fn diff_cache_build(start: u64, body: Vec<str>, tw: u16, prev: DiffCache) -> DiffCache {
+    let c = DiffCache.empty()
+    c.valid = true
+    c.start = start
+    c.tw = tw
+    c.n_rows = body.len()
+    c.parsed_rows = body.len()
+    c.parse_calls = prev.parse_calls + 1u64
+    c.parse_lines = prev.parse_lines + body.len()
+    let st = DiffParseState.empty()
+    let i: u64 = 0u64
+    while i < body.len() {
+        let raw = clean_text(body[i].clone())
+        let next_is_plus = if i + 1u64 < body.len() {
+            let nt = clean_text(body[i + 1u64].clone())
+            nt.starts_with("+++ ") || nt.starts_with("+++\t")
+        } else {
+            false
+        }
+        if i + 1u64 == body.len() {
+            c.tail_state = st.clone()
+        }
+        let ln = diff_parse_step(mut st, raw, i, next_is_plus)
+        c.row_kind.push(ln.line_kind)
+        c.row_num.push(ln.num)
+        c.row_has_num.push(ln.has_num)
+        c.row_sign.push(ln.sign)
+        c.row_ctx.push(ln.hunk_ctx.clone())
+        if ln.has_num && ln.num > c.max_num { c.max_num = ln.num }
+        i += 1u64
+    }
+    c.parse_state = st.clone()
+    let files = diff_state_files(st.clone())
+    c.files = files.clone()
+    c.has_code = st.has_code || !files.is_empty()
+    c.kind_ok = diff_block_is_diff(body.clone())
+    c.num_cols = diff_num_cols(tw.to_u64(), c.max_num)
+    let keep_from: u64 = if prev.valid && prev.tw == tw && prev.start == start && prev.n_rows == body.len() && prev.heights.len() == body.len() && prev.num_cols == c.num_cols {
+        c.heights = prev.heights.clone()
+        if body.is_empty() { 0u64 } else { body.len() - 1u64 }
+    } else {
+        0u64
+    }
+    let parsed = DiffParsed {
+        kind_ok: c.kind_ok,
+        has_code: c.has_code,
+        files: c.files.clone(),
+        lines: diff_lines_with_text(c.clone(), body.clone()),
+    }
+    diff_recompute_heights(mut c, parsed, body.len(), tw, keep_from)
+    c
+}
+
+/// Extend a cached diff parse for appended rows or a growing tail row.
+/// `tail_lines` starts at logical row `tail_from` (normally the old last row).
+pub fn diff_cache_extend(prev: DiffCache, start: u64, tail_from: u64, tail_lines: Vec<str>, new_total: u64, tw: u16) -> DiffCache {
+    let c = prev.clone()
+    c.valid = true
+    c.start = start
+    c.tw = tw
+    let old_num_cols = c.num_cols
+    let old_last = if c.parsed_rows > 0u64 { c.parsed_rows - 1u64 } else { 0u64 }
+    let old_last_has = if old_last < c.row_has_num.len() { c.row_has_num[old_last] } else { false }
+    let old_last_num = if old_last < c.row_num.len() { c.row_num[old_last] } else { 0u64 }
+    let st = c.tail_state.clone()
+    let r_off = tail_from
+    let idx = 0u64
+    let tail_max = 0u64
+    while r_off < new_total {
+        let raw = clean_text(tail_lines[idx].clone())
+        let next_is_plus = if idx + 1u64 < tail_lines.len() {
+            let nt = clean_text(tail_lines[idx + 1u64].clone())
+            nt.starts_with("+++ ") || nt.starts_with("+++\t")
+        } else {
+            false
+        }
+        if r_off + 1u64 == new_total {
+            c.tail_state = st.clone()
+        }
+        let ln = diff_parse_step(mut st, raw, r_off, next_is_plus)
+        if r_off < c.row_kind.len() {
+            c.row_kind[r_off] = ln.line_kind
+            c.row_num[r_off] = ln.num
+            c.row_has_num[r_off] = ln.has_num
+            c.row_sign[r_off] = ln.sign
+            c.row_ctx[r_off] = ln.hunk_ctx.clone()
+        } else {
+            c.row_kind.push(ln.line_kind)
+            c.row_num.push(ln.num)
+            c.row_has_num.push(ln.has_num)
+            c.row_sign.push(ln.sign)
+            c.row_ctx.push(ln.hunk_ctx.clone())
+        }
+        if ln.has_num && ln.num > tail_max { tail_max = ln.num }
+        r_off += 1u64
+        idx += 1u64
+    }
+    c.parse_state = st.clone()
+    c.parsed_rows = new_total
+    c.n_rows = new_total
+    let files = diff_state_files(st.clone())
+    c.files = files.clone()
+    c.has_code = st.has_code || !files.is_empty()
+    c.kind_ok = c.kind_ok || !files.is_empty()
+    if old_last_has && old_last_num == c.max_num && tail_max < old_last_num {
+        let m: u64 = 0u64
+        for r in 0u64..c.row_has_num.len() {
+            if c.row_has_num[r] && c.row_num[r] > m { m = c.row_num[r] }
+        }
+        c.max_num = m
+    } else if tail_max > c.max_num {
+        c.max_num = tail_max
+    }
+    c.num_cols = diff_num_cols(tw.to_u64(), c.max_num)
+    c.parse_lines = c.parse_lines + (new_total - tail_from)
+    let keep_from: u64 = if c.num_cols != old_num_cols { 0u64 } else { tail_from }
+    let plines: Vec<DiffLine> = []
+    let n = c.row_kind.len()
+    let r = 0u64
+    while r < n {
+        let kind = c.row_kind[r]
+        let text = if r >= tail_from {
+            let raw = clean_text(tail_lines[r - tail_from].clone())
+            if kind == DIFF_LINE_ADD || kind == DIFF_LINE_DEL || kind == DIFF_LINE_CTX {
+                if raw.is_empty() { "".clone() } else {
+                    let cut = raw.floor_char_boundary(1u64)
+                    raw[cut..raw.len()].clone()
+                }
+            } else {
+                raw
+            }
+        } else {
+            "".clone()
+        }
+        plines.push(DiffLine {
+            line_kind: kind,
+            text,
+            num: c.row_num[r],
+            has_num: c.row_has_num[r],
+            sign: c.row_sign[r],
+            hunk_ctx: c.row_ctx[r].clone(),
+        })
+        r += 1u64
+    }
+    let parsed = DiffParsed { kind_ok: c.kind_ok, has_code: c.has_code, files: c.files.clone(), lines: plines }
+    diff_recompute_heights(mut c, parsed, new_total, tw, keep_from)
+    c
+}
+
+pub fn diff_lines_with_text(c: DiffCache, body: Vec<str>) -> Vec<DiffLine> {
+    let out: Vec<DiffLine> = []
+    let i: u64 = 0u64
+    while i < c.row_kind.len() {
+        let text = if i < body.len() { clean_text(body[i].clone()) } else { "".clone() }
+        let disp = if c.row_kind[i] == DIFF_LINE_ADD || c.row_kind[i] == DIFF_LINE_DEL || c.row_kind[i] == DIFF_LINE_CTX {
+            if text.is_empty() {
+                "".clone()
+            } else {
+                let cut = text.floor_char_boundary(1u64)
+                text[cut..text.len()].clone()
+            }
+        } else {
+            text
+        }
+        out.push(DiffLine {
+            line_kind: c.row_kind[i],
+            text: disp,
+            num: c.row_num[i],
+            has_num: c.row_has_num[i],
+            sign: c.row_sign[i],
+            hunk_ctx: c.row_ctx[i].clone(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Draw one cached diff row without cloning the whole block's text.
+pub fn diff_cached_row_span_lines(c: DiffCache, focus: u64, raw_text: str, w: u16) -> Vec<Vec<MdSpan>> {
+    let out: Vec<DiffLine> = []
+    let n = c.row_kind.len()
+    let i = 0u64
+    while i < n {
+        let kind = c.row_kind[i]
+        let text = if i == focus {
+            let raw = clean_text(raw_text.clone())
+            if kind == DIFF_LINE_ADD || kind == DIFF_LINE_DEL || kind == DIFF_LINE_CTX {
+                if raw.is_empty() { "".clone() } else {
+                    let cut = raw.floor_char_boundary(1u64)
+                    raw[cut..raw.len()].clone()
+                }
+            } else {
+                raw
+            }
+        } else {
+            "".clone()
+        }
+        out.push(DiffLine {
+            line_kind: kind,
+            text,
+            num: c.row_num[i],
+            has_num: c.row_has_num[i],
+            sign: c.row_sign[i],
+            hunk_ctx: c.row_ctx[i].clone(),
+        })
+        i += 1u64
+    }
+    let parsed = DiffParsed { kind_ok: c.kind_ok, has_code: c.has_code, files: c.files.clone(), lines: out }
+    diff_row_span_lines_nc(parsed, focus, w.to_u64(), c.num_cols)
 }
 
 fn diff_cache_tw(c: DiffCache) -> u16 { c.tw }
