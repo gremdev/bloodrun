@@ -248,6 +248,18 @@ priv fn mode_set(s: std.sync.Shared<std.sync.Mutex<config.Mode>>, v: config.Mode
     std.sync.Shared.with_mutex<config.Mode, ()>(s, { mut m => m = v })
 }
 
+priv fn grant_held(s: std.sync.Shared<std.sync.Mutex<Vec<str>>>, key: str) -> bool {
+    std.sync.Shared.with_mutex<Vec<str>, bool>(s, { mut v => v.contains(key.clone()) })
+}
+
+priv fn grant_add(s: std.sync.Shared<std.sync.Mutex<Vec<str>>>, key: str) {
+    std.sync.Shared.with_mutex<Vec<str>, ()>(s, { mut v =>
+        if !v.contains(key.clone()) {
+            v.push(key.clone())
+        }
+    })
+}
+
 priv fn next_counter(s: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
     std.sync.Shared.with_mutex<u64, u64>(s, { mut n => {
         n += 1u64
@@ -294,6 +306,8 @@ pub layer Approver.Ui(
     cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
     mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>>,
     wait_ns: std.sync.Shared<std.sync.Mutex<u64>>,
+    chat: str,
+    grants: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
 ): Approver needs { std.sys.Clock, terminal.TermWakeSys } {
     fn has_user() -> bool {
         true
@@ -351,6 +365,10 @@ pub layer Approver.Ui(
         if std.tasks.scope_cancelled() || flag_get(cancel_req) {
             return .Deny
         }
+        let grant_key = if req.grant.is_empty() { "" } else { "${chat}:${req.grant}" }
+        if !grant_key.is_empty() && grant_held(grants, grant_key.clone()) {
+            return .Allow
+        }
         let seq = next_counter(next_qid)
         let qid = "q-${seq}"
         let wait_start = std.perf.now_ns()
@@ -370,6 +388,7 @@ pub layer Approver.Ui(
             .Err(_) => return .Deny,
         }
         let _ = waker.wake()
+        let granted = false
         let verdict: Verdict = loop {
             if std.tasks.scope_cancelled() || flag_get(cancel_req) {
                 break .Deny
@@ -395,6 +414,9 @@ pub layer Approver.Ui(
                     if rep.command is .Some(changed) {
                         break .AllowChanged { command: changed.clone() }
                     }
+                    if !grant_key.is_empty() {
+                        grant_add(grants, grant_key.clone())
+                    }
                     break if rep.always { .AllowAlways } else { .Allow }
                 },
                 .None => {
@@ -404,11 +426,15 @@ pub layer Approver.Ui(
                     if is_free {
                         break .ModeChanged
                     }
+                    if !grant_key.is_empty() && grant_held(grants, grant_key.clone()) {
+                        granted = true
+                        break .Allow
+                    }
                     std.sys.Clock.sleep(std.time.millis(20))
                 },
             }
         }
-        if verdict == .ModeChanged {
+        if verdict == .ModeChanged || granted {
             let _ = std.sync.Sink.send(ask_sink, UiEvent.ApprovalWithdrawn { qid: qid.clone() })
         }
         wait_add(wait_ns, wait_start)
@@ -1682,6 +1708,7 @@ priv fn exec_turn(
     next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
     cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
     mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>>,
+    grants: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     waker: terminal.Waker,
 ) -> (TurnResult, u64) needs {
     desktop.Backend,
@@ -1723,7 +1750,8 @@ priv fn exec_turn(
             }
             let skill_cat = lp.skill_catalog.clone()
             provide { ManualFiles(skill_cat) } {
-                provide { Approver.Ui(approve_sink, reply_slot, waker_approve, next_qid, cancel_req, mode_now, wait_ns) } {
+                let chat = lp.store_session.meta.id.clone()
+                provide { Approver.Ui(approve_sink, reply_slot, waker_approve, next_qid, cancel_req, mode_now, wait_ns, chat, grants) } {
                     result = Loop.run_turn(mut lp, prompt)
                 }
             }
@@ -2043,6 +2071,7 @@ priv fn ui_worker_loop(
     move csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
     move cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
     move next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
+    move grants: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     move mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>>,
     move queued: Queued,
     settings_init: config.Settings,
@@ -2172,7 +2201,7 @@ priv fn ui_worker_loop(
                         set_csrc_slot(csrc_slot, .Some(move csrc))
                         let had = std.mem.replace(mut lp.queued, queued.share())
                         clear_reply_slot(rep_sink_slot)
-                        let (result, dur) = exec_turn(mut lp, prompt, ui_sink, rep_sink_slot.share(), move csrc_task, next_qid, cancel_req, mode_now, waker)
+                        let (result, dur) = exec_turn(mut lp, prompt, ui_sink, rep_sink_slot.share(), move csrc_task, next_qid, cancel_req, mode_now, grants, waker)
                         // The waiting messages belong to the screen: a model switch must
                         // not close them with this loop.
                         Queued.release(std.mem.replace(mut lp.queued, move had))
@@ -2952,6 +2981,7 @@ priv fn ui_worker_loop(
     release_csrc_slot(move csrc_slot)
     std.sync.Shared.release_mutex(move cancel_req)
     std.sync.Shared.release_mutex(move next_qid)
+    std.sync.Shared.release_mutex(move grants)
     Queued.release(move queued)
     std.sync.Shared.release_mutex(move mode_now)
     match move lp_opt {
@@ -3787,6 +3817,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     let cancel_req: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
     let next_qid: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
     let mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>> = std.sync.Shared.new_mutex<config.Mode>(settings.mode)
+    let grants: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>(Vec.new())
     let queued = Queued.new()
     let sys_ch = std.sync.Channel.new<SysJob>(8u64)
     let sys_sink = sys_ch.sink()
@@ -3887,6 +3918,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
             let w_cs = csrc_slot.share()
             let w_cr = cancel_req.share()
             let w_qid = next_qid.share()
+            let w_grants = grants.share()
             let w_orch_inbox = orch_bridge_for_worker.inbox.share()
             let w_mode = mode_now.share()
             let w_queued = queued.share()
@@ -3900,6 +3932,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                 move w_cs,
                 move w_cr,
                 move w_qid,
+                move w_grants,
                 move w_mode,
                 move w_queued,
                 settings_w,
@@ -6842,6 +6875,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     std.sync.Shared.release_mutex(move signin_quit)
     std.sync.Shared.release_mutex(move cancel_req)
     std.sync.Shared.release_mutex(move next_qid)
+    std.sync.Shared.release_mutex(move grants)
     std.sync.Shared.release_mutex(move mode_now)
     std.sync.Shared.release_mutex_with(move lp_init_slot) { move o =>
         match move o { .Some(lp) => close_loop_session(move lp), .None => {} }
