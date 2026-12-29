@@ -94,6 +94,80 @@ layer CancelOnFirstChunk(move tok: std.tasks.CancelToken): transport.Transport n
     ..
 }
 
+service FinishControl {
+    fn reset();
+    fn finishes() -> u64;
+    fn fail_next(exit_code: i32, stderr: str);
+}
+
+struct FinishState {
+    finishes: u64
+    force_fail: bool
+    exit_code: i32
+    stderr: str
+}
+
+priv fn empty_finish_state() -> FinishState {
+    FinishState { finishes: 0, force_fail: false, exit_code: 0, stderr: "" }
+}
+
+layer TrackedTransport: transport.Transport, FinishControl needs { transport.Transport } {
+    let state: std.sync.Shared<std.sync.Mutex<FinishState>> =
+        std.sync.Shared.new_mutex<FinishState>(empty_finish_state())
+    fn start(req: transport.Request, options: transport.Options) -> transport.Exchange fails { transport.Error } {
+        transport.Transport.start(req, options)?
+    }
+    fn cancel(move ex: transport.Exchange) {
+        transport.Transport.cancel(move ex)
+    }
+    fn read_head(mut ex: transport.Exchange) -> transport.ResponseHead fails { transport.Error } {
+        transport.Transport.read_head(mut ex)?
+    }
+    fn read_body_some(mut ex: transport.Exchange, mut into: std.bytes.Bytes) -> u64 fails { transport.Error } {
+        transport.Transport.read_body_some(mut ex, mut into)?
+    }
+    fn read_body_within(mut ex: transport.Exchange, mut into: std.bytes.Bytes, timeout_ns: u64) -> u64 fails { transport.Error } {
+        transport.Transport.read_body_within(mut ex, mut into, timeout_ns)?
+    }
+    fn finish(move ex: transport.Exchange) -> transport.Finished fails { transport.Error } {
+        let outcome = transport.Transport.finish(move ex)?
+        let should_fail = std.sync.Shared.with_mutex<FinishState, bool>(state, |mut s: FinishState| {
+            s.finishes += 1u64
+            if s.force_fail {
+                s.force_fail = false
+                true
+            } else {
+                false
+            }
+        })
+        let code = std.sync.Shared.with_mutex<FinishState, i32>(state, |mut s: FinishState| s.exit_code)
+        let err = std.sync.Shared.with_mutex<FinishState, str>(state, |mut s: FinishState| s.stderr.clone())
+        if should_fail {
+            let forced = transport.Finished { ok: false, exit_code: code, stderr: err }
+            return forced
+        }
+        outcome
+    }
+    fn reset() {
+        std.sync.Shared.with_mutex<FinishState, ()>(state, |mut s: FinishState| {
+            s.finishes = 0
+            s.force_fail = false
+            s.exit_code = 0
+            s.stderr = "".clone()
+        })
+    }
+    fn finishes() -> u64 {
+        std.sync.Shared.with_mutex<FinishState, u64>(state, |mut s: FinishState| s.finishes)
+    }
+    fn fail_next(exit_code: i32, stderr: str) {
+        std.sync.Shared.with_mutex<FinishState, ()>(state, |mut s: FinishState| {
+            s.force_fail = true
+            s.exit_code = exit_code
+            s.stderr = stderr.clone()
+        })
+    }
+}
+
 // --- Helpers ---
 
 priv fn make_provider(name: str, w: core.Wire, url: str, key: str) -> Provider {
@@ -731,6 +805,31 @@ test "dropped connection before any event retries; after an event it never retri
         assert reply4.attempts == 2
         assert events4 == anthropic_events()
         assert transport.FakeControl.requests().len() == 2
+    }
+}
+
+test "oversized error body is cancelled instead of drained on finish" {
+    provide { std.sys.MemFs(), TestProcess, transport.Transport.Fake, TrackedTransport, std.sys.Clock.Test, std.sys.Env.Test, wire.MediaSource.Empty } {
+        let p = make_provider("openrouter", core.Wire.OpenAiChat, "https://openrouter.test/api/v1", FAKE_OPENROUTER_KEY)
+        let body = std.bytes.Bytes.with_capacity(70_000u64)
+        body.push_str("{\"error\":{\"message\":\"")
+        let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        while body.len() < 70_000u64 {
+            body.push_str(chunk)
+        }
+        body.push_str("\"}}")
+        transport.FakeControl.reset()
+        FinishControl.reset()
+        transport.FakeControl.push(json_response(500, body.to_str() ?? ""))
+        let got = try stream_with(p, simple_request("openrouter-test/model"), .None, RetryPolicy.none(), { move _ => () })
+        match move got {
+            .Ok(_) => assert false,
+            .Err(e) => match e {
+                Error.Http { status, .. } => assert status == 500u64,
+                _ => assert false,
+            },
+        }
+        assert FinishControl.finishes() == 0u64
     }
 }
 
