@@ -199,3 +199,198 @@ test "a start given up on keeps its row once the engine has it, and only then" {
         }
     }
 }
+
+test "built-in subagent worktree_note and wait_block formatting" {
+    let wt = SubagentEntry { id: "sa-1", name: "work-1", kind: "work", worktree: true, integration: "merged branch bloodrun/x into main", state: .Done, final_text: "ok" }
+    let ro = SubagentEntry { id: "sa-2", name: "work-2", kind: "work", worktree: false, shared_editor: false, state: .Done, final_text: "ok" }
+    let sh = SubagentEntry { id: "sa-3", name: "work-3", kind: "work", worktree: false, shared_editor: true, state: .Done, final_text: "ok" }
+    assert subagent_view_task(wt.clone(), 0u64).worktree_note == "own worktree"
+    assert subagent_view_task(ro.clone(), 0u64).worktree_note == "shared folder, read-only"
+    assert subagent_view_task(sh.clone(), 0u64).worktree_note == "shared folder"
+    assert subagent_wait_block(wt).ends_with("merged branch bloodrun/x into main")
+    assert !subagent_wait_block(ro).ends_with("\n")
+}
+
+test "built-in work subagent uses worktree in git repo, read-only when worktree=false, shared editor outside git" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Approver.RefuseWorker } {
+        let tmp = std.r#test.TempDir.with_prefix("br-sa-wt-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let plain_dir = std.sys.Fs.resolve(tmp.path().clone())?
+
+        // Non-git folder: editing subagent gets shared_editor=true, worktree=false.
+        let (lp_plain, _) = make_loop(plain_dir, std.path.join(plain_dir, "sessions"), .FullAuto, [], 10u64)?
+        defer close_loop_session(move lp_plain)
+        let ch_plain = std.sync.Channel.new<SubagentCommand>(8u64)
+        match move std.mem.replace(mut lp_plain.subagent_cmds, .Some(ch_plain.sink())) {
+            .Some(old) => std.sync.Sink.release(move old),
+            .None => {},
+        }
+        let r_plain = run_agent_tool(mut lp_plain, "p1", r#"{"action":"start","kind":"work","task":"edit here"}"#)
+        assert r_plain.ok
+        let rows_plain = subagent_snapshot(lp_plain.subagent_shared)
+        assert rows_plain.len() == 1u64
+        assert !rows_plain[0].worktree
+        assert rows_plain[0].shared_editor
+        let r_plain_ro = run_agent_tool(mut lp_plain, "p2", r#"{"action":"start","kind":"work","worktree":false,"task":"read only"}"#)
+        assert r_plain_ro.ok
+        let rows_plain2 = subagent_snapshot(lp_plain.subagent_shared)
+        assert !rows_plain2[1].worktree
+        assert !rows_plain2[1].shared_editor
+        let _ = std.sync.Channel.try_recv(ch_plain)
+        let _ = std.sync.Channel.try_recv(ch_plain)
+        std.sync.Channel.release(move ch_plain)
+
+        // Git repo: editing subagent defaults to worktree=true; worktree=false sets read_only=true.
+        let root = ou_new_root("sawtgit")?
+        defer ou_rm_tree(root)
+        let fixture = ou_setup(root, ["fake-a"])?
+        let (lp_git, _) = make_loop(fixture.repo, std.path.join(root, "sessions"), .FullAuto, [], 10u64)?
+        defer close_loop_session(move lp_git)
+        let ch_git = std.sync.Channel.new<SubagentCommand>(8u64)
+        match move std.mem.replace(mut lp_git.subagent_cmds, .Some(ch_git.sink())) {
+            .Some(old) => std.sync.Sink.release(move old),
+            .None => {},
+        }
+        let r_wt = run_agent_tool(mut lp_git, "g1", r#"{"action":"start","kind":"work","task":"edit in wt"}"#)
+        assert r_wt.ok
+        let r_ro = run_agent_tool(mut lp_git, "g2", r#"{"action":"start","kind":"work","worktree":false,"task":"look only"}"#)
+        assert r_ro.ok
+        let rows_git = subagent_snapshot(lp_git.subagent_shared)
+        assert rows_git[0].worktree && !rows_git[0].shared_editor
+        assert !rows_git[1].worktree && !rows_git[1].shared_editor
+        match std.sync.Channel.try_recv(ch_git) {
+            .Ok(SubagentCommand.Job { job }) => {
+                assert job.worktree && !job.read_only
+            },
+            _ => { assert false },
+        }
+        match std.sync.Channel.try_recv(ch_git) {
+            .Ok(SubagentCommand.Job { job }) => {
+                assert !job.worktree && job.read_only
+            },
+            _ => { assert false },
+        }
+        std.sync.Channel.release(move ch_git)
+    }
+}
+
+priv struct BringTestState {
+    mode: config.Mode
+    bring_verdict: Verdict
+    bring_asked: u64 = 0u64
+    bring_args: Vec<str> = []
+}
+
+priv layer Approver.BringTest(st: std.sync.Shared<std.sync.Mutex<BringTestState>>): Approver {
+    fn decide(req: ApprovalRequest) -> bool {
+        let _ = req
+        true
+    }
+    fn has_user() -> bool { true }
+    fn mode() -> Option<config.Mode> {
+        let s = st.share()
+        let out = std.sync.Shared.with_mutex<BringTestState, config.Mode>(s, { mut state => state.mode })
+        std.sync.Shared.release_mutex(move s)
+        .Some(out)
+    }
+    fn ask(req: ApprovalRequest) -> Verdict {
+        if req.name == "Bring in subagent changes" {
+            let s = st.share()
+            let out = std.sync.Shared.with_mutex<BringTestState, Verdict>(s, { mut state =>
+                state.bring_asked += 1u64
+                state.bring_args.push(req.args.clone())
+                state.bring_verdict.clone()
+            })
+            std.sync.Shared.release_mutex(move s)
+            return out
+        }
+        Verdict.Allow
+    }
+}
+
+priv fn run_builtin_edit_case(mode: config.Mode, bring_verdict: Verdict) -> (bool, str, u64, Vec<str>, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.tasks.Tasks, transport.Transport, transport.FakeControl, wire.MediaSource, tools.VirtualFiles } {
+    let st = std.sync.Shared.new_mutex<BringTestState>(BringTestState { mode, bring_verdict: bring_verdict.clone() })
+    defer std.sync.Shared.release_mutex(move st)
+    let st_layer = st.share()
+    defer std.sync.Shared.release_mutex(move st_layer)
+    let st_check = st.share()
+    defer std.sync.Shared.release_mutex(move st_check)
+    provide { Approver.BringTest(st_layer) } {
+        let root_res = try { ou_new_root("sabring")? }
+        let .Ok(root) = root_res else { return (false, "", 0u64, [], "ou_new_root failed") }
+        defer ou_rm_tree(root)
+        let fix_res = try { ou_setup(root, ["fake-a"])? }
+        let .Ok(fixture) = fix_res else { return (false, "", 0u64, [], "ou_setup failed") }
+        let lp_res = try { make_loop(fixture.repo, std.path.join(root, "sessions"), mode, [], 10u64)? }
+        let .Ok((lp, _)) = lp_res else { return (false, "", 0u64, [], "make_loop failed") }
+        defer close_loop_session(move lp)
+        // Drive the child subagent: write a file, then finish.
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("sa-w1", "write", "{\"path\":\"from-subagent.txt\",\"content\":\"hello from worktree\\n\"}", "msg_sa_w1")))
+        transport.FakeControl.push(sse(200, done_sse("Done editing.")))
+        let cmd_ch = std.sync.Channel.new<SubagentCommand>(16u64)
+        let cmd_sink = cmd_ch.sink()
+        match move std.mem.replace(mut lp.subagent_cmds, .Some(cmd_sink.share())) {
+            .Some(old) => std.sync.Sink.release(move old),
+            .None => {},
+        }
+        let waited_text = ""
+        let exists_after = false
+        let content_after = ""
+        let sh_for_coord = lp.subagent_shared.share()
+        let sink_for_coord = lp.sink.share()
+        scope {
+            let coord = fork {
+                subagent_coordinator(cmd_ch, sh_for_coord.share(), sink_for_coord.share())
+            }
+            let started = run_agent_tool(mut lp, "start1", r#"{"action":"start","kind":"work","task":"create from-subagent.txt"}"#)
+            assert started.ok
+            let waited = run_agent_tool(mut lp, "wait1", r#"{"action":"wait","timeout_ms":30000}"#)
+            assert waited.ok
+            waited_text = waited.text.clone()
+            let _ = cmd_sink.try_send(SubagentCommand.Shutdown)
+            std.sync.Sink.release(move cmd_sink)
+            match std.tasks.Task.join(move coord) { .Ok(_) => {}, .Err(_) => {} }
+        }
+        std.sync.Shared.release_mutex(move sh_for_coord)
+        std.sync.Sink.release(move sink_for_coord)
+        std.sync.Channel.release(move cmd_ch)
+        let out_path = std.path.join(fixture.repo, "from-subagent.txt")
+        exists_after = std.sys.Fs.exists(out_path) ?? false
+        if exists_after {
+            content_after = std.sys.Fs.read_text(out_path) ?? ""
+        }
+        let (asked, seen_args) = std.sync.Shared.with_mutex<BringTestState, (u64, Vec<str>)>(st_check, { mut s =>
+            (s.bring_asked, s.bring_args.clone())
+        })
+        (exists_after, content_after, asked, seen_args, waited_text)
+    }
+}
+
+test "editing built-in subagent brings changes in automatically in FullAuto and asks in Ask mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty } {
+        provide { std.sys.Env.Snapshot } {
+            // FullAuto: change appears in project without asking.
+            let (auto_exists, auto_content, auto_asked, _, auto_wait) = run_builtin_edit_case(config.Mode.FullAuto, Verdict.Deny)
+            assert auto_exists
+            assert auto_content == "hello from worktree\n"
+            assert auto_asked == 0u64
+            assert auto_wait.contains("merged branch")
+
+            // Ask + Deny: user is asked with diff, change does not appear in project.
+            let (deny_exists, _, deny_asked, deny_args, deny_wait) = run_builtin_edit_case(config.Mode.Ask, Verdict.Deny)
+            assert !deny_exists
+            assert deny_asked == 1u64
+            assert deny_args[0].contains("from-subagent.txt")
+            assert deny_wait.contains("Changes kept in")
+
+            // Ask + Allow: user is asked with diff, change appears in project after approval.
+            let (allow_exists, allow_content, allow_asked, allow_args, allow_wait) = run_builtin_edit_case(config.Mode.Ask, Verdict.Allow)
+            assert allow_exists
+            assert allow_content == "hello from worktree\n"
+            assert allow_asked == 1u64
+            assert allow_args[0].contains("from-subagent.txt")
+            assert allow_wait.contains("merged branch")
+        }
+    }
+}

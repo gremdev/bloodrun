@@ -176,6 +176,12 @@ pub fn tree_repo_lock_path(m: TreeManager) -> str {
     path_join(m.common_dir, "bloodrun-worktrees.lock")
 }
 
+/// Separate directory from `common_dir` so holding the review lock does not
+/// flock the same directory inode as `tree_repo_lock_path`.
+pub fn tree_review_lock_path(m: TreeManager) -> str {
+    path_join(path_join(m.common_dir, "bloodrun-review-lock"), "review.lock")
+}
+
 fn tw_rev_parse_path(ctx: GitCtx, cwd: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { TreeError } {
     let p = ctx.git_text(cwd, args, true)?
     if p.is_empty() {
@@ -321,7 +327,7 @@ pub fn TreeManager.get_info(m: TreeManager, task_id: str) -> Option<WorktreeInfo
 /// Creates an isolated git worktree on branch `bloodrun/<task_id>` outside the
 /// main working tree. Idempotent across crashes: an already-registered worktree
 /// is returned; an existing branch is attached, never reset or deleted.
-pub fn TreeManager.create_worktree(mut m: TreeManager, task_id: str) -> WorktreeInfo needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TreeError } {
+pub fn TreeManager.create_worktree(mut m: TreeManager, task_id: str, seed: bool = false) -> WorktreeInfo needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TreeError } {
     if !valid_tree_task_id(task_id) {
         fail terr(.InvalidArg, "invalid task id '${task_id}': use 1-80 ASCII letters, digits, '_' or '-'")
     }
@@ -482,10 +488,44 @@ pub fn TreeManager.create_worktree(mut m: TreeManager, task_id: str) -> Worktree
     tree_step(mut m, "git-worktree-added")?
     let resolved_path = std.path.resolve(default_path) catch { std.sys.IoError { .. } => default_path }
     info.path = resolved_path
+    if seed {
+        let seed_ctx = tree_temporary_index(m, task_id)
+        let index = path_join(tree_journal_dir(m), "${task_id}.index")
+        defer { std.sys.Fs.remove(index) ?? () }
+        let user_index = path_join(m.git_dir, "index")
+        if std.sys.Fs.exists(user_index) ?? false {
+            std.sys.Fs.copy_file(user_index, index) catch { e => fail tw_io_err(e) }
+        } else if base_commit is .Some(base) {
+            seed_ctx.git_ok(m.repo_root, ["read-tree", base.clone()], false)?
+        }
+        seed_ctx.git_ok(m.repo_root, ["-c", "core.splitIndex=false", "add", "-A"], false)?
+        let tree = seed_ctx.git_text(m.repo_root, ["write-tree"], false)?
+        let baseline = if base_commit is .Some(base) { m.ctx.git_text(m.repo_root, ["rev-parse", "${base}^{tree}"], true)? } else { m.ctx.git_text(m.repo_root, ["mktree"], false)? }
+        if tree != baseline {
+            let seeded = tree_commit(m, tree, base_commit, "Bloodrun subagent starting files")?
+            m.ctx.git_ok(info.path, ["read-tree", "--reset", "-u", seeded.clone()], false)?
+            m.ctx.git_ok(info.path, ["update-ref", bref, seeded.clone(), base_commit ?? ""], false)?
+            info.seed_commit = .Some(seeded)
+        }
+    }
     let jdone = TreeJournal { task_id: task_id.clone(), info: info.clone(), phase: "created", updated_ms: tree_now_ms() }
     tree_save_journal(m, jdone)?
     tree_step(mut m, "journal-created")?
     return info
+}
+
+priv fn tree_temporary_index(m: TreeManager, task_id: str) -> GitCtx {
+    let ctx = m.ctx.clone()
+    ctx.env = put_env_entry(move ctx.env, "GIT_INDEX_FILE", path_join(tree_journal_dir(m), "${task_id}.index"))
+    ctx
+}
+
+priv fn tree_commit(m: TreeManager, tree: str, parent: Option<str>, message: str) -> str needs { std.sys.Process } fails { TreeError } {
+    let args: Vec<str> = ["commit-tree", tree.clone()]
+    if parent is .Some(p) { args.push("-p"); args.push(p.clone()) }
+    args.push("-m")
+    args.push(message.clone())
+    m.ctx.git_text(m.repo_root, args, false)?
 }
 
 fn tw_cleanup_failed_create(m: TreeManager, task_id: str, branch: str, wt_path: str, created_branch_here: bool, branch_expected_tip: Option<str>) -> () needs { std.sys.Process, std.sys.Fs } {
@@ -633,10 +673,12 @@ fn tree_write_phase(m: TreeManager, j_opt: Option<TreeJournal>, phase: str, tip:
 /// tree for unborn/unrelated roots), writes the full patch to a file outside
 /// both worktrees, and returns bounded preview + changed file names.
 pub fn tree_compute_diff(m: TreeManager, task_id: str, wt_path: str, tip: str) -> WorktreeDiff needs { std.sys.Process, std.sys.Fs } fails { TreeError } {
-    let base: Option<str> = match git_head(m.repo_root, m.ctx) {
+    let j = tree_load_journal(m, task_id)?
+    let seed: Option<str> = if j is .Some(rec) { rec.info.seed_commit.clone() } else { .None }
+    let base: Option<str> = if seed.is_some() { seed } else { match git_head(m.repo_root, m.ctx) {
         .Some(mh) => git_merge_base(m.repo_root, mh, tip, m.ctx),
         .None => .None,
-    }
+    } }
     let base_tree: str = match base {
         .Some(b) => b.clone(),
         .None => m.ctx.git_text(m.repo_root, ["mktree"], false)?, // empty stdin -> empty tree object written
@@ -664,6 +706,20 @@ pub fn tree_compute_diff(m: TreeManager, task_id: str, wt_path: str, tip: str) -
         changed: !files.is_empty(),
         preview_truncated: patch_r.stdout_text().len() > m.ctx.policy.preview_bytes || patch_r.out_capped,
     }
+}
+
+// Build a merge tip containing only the worker delta. A change that needs
+// the user's starting edits cannot be applied independently and stays in the worktree.
+priv fn tree_unseed_tip(m: TreeManager, task_id: str, info: WorktreeInfo, patch: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { TreeError } {
+    let ctx = tree_temporary_index(m, task_id)
+    let index = path_join(tree_journal_dir(m), "${task_id}.index")
+    defer { std.sys.Fs.remove(index) ?? () }
+    let args: Vec<str> = if info.base_commit is .Some(base) { ["read-tree", base.clone()] } else { ["read-tree", "--empty"] }
+    ctx.git_ok(m.repo_root, args, false)?
+    let applied = ctx.run_git(m.repo_root, ["apply", "--cached", "--3way", patch.clone()], false)
+    if !applied.ok { return .None }
+    let tree = ctx.git_text(m.repo_root, ["write-tree"], false)?
+    .Some(tree_commit(m, tree, info.base_commit, "Bloodrun worker snapshot")?)
 }
 
 pub fn TreeManager.show_diff(m: TreeManager, task_id: str) -> WorktreeDiff needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TreeError } {
@@ -761,7 +817,15 @@ pub fn TreeManager.remove_worktree(mut m: TreeManager, task_id: str) -> RemoveRe
     if !dirty.paths.is_empty() {
         return RemoveReport { removed: false, branch_kept: true, reason: "worktree ${wt_path} has unsaved changes (${std.text.join(dirty.paths, ", ")}); worktree and branch kept unchanged" }
     }
-    if !git_is_ancestor(m.repo_root, tip, main_head_s, m.ctx) {
+    let already_in_main = git_is_ancestor(m.repo_root, tip, main_head_s, m.ctx)
+    let seeded_done = match j_opt {
+        .Some(j) => match j.info.seed_commit {
+            .Some(seed) => tip == seed || (j.phase == "merge_finished" && !j.merge_target.is_empty() && git_is_ancestor(m.repo_root, j.merge_target, main_head_s, m.ctx)),
+            .None => false,
+        },
+        .None => false,
+    }
+    if !already_in_main && !seeded_done {
         return RemoveReport { removed: false, branch_kept: true, reason: "branch ${branch} is not yet in main HEAD (work has not been brought in); keeping worktree and branch so no work is lost" }
     }
     tree_step(mut m, "before-worktree-remove")?

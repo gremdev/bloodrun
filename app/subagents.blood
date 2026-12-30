@@ -13,16 +13,13 @@ pub const SUBAGENT_MAX_STORED: u64 = 50u64
 pub const SUBAGENT_STEPS_KEEP: u64 = 120u64
 pub const SUBAGENT_STEP_CHARS: u64 = 320u64
 
-pub const AGENT_DESCRIPTION: str = "Run subagents (start/wait/message/stop/list/config) for parallel work instead of bloodrun -p or outside agents unless named. Use config with max_concurrent (1-16) to inspect or change concurrency."
+pub const AGENT_DESCRIPTION: str = "Editing subagents use separate Git worktrees. Set worktree=false for read-only access. Run subagents (start/wait/message/stop/list/config) for parallel work instead of bloodrun -p or outside agents unless named. Use config with max_concurrent (1-16) to inspect or change concurrency."
 
-pub const AGENT_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["start","wait","message","stop","list","config"]},"task":{},"kind":{},"model":{},"id":{},"text":{},"timeout_ms":{"type":"integer"},"max_concurrent":{"type":"integer"}},"required":["action"]}"#
+pub const AGENT_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["start","wait","message","stop","list","config"]},"task":{},"kind":{},"model":{},"worktree":{"type":"boolean"},"id":{},"text":{},"timeout_ms":{"type":"integer"},"max_concurrent":{"type":"integer"}},"required":["action"]}"#
 
 pub fn agent_definition(external: bool = false) -> tools.ToolDef {
-    if external {
-        let schema = AGENT_SCHEMA.replace("\"model\":{}", "\"model\":{},\"harness\":{\"type\":\"string\"},\"worktree\":{\"type\":\"boolean\"}")
-        return tools.ToolDef { name: AGENT_TOOL_NAME, description: "${AGENT_DESCRIPTION} Start with a harness ID for an external worker; worktree=false shares the folder read-only.", parameters: schema }
-    }
-    tools.ToolDef { name: AGENT_TOOL_NAME, description: AGENT_DESCRIPTION, parameters: AGENT_SCHEMA }
+    let schema = if external { AGENT_SCHEMA.replace("\"model\":{}", "\"model\":{},\"harness\":{\"type\":\"string\"}") } else { AGENT_SCHEMA }
+    tools.ToolDef { name: AGENT_TOOL_NAME, description: if external { "${AGENT_DESCRIPTION} Use harness for an external worker." } else { AGENT_DESCRIPTION }, parameters: schema }
 }
 
 /// One built-in or user-defined subagent kind.
@@ -320,6 +317,9 @@ pub struct SubagentEntry {
     pub kind: str = "",
     pub model: str = "",
     pub task: str = "",
+    pub worktree: bool = false,
+    pub shared_editor: bool = false,
+    pub integration: str = "",
     pub state: core.AgentState = .Queued,
     pub activity: str = "",
     pub steps: Vec<str> = [],
@@ -759,7 +759,7 @@ pub fn subagent_view_task(e: SubagentEntry, now_ms: u64) -> bloodrun_tui.AgentsV
         spend_used_label: spent,
         spend_limit_label: "",
         memory_label: "",
-        worktree_note: "same workspace",
+        worktree_note: if e.worktree { "own worktree" } else if e.shared_editor { "shared folder" } else { "shared folder, read-only" },
         check_command: "",
         stop_cascade: [],
     }
@@ -810,7 +810,8 @@ pub fn subagent_wait_block(e: SubagentEntry) -> str {
         body
     }
     let path_line = if !e.final_file.is_empty() { "\nfull answer: ${e.final_file}" } else { "" }
-    "${e.id} ${e.name} ${st} (${cap_text_chars(trim_step_line(e.task.clone()), 80u64)})\n${capped}${path_line}"
+    let int_line = if !e.integration.is_empty() { "\n${e.integration}" } else { "" }
+    "${e.id} ${e.name} ${st} (${cap_text_chars(trim_step_line(e.task.clone()), 80u64)})\n${capped}${path_line}${int_line}"
 }
 
 // --- Subagent runtime ------------------------------------------------------
@@ -824,6 +825,7 @@ pub struct SubagentJob {
     pub system_extra: str,
     pub tools: Vec<wire.Tool>,
     pub read_only: bool,
+    pub worktree: bool,
     pub root: str,
     pub parent_sid: str,
     pub cwd: str,
@@ -978,11 +980,16 @@ priv fn subagent_acquire_slot(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>
                 return false
             }
             let is_first = false
+            let shared_busy = false
+            for row in s.entries {
+                if row.shared_editor && !row.thread_done && row.state != .Queued { shared_busy = true }
+            }
             for e in s.entries {
                 if e.id == id {
                     if e.state == .Stopped {
                         return false
                     }
+                    if e.shared_editor && shared_busy { return false }
                     if e.state == .Queued {
                         is_first = true
                     }
@@ -1088,6 +1095,80 @@ priv fn subagent_worker(
     std.sync.Shared.release_mutex(move sh)
 }
 
+priv fn subagent_integrate(mut tm: agents.TreeManager, tree_id: str, name: str, mode: config.Mode) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Approver } {
+    let path = tm.worktree_path_for(tree_id)
+    let lock_path = agents.tree_review_lock_path(tm)
+    let fd = loop {
+        if std.tasks.scope_cancelled() { return "Changes kept in ${path}" }
+        let lock = agents.tree_try_lock(lock_path) catch { e => return "${e.message}. Changes kept in ${path}" }
+        match move lock {
+            .Some(handle) => break handle,
+            .None => std.sys.Clock.sleep(std.time.millis(50)),
+        }
+    }
+    defer agents.tree_unlock(move fd)
+    let tip: Option<str> = .None
+    let snap_err = ""
+    let snap_ok = false
+    for _ in 0..80u64 {
+        if std.tasks.scope_cancelled() { return "Changes kept in ${path}" }
+        match try { tm.snapshot(tree_id)? } {
+            .Ok(t) => { tip = t; snap_ok = true; break },
+            .Err(e) => {
+                snap_err = e.message.clone()
+                if e.kind != agents.TreeErrorKind.Busy { break }
+                std.sys.Clock.sleep(std.time.millis(50))
+            },
+        }
+    }
+    if !snap_ok { return "${snap_err}. Changes kept in ${path}" }
+    if tip.is_none() { return "No changes to bring in." }
+    let diff = tm.show_diff(tree_id) catch { e => return "${e.message}. Changes kept in ${path}" }
+    if !diff.changed {
+        let _ = tm.remove_worktree(tree_id) ?? agents.RemoveReport { removed: false, branch_kept: true, reason: "" }
+        return "No changes to bring in."
+    }
+    let args = "${diff.stat}\n${diff.patch_preview}\nFull patch: ${diff.patch_path}"
+    if (Approver.mode() ?? mode) != .FullAuto {
+        if !Approver.has_user() { return "Review required. Changes kept in ${path}. Full patch: ${diff.patch_path}" }
+        let verdict = Approver.ask(ApprovalRequest { id: "bring-${tree_id}", name: "Bring in subagent changes", args: args.clone(), why: "Apply these changes to the project?", agent: name.clone(), as_is: true })
+        if verdict != .Allow && verdict != .AllowAlways { return "Changes kept in ${path}" }
+    }
+    let result_opt: Option<agents.BringReport> = .None
+    let bring_err = ""
+    for _ in 0..80u64 {
+        if std.tasks.scope_cancelled() { return "Changes kept in ${path}" }
+        match try { tm.bring_in(tree_id, agents.BringOptions {})? } {
+            .Ok(rep) => {
+                if rep.outcome == .Busy {
+                    std.sys.Clock.sleep(std.time.millis(50))
+                    continue
+                }
+                result_opt = .Some(rep)
+                break
+            },
+            .Err(e) => {
+                bring_err = e.message.clone()
+                if e.kind != agents.TreeErrorKind.Busy { break }
+                std.sys.Clock.sleep(std.time.millis(50))
+            },
+        }
+    }
+    let .Some(result) = result_opt else {
+        return "${if bring_err.is_empty() { "repository stayed busy" } else { bring_err }}. Changes kept in ${path}"
+    }
+    if result.outcome == .Conflict || result.outcome == .LocalChangesConflict {
+        if Approver.has_user() {
+            let _ = Approver.ask(ApprovalRequest { id: "conflict-${tree_id}", name: "Subagent changes need review", args, why: result.reason.clone(), agent: name.clone(), as_is: true })
+        }
+    }
+    if result.outcome == .Merged || result.outcome == .AlreadyMerged {
+        let _ = tm.remove_worktree(tree_id) ?? agents.RemoveReport { removed: false, branch_kept: true, reason: "" }
+        return result.reason.clone()
+    }
+    "${result.reason} Changes kept in ${path}"
+}
+
 priv fn subagent_run_one_job(
     move job: SubagentJob,
     move sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>,
@@ -1126,6 +1207,43 @@ priv fn subagent_run_one_job(
         return
     }
     subagent_emit(psink.share(), sh)
+    let tree_id = "builtin-${std.sys.Clock.now()}-${job.id}"
+    let manager: Option<agents.TreeManager> = if job.worktree {
+        let opened = try { agents.TreeManager.open(job.cwd, agents.TreeOptions { policy: agents.TreePolicy {} })? }
+        let .Ok(tm) = opened else {
+            subagent_child_failed(sh, job.id, "could not open the project worktree", move psink, true)
+            std.sync.Shared.release_mutex(move sh)
+            return
+        }
+        let created_info: Option<agents.WorktreeInfo> = .None
+        let create_err = ""
+        for _ in 0..80u64 {
+            if subagent_stop_requested(sh, job.id.clone()) {
+                create_err = "stopped before creating worktree"
+                break
+            }
+            match try { tm.create_worktree(tree_id, true)? } {
+                .Ok(info) => { created_info = .Some(info); break },
+                .Err(e) => {
+                    create_err = e.message.clone()
+                    if e.kind != agents.TreeErrorKind.Busy { break }
+                    std.sys.Clock.sleep(std.time.millis(50))
+                },
+            }
+        }
+        match created_info {
+            .Some(info) => {
+                job.cwd = info.path.clone()
+                job.system_extra.push("\nWork only in ${job.cwd}. This is your project folder.")
+            },
+            .None => {
+                subagent_child_failed(sh, job.id, create_err, move psink, true)
+                std.sync.Shared.release_mutex(move sh)
+                return
+            },
+        }
+        .Some(tm)
+    } else { .None }
     let store = session.Store.new(job.root.clone())
     let child_sid = "sa-${job.parent_sid}-${job.id}"
     let created: Result<session.Session, session.Error> = try { session.Store.create_subagent(store, child_sid.clone(), job.name.clone(), job.cwd.clone())? }
@@ -1251,7 +1369,6 @@ priv fn subagent_run_one_job(
         Queued.release(move queued)
     }
     session.remove_subagent_session(job.root.clone(), child_sid.clone())
-    subagent_release_slot(sh)
     let state = core.AgentState.Done
     let err_text = ""
     match result.outcome {
@@ -1269,6 +1386,14 @@ priv fn subagent_run_one_job(
             err_text = message.clone()
         },
     }
+    let integration = ""
+    if manager is .Some(tm) {
+        integration = "Changes kept in ${job.cwd}"
+        if state == .Done && !subagent_stop_requested(sh, job.id) {
+            integration = subagent_integrate(mut tm, tree_id, job.name, job.start_mode)
+        }
+    }
+    subagent_release_slot(sh)
     let final_full = if !result.text.is_empty() { result.text.clone() } else if !err_text.is_empty() { err_text.clone() } else { "" }
     let final_path = subagent_final_path(job.root.clone(), job.parent_sid.clone(), job.id.clone())
     let final_file_used = ""
@@ -1301,6 +1426,7 @@ priv fn subagent_run_one_job(
                 }
                 e.state = state
                 e.error = err_text.clone()
+                e.integration = integration.clone()
                 e.final_text = preview.clone()
                 e.final_file = final_file_used.clone()
                 e.activity = match state {
