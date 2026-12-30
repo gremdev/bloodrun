@@ -466,6 +466,9 @@ def reply(text=None, calls=(), usage=(1000, 50), cache_read=0, cost=None):
     return out
 
 
+TITLE_REQUEST = "Write a concise 3-6 word title for this coding chat."
+
+
 class LoopbackServer:
     def __init__(self):
         self.lock = threading.Lock()
@@ -515,9 +518,14 @@ class LoopbackServer:
                 ln = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(ln)
                 auth = self.headers.get("x-api-key") or self.headers.get("authorization") or ""
+                text = raw.decode("utf-8", "replace")
                 with srv_self.lock:
-                    srv_self.seen.append((auth, raw.decode("utf-8", "replace")))
-                    item = srv_self.queue.pop(0) if srv_self.queue else ("fast", reply("ok"))
+                    if TITLE_REQUEST in text:
+                        # Naming a chat runs beside the turn; keep it out of the script.
+                        item = ("fast", reply(""))
+                    else:
+                        srv_self.seen.append((auth, text))
+                        item = srv_self.queue.pop(0) if srv_self.queue else ("fast", reply("ok"))
                 kind, payload = item
                 if kind == "hold":
                     payload[0].wait(timeout=payload[2] if len(payload) > 2 else 15.0)
@@ -4727,6 +4735,126 @@ def enable_catalog(env):
     path = _cfg_path(env)
     txt = open(path).read().replace("catalog = false", "catalog = true")
     open(path, "w").write(txt)
+
+
+AGENT_FIXTURE = """#!/bin/sh
+echo "start $*" >> '{log}'
+echo $$ >> '{pids}'
+session="sess-$$"
+if [ "$1" = "--resume" ]; then session="$2"; fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"cancel"'*) printf '%s\\n' '{{"type":"Done","cancelled":true}}' ;;
+    *)
+      printf '%s\\n' "$line" >> '{log}'
+      printf '{{"type":"Session","id":"%s"}}\\n' "$session"
+      case "$line" in
+        *HOLD*) ;;
+        *) printf '%s\\n' '{{"type":"TextDelta","text":"FIXTURE_REPLY"}}' '{{"type":"Done","reason":"end_turn"}}' ;;
+      esac ;;
+  esac
+done
+"""
+
+
+def make_chat_agent(env, td, cid="fixbot"):
+    """A stand-in agent program that logs its starts and messages."""
+    log, pids = os.path.join(td, "agent.log"), os.path.join(td, "agent.pids")
+    cdir = os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "connectors", cid)
+    os.makedirs(cdir, exist_ok=True)
+    run = os.path.join(cdir, "fixture")
+    _write(run, AGENT_FIXTURE.format(log=log, pids=pids))
+    os.chmod(run, 0o755)
+    _write(os.path.join(cdir, "connector.toml"),
+           f'[connector]\nid = "{cid}"\nprogram = "{run}"\nspeaks = "jsonl"\nstart = []\nresume = ["--resume", "{{session}}"]\n')
+    _write(os.path.join(cdir, "map.lua"), """
+function map(line) return line end
+function prompt(text) return {type='prompt',text=text} end
+function cancel() return {type='cancel'} end
+""")
+    return log, pids
+
+
+def agents_alive(pids):
+    alive = []
+    for line in open(pids).read().split():
+        try:
+            os.kill(int(line), 0)
+            alive.append(line)
+        except OSError:
+            pass
+    return alive
+
+
+def pick_model(p, text):
+    p.send("\x0c")
+    assert p.wait_screen("Add an agent", 5.0) or p.wait_screen("fixbot", 2.0), p.screen_text()
+    p.send(text)
+    p.drain(0.4)
+    p.send("\r")
+
+
+def test_agent_program_in_chat(srv):
+    """An agent program answers in the chat, with and without an API model, and survives a restart."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port, with_provider=False)
+        log, pids = make_chat_agent(env, td)
+        p = PtyProc([], env, cwd=proj)
+        assert p.wait_screen("No model connected yet", 5.0), p.screen_text()
+        pick_model(p, "fixbot")
+        assert p.wait_screen("model: fixbot", 5.0), p.screen_text()
+        assert not os.path.exists(pids), "picking an agent must not start it"
+        p.send("hello agent\r")
+        assert p.wait_screen("FIXTURE_REPLY", 8.0), p.screen_text()
+        assert "hello agent" in open(log).read()
+        p.send("HOLD this\r")
+        assert wait_file_has(log, "HOLD this"), p.screen_text()
+        p.drain(0.3)
+        press_stop(p)
+        assert p.wait_screen("cancelled", 6.0), p.screen_text()
+        p.send("/quit\r")
+        p.wait_exit(6.0)
+        p.close()
+        assert agents_alive(pids) == [], "agent still running after quit"
+        p = PtyProc(["-c"], env, cwd=proj)
+        assert p.wait_screen("FIXTURE_REPLY", 8.0), p.screen_text()
+        p.send("after restart\r")
+        assert wait_file_has(log, "after restart", 8.0), p.screen_text()
+        assert "start --resume sess-" in open(log).read(), open(log).read()
+        p.drain(0.5)
+        p.send("/quit\r")
+        p.wait_exit(6.0)
+        p.close()
+        assert agents_alive(pids) == []
+        print("PASS agent-chat-without-api-model")
+
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port)
+        log, pids = make_chat_agent(env, td)
+        srv.set_script([("fast", reply("API_ONE"))])
+        base = len(srv.seen)
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("first question\r")
+        assert p.wait_screen("API_ONE", 8.0), p.screen_text()
+        pick_model(p, "fixbot")
+        assert p.wait_screen("model: fixbot", 5.0), p.screen_text()
+        p.send("second question\r")
+        assert p.wait_screen("FIXTURE_REPLY", 8.0), p.screen_text()
+        got = open(log).read()
+        assert "first question" in got and "API_ONE" in got and "second question" in got, got
+        pick_model(p, "m1")
+        assert p.wait_screen("model: local/m1", 5.0), p.screen_text()
+        srv.set_script([("fast", reply("API_TWO"))])
+        p.send("third question\r")
+        assert p.wait_screen("API_TWO", 8.0), p.screen_text()
+        last = srv.seen[-1][1]
+        assert len(srv.seen) > base and "second question" in last and "FIXTURE_REPLY" in last, last[-1500:]
+        assert agents_alive(pids) == [], "agent still running after switching away"
+        p.send("/quit\r")
+        p.wait_exit(6.0)
+        p.close()
+        print("PASS agent-chat-switching")
 
 
 def open_connect(p):
@@ -9589,6 +9717,7 @@ def main():
         ("test_config_warnings_start_headless_and_headless_docs", test_config_warnings_start_headless_and_headless_docs),
         ("test_full_auto_warning_modes_and_start_note", test_full_auto_warning_modes_and_start_note),
         ("test_agent_program_guard", test_agent_program_guard),
+        ("test_agent_program_in_chat", test_agent_program_in_chat),
         ("test_balance_error_message", test_balance_error_message),
         ("test_popups_never_stop_the_answer", test_popups_never_stop_the_answer),
     ]
