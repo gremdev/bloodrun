@@ -112,3 +112,90 @@ test "agent starts fixture workers and waits with a built-in result" {
         }
     }
 }
+
+/// Stands in for the engine until the start is queued: says yes to the check and
+/// takes the start up when `take` is set.
+priv fn sh_engine_then_esc(move inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>, take: bool) needs { std.sys.Clock } {
+    let deadline = std.perf.now_ns() + 10_000_000_000u64
+    while std.perf.now_ns() < deadline {
+        let seen = std.sync.Shared.with_mutex<OrchToolInbox, bool>(inbox, { mut bx =>
+            let seen = false
+            let started: Vec<str> = []
+            for it in mut bx.items {
+                let .Some(req) = it.request else { continue }
+                if req.op == "check" {
+                    it.done = true
+                    it.ok = true
+                } else {
+                    seen = true
+                    if take {
+                        it.claimed = true
+                        started.push(req.task_id.clone())
+                    }
+                }
+            }
+            for id in started { bx.starting.push(id.clone()) }
+            bx.workers_known = true
+            seen
+        })
+        if seen { break }
+        std.time.sleep(std.time.millis(2))
+    }
+    std.sync.Shared.release_mutex(move inbox)
+}
+
+/// Start a worker and press Esc once the start is queued.
+priv fn sh_start_then_esc(mut lp: Loop, move inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>, take: bool) -> tools.ToolResult needs { Approver, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let out = tools.result_ok("")
+    scope {
+        let tok = std.tasks.scope_token()
+        let esc = fork {
+            sh_engine_then_esc(inbox.share(), take)
+            std.tasks.CancelToken.cancel(tok)
+        }
+        out = run_agent_tool(mut lp, "c", r#"{"action":"start","harness":"fake-a","task":"look","worktree":false}"#)
+        match std.tasks.Task.join(move esc) { .Ok(_) => {}, .Err(_) => {} }
+    }
+    std.sync.Shared.release_mutex(move inbox)
+    out
+}
+
+test "a start given up on keeps its row once the engine has it, and only then" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Approver.RefuseWorker } {
+        let tmp = std.r#test.TempDir.with_prefix("br-sa-giveup-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path().clone())?
+        for take in [true, false] {
+            let (lp, _) = make_loop(root, std.path.join(root, "sessions"), .FullAuto, [], 10u64)?
+            defer close_loop_session(move lp)
+            lp.project_trusted = true
+            let inbox = std.sync.Shared.new_mutex<OrchToolInbox>(OrchToolInbox {})
+            defer std.sync.Shared.release_mutex(move inbox)
+            match move std.mem.replace(mut lp.orch_tool, .Some(OrchToolBridge { inbox: inbox.share() })) {
+                .Some(old) => orch_tool_bridge_close(move old),
+                .None => {},
+            }
+            let out = sh_start_then_esc(mut lp, inbox.share(), take)
+            assert !out.ok
+            let rows = subagent_snapshot(lp.subagent_shared)
+            if !take {
+                assert rows.is_empty()
+                continue
+            }
+            assert out.text.contains("may still start")
+            assert rows.len() == 1u64 && rows[0].external_task.starts_with("sa-worker-")
+            // Taken up but not listed yet: not treated as left over.
+            let listed = run_agent_tool(mut lp, "l", r#"{"action":"list"}"#)
+            assert listed.ok
+            assert !subagent_snapshot(lp.subagent_shared)[0].thread_done
+            let id = rows[0].external_task.clone()
+            std.sync.Shared.with_mutex<OrchToolInbox, ()>(inbox, { mut bx =>
+                bx.starting = []
+                bx.workers.insert(id.clone(), SubagentEntry { external_task: id.clone(), state: .Done, thread_done: true, final_text: "late result" })
+            })
+            let _ = run_agent_tool(mut lp, "l2", r#"{"action":"list"}"#)
+            let after = subagent_snapshot(lp.subagent_shared)
+            assert after[0].thread_done && after[0].final_text == "late result"
+        }
+    }
+}
