@@ -30,17 +30,16 @@ let kMaxRequestBytes = 262_144
 // MARK: - JSON helpers
 
 func sendJSON(_ fd: Int32, _ obj: [String: Any]) {
-    guard let data = try? JSONSerialization.data(withJSONObject: obj, options: []) else { return }
-    var line = data
+    guard var line = try? JSONSerialization.data(withJSONObject: obj, options: []) else { return }
     line.append(10)
-    let bytes = [UInt8](line)
-    var sent = 0
-    while sent < bytes.count {
-        let n = bytes[sent...].withUnsafeBytes { raw -> Int in
-            Darwin.write(fd, raw.baseAddress!, raw.count)
+    line.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var sent = 0
+        while sent < raw.count {
+            let n = Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
+            if n <= 0 { break }
+            sent += n
         }
-        if n <= 0 { break }
-        sent += n
     }
 }
 
@@ -389,11 +388,12 @@ func captureWindowImage(_ app: NSRunningApplication, title: String, windowFrame:
         }
         let base = displayContaining(wf)
         let info = windowDisplayInfo(frame: wf, base: base)
-        displayOut = info
+        let (capW, capH) = scaledDimensions(info.pixelWidth, info.pixelHeight, maxSide: 1280)
+        displayOut = DisplayInfo(id: info.id, frame: info.frame, pixelWidth: capW, pixelHeight: capH)
         let filter = SCContentFilter(desktopIndependentWindow: win)
         let cfg = SCStreamConfiguration()
-        cfg.width = info.pixelWidth
-        cfg.height = info.pixelHeight
+        cfg.width = capW
+        cfg.height = capH
         cfg.showsCursor = false
         cfg.captureResolution = .best
         SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) { img, shotErr in
@@ -560,6 +560,36 @@ let controlRoles: Set<String> = [
     "AXSearchField", "AXSplitter"
 ]
 
+let kWalkAttrs: CFArray = [
+    kAXRoleAttribute,
+    kAXSubroleAttribute,
+    kAXTitleAttribute,
+    kAXDescriptionAttribute,
+    kAXPositionAttribute,
+    kAXSizeAttribute,
+] as CFArray
+
+func axMultiString(_ vals: [AnyObject], _ index: Int) -> String {
+    guard index < vals.count else { return "" }
+    let v = vals[index]
+    if let s = v as? String { return s }
+    if let n = v as? NSNumber { return n.stringValue }
+    return ""
+}
+
+func axMultiFrame(_ vals: [AnyObject], _ posIdx: Int, _ sizeIdx: Int) -> CGRect? {
+    guard posIdx < vals.count, sizeIdx < vals.count else { return nil }
+    let posVal = vals[posIdx]
+    let sizeVal = vals[sizeIdx]
+    guard CFGetTypeID(posVal) == AXValueGetTypeID(),
+          CFGetTypeID(sizeVal) == AXValueGetTypeID() else { return nil }
+    var pt = CGPoint.zero
+    var sz = CGSize.zero
+    guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+          AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz) else { return nil }
+    return CGRect(origin: pt, size: sz)
+}
+
 func walkAX(_ root: AXUIElement, winFrame: CGRect?, maxDepth: Int, maxNodes: Int) -> (nodes: [WalkedNode], total: Int, truncated: Bool, sawPage: Bool) {
     var out: [WalkedNode] = []
     var stack: [(AXUIElement, Int)] = [(root, 0)]
@@ -576,13 +606,28 @@ func walkAX(_ root: AXUIElement, winFrame: CGRect?, maxDepth: Int, maxNodes: Int
             truncated = true
             break
         }
-        let role = axString(el, kAXRoleAttribute as String) ?? ""
-        let subrole = axString(el, kAXSubroleAttribute as String) ?? ""
-        let title = axString(el, kAXTitleAttribute as String) ?? ""
-        let desc = axString(el, kAXDescriptionAttribute as String) ?? ""
+        var role = ""
+        var subrole = ""
+        var title = ""
+        var desc = ""
+        var frame: CGRect?
+        var multiRef: CFArray?
+        if AXUIElementCopyMultipleAttributeValues(el, kWalkAttrs, [], &multiRef) == .success,
+           let arr = multiRef as? [AnyObject], arr.count == 6 {
+            role = axMultiString(arr, 0)
+            subrole = axMultiString(arr, 1)
+            title = axMultiString(arr, 2)
+            desc = axMultiString(arr, 3)
+            frame = axMultiFrame(arr, 4, 5)
+        } else {
+            role = axString(el, kAXRoleAttribute as String) ?? ""
+            subrole = axString(el, kAXSubroleAttribute as String) ?? ""
+            title = axString(el, kAXTitleAttribute as String) ?? ""
+            desc = axString(el, kAXDescriptionAttribute as String) ?? ""
+            frame = axFrame(el)
+        }
         let secure = isSecureRole(role: role, subrole: subrole)
         let name = !title.isEmpty ? title : desc
-        let frame = axFrame(el)
         let visible = frame.map { f in
             f.width > 0.5 && f.height > 0.5 && (winFrame == nil || f.intersects(winFrame!.insetBy(dx: -30, dy: -30)))
         } ?? false
@@ -794,6 +839,7 @@ func isInFront(_ app: NSRunningApplication) -> Bool {
 }
 
 func activate(_ app: NSRunningApplication) {
+    if isInFront(app) { return }
     if let (win, _) = frontWindowOf(app) {
         AXUIElementPerformAction(win, kAXRaiseAction as CFString)
     }
@@ -1121,11 +1167,64 @@ func handleRequest(_ req: [String: Any]) -> [String: Any] {
                 "truncated": truncated, "total": max(seenTotal, items.count), "items": items]
     }
 
+    // type and key only need the app brought forward and a secure-field check;
+    // skipping the AX tree walk avoids up to 3s of wasted IPC per call.
+    if op == "type" {
+        let text = (req["text"] as? String) ?? ""
+        if let e = activateForInput(app, checkSecure: true, nothingDone: "nothing was typed", secureAction: "types") {
+            return ["ok": false, "error": e]
+        }
+        if let e = postText(text) { return ["ok": false, "error": e] }
+        return ["ok": true]
+    }
+
+    if op == "key" {
+        let chord = (req["key"] as? String) ?? ""
+        if let e = activateForInput(app, checkSecure: true, nothingDone: "no key was pressed", secureAction: "sends keys") {
+            return ["ok": false, "error": e]
+        }
+        if let e = postKey(chord) { return ["ok": false, "error": e] }
+        return ["ok": true]
+    }
+
     guard let (window, title) = frontWindowOf(app) else {
         return ["ok": false, "error": "app has no window: \(app.localizedName ?? app.bundleIdentifier ?? "")"]
     }
+    let tableKey = "\(app.bundleIdentifier ?? String(app.processIdentifier))|\(title)"
+    let ocrTableKey = "\(app.bundleIdentifier ?? String(app.processIdentifier))|\(title)|ocr"
+    let rolesWithPress: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXLink", "AXMenuItem", "AXTab", "AXPopUpButton", "AXDisclosureTriangle"]
+
+    // Fast path for click: reuse the cached AXUIElement or OCR point without
+    // re-walking the entire AX tree when it is still live.
+    if op == "click" {
+        let n = (req["n"] as? Int) ?? 0
+        if let cachedEl = stableStore.table(for: tableKey).idToElement[n],
+           let cachedRole = axString(cachedEl, kAXRoleAttribute as String) {
+            if let e = activateForInput(app, checkSecure: false, nothingDone: "nothing was clicked") {
+                return ["ok": false, "error": e]
+            }
+            if rolesWithPress.contains(cachedRole) && axActions(cachedEl).contains(kAXPressAction as String),
+               AXUIElementPerformAction(cachedEl, kAXPressAction as CFString) == .success {
+                return ["ok": true]
+            }
+            if let fr = axFrame(cachedEl), fr.width > 0.5, fr.height > 0.5 {
+                if let e = postMouseClick(CGPoint(x: fr.midX, y: fr.midY), count: 1) {
+                    return ["ok": false, "error": e]
+                }
+                return ["ok": true]
+            }
+        }
+        if let p = stableStore.ocrPoint(tableKey: ocrTableKey, id: n) {
+            if let e = activateForInput(app, checkSecure: false, nothingDone: "nothing was clicked") {
+                return ["ok": false, "error": e]
+            }
+            if let e = postMouseClick(p, count: 1) { return ["ok": false, "error": e] }
+            return ["ok": true]
+        }
+    }
+
     let winFrame = axFrame(window)
-    let (tableKey, nodes, total, truncated, ids) = currentNodes(app: app, window: window, winFrame: winFrame)
+    let (_, nodes, total, truncated, ids) = currentNodes(app: app, window: window, winFrame: winFrame)
 
     if op == "look" {
         let base = displayContaining(winFrame)
@@ -1152,8 +1251,6 @@ func handleRequest(_ req: [String: Any]) -> [String: Any] {
         return nil
     }
 
-    let ocrTableKey = "\(app.bundleIdentifier ?? String(app.processIdentifier))|\(title)|ocr"
-
     func pointForControl(_ id: Int) -> CGPoint? {
         if let (node, _) = elementFor(id) {
             return CGPoint(x: node.frame.midX, y: node.frame.midY)
@@ -1168,7 +1265,6 @@ func handleRequest(_ req: [String: Any]) -> [String: Any] {
             if let e = activateForInput(app, checkSecure: false, nothingDone: "nothing was clicked") {
                 return ["ok": false, "error": e]
             }
-            let rolesWithPress: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXLink", "AXMenuItem", "AXTab", "AXPopUpButton", "AXDisclosureTriangle"]
             var pressed = false
             if rolesWithPress.contains(node.role) && axActions(node.element).contains(kAXPressAction as String) {
                 if AXUIElementPerformAction(node.element, kAXPressAction as CFString) == .success {
@@ -1200,24 +1296,6 @@ func handleRequest(_ req: [String: Any]) -> [String: Any] {
             return ["ok": false, "error": e]
         }
         if let e = postDrag(from: p1, to: p2) { return ["ok": false, "error": e] }
-        return ["ok": true]
-    }
-
-    if op == "type" {
-        let text = (req["text"] as? String) ?? ""
-        if let e = activateForInput(app, checkSecure: true, nothingDone: "nothing was typed", secureAction: "types") {
-            return ["ok": false, "error": e]
-        }
-        if let e = postText(text) { return ["ok": false, "error": e] }
-        return ["ok": true]
-    }
-
-    if op == "key" {
-        let chord = (req["key"] as? String) ?? ""
-        if let e = activateForInput(app, checkSecure: true, nothingDone: "no key was pressed", secureAction: "sends keys") {
-            return ["ok": false, "error": e]
-        }
-        if let e = postKey(chord) { return ["ok": false, "error": e] }
         return ["ok": true]
     }
 
