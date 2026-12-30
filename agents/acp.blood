@@ -18,6 +18,34 @@ pub struct AcpStartOptions {
     /// Model named by the caller. `.None` (default) passes no model option and
     /// keeps the agent/session default.
     pub model: Option<str> = .None
+    pub mcp_servers: Vec<AcpMcpServer> = []
+}
+
+pub struct AcpMcpServer {
+    pub name: str
+    pub command: str
+    pub args: Vec<str> = []
+    pub env: Vec<(str, str)> = []
+}
+
+pub struct AcpModel {
+    pub id: str
+    pub name: str
+    pub description: str
+}
+
+pub struct AcpConfigChoice {
+    pub value: str
+    pub name: str
+    pub description: str
+}
+
+pub struct AcpConfigOption {
+    pub id: str
+    pub name: str
+    pub category: str
+    pub current_value: str
+    pub choices: Vec<AcpConfigChoice>
 }
 
 /// Deadline for the ACP initialize/session/model handshake to finish.
@@ -41,6 +69,24 @@ pub struct AcpTool {
     pub last_args: str,
     pub has_args: bool,
     pub closed: bool,
+    pub title: str = ""
+    pub path: str = ""
+    pub diff_content: Option<str> = .None
+}
+
+pub struct AcpToolDetail {
+    pub title: str
+    pub path: str
+    /// ACP diff content blocks as a JSON array, up to 64 KiB.
+    pub diff_content: Option<str>
+}
+
+priv struct AcpSelection {
+    priv config_id: str
+    priv value: str
+    priv model: bool
+    priv updated_options: Option<Vec<AcpConfigOption>> = .None
+    priv updated_model: Option<str> = .None
 }
 
 /// How a fresh ACP mapper is configured. `protocol_model` selects a named
@@ -77,9 +123,15 @@ pub struct AcpMapper {
     pub outbox: Vec<str>,
     pub permissions: Vec<AcpPermission>,
     pub tools: Vec<AcpTool>,
+    priv mcp_servers: Vec<AcpMcpServer> = []
+    priv models: Vec<AcpModel> = []
+    priv current_model: Option<str> = .None
+    priv config_options: Vec<AcpConfigOption> = []
+    priv selection: Option<AcpSelection> = .None
+    priv selection_error: Option<str> = .None
 }
 
-priv fn acp_mapper_new(cwd: str, session: Option<str>, model: Option<str>, setup: AcpMapperSetup) -> AcpMapper {
+priv fn acp_mapper_new(cwd: str, session: Option<str>, model: Option<str>, mcp: Vec<AcpMcpServer>, setup: AcpMapperSetup) -> AcpMapper {
     let s = AcpMapper {
         cwd: cwd.clone(),
         loose: setup.loose,
@@ -101,9 +153,24 @@ priv fn acp_mapper_new(cwd: str, session: Option<str>, model: Option<str>, setup
         outbox: Vec.new<str>(),
         permissions: Vec.new<AcpPermission>(),
         tools: Vec.new<AcpTool>(),
+        mcp_servers: mcp.clone(),
     }
     acp_reset_state(mut s, session, model)
     s
+}
+
+priv fn acp_mcp_servers_json(servers: [AcpMcpServer]) -> str {
+    let items = Vec.new<str>()
+    for server in servers {
+        let args = Vec.new<str>()
+        for arg in server.args { args.push(std.json.encode(arg)) }
+        let env = Vec.new<str>()
+        for pair in server.env {
+            env.push("{\"name\":${std.json.encode(pair.0)},\"value\":${std.json.encode(pair.1)}}")
+        }
+        items.push("{\"name\":${std.json.encode(server.name)},\"command\":${std.json.encode(server.command)},\"args\":[${std.text.join(args, ",")}],\"env\":[${std.text.join(env, ",")}]}")
+    }
+    "[${std.text.join(items, ",")}]"
 }
 
 pub fn acp_reset_state(mut s: AcpMapper, session: Option<str>, model: Option<str>) {
@@ -129,6 +196,11 @@ pub fn acp_reset_state(mut s: AcpMapper, session: Option<str>, model: Option<str
     s.outbox.push(acp_client_initialize_line(1u64))
     s.permissions = []
     s.tools = []
+    s.models = []
+    s.current_model = .None
+    s.config_options = []
+    s.selection = .None
+    s.selection_error = .None
 }
 
 pub fn acp_take_outbox(mut s: AcpMapper) -> Vec<str> {
@@ -207,25 +279,119 @@ priv fn acp_error_message(line: plugin.Value) -> str {
     }
 }
 
-priv fn acp_list_has_model(list: plugin.Value, key: str, want: str) -> bool {
-    if !(list is .Table) {
-        return false
-    }
-    let n = plugin.Value.len(list)
-    let i: u64 = 1u64
-    while i <= n {
-        match plugin.Value.at(list, i) {
-            .Some(view) => {
-                let item = view.to_owned()
-                if item is .Table && val_str(item, key) == want {
-                    return true
-                }
-            },
-            .None => {},
+priv fn acp_bounded_id(value: str) -> bool {
+    !value.is_empty() && value.len() <= 512u64
+}
+
+priv fn acp_metadata_text(item: plugin.Value, key: str) -> str {
+    short_text(val_str(item, key), 1024u64)
+}
+
+priv fn acp_model_option(option: AcpConfigOption) -> bool {
+    option.category == "model" || option.id == "model"
+}
+
+priv fn acp_parse_choices(raw: plugin.Value, mut choices: Vec<AcpConfigChoice>, grouped: bool) {
+    let count = std.num.min(plugin.Value.len(raw), 256u64)
+    for i in 1u64..=count {
+        if choices.len() >= 256u64 { break }
+        if plugin.Value.at(raw, i) is .Some(v) {
+            let item = v.to_owned()
+            let value = val_str(item, "value")
+            if acp_bounded_id(value) {
+                choices.push(AcpConfigChoice { value: value, name: acp_metadata_text(item, "name"), description: acp_metadata_text(item, "description") })
+            } else if grouped {
+                acp_parse_choices(field(item, "options"), mut choices, false)
+            }
         }
-        i += 1u64
     }
-    false
+}
+
+priv fn acp_parse_options(raw: plugin.Value) -> Vec<AcpConfigOption> {
+    let options = Vec.new<AcpConfigOption>()
+    let count = std.num.min(plugin.Value.len(raw), 32u64)
+    for i in 1u64..=count {
+        if plugin.Value.at(raw, i) is .Some(v) {
+            let item = v.to_owned()
+            let id = val_str(item, "id")
+            if !acp_bounded_id(id) { continue }
+            let current = val_str(item, "currentValue")
+            let choices = Vec.new<AcpConfigChoice>()
+            acp_parse_choices(field(item, "options"), mut choices, true)
+            options.push(AcpConfigOption {
+                id: id,
+                name: acp_metadata_text(item, "name"),
+                category: short_text(val_str(item, "category"), 128u64),
+                current_value: if current.len() <= 512u64 { current } else { "" },
+                choices: choices,
+            })
+        }
+    }
+    options
+}
+
+priv fn acp_apply_catalog(mut s: AcpMapper, res: plugin.Value) {
+    let models = field(res, "models")
+    if models is .Table {
+        if has_field(models, "currentModelId") {
+            let current = val_str(models, "currentModelId")
+            if acp_bounded_id(current) { acp_update_model(mut s, current) }
+        }
+        let raw = field(models, "availableModels")
+        if raw is .Table {
+            s.models = []
+            let count = std.num.min(plugin.Value.len(raw), 256u64)
+            for i in 1u64..=count {
+                if plugin.Value.at(raw, i) is .Some(v) {
+                    let item = v.to_owned()
+                    let id = val_str(item, "modelId")
+                    if acp_bounded_id(id) {
+                        s.models.push(AcpModel { id: id, name: acp_metadata_text(item, "name"), description: acp_metadata_text(item, "description") })
+                    }
+                }
+            }
+        }
+    }
+    let cfg = field(res, "configOptions")
+    if cfg is .Table { acp_update_options(mut s, acp_parse_options(cfg)) }
+}
+
+priv fn acp_update_model(mut s: AcpMapper, model: str) {
+    if s.selection is .Some(change) {
+        s.selection = .Some(AcpSelection { updated_model: .Some(model.clone()), ..change.clone() })
+    } else {
+        s.current_model = .Some(model.clone())
+        for option in mut s.config_options {
+            if acp_model_option(option) { option.current_value = model.clone() }
+        }
+    }
+}
+
+priv fn acp_update_options(mut s: AcpMapper, options: Vec<AcpConfigOption>) {
+    if s.selection is .Some(change) {
+        s.selection = .Some(AcpSelection { updated_options: .Some(options.clone()), ..change.clone() })
+    } else {
+        s.config_options = options.clone()
+    }
+}
+
+priv fn acp_models(s: AcpMapper) -> Vec<AcpModel> {
+    if !s.models.is_empty() { return s.models.clone() }
+    for option in s.config_options {
+        if acp_model_option(option) {
+            return option.choices.map { choice => AcpModel { id: choice.value.clone(), name: choice.name.clone(), description: choice.description.clone() } }
+        }
+    }
+    []
+}
+
+priv fn acp_current_model(s: AcpMapper) -> Option<str> {
+    for option in s.config_options {
+        if acp_model_option(option) && !option.current_value.is_empty() {
+            return .Some(option.current_value.clone())
+        }
+    }
+    s.current_model.clone()
 }
 
 priv fn acp_set_session(mut s: AcpMapper, sid: str, mut out: Vec<DriverEvent>) {
@@ -236,14 +402,19 @@ priv fn acp_set_session(mut s: AcpMapper, sid: str, mut out: Vec<DriverEvent>) {
     out.push(DriverEvent.Session { id: sid.clone() })
 }
 
+priv fn acp_session_error(s: AcpMapper, message: str) -> str {
+    if s.requested_session is .Some(_) { "ACP session unavailable: ${message}" } else { message.clone() }
+}
+
 priv fn acp_send_session_method(mut s: AcpMapper, kind: str) {
     let id = s.next_id
     s.next_id += 1u64
     s.session_request = id
     s.session_kind = kind.clone()
     let cwd_j = std.json.encode(s.cwd)
+    let mcp_j = acp_mcp_servers_json(s.mcp_servers.view_of())
     if kind == "new" {
-        s.outbox.push("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/new\",\"params\":{\"cwd\":${cwd_j},\"mcpServers\":[]}}")
+        s.outbox.push("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/new\",\"params\":{\"cwd\":${cwd_j},\"mcpServers\":${mcp_j}}}")
         return
     }
     let sid = match s.requested_session {
@@ -257,63 +428,83 @@ priv fn acp_send_session_method(mut s: AcpMapper, kind: str) {
         .None => s.session_id ?? "",
     }
     let sid_j = std.json.encode(sid)
-    s.outbox.push("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/${kind}\",\"params\":{\"sessionId\":${sid_j},\"cwd\":${cwd_j},\"mcpServers\":[]}}")
+    s.outbox.push("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/${kind}\",\"params\":{\"sessionId\":${sid_j},\"cwd\":${cwd_j},\"mcpServers\":${mcp_j}}}")
 }
 
-priv fn acp_apply_model(mut s: AcpMapper, res: plugin.Value, model: str) {
-    let models = field(res, "models")
-    if models is .Table && has_field(models, "availableModels") {
-        let avail = field(models, "availableModels")
-        if acp_list_has_model(avail, "modelId", model) {
-            let id = s.next_id
-            s.next_id += 1u64
-            s.model_request = id
-            s.handshake_done = false
-            let sid = s.session_id ?? ""
-            let sid_j = std.json.encode(sid)
-            let model_j = std.json.encode(model)
-            s.outbox.push("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/set_model\",\"params\":{\"sessionId\":${sid_j},\"modelId\":${model_j}}}")
-        } else {
-            s.handshake_error = .Some("model '${model}' is not offered by the agent")
-        }
-        return
-    }
-    let cfg = field(res, "configOptions")
-    if cfg is .Table {
-        let n = plugin.Value.len(cfg)
-        let i: u64 = 1u64
-        while i <= n {
-            match plugin.Value.at(cfg, i) {
-                .Some(view) => {
-                    let item = view.to_owned()
-                    if item is .Table {
-                        let item_id = val_str(item, "id")
-                        let category = val_str(item, "category")
-                        if item_id == "model" || category == "model" {
-                            let opts = field(item, "options")
-                            if !item_id.is_empty() && acp_list_has_model(opts, "value", model) {
-                                let id = s.next_id
-                                s.next_id += 1u64
-                                s.model_request = id
-                                s.handshake_done = false
-                                let sid = s.session_id ?? ""
-                                let sid_j = std.json.encode(sid)
-                                let cid_j = std.json.encode(item_id)
-                                let model_j = std.json.encode(model)
-                                s.outbox.push("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":${sid_j},\"configId\":${cid_j},\"value\":${model_j}}}")
-                            } else {
-                                s.handshake_error = .Some("model '${model}' is not offered by the agent")
-                            }
-                            return
-                        }
-                    }
-                },
-                .None => {},
+priv fn acp_choose_option(mut s: AcpMapper, config_id: str, value: str) -> () fails { Error } {
+    for option in s.config_options {
+        if option.id != config_id { continue }
+        for choice in option.choices {
+            if choice.value == value {
+                let is_model = acp_model_option(option)
+                acp_send_selection(mut s, config_id, value, is_model)
+                return
             }
-            i += 1u64
+        }
+        fail jerr(.BadValue, "the value is not offered for this ACP option")
+    }
+    fail jerr(.BadValue, "the agent does not offer this ACP option")
+}
+
+priv fn acp_choose_model(mut s: AcpMapper, model: str) -> () fails { Error } {
+    for option in s.config_options {
+        if acp_model_option(option) {
+            for choice in option.choices {
+                if choice.value == model {
+                    let config_id = option.id.clone()
+                    acp_send_selection(mut s, config_id, model, true)
+                    return
+                }
+            }
         }
     }
-    s.handshake_error = .Some("agent does not support choosing a model over ACP")
+    for available in s.models {
+        if available.id == model {
+            acp_send_selection(mut s, "", model, true)
+            return
+        }
+    }
+    fail jerr(.BadValue, "the model is not offered by the ACP agent")
+}
+
+priv fn acp_send_selection(mut s: AcpMapper, config_id: str, value: str, model: bool) {
+    let id = s.next_id
+    s.next_id += 1u64
+    s.model_request = id
+    s.selection_error = .None
+    s.selection = .Some(AcpSelection { config_id: config_id.clone(), value: value.clone(), model: model })
+    let sid_j = std.json.encode(s.session_id ?? "")
+    let value_j = std.json.encode(value)
+    if config_id.is_empty() {
+        s.outbox.push("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/set_model\",\"params\":{\"sessionId\":${sid_j},\"modelId\":${value_j}}}")
+    } else {
+        let cid_j = std.json.encode(config_id)
+        s.outbox.push("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":${sid_j},\"configId\":${cid_j},\"value\":${value_j}}}")
+    }
+}
+
+priv fn acp_commit_selection(mut s: AcpMapper, res: plugin.Value) {
+    let pending = std.Option.take(mut s.selection)
+    if pending is .Some(change) {
+        let cfg = field(res, "configOptions")
+        if cfg is .Table {
+            s.config_options = acp_parse_options(cfg)
+        } else if change.updated_options is .Some(options) {
+            s.config_options = options.clone()
+        } else {
+            for option in mut s.config_options {
+                if option.id == change.config_id || (change.model && acp_model_option(option)) {
+                    option.current_value = change.value.clone()
+                }
+            }
+        }
+        if change.updated_model is .Some(model) {
+            acp_update_model(mut s, model)
+        } else if change.model {
+            s.current_model = .Some(change.value.clone())
+        }
+        acp_apply_catalog(mut s, res)
+    }
 }
 
 priv fn acp_on_session_result(mut s: AcpMapper, res: plugin.Value, mut out: Vec<DriverEvent>) {
@@ -330,16 +521,17 @@ priv fn acp_on_session_result(mut s: AcpMapper, res: plugin.Value, mut out: Vec<
     } else {
         sid.clone()
     }
-    if effective.is_empty() {
-        s.handshake_error = .Some("session/${s.session_kind} response did not include a sessionId")
+    if !valid_session_id(effective) || !(res is .Table) || (s.requested_session is .Some(saved) && effective != saved) {
+        s.handshake_error = .Some(acp_session_error(s, "the agent returned an invalid session/${s.session_kind} response"))
         return
     }
     acp_set_session(mut s, effective, mut out)
-    if s.protocol_model && s.requested_model is .Some(m) {
-        if res is .Table {
-            acp_apply_model(mut s, res, m.clone())
-        } else {
-            s.handshake_error = .Some("agent did not describe its models")
+    acp_apply_catalog(mut s, res)
+    if s.requested_model is .Some(m) {
+        let model = m.clone()
+        match try acp_choose_model(mut s, model) {
+            .Ok(_) => {},
+            .Err(e) => s.handshake_error = .Some(e.detail),
         }
     } else {
         s.handshake_done = true
@@ -361,7 +553,7 @@ priv fn acp_on_initialized(mut s: AcpMapper, res: plugin.Value) {
         } else if s.load_offered {
             acp_send_session_method(mut s, "load")
         } else {
-            s.handshake_error = .Some("agent does not support resuming a session by id (neither session/resume nor session/load is offered)")
+            s.handshake_error = .Some(acp_session_error(s, "the agent does not support resuming a session by id"))
         }
         return
     }
@@ -409,12 +601,11 @@ priv fn acp_map_response(mut s: AcpMapper, line: plugin.Value, mut out: Vec<Driv
     let idv = field(line, "id")
     let rid = acp_id_u64(idv) ?? 0u64
     let has_error = has_field(line, "error")
-    let err_msg = if has_error { acp_error_message(line) } else { "" }
 
     if s.init_request != 0u64 && rid == s.init_request {
         s.init_request = 0u64
         if has_error {
-            s.handshake_error = .Some("initialize failed: ${err_msg}")
+            s.handshake_error = .Some("the agent refused ACP initialization")
             return
         }
         acp_on_initialized(mut s, field(line, "result"))
@@ -431,7 +622,7 @@ priv fn acp_map_response(mut s: AcpMapper, line: plugin.Value, mut out: Vec<Driv
                 return
             }
             s.session_request = 0u64
-            s.handshake_error = .Some("session/${kind} failed: ${err_msg}")
+            s.handshake_error = .Some(acp_session_error(s, "the agent refused session/${kind}"))
             return
         }
         s.session_request = 0u64
@@ -441,9 +632,16 @@ priv fn acp_map_response(mut s: AcpMapper, line: plugin.Value, mut out: Vec<Driv
 
     if s.model_request != 0u64 && rid == s.model_request {
         s.model_request = 0u64
-        if has_error {
-            s.handshake_error = .Some("model selection failed: ${err_msg}")
+        if has_error || !(field(line, "result") is .Table) {
+            s.selection = .None
+            let message = "the agent refused the ACP selection"
+            if s.handshake_done {
+                s.selection_error = .Some(message)
+            } else {
+                s.handshake_error = .Some(message)
+            }
         } else {
+            acp_commit_selection(mut s, field(line, "result"))
             s.handshake_done = true
         }
         return
@@ -452,7 +650,8 @@ priv fn acp_map_response(mut s: AcpMapper, line: plugin.Value, mut out: Vec<Driv
     if s.prompt_id != 0u64 && rid == s.prompt_id {
         acp_clear_prompt_id(mut s)
         if has_error {
-            out.push(DriverEvent.Event(core.Event.Failed { message: err_msg }))
+            let message = if s.mcp_servers.is_empty() { acp_error_message(line) } else { "the agent refused the ACP prompt" }
+            out.push(DriverEvent.Event(core.Event.Failed { message: message }))
             return
         }
         acp_emit_prompt_result(mut s, field(line, "result"), mut out)
@@ -470,6 +669,7 @@ priv fn acp_map_response(mut s: AcpMapper, line: plugin.Value, mut out: Vec<Driv
                 if !sid.is_empty() {
                     acp_set_session(mut s, sid, mut out)
                 }
+                acp_apply_catalog(mut s, res)
                 s.handshake_done = true
                 return
             }
@@ -519,6 +719,33 @@ priv fn acp_tool_name(u: plugin.Value) -> str {
     val_str(u, "kind")
 }
 
+priv fn acp_tool_path(u: plugin.Value) -> str {
+    let locations = field(u, "locations")
+    if plugin.Value.at(locations, 1u64) is .Some(location) {
+        return short_text(val_str(location.to_owned(), "path"), 4096u64)
+    }
+    ""
+}
+
+priv fn acp_tool_diff(u: plugin.Value) -> Option<str> {
+    let content = field(u, "content")
+    let diffs = Vec.new<str>()
+    let bytes = 2u64
+    for i in 1u64..=std.num.min(plugin.Value.len(content), 64u64) {
+        if plugin.Value.at(content, i) is .Some(view) {
+            let block = view.to_owned()
+            if val_str(block, "type") == "diff" {
+                let json = json_of_value(block)
+                bytes += json.len() + 1u64
+                if bytes > 65_536u64 { break }
+                diffs.push(json)
+            }
+        }
+    }
+    if diffs.is_empty() { return .None }
+    .Some("[${std.text.join(diffs, ",")}]")
+}
+
 priv fn acp_terminal_status(status: str) -> bool {
     status == "completed" || status == "failed" || status == "cancelled"
 }
@@ -549,7 +776,13 @@ priv fn acp_on_tool_call(mut s: AcpMapper, u: plugin.Value, mut out: Vec<DriverE
     if id.is_empty() {
         return
     }
-    out.push(DriverEvent.Event(core.Event.ToolStart { id: id.clone(), name: acp_tool_name(u) }))
+    if acp_find_tool(s, id) is .Some(_) {
+        acp_on_tool_update(mut s, u, mut out)
+        return
+    }
+    let title = acp_metadata_text(u, "title")
+    let name = if title.is_empty() || s.loose { acp_tool_name(u) } else { title.clone() }
+    out.push(DriverEvent.Event(core.Event.ToolStart { id: id.clone(), name: name }))
     let args = acp_tool_args(u)
     let last_args = ""
     let has_args = false
@@ -566,7 +799,7 @@ priv fn acp_on_tool_call(mut s: AcpMapper, u: plugin.Value, mut out: Vec<DriverE
     if closed {
         out.push(DriverEvent.Event(core.Event.ToolEnd { id: id.clone() }))
     }
-    acp_store_tool(mut s, AcpTool { id: id, last_args: last_args, has_args: has_args, closed: closed })
+    acp_store_tool(mut s, AcpTool { id: id, last_args: last_args, has_args: has_args, closed: closed, title: title, path: acp_tool_path(u), diff_content: acp_tool_diff(u) })
 }
 
 priv fn acp_on_tool_update(mut s: AcpMapper, u: plugin.Value, mut out: Vec<DriverEvent>) {
@@ -575,7 +808,15 @@ priv fn acp_on_tool_update(mut s: AcpMapper, u: plugin.Value, mut out: Vec<Drive
         return
     }
     let prev = acp_find_tool(s, id)
-    let had = prev is .Some(_)
+    if prev is .None && !s.loose {
+        acp_on_tool_call(mut s, u, mut out)
+        return
+    }
+    let title = acp_metadata_text(u, "title")
+    let path = acp_tool_path(u)
+    let old_title = match prev { .Some(t) => t.title.clone(), .None => "" }
+    let old_path = match prev { .Some(t) => t.path.clone(), .None => "" }
+    let old_diff: Option<str> = match prev { .Some(t) => t.diff_content.clone(), .None => .None }
     let last_args = match prev {
         .Some(t) => t.last_args.clone(),
         .None => "",
@@ -605,12 +846,26 @@ priv fn acp_on_tool_update(mut s: AcpMapper, u: plugin.Value, mut out: Vec<Drive
     if now_closed && !was_closed {
         out.push(DriverEvent.Event(core.Event.ToolEnd { id: id.clone() }))
     }
-    let _ = had
-    acp_store_tool(mut s, AcpTool { id: id, last_args: mut_last, has_args: mut_has, closed: now_closed })
+    acp_store_tool(mut s, AcpTool {
+        id: id, last_args: mut_last, has_args: mut_has, closed: now_closed,
+        title: if title.is_empty() { old_title } else { title },
+        path: if path.is_empty() { old_path } else { path },
+        diff_content: match acp_tool_diff(u) { .Some(v) => .Some(v), .None => old_diff },
+    })
 }
 
 priv fn acp_handle_update(mut s: AcpMapper, u: plugin.Value, mut out: Vec<DriverEvent>) {
     let kind = val_str(u, "sessionUpdate")
+    if kind == "config_option_update" || kind == "model_update" || kind == "models_update" {
+        acp_apply_catalog(mut s, u)
+        return
+    }
+    if kind == "current_model_update" {
+        let model = val_str(u, "currentModelId")
+        if acp_bounded_id(model) { acp_update_model(mut s, model) }
+        return
+    }
+    if s.requested_session is .Some(_) && s.prompt_id == 0u64 { return }
     if kind == "agent_message_chunk" {
         let text = acp_content_text(field(u, "content"))
         if !text.is_empty() {
@@ -640,6 +895,9 @@ priv fn acp_handle_notification(mut s: AcpMapper, line: plugin.Value, method: st
         return
     }
     let params = field(line, "params")
+    let sid = val_str(params, "sessionId")
+    let expected = s.session_id ?? (s.requested_session ?? "")
+    if !s.loose && !sid.is_empty() && !expected.is_empty() && sid != expected { return }
     let update = field(params, "update")
     if update is .Table {
         acp_handle_update(mut s, update, mut out)
@@ -717,30 +975,20 @@ priv fn acp_handle_permission(mut s: AcpMapper, line: plugin.Value, mut out: Vec
     }
     s.permissions.push(AcpPermission { id: id_text.clone(), raw: raw, options: options })
 
-    let title = if tool is .Table { val_str(tool, "title") } else { "" }
-    let tname = if tool is .Table {
-        let n = val_str(tool, "name")
-        if !n.is_empty() { n } else { title.clone() }
-    } else {
-        ""
-    }
-    let args = if tool is .Table {
-        let ri = field(tool, "rawInput")
-        if !plugin.Value.is_nil(ri) {
-            json_of_value(ri)
-        } else {
-            let ar = field(tool, "args")
-            if !plugin.Value.is_nil(ar) { json_of_value(ar) } else { "{}" }
-        }
-    } else {
-        "{}"
-    }
-    let tuid = if tool is .Table { val_str(tool, "toolCallId") } else { "" }
+    let tuid = val_str(tool, "toolCallId")
+    let previous = acp_find_tool(s, tuid)
+    let title = acp_metadata_text(tool, "title")
+    let path = acp_tool_path(tool)
+    let old_title = match previous { .Some(t) => t.title.clone(), .None => "" }
+    let old_path = match previous { .Some(t) => t.path.clone(), .None => "" }
+    let label = if title.is_empty() { old_title } else { title }
+    let location = if path.is_empty() { old_path } else { path }
+    let detail = if location.is_empty() { label } else if label.is_empty() || label == location { location } else { "${label}\n${location}" }
     out.push(DriverEvent.Approval(ApprovalRequest {
         id: id_text,
-        tool: tname,
-        args: args,
-        detail: title,
+        tool: acp_tool_name(tool),
+        args: acp_tool_args(tool) ?? "{}",
+        detail: detail,
         tool_use_id: tuid,
     }))
 }
@@ -908,7 +1156,7 @@ priv fn acp_flush_outbox_or_fail(mut d: JsonlDriver) needs { std.sys.Process, st
 /// Finish the ACP initialize/session/model handshake for a freshly spawned
 /// process. Any session updates or response events received meanwhile are
 /// queued for the next `poll`, never dropped.
-priv fn acp_run_handshake(mut d: JsonlDriver) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+priv fn acp_run_handshake(mut d: JsonlDriver, selecting: bool = false) needs { std.sys.Process, std.sys.Clock } fails { Error } {
     let deadline = std.perf.now_ns() + acp_handshake_timeout_ms() * 1_000_000u64
     loop {
         acp_flush_outbox_or_fail(mut d)?
@@ -916,19 +1164,27 @@ priv fn acp_run_handshake(mut d: JsonlDriver) needs { std.sys.Process, std.sys.C
             .Some(msg) => fail jerr(.Io, msg),
             .None => {},
         }
-        if d.mapper.acp_handshake_done() {
+        if selecting {
+            if d.mapper.acp is .Some(state) {
+                if state.selection_error is .Some(message) { fail jerr(.BadValue, message) }
+                if state.model_request == 0u64 { return }
+            }
+        } else if d.mapper.acp_handshake_done() {
             return
         }
         if d.mgr.has_ended(d.key) {
-            let tail = d.mgr.stderr_tail(d.key.clone()).trim()
-            if tail.is_empty() {
-                fail jerr(.Io, "the agent stopped before the ACP session was ready")
-            } else {
-                fail jerr(.Io, "the agent stopped before the ACP session was ready: ${tail}")
+            if selecting { fail jerr(.Io, "the agent stopped before confirming the ACP selection") }
+            if d.mapper.acp is .Some(state) && state.session_request != 0u64 && state.session_kind != "new" {
+                fail jerr(.Io, "ACP session unavailable: the agent stopped while restoring the session")
             }
+            fail jerr(.Io, "the agent stopped before the ACP session was ready")
         }
         let now = std.perf.now_ns()
         if now >= deadline {
+            if selecting { fail jerr(.Io, "the agent did not confirm the ACP selection") }
+            if d.mapper.acp is .Some(state) && state.session_request != 0u64 && state.session_kind != "new" {
+                fail jerr(.Io, "ACP session unavailable: the agent did not finish restoring the session")
+            }
             fail jerr(.Io, "ACP handshake timed out after ${acp_handshake_timeout_ms()} ms")
         }
         let remain_ms = (deadline - now) / 1_000_000u64
@@ -946,14 +1202,14 @@ priv fn acp_run_handshake(mut d: JsonlDriver) needs { std.sys.Process, std.sys.C
             let val = match try json_value_of_str(trimmed) {
                 .Ok(v) => v,
                 .Err(e) => {
-                    d.pending_events.push(DriverEvent.LineError { line: line.clone(), message: e.detail })
+                    d.pending_events.push(DriverEvent.LineError { line: "", message: e.detail })
                     continue
                 },
             }
             let mapped = match try d.mapper.map_value_ctx(val, false) {
                 .Ok(m) => m,
                 .Err(e) => {
-                    d.pending_events.push(DriverEvent.LineError { line: line.clone(), message: e.detail })
+                    d.pending_events.push(DriverEvent.LineError { line: "", message: e.detail })
                     continue
                 },
             }
@@ -998,7 +1254,7 @@ pub fn AcpDriver.open(loaded: LoadedConnector, approved_hash: str, opts: AcpStar
         fail jerr(.BadValue, "AcpDriver requires an acp connector")
     }
     let inner = acp_opts_jsonl(opts)
-    let d = open_driver(loaded, approved_hash, inner, true)?
+    let d = open_driver(loaded, approved_hash, inner, true, opts.mcp_servers)?
     let md = d
     let hs: Result<(), Error> = try acp_run_handshake(mut md)
     match move hs {
@@ -1020,6 +1276,79 @@ pub fn AcpDriver.pid(d: JsonlDriver) -> u32 {
 
 pub fn AcpDriver.session_id(d: JsonlDriver) -> Option<str> {
     JsonlDriver.session_id(d)
+}
+
+/// Whether the requested ACP session could not be restored.
+pub fn AcpDriver.session_unavailable(error: Error) -> bool {
+    error.kind == .Io && error.detail.starts_with("ACP session unavailable: ")
+}
+
+pub fn AcpDriver.models(d: JsonlDriver) -> Vec<AcpModel> {
+    if d.mapper.acp is .Some(state) { return acp_models(state) }
+    []
+}
+
+pub fn AcpDriver.current_model(d: JsonlDriver) -> Option<str> {
+    if d.mapper.acp is .Some(state) { return acp_current_model(state) }
+    .None
+}
+
+pub fn AcpDriver.config_options(d: JsonlDriver) -> Vec<AcpConfigOption> {
+    if d.mapper.acp is .Some(state) { return state.config_options.clone() }
+    []
+}
+
+/// Latest metadata for a tool call in the current or most recent turn.
+pub fn AcpDriver.tool_detail(d: JsonlDriver, id: str) -> Option<AcpToolDetail> {
+    if d.mapper.acp is .Some(state) && acp_find_tool(state, id) is .Some(tool) {
+        return .Some(AcpToolDetail { title: tool.title.clone(), path: tool.path.clone(), diff_content: tool.diff_content.clone() })
+    }
+    .None
+}
+
+pub fn AcpDriver.set_model(mut d: JsonlDriver, model: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    acp_set_live_selection(mut d, .None, model)?
+}
+
+pub fn AcpDriver.set_config_option(mut d: JsonlDriver, config_id: str, value: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    acp_set_live_selection(mut d, .Some(config_id.clone()), value)?
+}
+
+priv fn acp_set_live_selection(mut d: JsonlDriver, config_id: Option<str>, value: str) needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    if d.busy || d.turn_active || d.cancel_sent {
+        fail jerr(.Busy, "ACP selection requires an idle session")
+    }
+    if !d.mgr.is_live(d.key) { fail jerr(.NotFound, "ACP session is not live") }
+    let taken = std.Option.take(mut d.mapper.acp)
+    let .Some(state) = taken else { fail jerr(.BadValue, "driver is not an ACP driver") }
+    let prepared: Result<(), Error> = if !state.handshake_done || state.session_id is .None {
+        .Err(jerr(.NotFound, "ACP session is not ready"))
+    } else if config_id is .Some(id) {
+        try acp_choose_option(mut state, id, value)
+    } else {
+        try acp_choose_model(mut state, value)
+    }
+    d.mapper.acp = .Some(state)
+    prepared?
+    let result: Result<(), Error> = try acp_run_handshake(mut d, true)
+    if result is .Err(e) {
+        let taken = std.Option.take(mut d.mapper.acp)
+        if taken is .Some(state) {
+            state.model_request = 0u64
+            state.selection = .None
+            state.selection_error = .None
+            d.mapper.acp = .Some(state)
+        }
+        fail e
+    }
+    if d.mapper.acp is .Some(state) && state.protocol_model {
+        let model = AcpDriver.current_model(d)
+        if model is .Some(current) && valid_model_name(current) {
+            d.mgr.set_model(d.key.clone(), model)?
+            d.model = model
+            d.staged_model = .None
+        }
+    }
 }
 
 pub fn AcpDriver.pending_approvals(d: JsonlDriver) -> Vec<ApprovalRequest> {
