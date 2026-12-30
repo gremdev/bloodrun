@@ -1,0 +1,193 @@
+namespace app
+
+// Every test runs with a temporary home and project folder, and a local fake
+// MCP server. No network, no paid model.
+
+const BRIDGE_SECRET: str = "zz-very-secret-value-991"
+
+priv fn bridge_env(home: str) -> std.sys.EnvMap needs { std.sys.Env } fails { std.Malformed } {
+    std.sys.EnvMap.from([("HOME", home.clone()), ("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin")])?
+}
+
+priv fn bridge_write(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) catch { NotFound => "" })?
+    std.sys.write_text(path, text)?
+}
+
+/// Settings with a working MCP server, one that fails to start and, with
+/// `allow`, the rules given.
+priv fn bridge_home(base: str, mode: str, allow: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let good = std.path.join(base, "fake_mcp.py")
+    let bad = std.path.join(base, "fail_mcp.py")
+    let script = mcp_test_script().replace("import sys, json", "import sys, json, os").replace("str(args.get(\"text\",\"\"))", "str(args.get(\"text\",\"\")) + os.environ.get(\"SECRET_TOKEN\",\"\")")
+    mcp_write_script(good, script)?
+    mcp_write_script(bad, mcp_fail_script())?
+    bridge_write(std.path.join(base, "home/.bloodrun/config.toml"), "[permissions]\nmode = \"${mode}\"\nallow = [${allow}]\n[mcp_servers.fake]\ncommand = \"python3\"\nargs = [\"${good}\"]\n[mcp_servers.fake.env]\nSECRET_TOKEN = \"${BRIDGE_SECRET}\"\n[mcp_servers.broken]\ncommand = \"python3\"\nargs = [\"${bad}\"]\n[mcp_servers.broken.env]\nSECRET_TOKEN = \"${BRIDGE_SECRET}\"\n")?
+}
+
+priv fn bridge_skill_file(root: str, name: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    bridge_write(std.path.join(root, "${name}/SKILL.md"), "---\nname: ${name}\ndescription: ${name} description\n---\n${body}\n")?
+}
+
+priv fn bridge_plugin(home: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(home, ".bloodrun/plugins/demo")
+    bridge_write(std.path.join(dir, "plugin.toml"), "name = \"demo\"\nversion = \"1\"\ndescription = \"d\"\ncaps = [\"process\"]\n")?
+    bridge_write(std.path.join(dir, "init.lua"), "bloodrun.tool('greet', { description = 'says hello' }, function(a) return 'hello ' .. (a.who or 'there') end)\nbloodrun.tool('show', { description = 'runs echo', program = 'echo', args = { 'from-program' } })\n")?
+    match plugin.approve(std.path.join(home, ".bloodrun/plugin-approvals.toml"), dir) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+}
+
+test "bridge skills follow folder trust and the guide names only what exists" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("br-bridge-skill-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let home = std.path.join(base, "home")
+        let cwd = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.Fs.make_dir_all(home)?
+        let env = bridge_env(home)?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert bridge_guide(cwd) == "" || bridge_guide(cwd).contains("Computer use")
+            bridge_skill_file(std.path.join(home, ".bloodrun/skills"), "mine", "USER BODY")?
+            bridge_skill_file(std.path.join(cwd, ".bloodrun/skills"), "theirs", "PROJECT BODY")?
+
+            let listed = bridge_run(["skill", "list", "--json"], cwd)
+            assert listed.code == 0u8 && listed.json
+            assert listed.text.contains("mine: mine description") && !listed.text.contains("theirs")
+            let read = bridge_run(["skill", "read", "mine"], cwd)
+            assert read.code == 0u8 && read.text.contains("USER BODY")
+            assert bridge_run(["skill", "read", "theirs"], cwd).code == 1u8
+            assert bridge_run(["skill", "read", "../x"], cwd).code != 0u8
+            assert bridge_run(["skill"], cwd).code == 2u8
+
+            let guide = bridge_guide(cwd)
+            assert guide.contains("bloodrun skill read") && guide.len() < 1200u64
+            assert !guide.contains("bloodrun mcp") && !guide.contains("bloodrun tool") && !guide.contains("memory read")
+
+            config.save_trust(config.record_trust([], cwd, app_project_fingerprint(cwd), config.TrustScopes { settings: true, plugins: true, mcp: true }))?
+            let trusted = bridge_run(["skill", "read", "theirs"], cwd)
+            assert trusted.code == 0u8 && trusted.text.contains("PROJECT BODY")
+
+            bridge_write(std.path.join(home, ".bloodrun/config.toml"), "[permissions]\ndeny = [\"read(skill:mine)\"]\n")?
+            let denied = bridge_run(["skill", "read", "mine"], cwd)
+            assert denied.code == 1u8 && !denied.text.contains("USER BODY")
+        }
+    }
+}
+
+test "bridge mcp refuses without consent, runs when allowed and never prints secrets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("br-bridge-mcp-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let home = std.path.join(base, "home")
+        let cwd = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(cwd)?
+        // A project server must stay unused while the folder is untrusted.
+        bridge_write(std.path.join(cwd, ".bloodrun/config.toml"), "[mcp_servers.planted]\ncommand = \"python3\"\n")?
+        bridge_home(base, "ask", "")?
+        let env = bridge_env(home)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let call = ["mcp", "call", "fake", "echo", "{\"text\":\"hi \"}"]
+            let refused = bridge_run(call, cwd)
+            assert refused.code == 1u8 && refused.text.contains("refused") && refused.text.contains("allow rule")
+            assert !refused.text.contains("echo:")
+
+            let listed = bridge_run(["mcp", "list"], cwd)
+            assert listed.code == 0u8 && listed.text.contains("echo") && listed.text.contains("broken")
+            assert !listed.text.contains("planted")
+            assert !listed.text.contains(BRIDGE_SECRET) && !listed.text.contains("leakme-777")
+            let described = bridge_run(["mcp", "describe", "fake", "echo"], cwd)
+            assert described.code == 0u8 && described.text.contains("input schema")
+            let broken = bridge_run(["mcp", "describe", "broken"], cwd)
+            assert broken.code == 1u8 && !broken.text.contains(BRIDGE_SECRET) && !broken.text.contains("leakme-777")
+            assert bridge_run(["mcp", "call", "fake", "echo", "[1]"], cwd).code == 2u8
+
+            bridge_home(base, "ask", "\"mcp(fake.echo)\"")?
+            let allowed = bridge_run(call, cwd)
+            assert allowed.code == 0u8 && allowed.text.contains("echo:hi [hidden]")
+            assert !allowed.text.contains(BRIDGE_SECRET)
+
+            bridge_home(base, "full-auto", "")?
+            assert bridge_run(call, cwd).code == 0u8
+
+            assert bridge_guide(cwd).contains("bloodrun mcp call")
+        }
+    }
+}
+
+test "bridge memory add asks like the chat does" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("br-bridge-mem-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let home = std.path.join(base, "home")
+        let cwd = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(cwd)?
+        let cfg = std.path.join(home, ".bloodrun/config.toml")
+        let memory = std.path.join(home, ".bloodrun/memory.md")
+        // An allow rule does not stand in for the yes, as in the chat.
+        bridge_write(cfg, "[permissions]\nmode = \"auto\"\nallow = [\"write(*)\"]\n")?
+        let env = bridge_env(home)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let refused = bridge_run(["memory", "add", "likes", "tabs"], cwd)
+            assert refused.code == 1u8 && refused.text.contains("refused")
+            assert !(std.sys.Fs.exists(memory)?)
+            assert bridge_run(["memory", "read"], cwd).text == "No saved memory."
+
+            bridge_write(cfg, "[permissions]\nmode = \"full-auto\"\n")?
+            let saved = bridge_run(["memory", "add", "likes", "tabs"], cwd)
+            assert saved.code == 0u8
+            assert bridge_run(["memory", "read"], cwd).text.contains("likes tabs")
+            let secret = bridge_run(["memory", "add", "api_key=sk-abcdefghijklmnopqrstuvwxyz123456"], cwd)
+            assert secret.code == 1u8 && !secret.text.contains("abcdefghij")
+            let untrusted = bridge_run(["memory", "add", "--project", "x"], cwd)
+            assert untrusted.code == 1u8 && untrusted.text.contains("not trusted")
+            assert !(std.sys.Fs.exists(std.path.join(cwd, ".bloodrun/memory.md"))?)
+
+            bridge_write(cfg, "[permissions]\nmode = \"full-auto\"\ndeny = [\"write(*)\"]\n")?
+            assert bridge_run(["memory", "add", "more"], cwd).code == 1u8
+        }
+    }
+}
+
+test "bridge plugin tools follow the user's rules" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("br-bridge-tool-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let home = std.path.join(base, "home")
+        let cwd = std.path.join(base, "proj")
+        std.sys.Fs.make_dir_all(cwd)?
+        bridge_plugin(home)?
+        let cfg = std.path.join(home, ".bloodrun/config.toml")
+        bridge_write(cfg, "[permissions]\nmode = \"ask\"\n")?
+        let env = bridge_env(home)?
+        provide { std.sys.Env.Fixed(move env) } {
+            let listed = bridge_run(["tool", "list"], cwd)
+            assert listed.code == 0u8 && listed.text.contains("greet: says hello")
+            let hello = bridge_run(["tool", "greet", "{\"who\":\"you\"}"], cwd)
+            assert hello.code == 0u8 && hello.text == "hello you"
+            // A tool that runs a program asks in ask mode, as in the chat.
+            assert bridge_run(["tool", "show"], cwd).code == 1u8
+            bridge_write(cfg, "[permissions]\nmode = \"ask\"\nallow = [\"other(show)\"]\n")?
+            let program = bridge_run(["tool", "show"], cwd)
+            assert program.code == 0u8 && program.text.contains("from-program")
+            assert bridge_run(["tool", "nope"], cwd).code == 1u8
+            assert bridge_guide(cwd).contains("bloodrun tool list")
+
+            bridge_write(cfg, "[permissions]\nmode = \"ask\"\nask = [\"other(greet)\", \"shell(echo *)\"]\n")?
+            let asked = bridge_run(["tool", "greet"], cwd)
+            assert asked.code == 1u8 && asked.text.contains("refused") && !asked.text.contains("hello")
+            let asked_program = bridge_run(["tool", "show"], cwd)
+            assert asked_program.code == 1u8 && asked_program.text.contains("refused")
+
+            bridge_write(cfg, "[permissions]\nmode = \"full-auto\"\nask = [\"other(greet)\"]\ndeny = [\"other(show)\"]\n")?
+            assert bridge_run(["tool", "greet"], cwd).code == 0u8
+            assert bridge_run(["tool", "show"], cwd).code == 1u8
+        }
+    }
+}

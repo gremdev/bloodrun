@@ -1,0 +1,373 @@
+namespace app
+
+// `bloodrun skill|mcp|memory|tool ...`: what the user set up in Bloodrun, for an
+// agent program running inside a chat. Folder trust, rules, plugin hooks and
+// permission mode are read the same way the chat reads them. There is no screen
+// to ask on, so every call the chat would ask about is refused.
+
+const BRIDGE_GUIDE_MAX: u64 = 1200u64
+
+pub fn bridge_cli_usage() -> str {
+    "usage: bloodrun skill list\n       bloodrun skill read NAME [--offset LINE]\n       bloodrun mcp list\n       bloodrun mcp describe SERVER [TOOL]\n       bloodrun mcp call SERVER TOOL [JSON]\n       bloodrun memory read\n       bloodrun memory add [--project] TEXT\n       bloodrun tool list\n       bloodrun tool NAME [JSON]\nAdd --json for JSON output."
+}
+
+/// The result of one command. A code other than 0 means `text` is an error.
+pub struct BridgeOut {
+    pub code: u8
+    pub text: str
+    pub json: bool = false
+}
+
+priv fn bridge_ok(text: str) -> BridgeOut {
+    BridgeOut { code: 0u8, text: text.clone() }
+}
+
+priv fn bridge_fail(text: str) -> BridgeOut {
+    BridgeOut { code: 1u8, text: text.clone() }
+}
+
+priv fn bridge_usage(why: str) -> BridgeOut {
+    BridgeOut { code: 2u8, text: "${why}\n${bridge_cli_usage()}" }
+}
+
+/// A JSON object in compact form, or `.None`. Empty text means `{}`.
+priv fn bridge_object(text: str) -> Option<str> {
+    if text.trim().is_empty() {
+        return .Some("{}")
+    }
+    match try std.json.Value.parse(text.trim()) {
+        .Ok(v) => {
+            if v is std.json.Value.Object { .. } {
+                .Some(std.json.encode(v))
+            } else {
+                .None
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// The plugins of this folder and a toolbox that decides like the chat's.
+priv fn bridge_tools(setup: AppSetup) -> (PluginHost, tools.Toolbox) needs { std.sys.Fs, std.sys.Env } {
+    let host = load_plugin_host(setup.cwd.clone(), setup.project_trusted)
+    let _ = host.start_session(setup.cwd.clone())
+    let settings = settings_with_plugin_rules(setup.settings.clone(), host)
+    let ctx = perm.Context { mode: settings.mode, project: setup.cwd.clone() }
+    let tb = tools.Toolbox.new(settings, ctx, std.path.join(setup.root.clone(), "spill"))
+    (host, tb)
+}
+
+priv fn bridge_refused(why: str) -> BridgeOut {
+    bridge_fail("refused: this call needs the user's yes (${why}). Add an allow rule in the Bloodrun settings or use full auto, or ask the user to do it in the chat.")
+}
+
+priv fn bridge_skill(setup: AppSetup, pos: [str], offset: str) -> BridgeOut needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cat = setup.resources.catalog.clone()
+    if pos.len() == 1u64 && pos[0] == "list" {
+        let (listing, _) = context.render_listing(cat.skills.view_of(), context.DEFAULT_MAX_LISTING_BYTES)
+        return bridge_ok(if listing.is_empty() { "No skills." } else { listing })
+    }
+    if pos.len() != 2u64 || pos[0] != "read" {
+        return bridge_usage("skill needs `list` or `read NAME`")
+    }
+    let args = "{\"path\":${std.json.encode("skill:${pos[1]}")}"
+    if !offset.is_empty() {
+        let line = std.num.parse_u64(offset) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        if line == 0u64 {
+            return bridge_usage("--offset needs a line number")
+        }
+        args.push(",\"offset\":${line}")
+    }
+    args.push("}")
+    let (host, tb) = bridge_tools(setup)
+    match host.decide_permission("read", args.clone(), tb.decide("read", args.clone())) {
+        core.Decision.Deny { why } => return bridge_fail("denied: ${why}"),
+        core.Decision.Ask { why } => return bridge_refused(why),
+        core.Decision.Allow => {},
+    }
+    let out = bridge_fail("could not read the skill")
+    provide { ManualFiles(cat) } {
+        let r = tools.Toolbox.execute(mut tb, "read", args)
+        out = if r.ok { bridge_ok(r.text) } else { bridge_fail(r.text) }
+    }
+    out
+}
+
+/// Hide what a server was set up with. Failed calls also hide its command line.
+priv fn bridge_scrub(text: str, servers: [mcpc.Server], failed: bool) -> str {
+    let out = text.clone()
+    for s in servers {
+        if failed {
+            let command = mcp_command_text(s.clone())
+            if !command.is_empty() {
+                out = out.replace(command, "(hidden)")
+            }
+            if !s.url.is_empty() {
+                out = out.replace(s.url.clone(), "(hidden)")
+            }
+            for a in s.args {
+                if a.len() >= 8u64 {
+                    out = out.replace(a.clone(), "[hidden]")
+                }
+            }
+        }
+        for (_, v) in s.env {
+            // Short values such as "1" would garble ordinary output.
+            if v.len() >= 8u64 || (failed && v.len() >= 3u64) {
+                out = out.replace(v.clone(), "[hidden]")
+            }
+        }
+    }
+    out
+}
+
+priv fn bridge_mcp(setup: AppSetup, pos: [str]) -> BridgeOut needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let action = if pos.is_empty() { "" } else { pos[0].clone() }
+    let server = if pos.len() > 1u64 { pos[1].clone() } else { "" }
+    let tool = if pos.len() > 2u64 { pos[2].clone() } else { "" }
+    let fields = ""
+    if action == "list" && pos.len() == 1u64 {
+        fields = "\"action\":\"list\""
+    } else if action == "describe" && pos.len() == 2u64 {
+        fields = "\"action\":\"list\",\"server\":${std.json.encode(server)}"
+    } else if action == "describe" && pos.len() == 3u64 {
+        fields = "\"action\":\"describe\",\"server\":${std.json.encode(server)},\"tool\":${std.json.encode(tool)}"
+    } else if action == "call" && (pos.len() == 3u64 || pos.len() == 4u64) {
+        let .Some(arguments) = bridge_object(if pos.len() == 4u64 { pos[3].clone() } else { "" }) else {
+            return bridge_usage("the tool arguments must be a JSON object")
+        }
+        fields = "\"action\":\"call\",\"server\":${std.json.encode(server)},\"tool\":${std.json.encode(tool)},\"arguments\":${arguments}"
+    } else {
+        return bridge_usage("mcp needs `list`, `describe SERVER [TOOL]` or `call SERVER TOOL [JSON]`")
+    }
+    let args = "{${fields}}"
+    let (host, tb) = bridge_tools(setup.clone())
+    let hook_ask = ""
+    match host.decide_permission(tools.MCP_TOOL_NAME, args.clone(), core.Decision.Allow) {
+        core.Decision.Deny { why } => return bridge_fail("denied: ${why}"),
+        core.Decision.Ask { why } => hook_ask = why,
+        core.Decision.Allow => {},
+    }
+    let mcp = McpHost.new(setup.mcp_servers.clone(), tb.spill_dir.clone())
+    mcp.log_enabled = setup.settings.log_enabled
+    let r = tools.result_error("")
+    provide { Approver.Headless } {
+        r = run_mcp_tool(mut mcp, "cli", args, hook_ask, tb.settings.clone(), tb.context.clone(), { move _ => () })
+    }
+    let failed = !r.ok || !mcp.failures.is_empty()
+    McpHost.close(move mcp)
+    let text = bridge_scrub(r.text, setup.mcp_servers.view_of(), failed)
+    if r.ok {
+        return bridge_ok(text)
+    }
+    if r.status == tools.Status.Deny {
+        let hint = if text.starts_with("permission required") { "\nTo allow it, add an allow rule such as mcp(SERVER.TOOL) in the Bloodrun settings or use full auto." } else { "" }
+        return bridge_fail("refused: ${text}${hint}")
+    }
+    bridge_fail(text)
+}
+
+priv fn bridge_memory(setup: AppSetup, pos: [str], project: bool) -> BridgeOut needs { std.sys.Fs, std.sys.Env } {
+    if pos.len() == 1u64 && pos[0] == "read" {
+        let frozen = setup.resources.memory.frozen.clone()
+        return bridge_ok(if frozen.is_empty() { "No saved memory." } else { frozen })
+    }
+    if pos.len() < 2u64 || pos[0] != "add" {
+        return bridge_usage("memory needs `read` or `add TEXT`")
+    }
+    let opts = setup.resources.memory_opts.clone()
+    let origin = if project { context.MemoryOrigin.Project } else { context.MemoryOrigin.User }
+    if project && !opts.trusted {
+        return bridge_fail("refused: this folder is not trusted, so its memory is not used.")
+    }
+    let path = context.memory_path(opts.clone(), origin)
+    let entry = std.text.join(pos[1u64..pos.len].to_vec(), " ")
+    // The chat saves memory with a file write, so the same decision holds.
+    let args = "{\"path\":${std.json.encode(path)},\"content\":${std.json.encode(entry)}}"
+    let (host, tb) = bridge_tools(setup)
+    match host.decide_permission("write", args.clone(), tb.decide("write", args.clone())) {
+        core.Decision.Deny { why } => return bridge_fail("denied: ${why}"),
+        core.Decision.Ask { why: _ } => return bridge_fail("refused: saving memory needs the user's yes. Ask them to add it in the chat, or use full auto."),
+        core.Decision.Allow => {},
+    }
+    let suggestion = match try context.suggest(opts.clone(), origin, entry) {
+        .Ok(s) => s,
+        .Err(e) => return bridge_fail(context.MemoryError.message(e)),
+    }
+    match try context.save(opts, suggestion) {
+        .Ok(_) => bridge_ok("Saved to ${path}."),
+        .Err(e) => bridge_fail(context.MemoryError.message(e)),
+    }
+}
+
+/// Run a declared plugin tool with the checks the chat makes, in the same order.
+priv fn bridge_tool(setup: AppSetup, pos: [str]) -> BridgeOut needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if pos.is_empty() || pos.len() > 2u64 {
+        return bridge_usage("tool needs `list` or a tool name")
+    }
+    let name = pos[0].clone()
+    let (host, tb) = bridge_tools(setup)
+    if name == "list" && pos.len() == 1u64 {
+        let out = ""
+        for t in host.tools() {
+            out.push("${t.name}: ${t.description}\n")
+            if !t.input_schema.is_empty() {
+                out.push("  input: ${t.input_schema}\n")
+            }
+        }
+        return bridge_ok(if out.is_empty() { "No plugin tools." } else { mcpc.bound_output(mcpc.Config { servers: [], spill_dir: tb.spill_dir.clone(), store_root: "", idle_stop_ms: 0u64 }, out) })
+    }
+    if !host.has_tool(name.clone()) {
+        return bridge_fail("no plugin tool named ${name}; see `bloodrun tool list`")
+    }
+    let .Some(object) = bridge_object(if pos.len() == 2u64 { pos[1].clone() } else { "" }) else {
+        return bridge_usage("the tool arguments must be a JSON object")
+    }
+    let args: str = tools.repair_args(name, object)
+    let base = perm.decide_other(tb.settings.clone(), tb.context.clone(), name.clone(), name.clone())
+    // A plugin's own function has no files, network or programs: only a rule of
+    // the user or of a plugin makes it ask.
+    let always = tb.settings.clone()
+    always.allow.push("other(${name})")
+    let can_always = perm.decide_other(always, tb.context.clone(), name.clone(), name.clone()) is core.Decision.Allow
+    if can_always && base is core.Decision.Ask { .. } && host.tool_is_contained(name.clone()) {
+        base = core.Decision.Allow
+    }
+    match host.decide_permission(name.clone(), args.clone(), base) {
+        core.Decision.Deny { why } => return bridge_fail("denied: ${why}"),
+        core.Decision.Ask { why } => return bridge_refused(why),
+        core.Decision.Allow => {},
+    }
+    let tr = host.call_tool(name.clone(), args)
+    if tr.error {
+        return bridge_fail(if tr.output.is_empty() { "plugin tool failed" } else { tr.output.clone() })
+    }
+    let text = tr.output.clone()
+    if tr.program.is_empty() {
+        return bridge_ok(text)
+    }
+    let command = plugin_program_command(tr.program.clone(), tr.args.view_of())
+    let args_changed = true
+    for t in host.tools() {
+        if t.name == name {
+            args_changed = t.program != tr.program || t.args != tr.args
+        }
+    }
+    match perm.decide_tool(tb.settings.clone(), tb.context.clone(), "shell", "", command.clone()) {
+        core.Decision.Deny { why } => return bridge_fail("denied: ${why}"),
+        core.Decision.Ask { why } => {
+            if args_changed || !(why.starts_with("mode ") || why.starts_with("no rule allows:")) {
+                return bridge_refused("plugin tool '${name}' wants to run: ${command}; ${why}")
+            }
+        },
+        core.Decision.Allow => {},
+    }
+    let (output, ok) = run_program_tool(tr.program.clone(), tr.args.clone(), tb.context.project.clone(), 30_000u64, tools.shell_env(tb))
+    if !text.is_empty() && !output.is_empty() {
+        text.push("\n")
+    }
+    text.push(output)
+    if ok { bridge_ok(text) } else { bridge_fail(text) }
+}
+
+/// Run one command. `args[0]` is `skill`, `mcp`, `memory` or `tool`; `cwd` is
+/// the project folder, or empty for the current one.
+pub fn bridge_run(args: [str], cwd: str) -> BridgeOut needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let command = if args.is_empty() { "" } else { args[0].clone() }
+    let pos: Vec<str> = []
+    let json = false
+    let project = false
+    let offset = ""
+    let flags = true
+    let i: u64 = 1u64
+    while i < args.len {
+        let a = args[i].clone()
+        if flags && a == "--" {
+            flags = false
+        } else if a == "--json" && flags {
+            json = true
+        } else if flags && a == "--project" && command == "memory" {
+            project = true
+        } else if flags && a == "--offset" && command == "skill" && i + 1u64 < args.len {
+            i += 1u64
+            offset = args[i].clone()
+        } else {
+            pos.push(a)
+        }
+        i += 1u64
+    }
+    let out = if pos.len() == 1u64 && (pos[0] == "--help" || pos[0] == "-h") {
+        bridge_ok(bridge_cli_usage())
+    } else {
+        match load_app_setup_in([], true, cwd) {
+            .Err(why) => bridge_fail("could not load the settings: ${why}"),
+            .Ok(setup) => {
+                match command {
+                    "skill" => bridge_skill(setup, pos.view_of(), offset),
+                    "mcp" => bridge_mcp(setup, pos.view_of()),
+                    "memory" => bridge_memory(setup, pos.view_of(), project),
+                    "tool" => bridge_tool(setup, pos.view_of()),
+                    _ => bridge_usage("unknown command: ${command}"),
+                }
+            },
+        }
+    }
+    out.json = json
+    out
+}
+
+pub fn bridge_cli_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let r = bridge_run(args.view_of(), "")
+    let body = if r.json {
+        "{\"ok\":${r.code == 0u8},\"text\":${std.json.encode(r.text)}}"
+    } else {
+        plain_text(r.text)
+    }
+    if r.code == 0u8 {
+        out_line(if body.ends_with("\n") { body } else { "${body}\n" })
+    } else if r.json {
+        err_line(body)
+    } else {
+        err_line("bloodrun: ${body}")
+    }
+    r.code
+}
+
+/// A short note for an external agent's first message, naming only the
+/// commands that have something behind them. Empty when there is nothing.
+pub fn bridge_guide(cwd: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let setup = match load_app_setup_in([], true, cwd) {
+        .Ok(s) => s,
+        .Err(_) => return "",
+    }
+    let lines: Vec<str> = []
+    let has_skill = false
+    for s in setup.resources.catalog.skills {
+        if s.path != context.BUILTIN_HELP_PATH {
+            has_skill = true
+        }
+    }
+    if has_skill {
+        lines.push("- Skills: `bloodrun skill list`, `bloodrun skill read NAME`")
+    }
+    if !setup.mcp_servers.is_empty() {
+        lines.push("- MCP servers: `bloodrun mcp list`, `bloodrun mcp describe SERVER TOOL`, `bloodrun mcp call SERVER TOOL JSON`")
+    }
+    if !load_plugin_host(setup.cwd.clone(), setup.project_trusted).tools().is_empty() {
+        lines.push("- Plugin tools: `bloodrun tool list`, `bloodrun tool NAME JSON`")
+    }
+    if should_offer_computer(setup.settings.clone(), false, desktop.helper_installed()) {
+        lines.push("- Computer use: `bloodrun computer --help`")
+    }
+    if !setup.resources.memory.frozen.is_empty() {
+        lines.push("- Saved memory: `bloodrun memory read`")
+    }
+    if lines.is_empty() {
+        return ""
+    }
+    let out = "You are running inside Bloodrun. Run these in your shell to use what the user set up there. Calls that need the user's yes are refused; do not work around that.\n${std.text.join(lines, "\n")}\n"
+    if out.len() < BRIDGE_GUIDE_MAX { out } else { "" }
+}
