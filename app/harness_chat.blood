@@ -22,6 +22,7 @@ pub struct AgentSources {
 }
 
 /// A model a running agent says it can use.
+@derive(Eq, Show, std.Json)
 pub struct AgentModel {
     pub id: str
     pub name: str
@@ -33,6 +34,8 @@ priv linear struct LiveAgent {
     chat_id: str
     key: str
     model: str
+    effort_option: str = ""
+    effort_value: str = ""
     /// The last entry the program has seen; `.None` until it was sent a message.
     seen: Option<str>
 }
@@ -41,14 +44,15 @@ priv linear struct LiveAgent {
 pub linear struct AgentChat {
     priv src: AgentSources
     priv live: Option<LiveAgent>
+    priv pending_efforts: Map<str, (str, str)>
 }
 
 pub fn AgentChat.new(src: AgentSources) -> AgentChat {
-    AgentChat { src: src.clone(), live: .None }
+    AgentChat { src: src.clone(), live: .None, pending_efforts: Map.new() }
 }
 
 priv fn close_live(move l: LiveAgent) needs { std.sys.Process, std.sys.Fs } {
-    let LiveAgent { hs, mcp_srv, chat_id: _, key: _, model: _, seen: _ } = move l
+    let LiveAgent { hs, mcp_srv, chat_id: _, key: _, model: _, effort_option: _, effort_value: _, seen: _ } = move l
     HarnessSession.close(move hs)
     match move mcp_srv {
         .Some(srv) => ChatToolServer.close(move srv),
@@ -72,11 +76,40 @@ pub fn AgentChat.stop(mut c: AgentChat) needs { std.sys.Process, std.sys.Fs } {
 }
 
 pub fn AgentChat.close(move c: AgentChat) needs { std.sys.Process, std.sys.Fs } {
-    let AgentChat { src: _, live } = move c
+    let AgentChat { src: _, live, pending_efforts: _ } = move c
     match move live {
         .Some(l) => close_live(move l),
         .None => {},
     }
+}
+
+/// Remember the chosen effort for this agent key, and apply it immediately if
+/// that agent already has a live session running.
+pub fn AgentChat.set_effort(mut c: AgentChat, provider_name: str, option_id: str, value: str) -> Result<(), str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if !is_agent_provider(provider_name) || option_id.is_empty() || value.is_empty() {
+        return .Ok(())
+    }
+    let key = provider_name[AGENT_PREFIX.len()..provider_name.len()].clone()
+    c.pending_efforts.insert(key.clone(), (option_id.clone(), value.clone()))
+    let err = ""
+    match move std.mem.replace(mut c.live, .None) {
+        .Some(l) => {
+            if l.key == key && l.hs.is_live() {
+                match try l.hs.set_effort(option_id.clone(), value.clone()) {
+                    .Ok(_) => {
+                        l.effort_option = option_id.clone()
+                        l.effort_value = value.clone()
+                    },
+                    .Err(e) => {
+                        err = harness_error_text(e)
+                    },
+                }
+            }
+            c.keep(move l)
+        },
+        .None => {},
+    }
+    if err.is_empty() { .Ok(()) } else { .Err(err) }
 }
 
 /// Models the running agent advertises, with the provider name they belong to.
@@ -201,6 +234,21 @@ pub fn add_agent_entries(
     current_provider: str,
     current_model: str,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cache = AgentModelCache.new()
+    add_agent_entries_cached(mut out, src, cache, live_provider, live_models, current_provider, current_model)
+}
+
+/// Add the agent rows using remembered per-account model lists (plus live
+/// models as fallback) and the "Add an agent" row. Nothing is started.
+pub fn add_agent_entries_cached(
+    mut out: Vec<bloodrun_tui.ModelEntry>,
+    src: AgentSources,
+    cache: AgentModelCache,
+    live_provider: str,
+    live_models: [AgentModel],
+    current_provider: str,
+    current_model: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let store = agent_accounts(src)
     for l in agent_connectors(src) {
         let c = l.connector.clone()
@@ -226,12 +274,58 @@ pub fn add_agent_entries(
             let name = agent_shown(key)
             let ready = c.enabled && installed
             let custom = agents.is_custom_connector(l.clone())
-            out.push(agent_row(provider_name.clone(), name.clone(), AGENT_DEFAULT_MODEL, c.id.clone(), account.clone(), status.clone(), ready, custom))
-            if provider_name == live_provider {
-                for m in live_models {
-                    if m.id.is_empty() || m.id == AGENT_DEFAULT_MODEL { continue }
-                    out.push(agent_row(provider_name.clone(), name.clone(), m.id.clone(), c.id.clone(), account.clone(), status.clone(), ready, custom))
+            let cached_entry = cache.get(key.clone())
+            let loading = match cached_entry {
+                .Some(ce) => ce.loading,
+                .None => false,
+            }
+            let err_msg = match cached_entry {
+                .Some(ce) => ce.error.clone(),
+                .None => "",
+            }
+            let eff_id = ""
+            let eff_cur = ""
+            let eff_vals: Vec<str> = []
+            let eff_lbls: Vec<str> = []
+            if cached_entry is .Some(ce) && ce.effort is .Some(eff) {
+                eff_id = eff.option_id.clone()
+                eff_cur = eff.current.clone()
+                for ch in eff.choices {
+                    eff_vals.push(ch.value.clone())
+                    eff_lbls.push(ch.name.clone())
                 }
+            }
+            let base = agent_row(provider_name.clone(), name.clone(), AGENT_DEFAULT_MODEL, c.id.clone(), account.clone(), status.clone(), ready, custom)
+            base.harness_loading = loading
+            base.harness_error = err_msg.clone()
+            base.harness_effort_id = eff_id.clone()
+            base.harness_effort_choices = eff_vals.clone()
+            base.harness_effort_labels = eff_lbls.clone()
+            base.harness_effort_current = eff_cur.clone()
+            out.push(base)
+            let models_to_add: Vec<AgentModel> = match cached_entry {
+                .Some(ce) if !ce.models.is_empty() => ce.models.clone(),
+                _ => {
+                    if provider_name == live_provider {
+                        let tmp: Vec<AgentModel> = []
+                        for lm in live_models { tmp.push(AgentModel { id: lm.id.clone(), name: lm.name.clone() }) }
+                        tmp
+                    } else {
+                        []
+                    }
+                },
+            }
+            for m in models_to_add {
+                if m.id.is_empty() || m.id == AGENT_DEFAULT_MODEL { continue }
+                let row = agent_row(provider_name.clone(), name.clone(), m.id.clone(), c.id.clone(), account.clone(), status.clone(), ready, custom)
+                row.harness_model_label = if m.name.is_empty() { m.id.clone() } else { m.name.clone() }
+                row.harness_loading = loading
+                row.harness_error = err_msg.clone()
+                row.harness_effort_id = eff_id.clone()
+                row.harness_effort_choices = eff_vals.clone()
+                row.harness_effort_labels = eff_lbls.clone()
+                row.harness_effort_current = eff_cur.clone()
+                out.push(row)
             }
         }
     }
@@ -240,7 +334,7 @@ pub fn add_agent_entries(
             e.active = e.provider == current_provider && e.id == current_model
         }
     }
-    let add = agent_row("", "Add an agent", "add-agent", "", "", "", true, false)
+    let add = agent_row("", "Add your own agent", "add-agent", "", "", "", true, false)
     add.add_harness = true
     out.push(add)
 }
@@ -491,6 +585,7 @@ priv fn start_live(
     chat_id: str,
     key: str,
     model: str,
+    effort: Option<(str, str)>,
     cursor: Option<session.HarnessCursor>,
     sink: std.sync.Sink<LoopEvent>,
     mut lp: Loop,
@@ -498,7 +593,17 @@ priv fn start_live(
 ) -> Result<LiveAgent, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Random, std.tasks.Tasks, desktop.Backend, Approver } {
     if cursor is .Some(cur) && !cur.backend_session_id.is_empty() {
         match try open_agent(src, key, model, .Some(cur.backend_session_id.clone()), mut lp, mode) {
-            .Ok((hs, mcp_srv)) => return .Ok(LiveAgent { hs, mcp_srv, chat_id: chat_id.clone(), key: key.clone(), model: model.clone(), seen: .Some(cur.last_entry_id.clone()) }),
+            .Ok((hs, mcp_srv)) => {
+                let eo = ""
+                let ev = ""
+                if effort is .Some((opt_id, val)) && !opt_id.is_empty() && !val.is_empty() {
+                    if (try hs.set_effort(opt_id.clone(), val.clone())) is .Ok(_) {
+                        eo = opt_id.clone()
+                        ev = val.clone()
+                    }
+                }
+                return .Ok(LiveAgent { hs, mcp_srv, chat_id: chat_id.clone(), key: key.clone(), model: model.clone(), effort_option: eo, effort_value: ev, seen: .Some(cur.last_entry_id.clone()) })
+            },
             .Err(e) => {
                 if std.tasks.scope_cancelled() || e is HarnessError.Driver { .. } { return .Err(harness_error_text(e)) }
                 harness_emit(sink, LoopEvent.Notice { text: resume_notice(key) })
@@ -506,7 +611,17 @@ priv fn start_live(
         }
     }
     match try open_agent(src, key, model, .None, mut lp, mode) {
-        .Ok((hs, mcp_srv)) => .Ok(LiveAgent { hs, mcp_srv, chat_id: chat_id.clone(), key: key.clone(), model: model.clone(), seen: .None }),
+        .Ok((hs, mcp_srv)) => {
+            let eo = ""
+            let ev = ""
+            if effort is .Some((opt_id, val)) && !opt_id.is_empty() && !val.is_empty() {
+                if (try hs.set_effort(opt_id.clone(), val.clone())) is .Ok(_) {
+                    eo = opt_id.clone()
+                    ev = val.clone()
+                }
+            }
+            .Ok(LiveAgent { hs, mcp_srv, chat_id: chat_id.clone(), key: key.clone(), model: model.clone(), effort_option: eo, effort_value: ev, seen: .None })
+        },
         .Err(e) => .Err(harness_error_text(e)),
     }
 }
@@ -571,15 +686,28 @@ priv fn run_agent_turn(
         cursor = .Some(cur.clone())
     }
 
+    let pending_effort = c.pending_efforts.lookup(key.clone())
     match move std.mem.replace(mut c.live, .None) {
         .Some(l) => {
             let undone = match l.seen { .Some(id) => !has_entry_id(entries.view_of(), id), .None => false }
             if l.chat_id != chat_id || l.key != key || undone {
                 close_live(move l)
             } else if l.model == model {
+                if pending_effort is .Some((opt_id, val)) && (l.effort_option != opt_id || l.effort_value != val) {
+                    if (try l.hs.set_effort(opt_id.clone(), val.clone())) is .Ok(_) {
+                        l.effort_option = opt_id.clone()
+                        l.effort_value = val.clone()
+                    }
+                }
                 c.keep(move l)
             } else if (try l.hs.change_model(if model == AGENT_DEFAULT_MODEL { .None } else { .Some(model.clone()) })) is .Ok(_) {
                 l.model = model.clone()
+                if pending_effort is .Some((opt_id, val)) && (l.effort_option != opt_id || l.effort_value != val) {
+                    if (try l.hs.set_effort(opt_id.clone(), val.clone())) is .Ok(_) {
+                        l.effort_option = opt_id.clone()
+                        l.effort_value = val.clone()
+                    }
+                }
                 c.keep(move l)
             } else {
                 close_live(move l)
@@ -597,7 +725,7 @@ priv fn run_agent_turn(
     loop {
         let l = match move std.mem.replace(mut c.live, .None) {
             .Some(l) => l,
-            .None => match start_live(c.src, chat_id, key, model, if retried { .None } else { cursor.clone() }, sink, mut lp, mode) {
+            .None => match start_live(c.src, chat_id, key, model, pending_effort.clone(), if retried { .None } else { cursor.clone() }, sink, mut lp, mode) {
                 .Ok(l) => l,
                 .Err(why) => {
                     if save_user { save_unsent(mut lp, prompt) }

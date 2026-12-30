@@ -1,0 +1,384 @@
+namespace app
+
+// Background, per-account model discovery for installed and enabled agents.
+// Never sends a prompt, caches remembered lists in memory, keeps the old list
+// on failure with a plain error reason, and always stops every probe process.
+
+pub const MODEL_PROBE_TIMEOUT_MS: u64 = 10_000u64
+pub const MODEL_PROBE_TTL_MS: u64 = 300_000u64
+pub const AGENT_MODEL_CACHE_MAX_ENTRIES: u64 = 64u64
+pub const AGENT_MODEL_CACHE_MAX_MODELS: u64 = 256u64
+
+/// Path to the persisted agent model list cache inside Bloodrun's data folder.
+pub fn agent_model_cache_path(data_root: str) -> str {
+    std.path.join(std.path.join(data_root, "cache"), "agent-models.json")
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProbedEffortChoice {
+    pub value: str
+    pub name: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProbedEffort {
+    pub option_id: str = ""
+    pub current: str = ""
+    pub choices: Vec<ProbedEffortChoice> = []
+}
+
+@derive(Eq, Show)
+pub struct AgentModelEntry {
+    pub key: str
+    pub models: Vec<AgentModel> = []
+    pub effort: Option<ProbedEffort> = .None
+    pub loading: bool = false
+    pub error: str = ""
+    pub checked_at_ms: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub enum AgentModelProbeEvent {
+    Ok {
+        key: str
+        models: Vec<AgentModel>
+        effort: Option<ProbedEffort>
+        checked_at_ms: u64
+    }
+    Err {
+        key: str
+        message: str
+        checked_at_ms: u64
+    }
+}
+
+@derive(Eq, Show, std.Json)
+struct SavedAgentModelEntry {
+    key: str
+    models: Vec<AgentModel> = []
+    effort: Option<ProbedEffort> = .None
+    checked_at_ms: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+struct AgentModelCacheFile {
+    version: u64 = 1u64
+    entries: Vec<SavedAgentModelEntry> = []
+}
+
+pub struct AgentModelCache {
+    path: str = ""
+    entries: Map<str, AgentModelEntry>
+}
+
+pub fn AgentModelCache.new() -> AgentModelCache {
+    AgentModelCache { path: "", entries: Map.new() }
+}
+
+/// Open the persisted agent model list cache. Missing or unreadable files
+/// start empty without failing. Only model ids/names and effort choices are
+/// stored (no tokens, keys, emails, or account folder paths).
+pub fn AgentModelCache.open(path: str) -> AgentModelCache needs { std.sys.Fs } {
+    let cache = AgentModelCache { path: path.clone(), entries: Map.new() }
+    if path.is_empty() {
+        return cache
+    }
+    let read: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if read is .Some(text) {
+        let decoded: Option<AgentModelCacheFile> = try {
+            .Some(std.json.decode<AgentModelCacheFile>(text)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if decoded is .Some(file) && file.version == 1u64 {
+            for e in file.entries {
+                if cache.entries.len() >= AGENT_MODEL_CACHE_MAX_ENTRIES {
+                    break
+                }
+                if e.key.is_empty() || e.key.len() > 256u64 {
+                    continue
+                }
+                let models: Vec<AgentModel> = []
+                for m in e.models {
+                    if models.len() >= AGENT_MODEL_CACHE_MAX_MODELS {
+                        break
+                    }
+                    if m.id.is_empty() || m.id.len() > 512u64 {
+                        continue
+                    }
+                    models.push(AgentModel {
+                        id: m.id.clone(),
+                        name: if m.name.is_empty() { m.id.clone() } else { m.name.clone() },
+                    })
+                }
+                cache.entries.insert(e.key.clone(), AgentModelEntry {
+                    key: e.key.clone(),
+                    models,
+                    effort: e.effort.clone(),
+                    loading: false,
+                    error: "",
+                    checked_at_ms: e.checked_at_ms,
+                })
+            }
+        }
+    }
+    cache
+}
+
+/// Write remembered model lists to disk. Never saves errors, loading flags,
+/// credentials, emails, or account folder paths.
+pub fn AgentModelCache.save(c: AgentModelCache) needs { std.sys.Fs } {
+    if c.path.is_empty() {
+        return
+    }
+    let out: Vec<SavedAgentModelEntry> = []
+    for k in c.entries.keys_view() {
+        if c.entries.lookup(k) is .Some(e) && !e.models.is_empty() {
+            out.push(SavedAgentModelEntry {
+                key: e.key.clone(),
+                models: e.models.clone(),
+                effort: e.effort.clone(),
+                checked_at_ms: e.checked_at_ms,
+            })
+        }
+    }
+    let parent: Option<str> = try {
+        .Some(std.path.parent(c.path.clone())?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent is .Some(dir) && !dir.is_empty() {
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+        if made.is_err() {
+            return
+        }
+    }
+    let file = AgentModelCacheFile { version: 1u64, entries: out }
+    let _: Result<(), std.sys.IoError> = try std.sys.Fs.write(c.path.clone(), std.bytes.of_str(std.json.encode(file)))
+}
+
+pub fn AgentModelCache.get(c: AgentModelCache, key: str) -> Option<AgentModelEntry> {
+    try { .Some(c.entries.get(key)?) } catch { _ => .None }
+}
+
+pub fn AgentModelCache.mark_loading(mut c: AgentModelCache, key: str) {
+    let existing = c.entries.get(key.clone()) ?? AgentModelEntry { key: key.clone() }
+    c.entries.insert(key.clone(), AgentModelEntry {
+        loading: true,
+        ..existing
+    })
+}
+
+pub fn AgentModelCache.apply_event(mut c: AgentModelCache, ev: AgentModelProbeEvent) {
+    match ev {
+        .Ok { key, models, effort, checked_at_ms } => {
+            c.entries.insert(key.clone(), AgentModelEntry {
+                key: key.clone(),
+                models: models.clone(),
+                effort: effort.clone(),
+                loading: false,
+                error: "",
+                checked_at_ms,
+            })
+        },
+        .Err { key, message, checked_at_ms } => {
+            let existing = c.entries.get(key.clone()) ?? AgentModelEntry { key: key.clone() }
+            // Keep the remembered list and effort choices when a refresh fails.
+            c.entries.insert(key.clone(), AgentModelEntry {
+                key: key.clone(),
+                models: existing.models.clone(),
+                effort: existing.effort.clone(),
+                loading: false,
+                error: message.clone(),
+                checked_at_ms,
+            })
+        },
+    }
+}
+
+pub fn AgentModelCache.needs_probe(c: AgentModelCache, key: str, force: bool, now_ms: u64) -> bool {
+    let .Some(e) = c.get(key) else { return true }
+    if e.loading { return false }
+    if force { return true }
+    if e.checked_at_ms == 0u64 { return true }
+    now_ms > e.checked_at_ms && (now_ms - e.checked_at_ms) >= MODEL_PROBE_TTL_MS
+}
+
+pub fn AgentModelCache.seed_from_live(mut c: AgentModelCache, live_provider: str, live_models: [AgentModel], now_ms: u64) {
+    if !is_agent_provider(live_provider) || live_models.is_empty() { return }
+    let key = live_provider[AGENT_PREFIX.len()..live_provider.len()].clone()
+    let existing = c.entries.get(key.clone()) ?? AgentModelEntry { key: key.clone() }
+    if existing.models.is_empty() {
+        let out: Vec<AgentModel> = []
+        for m in live_models {
+            out.push(AgentModel { id: m.id.clone(), name: m.name.clone() })
+        }
+        c.entries.insert(key.clone(), AgentModelEntry {
+            key: key.clone(),
+            models: out,
+            effort: existing.effort.clone(),
+            loading: existing.loading,
+            error: existing.error.clone(),
+            checked_at_ms: if existing.checked_at_ms == 0u64 { now_ms } else { existing.checked_at_ms },
+        })
+    }
+}
+
+pub struct AgentProbeTarget {
+    pub key: str
+    pub connector: agents.Connector
+    pub account_dir: Option<str> = .None
+    pub cwd: str
+}
+
+pub enum AgentProbeCommand {
+    Run { targets: Vec<AgentProbeTarget> }
+    Stop
+}
+
+/// Whether we know how to ask this connector for its model list without a prompt.
+pub fn connector_supports_model_probe(c: agents.Connector) -> bool {
+    c.speaks == agents.Speaks.Acp || (c.speaks == agents.Speaks.Jsonl && c.id == "claude-code")
+}
+
+/// Collect one probe target per installed, enabled agent and account that needs
+/// a refresh. Marks those entries as loading in `cache`.
+pub fn collect_agent_probe_targets(
+    src: AgentSources,
+    mut cache: AgentModelCache,
+    force: bool,
+    now_ms: u64,
+) -> Vec<AgentProbeTarget> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let targets: Vec<AgentProbeTarget> = []
+    let store = agent_accounts(src)
+    for l in agent_connectors(src) {
+        let c = l.connector.clone()
+        if !c.enabled || c.speaks == agents.Speaks.Screen { continue }
+        if !connector_supports_model_probe(c) { continue }
+        if !orch_program_installed(c.program) { continue }
+        let accounts: Vec<str> = []
+        if store is .Some(st) {
+            if (try agents.AccountStore.list(st.clone(), c.clone())) is .Ok(list) {
+                for a in list {
+                    if !a.half_removed {
+                        accounts.push(if a.is_default { "" } else { a.name.clone() })
+                    }
+                }
+            }
+        }
+        if accounts.is_empty() {
+            accounts.push("")
+        }
+        for account in accounts {
+            let key = session.harness_key(c.id.clone(), if account.is_empty() { .None } else { .Some(account.clone()) })
+            if !cache.needs_probe(key.clone(), force, now_ms) { continue }
+            let acct_arg: Option<str> = if account.is_empty() { .Some("default") } else { .Some(account.clone()) }
+            let (folder, why, _) = orch_account_dir_for(store.clone(), c.clone(), acct_arg)
+            if !why.is_empty() {
+                cache.apply_event(AgentModelProbeEvent.Err { key: key.clone(), message: why, checked_at_ms: now_ms })
+                continue
+            }
+            cache.mark_loading(key.clone())
+            targets.push(AgentProbeTarget {
+                key,
+                connector: c.clone(),
+                account_dir: folder,
+                cwd: src.cwd.clone(),
+            })
+        }
+    }
+    targets
+}
+
+priv fn claude_probe_connector(c: agents.Connector) -> agents.Connector {
+    let args: Vec<str> = [
+        "-p",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--verbose",
+    ]
+    agents.Connector { start: args, ..c.clone() }
+}
+
+/// Probe one agent+account for its model list (and optional effort choices).
+/// Always stops the child process before returning.
+pub fn probe_agent_models(target: AgentProbeTarget, timeout_ms: u64) -> AgentModelProbeEvent needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let now_ms = session.now_ms()
+    if target.connector.speaks == agents.Speaks.Acp {
+        match agents.acp_probe_connector_models(target.connector, target.cwd, target.account_dir, timeout_ms) {
+            .Ready { catalog } => {
+                let models: Vec<AgentModel> = []
+                for m in catalog.models {
+                    models.push(AgentModel { id: m.id.clone(), name: if m.name.is_empty() { m.id.clone() } else { m.name.clone() } })
+                }
+                let effort: Option<ProbedEffort> = if !catalog.effort_choices.is_empty() {
+                    let choices: Vec<ProbedEffortChoice> = []
+                    for ch in catalog.effort_choices {
+                        choices.push(ProbedEffortChoice {
+                            value: ch.value.clone(),
+                            name: if ch.name.is_empty() { ch.value.clone() } else { ch.name.clone() },
+                        })
+                    }
+                    .Some(ProbedEffort {
+                        option_id: catalog.effort_option_id.clone(),
+                        current: catalog.effort_current.clone(),
+                        choices,
+                    })
+                } else {
+                    .None
+                }
+                AgentModelProbeEvent.Ok { key: target.key.clone(), models, effort, checked_at_ms: now_ms }
+            },
+            .Failed { message } => {
+                AgentModelProbeEvent.Err { key: target.key.clone(), message: message.clone(), checked_at_ms: now_ms }
+            },
+        }
+    } else if target.connector.speaks == agents.Speaks.Jsonl && target.connector.id == "claude-code" {
+        let probe_conn = claude_probe_connector(target.connector)
+        match agents.claude_probe_models(probe_conn, target.cwd, target.account_dir, timeout_ms) {
+            .Ready { models } => {
+                let out: Vec<AgentModel> = []
+                for m in models {
+                    out.push(AgentModel { id: m.id.clone(), name: if m.name.is_empty() { m.id.clone() } else { m.name.clone() } })
+                }
+                AgentModelProbeEvent.Ok { key: target.key.clone(), models: out, effort: .None, checked_at_ms: now_ms }
+            },
+            .Failed { message } => {
+                AgentModelProbeEvent.Err { key: target.key.clone(), message: message.clone(), checked_at_ms: now_ms }
+            },
+        }
+    } else {
+        AgentModelProbeEvent.Err { key: target.key.clone(), message: "This agent does not report a model list.", checked_at_ms: now_ms }
+    }
+}
+
+/// Background worker loop that probes queued agents and wakes the UI after each result.
+pub fn model_probe_worker(
+    cmd_ch: std.sync.Channel<AgentProbeCommand>,
+    out_sink: std.sync.Sink<AgentModelProbeEvent>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, terminal.TermWakeSys } {
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        let cmd = match try std.sync.Channel.recv(cmd_ch) {
+            .Ok(c) => c,
+            .Err(_) => break,
+        }
+        match cmd {
+            .Stop => break,
+            .Run { targets } => {
+                for t in targets {
+                    if std.tasks.scope_cancelled() { break }
+                    let ev = probe_agent_models(t, MODEL_PROBE_TIMEOUT_MS)
+                    let _ = out_sink.try_send(ev)
+                    waker.wake()
+                }
+            },
+        }
+    }
+}

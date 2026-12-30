@@ -2440,3 +2440,109 @@ pub fn JsonlDriver.close(move d: JsonlDriver) needs { std.sys.Process, std.sys.F
     Manager.close(move mgr)
     remove_snapshot_dir(snapshot)
 }
+
+/// One model reported by a JSONL control probe.
+@derive(Eq, Show)
+pub struct ProbeModel {
+    pub id: str
+    pub name: str
+}
+
+/// Result of probing a Claude-style JSONL agent for its models without sending a prompt.
+@derive(Eq, Show)
+pub enum JsonlModelProbeResult {
+    Ready { models: Vec<ProbeModel> }
+    Failed { message: str }
+}
+
+priv fn claude_probe_models_inner(mut child: Managed, timeout_ms: u64) -> JsonlModelProbeResult needs { std.sys.Process, std.sys.Clock } {
+    let limit = std.num.min(if timeout_ms == 0u64 { 8_000u64 } else { timeout_ms }, 60_000u64)
+    let deadline = std.perf.now_ns() + limit * 1_000_000u64
+    let req = "{\"type\":\"control_request\",\"request_id\":\"1\",\"request\":{\"subtype\":\"initialize\"}}"
+    child.send_line_within(req, limit) catch {
+        e => {
+            if e.kind == .WriteTimeout {
+                return .Failed { message: "Initialize timed out after ${limit} ms." }
+            }
+            return .Failed { message: "The program exited before accepting initialize." }
+        },
+    }
+    let received = 0u64
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Failed { message: "Model refresh cancelled." }
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            return .Failed { message: "Timed out waiting for models after ${limit} ms." }
+        }
+        let wait = std.num.min(100u64, (deadline - now + 999_999u64) / 1_000_000u64)
+        let lines = child.read_lines(wait) catch { e => return .Failed { message: e.detail } }
+        for line in lines {
+            received += line.len() + 1u64
+            if received > 4_194_304u64 {
+                return .Failed { message: "Too much output while reading model list." }
+            }
+            let value = json_value_of_str(line.trim()) catch { _ => continue }
+            if val_str(value, "type") != "control_response" {
+                continue
+            }
+            let resp = field(value, "response")
+            if !(resp is .Table) || val_str(resp, "request_id") != "1" {
+                continue
+            }
+            if val_str(resp, "subtype") == "error" {
+                let msg = val_str(resp, "error")
+                return .Failed { message: if msg.is_empty() { "Initialize returned an error." } else { short_text(msg, 300u64) } }
+            }
+            let inner = field(resp, "response")
+            let raw = field(inner, "models")
+            let out: Vec<ProbeModel> = []
+            if raw is .Table {
+                let count = std.num.min(plugin.Value.len(raw), 256u64)
+                for i in 1u64..=count {
+                    if plugin.Value.at(raw, i) is .Some(v) {
+                        let item = v.to_owned()
+                        let id = val_str(item, "value")
+                        if id.is_empty() { id = val_str(item, "id") }
+                        if id.is_empty() || id.len() > 512u64 { continue }
+                        let name = val_str(item, "displayName")
+                        if name.is_empty() { name = val_str(item, "name") }
+                        if name.is_empty() { name = id.clone() }
+                        out.push(ProbeModel { id, name: short_text(name, 256u64) })
+                    }
+                }
+            }
+            return .Ready { models: out }
+        }
+        if !child.meta.alive {
+            return .Failed { message: "The program exited before reporting its models." }
+        }
+    }
+}
+
+/// Ask a Claude-compatible JSONL agent for its models using a control_request
+/// initialize handshake, without sending a prompt. Always stops the process.
+pub fn claude_probe_models(
+    connector: Connector,
+    cwd: str,
+    account_dir: Option<str>,
+    timeout_ms: u64,
+) -> JsonlModelProbeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let path = if connector.program.contains("/") && !std.path.is_abs(connector.program) && !cwd.is_empty() {
+        std.path.join(cwd, connector.program)
+    } else {
+        connector.program.clone()
+    }
+    let resolved = Connector { program: path.clone(), ..connector.clone() }
+    validate(resolved, false) catch { e => return .Failed { message: e.detail } }
+    if std.sys.which(path, .BinaryOnly).is_none() {
+        return .Failed { message: "Program not found or not executable: ${connector.program}" }
+    }
+    let child = Managed.spawn(ProcessSpec { connector: resolved, cwd: cwd.clone(), account_dir: account_dir.clone() }, SpawnArgs {}) catch {
+        e => return .Failed { message: e.detail },
+    }
+    let result = claude_probe_models_inner(mut child, timeout_ms)
+    child.kill()
+    result
+}

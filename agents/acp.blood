@@ -28,12 +28,14 @@ pub struct AcpMcpServer {
     pub env: Vec<(str, str)> = []
 }
 
+@derive(Eq, Show)
 pub struct AcpModel {
     pub id: str
     pub name: str
     pub description: str
 }
 
+@derive(Eq, Show)
 pub struct AcpConfigChoice {
     pub value: str
     pub name: str
@@ -449,6 +451,14 @@ priv fn acp_bounded_id(value: str) -> bool {
 
 priv fn acp_metadata_text(item: plugin.Value, key: str) -> str {
     short_text(val_str(item, key), 1024u64)
+}
+
+pub fn acp_effort_option(option: AcpConfigOption) -> bool {
+    option.id == "thought_level"
+        || option.category == "thought_level"
+        || option.id == "effort"
+        || option.id == "reasoning_effort"
+        || option.category == "effort"
 }
 
 priv fn acp_model_option(option: AcpConfigOption) -> bool {
@@ -1457,6 +1467,17 @@ pub fn AcpDriver.config_options(d: JsonlDriver) -> Vec<AcpConfigOption> {
     []
 }
 
+pub fn AcpDriver.effort_option(d: JsonlDriver) -> Option<AcpConfigOption> {
+    if d.mapper.acp is .Some(state) {
+        for option in state.config_options {
+            if acp_effort_option(option) && !option.choices.is_empty() {
+                return .Some(option.clone())
+            }
+        }
+    }
+    .None
+}
+
 /// Latest metadata for a tool call in the current or most recent turn.
 pub fn AcpDriver.tool_detail(d: JsonlDriver, id: str) -> Option<AcpToolDetail> {
     if d.mapper.acp is .Some(state) && acp_find_tool(state, id) is .Some(tool) {
@@ -1592,4 +1613,153 @@ pub fn AcpDriver.resume_with_model(mut d: JsonlDriver, model: Option<str>) -> Re
 
 pub fn AcpDriver.close(move d: JsonlDriver) needs { std.sys.Process, std.sys.Fs } {
     JsonlDriver.close(move d)
+}
+
+/// Models and optional effort settings reported by an ACP `session/new` reply.
+@derive(Eq, Show)
+pub struct AcpModelCatalog {
+    pub models: Vec<AcpModel> = []
+    pub current_model: str = ""
+    pub effort_option_id: str = ""
+    pub effort_current: str = ""
+    pub effort_choices: Vec<AcpConfigChoice> = []
+}
+
+/// Result of probing an ACP agent for its model list without sending a prompt.
+@derive(Eq, Show)
+pub enum AcpModelProbeResult {
+    Ready { catalog: AcpModelCatalog }
+    Failed { message: str }
+}
+
+priv fn acp_catalog_from_result(res: plugin.Value) -> AcpModelCatalog {
+    let mapper = acp_mapper_new("", .None, .None, [], AcpMapperSetup {})
+    acp_apply_catalog(mut mapper, res)
+    let models = acp_models(mapper)
+    let current = acp_current_model(mapper) ?? ""
+    let eff_id = ""
+    let eff_cur = ""
+    let eff_choices: Vec<AcpConfigChoice> = []
+    for opt in mapper.config_options {
+        if acp_effort_option(opt) && !opt.choices.is_empty() {
+            eff_id = opt.id.clone()
+            eff_cur = opt.current_value.clone()
+            eff_choices = opt.choices.clone()
+            break
+        }
+    }
+    AcpModelCatalog {
+        models,
+        current_model: current,
+        effort_option_id: eff_id,
+        effort_current: eff_cur,
+        effort_choices: eff_choices,
+    }
+}
+
+priv fn acp_probe_models_error(line: plugin.Value, fallback: str) -> str {
+    let err = field(line, "error")
+    if err is .Table {
+        let msg = val_str(err, "message")
+        if !msg.is_empty() {
+            return short_text(msg, 300u64)
+        }
+    }
+    fallback.clone()
+}
+
+priv fn probe_acp_models_inner(mut child: Managed, cwd: str, timeout_ms: u64) -> AcpModelProbeResult needs { std.sys.Process, std.sys.Clock } {
+    let limit = std.num.min(if timeout_ms == 0u64 { 8_000u64 } else { timeout_ms }, 60_000u64)
+    let deadline = std.perf.now_ns() + limit * 1_000_000u64
+    child.send_line_within(acp_client_initialize_line(1u64), limit) catch {
+        e => {
+            if e.kind == .WriteTimeout {
+                return .Failed { message: "ACP initialize timed out after ${limit} ms." }
+            }
+            return .Failed { message: "The program exited before accepting initialize." }
+        },
+    }
+    let stage = 1u64
+    let received = 0u64
+    loop {
+        if std.tasks.scope_cancelled() {
+            return .Failed { message: "Model refresh cancelled." }
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            return .Failed { message: "Timed out waiting for models after ${limit} ms." }
+        }
+        let wait = std.num.min(100u64, (deadline - now + 999_999u64) / 1_000_000u64)
+        let lines = child.read_lines(wait) catch { e => return .Failed { message: e.detail } }
+        for line in lines {
+            received += line.len() + 1u64
+            if received > 4_194_304u64 {
+                return .Failed { message: "Too much output while reading model list." }
+            }
+            let value = json_value_of_str(line.trim()) catch { _ => continue }
+            if has_field(value, "method") {
+                continue
+            }
+            let id = acp_id_u64(field(value, "id"))
+            if stage == 1u64 && id == .Some(1u64) {
+                if has_field(value, "error") {
+                    return .Failed { message: acp_probe_models_error(value, "ACP initialize failed.") }
+                }
+                let result = field(value, "result")
+                let protocol = acp_id_u64(field(result, "protocolVersion"))
+                if val_str(value, "jsonrpc") != "2.0" || protocol.is_none() {
+                    return .Failed { message: "Not an ACP initialize reply." }
+                }
+                let cwd_j = std.json.encode(cwd)
+                let rem = if deadline > std.perf.now_ns() { (deadline - std.perf.now_ns() + 999_999u64) / 1_000_000u64 } else { 100u64 }
+                child.send_line_within("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":${cwd_j},\"mcpServers\":[]}}", std.num.max(rem, 100u64)) catch {
+                    e => {
+                        if e.kind == .WriteTimeout {
+                            return .Failed { message: "ACP session/new timed out." }
+                        }
+                        return .Failed { message: "The program exited before accepting session/new." }
+                    },
+                }
+                stage = 2u64
+            } else if stage == 2u64 && id == .Some(2u64) {
+                if has_field(value, "error") {
+                    return .Failed { message: acp_probe_models_error(value, "ACP session/new failed.") }
+                }
+                let result = field(value, "result")
+                if !(result is .Table) {
+                    return .Failed { message: "Invalid ACP session/new response." }
+                }
+                return .Ready { catalog: acp_catalog_from_result(result) }
+            }
+        }
+        if !child.meta.alive {
+            return .Failed { message: "The program exited before reporting its models." }
+        }
+    }
+}
+
+/// Ask an ACP agent for its model list and effort option via `initialize` +
+/// `session/new`, without ever sending a prompt. Always stops the process.
+pub fn acp_probe_connector_models(
+    connector: Connector,
+    cwd: str,
+    account_dir: Option<str>,
+    timeout_ms: u64,
+) -> AcpModelProbeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let path = if connector.program.contains("/") && !std.path.is_abs(connector.program) && !cwd.is_empty() {
+        std.path.join(cwd, connector.program)
+    } else {
+        connector.program.clone()
+    }
+    let resolved = Connector { program: path.clone(), ..connector.clone() }
+    validate(resolved, false) catch { e => return .Failed { message: e.detail } }
+    if std.sys.which(path, .BinaryOnly).is_none() {
+        return .Failed { message: "Program not found or not executable: ${connector.program}" }
+    }
+    let child = Managed.spawn(ProcessSpec { connector: resolved, cwd: cwd.clone(), account_dir: account_dir.clone() }, SpawnArgs {}) catch {
+        e => return .Failed { message: e.detail },
+    }
+    let result = probe_acp_models_inner(mut child, cwd, timeout_ms)
+    child.kill()
+    result
 }
