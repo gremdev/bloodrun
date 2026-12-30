@@ -816,9 +816,9 @@ priv fn acct_status_append(mut buf: std.bytes.Bytes, scratch: std.bytes.Bytes) -
 
 /// Run the connector's own status command while watching `cancel`, so a slow
 /// or hung status check is aborted as soon as Bloodrun closes.
-priv fn acct_status_process(cmd: std.sys.Command, cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> AcctStatusOut needs { std.sys.Process, std.sys.Clock } {
+priv fn acct_status_process(cmd: std.sys.Command, input: str, cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> AcctStatusOut needs { std.sys.Process, std.sys.Clock } {
     let opts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
+        stdin: if input.is_empty() { std.sys.StdinMode.Null } else { std.sys.StdinMode.Pipe },
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
         own_group: true,
@@ -831,6 +831,11 @@ priv fn acct_status_process(cmd: std.sys.Command, cancel: std.sync.Shared<std.sy
         .Err(e) => return AcctStatusOut { spawn_error: std.sys.IoKind.message(e.kind) },
     }
     let mut_child = child0
+    if !input.is_empty() {
+        // The end of its input also tells the program to stop after answering.
+        let _ = try { mut_child.write_all(std.bytes.of_str(input).view_of())? }
+        mut_child.close_stdin()
+    }
     let out_buf = std.bytes.Bytes.with_capacity(4096u64)
     let err_buf = std.bytes.Bytes.with_capacity(1024u64)
     let scratch = std.bytes.Bytes.with_capacity(4096u64)
@@ -938,7 +943,7 @@ priv fn acct_status_impl(
     cmd.stdout = std.sys.Stream.Capture
     cmd.stderr = std.sys.Stream.Capture
     cmd.timeout_ns = ACCT_STATUS_TIMEOUT_NS
-    let out = acct_status_process(cmd, cancel)
+    let out = acct_status_process(cmd, "", cancel)
     if !out.spawn_error.is_empty() {
         fail acct_err(.Io, "status command for ${c.id} could not run (${out.spawn_error}); check the agent is installed, then try status again")
     }
@@ -1292,7 +1297,7 @@ pub fn pi_list_models(
     if !cwd.is_empty() { cmd.cwd = cwd.clone() }
     cmd.timeout_ns = ACCT_STATUS_TIMEOUT_NS
     let cancel = std.sync.Shared.new_mutex<bool>(false)
-    let out = acct_status_process(cmd, cancel)
+    let out = acct_status_process(cmd, "", cancel)
     std.sync.Shared.release_mutex(move cancel)
     if !out.spawn_error.is_empty() || out.timed_out || !out.exit_ok {
         return .Err("Pi did not return its model list.")
@@ -1351,15 +1356,20 @@ pub fn AccountStore.usage_cancellable(store: AccountStore, c: Connector, name: s
     cmd.env = .Some(env_list)
     if !folder.is_empty() { cmd.cwd = folder.clone() }
     cmd.timeout_ns = ACCT_STATUS_TIMEOUT_NS
-    let out = acct_status_process(cmd, cancel)
+    let out = acct_status_process(cmd, if c.account.usage_input.is_empty() { "" } else { "${c.account.usage_input}\n" }, cancel)
     if !out.exit_ok || out.timed_out || out.cancelled { return [] }
     acct_parse_usage(out.stdout)
 }
 
 /// Lines look like "Group<tab>Weekly Limit Remaining<tab>41%<tab>2027-01-02T06:49:16Z".
+/// Claude Code answers with one JSON line instead.
 pub fn acct_parse_usage(text: str) -> Vec<AccountLimit> {
     let out: Vec<AccountLimit> = []
     for line in text.split("\n") {
+        if line.starts_with("{") {
+            for l in acct_claude_limits(line) { out.push(l.clone()) }
+            continue
+        }
         let cells: Vec<str> = []
         for cell in line.split("\t") { cells.push(cell.trim()) }
         if cells.len() < 3u64 || !cells[2u64].ends_with("%") { continue }
@@ -1374,6 +1384,29 @@ pub fn acct_parse_usage(text: str) -> Vec<AccountLimit> {
         if group.len() > 20u64 || acct_looks_secret(group) { continue }
         let resets = if cells.len() > 3u64 { acct_utc_secs(cells[3u64]) } else { 0u64 }
         out.push(AccountLimit { group, window, used: 100u64 - left, resets_at_secs: resets })
+    }
+    out
+}
+
+/// The session and weekly limits in Claude Code's get_usage answer. The group
+/// stays empty: they cover the whole account.
+priv fn acct_claude_limits(line: str) -> Vec<AccountLimit> {
+    let out: Vec<AccountLimit> = []
+    let doc = match try std.json.Doc.parse(line) {
+        .Ok(d) => d,
+        .Err(_) => return out,
+    }
+    let reply = doc.root().get("response") ?? return out
+    let answer = reply.get("response") ?? return out
+    let node = answer.get("rate_limits") ?? return out
+    for (key, window) in [("five_hour", "5h"), ("seven_day", "week")] {
+        let lim = node.get(key) ?? continue
+        let used_node = lim.get("utilization") ?? continue
+        let used = used_node.as_f64() ?? continue
+        if !(used >= 0.0 && used <= 1000.0) { continue }
+        let at: str = match lim.get("resets_at") { .Some(r) => r.as_str() ?? "", .None => "" }
+        let resets = if at.len() >= 20u64 && (at.ends_with("Z") || at.ends_with("+00:00")) { acct_utc_secs("${at[0u64..19u64]}Z") } else { 0u64 }
+        out.push(AccountLimit { group: "", window: window.clone(), used: used.to_u64(), resets_at_secs: resets })
     }
     out
 }
@@ -1411,7 +1444,8 @@ pub fn acct_usage_lines(limits: [AccountLimit], now_secs: u64) -> Vec<str> {
                 parts.push("${window} ${l.used}% used${reset}")
             }
         }
-        out.push("${g} ${std.text.join(parts, " · ")}")
+        let line = std.text.join(parts, " · ")
+        out.push(if g.is_empty() { line } else { "${g} ${line}" })
     }
     out
 }
