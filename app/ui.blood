@@ -2294,7 +2294,7 @@ priv fn ui_worker_loop(
     let approx_sys: u64 = (SYSTEM_PROMPT.len().to_f64() / 4.0).to_u64()
     let resources_init = setup_resources.clone()
     let pending_conflict: Option<PendingConflict> = .None
-    let agent = AgentChat.new(agent_sources)
+    let agent = AgentChat.new(agent_sources.clone())
 
     loop {
         let job = match try std.sync.Channel.recv(job_ch) {
@@ -3120,7 +3120,7 @@ priv fn ui_worker_loop(
                 let _ = waker.wake()
             },
             WorkerJob.OpenSession { id, cwd: target_cwd } => {
-                agent.stop()
+                AgentChat.close(std.mem.replace(mut agent, AgentChat.new(worker_tab_sources(agent_sources.clone(), target_cwd))))
                 last_usage = .None
                 pending_conflict = .None
                 match move std.mem.replace(mut lp_opt, .None) {
@@ -3149,7 +3149,7 @@ priv fn ui_worker_loop(
                 let _ = waker.wake()
             },
             WorkerJob.NewSession => {
-                agent.stop()
+                AgentChat.close(std.mem.replace(mut agent, AgentChat.new(agent_sources.clone())))
                 last_usage = .None
                 pending_conflict = .None
                 match move std.mem.replace(mut lp_opt, .None) {
@@ -3352,6 +3352,28 @@ priv fn ui_worker_loop(
     std.sync.Sink.release(move ui_sink)
 }
 
+priv fn show_model_picker(
+    mut state: bloodrun_tui.SessionState,
+    settings: config.Settings,
+    cache: provider.LimitCache,
+    model_lists: provider.ModelListStore,
+    agent_sources: AgentSources,
+    agent_models_from: str,
+    agent_models: [AgentModel],
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let entries = build_model_entries(settings.clone(), cache, model_lists, state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
+    add_agent_entries(mut entries, agent_sources, agent_models_from, agent_models, state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
+    let ms_new = bloodrun_tui.ModelSwitchState.new(entries)
+    ms_new.current_provider = state.model_screen.current_provider.clone()
+    ms_new.current_provider_label = current_shown_name(settings, state.model_screen.current_provider.clone())
+    ms_new.current_model = state.model_screen.current_model.clone()
+    ms_new.current_price = state.model_screen.current_price
+    ms_new.cached_tokens = state.usage.cache_read
+    ms_new.used_tokens = state.used_tokens
+    state.model_screen = ms_new
+    bloodrun_tui.open_model_switch(mut state)
+}
+
 priv fn orch_handle_host_request(
     req: OrchHostRequest,
     mut ort: OrchRuntime,
@@ -3360,15 +3382,50 @@ priv fn orch_handle_host_request(
     cwd: str,
     cols: u16,
     rows: u16,
-) -> bool needs { std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+    store: session.Store,
+    current_sid: str,
+    mut open_chat: Option<(str, str)>,
+    mut new_chat: bool,
+    mut pick_model: bool,
+    turn_running: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, pty.PtySys, std.os.Libc } {
+    // Another chat cannot be opened under an answer that is still coming.
+    if turn_running && (req is .NewTab || req is .OpenOwnScreen { .. }) {
+        ort.view.status_msg = "An answer is still coming. Try again when the chat is done."
+        ort.view.status_is_error = false
+        return true
+    }
     match req {
         .Back => {
             agents_open = false
             true
         },
         .OpenOwnScreen { task_id } => {
-            ort.view.status_msg = "Open own screen for ${task_id} is not available yet; activity and report are shown above."
-            ort.view.status_is_error = false
+            let .Some(g) = ort.saved_graph() else { return true }
+            let .Some(task) = agents.TaskGraph.get(g, task_id) else { return true }
+            match worker_tab_open(ort.cfg, store, task) {
+                .Ok(.Chat { id, cwd: folder }) => {
+                    if id != current_sid {
+                        open_chat = .Some((id, folder))
+                    }
+                    agents_open = false
+                },
+                .Ok(.Stay { note }) => {
+                    bloodrun_tui.agents_open_task_tab(mut ort.view, task_id, .Output)
+                    ort.view.status_msg = note
+                    ort.view.status_is_error = false
+                },
+                .Err(why) => {
+                    ort.view.status_msg = why
+                    ort.view.status_is_error = true
+                },
+            }
+            true
+        },
+        .NewTab => {
+            new_chat = true
+            pick_model = true
+            agents_open = false
             true
         },
         .AddAgentOrAccount => {
@@ -4370,6 +4427,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     let pending_model_switch: Option<(str, str, bool)> = .None
     let pending_open_chat: Option<(str, str)> = .None
     let pending_new_chat = false
+    // A tab asked for from the agents screen opens with the model picker.
+    let pick_model = false
     let revisit_sessions = false
     let drafts: Map<str, str> = Map.new()
     let model_switch_running = false
@@ -4517,7 +4576,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                 }
             }
             for hr in ort.drain_host_requests() {
-                if orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, cwd, state.cols, state.rows) {
+                if orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, cwd, state.cols, state.rows, store.clone(), current_sid, mut pending_open_chat, mut pending_new_chat, mut pick_model, active_turn_running) {
                     if signin_pane.is_some() {
                         rt = tui.Runtime.new<bloodrun_tui.UiMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
                         state.input_dirty = true
@@ -5289,9 +5348,14 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     revisit_sessions = false
                                     open_history(mut state, store.clone(), cwd.clone())
                                 }
+                                if pick_model && !pending_new_chat {
+                                    pick_model = false
+                                    show_model_picker(mut state, settings.clone(), cache.clone(), model_lists.clone(), agent_sources.clone(), agent_models_from.clone(), agent_models.view_of())
+                                }
                             },
                             UiEvent.SessionOpenFailed { message } => {
                                 model_switch_running = false
+                                pick_model = false
                                 closing_tab = ""
                                 apply_open_failed(mut state, message)
                             },
@@ -5742,7 +5806,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                         agents_dirty = true
                                     }
                                     for hr in ort.drain_host_requests() {
-                                        let _ = orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, cwd, state.cols, state.rows)
+                                        let _ = orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, cwd, state.cols, state.rows, store.clone(), current_sid, mut pending_open_chat, mut pending_new_chat, mut pick_model, active_turn_running)
                                     }
                                     if signin_pane.is_some() {
                                         rt = tui.Runtime.new<bloodrun_tui.UiMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
@@ -5776,7 +5840,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                                     }
                                                     agents_dirty = true
                                                     for hr in ort.drain_host_requests() {
-                                                        let _ = orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, cwd, state.cols, state.rows)
+                                                        let _ = orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, cwd, state.cols, state.rows, store.clone(), current_sid, mut pending_open_chat, mut pending_new_chat, mut pick_model, active_turn_running)
                                                     }
                                                     if signin_pane.is_some() {
                                                         rt = tui.Runtime.new<bloodrun_tui.UiMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
@@ -5784,6 +5848,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                                     } else if !agents_open {
                                                         rt = tui.Runtime.new<bloodrun_tui.UiMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
                                                         state.input_dirty = true
+                                                        // A chat tab may be waiting to open.
+                                                        let _ = waker.wake()
                                                     }
                                                 },
                                                 .None => (),
@@ -6737,17 +6803,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 changed = true
                             },
                             .SwitchModel => {
-                                let entries = build_model_entries(settings, cache, model_lists, state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
-                                add_agent_entries(mut entries, agent_sources.clone(), agent_models_from.clone(), agent_models.view_of(), state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
-                                let ms_new = bloodrun_tui.ModelSwitchState.new(entries)
-                                ms_new.current_provider = state.model_screen.current_provider.clone()
-                                ms_new.current_provider_label = current_shown_name(settings.clone(), state.model_screen.current_provider.clone())
-                                ms_new.current_model = state.model_screen.current_model.clone()
-                                ms_new.current_price = state.model_screen.current_price
-                                ms_new.cached_tokens = state.usage.cache_read
-                                ms_new.used_tokens = state.used_tokens
-                                state.model_screen = ms_new
-                                bloodrun_tui.open_model_switch(mut state)
+                                show_model_picker(mut state, settings.clone(), cache.clone(), model_lists.clone(), agent_sources.clone(), agent_models_from.clone(), agent_models.view_of())
                                 changed = true
                             },
                             .OpenContext => {

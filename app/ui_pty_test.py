@@ -3709,6 +3709,46 @@ def test_agents_end_to_end_lead_two_workers_approval_and_quits(srv):
         print("PASS 34-agents-e2e-two-workers-approval-wake-and-three-quits")
 
 
+def test_worker_opens_as_chat_tab(srv):
+    """Open on a finished worker gives a chat with that worker; New tab gives a chat and the model picker."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port)
+        log_file = os.path.join(td, "workers.log")
+        _install_fake_orch_connector(env["XDG_CONFIG_HOME"], BIN, cid="fake-w", log_file=log_file)
+        srv.set_script([
+            ("fast", reply(calls=[("ag1", "agents", {"command": "task start --agent fake-w --id w1 --read-only", "text": "MODE:fast"})])),
+            ("fast", reply("STARTED_ONE")),
+            ("fast", reply("WORKER_SEEN")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=140, rows=36)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("start a worker\r")
+        assert p.wait_screen("task start --agent fake-w --id w1", 8.0), p.screen_text()
+        p.drain(0.5)
+        p.send("y\r")
+        assert p.wait_screen("WORKER_SEEN", 12.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("New tab", 4.0), p.screen_text()
+        p.drain(0.3)
+        p.send("o")
+        assert p.wait_screen("MODE:fast", 6.0) and p.wait_screen("Report:", 6.0), p.screen_text()
+        assert p.wait_screen("fake-w", 3.0), p.screen_text()
+        assert "WORKER_SEEN" not in p.screen_text(), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("New tab", 4.0), p.screen_text()
+        p.drain(0.3)
+        p.send("N")
+        assert p.wait_screen("Switch Model", 6.0) and p.wait_screen("Add an agent", 3.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Switch Model", 3.0), p.screen_text()
+        assert "Report:" not in p.screen_text(), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(8.0) == 0
+        p.close()
+        assert _no_agent_leftovers(data_dir)
+        print("PASS worker-opens-as-chat-tab")
+
+
 def test_ctrl_g_during_stream_and_approval_isolation(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
@@ -9718,6 +9758,7 @@ def main():
         ("test_full_auto_warning_modes_and_start_note", test_full_auto_warning_modes_and_start_note),
         ("test_agent_program_guard", test_agent_program_guard),
         ("test_agent_program_in_chat", test_agent_program_in_chat),
+        ("test_worker_opens_as_chat_tab", test_worker_opens_as_chat_tab),
         ("test_balance_error_message", test_balance_error_message),
         ("test_popups_never_stop_the_answer", test_popups_never_stop_the_answer),
     ]

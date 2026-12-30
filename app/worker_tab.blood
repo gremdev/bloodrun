@@ -1,0 +1,205 @@
+namespace app
+
+// A finished worker opened as a normal chat: what the engine saves about each
+// worker, and the chat made from it so the same agent session can continue.
+
+/// What is kept about a worker after its program is closed.
+@derive(Eq, Show, std.Json)
+pub struct WorkerRecord {
+    pub agent: str
+    pub account: str
+    pub model: str
+    pub cwd: str
+    pub session_id: str
+    /// The last part of its live output.
+    pub output: str
+}
+
+/// The chat already made for a worker.
+@derive(Eq, Show, std.Json)
+struct WorkerChat {
+    chat_id: str,
+    folder: str,
+    session_id: str,
+    attempt: u64,
+}
+
+/// What "Open" on a worker leads to.
+@derive(Eq, Show)
+pub enum WorkerTab {
+    Chat { id: str, cwd: str }
+    /// No tab: the reason to show on the agents screen.
+    Stay { note: str }
+}
+
+priv fn worker_file(graph_dir: str, task_id: str, ext: str) -> str {
+    std.path.join(std.path.join(graph_dir, "workers"), "${orch_tree_task_id(task_id)}.${ext}")
+}
+
+priv fn worker_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+priv fn worker_write(graph_dir: str, path: str, text: str) -> bool needs { std.sys.Fs } {
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(std.path.join(graph_dir, "workers"))? }
+    if made.is_err() { return false }
+    let res: Result<(), std.sys.IoError> = try { std.sys.Fs.write_durable(path, std.bytes.of_str(text).view_of(), std.os.SyncMode.Ordered)? }
+    res.is_ok()
+}
+
+pub fn worker_record_save(graph_dir: str, task_id: str, record: WorkerRecord) -> bool needs { std.sys.Fs } {
+    worker_write(graph_dir, worker_file(graph_dir, task_id, "json"), std.json.encode(record))
+}
+
+pub fn worker_record(graph_dir: str, task_id: str) -> Option<WorkerRecord> needs { std.sys.Fs } {
+    let text = worker_read(worker_file(graph_dir, task_id, "json")) ?? return .None
+    match try std.json.decode<WorkerRecord>(text) {
+        .Ok(r) => .Some(r),
+        .Err(_) => .None,
+    }
+}
+
+/// Engine side. Closes the program of a worker that has reported done and ended
+/// its turn, so only one program can use its session later, and saves what a
+/// chat needs about every worker about to be closed (`closing`: all of them).
+priv fn orch_note_workers(mut slots: Vec<OrchWorkerSlot>, g: agents.TaskGraph, graph_dir: str, closing: bool) needs { std.sys.Fs } {
+    for s in mut slots {
+        if s.is_lead { continue }
+        if !s.retired && !s.drv.busy && agents.TaskGraph.get(g, s.task_id) is .Some(t) && t.state == core.AgentState.Done {
+            s.retired = true
+            let _ = orch_pid_remove(graph_dir, s.task_id, s.attempt)
+        }
+        if s.retired || closing {
+            let _ = worker_record_save(graph_dir, s.task_id, WorkerRecord {
+                agent: s.agent.clone(),
+                account: s.account.clone(),
+                model: s.model.clone() ?? "",
+                cwd: s.cwd.clone(),
+                session_id: agents.JsonlDriver.session_id(s.drv) ?? "",
+                output: s.activity.clone(),
+            })
+        }
+    }
+}
+
+priv fn worker_folder_exists(path: str) -> bool needs { std.sys.Fs } {
+    !path.is_empty() && (std.sys.Fs.exists(path) ?? false)
+}
+
+/// Agent programs run in the chat's own folder when it is still there.
+pub fn worker_tab_sources(move base: AgentSources, folder: str) -> AgentSources needs { std.sys.Fs } {
+    if !worker_folder_exists(folder) { return base }
+    AgentSources { cwd: folder.clone(), ..base }
+}
+
+priv fn worker_stay_note(state: core.AgentState) -> str {
+    match state {
+        .Queued => "It has not started yet. Open it as a chat when it is done.",
+        .NeedsYou => "It is waiting for you: answer it here. Open it as a chat when it is done.",
+        _ => "Still working, so this is read-only. Open it here to talk to it when it is done.",
+    }
+}
+
+/// The folder the chat belongs in, and whether the worker's own folder is gone.
+priv fn worker_tab_folder(cfg: OrchConfig, t: agents.TaskItem, record: Option<WorkerRecord>) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if t.read_only { return (cfg.repo_root.clone(), false) }
+    let tree_id = orch_tree_task_id(t.id)
+    let folder = match record {
+        .Some(r) => r.cwd.clone(),
+        .None => "",
+    }
+    let merged = false
+    if orch_open_tree_manager(cfg) is .Some(tm) {
+        if folder.is_empty() {
+            folder = tm.worktree_path_for(tree_id)
+        }
+        if (try agents.tree_load_journal(tm, tree_id)) is .Ok(found) && found is .Some(j) {
+            merged = j.phase == "merge_finished" || j.phase == "removed"
+        }
+    }
+    if merged || !worker_folder_exists(folder) {
+        (cfg.repo_root.clone(), true)
+    } else {
+        (folder, false)
+    }
+}
+
+priv fn worker_summary(t: agents.TaskItem, record: Option<WorkerRecord>, gone: bool, resumes: bool) -> str {
+    let parts: Vec<str> = ["Worker ${t.id} (${agent_display_name(t.agent)}): ${agents.lead_state_str(t.state)}."]
+    if record is .Some(r) && !r.output.trim().is_empty() {
+        parts.push("Last output:\n${r.output.trim()}")
+    }
+    if t.report is .Some(report) {
+        parts.push("Report:\n${report}")
+    } else if !t.detail.is_empty() {
+        parts.push("What happened: ${t.detail}")
+    }
+    if !t.changed_files.is_empty() {
+        parts.push("Changed files:\n${std.text.join(t.changed_files, "\n")}")
+    }
+    if gone {
+        parts.push("The worker's own folder was merged or removed, so this chat is in the main folder. Your next message starts a new session with this summary.")
+    } else if !resumes {
+        parts.push("The worker's session was not saved. Your next message starts a new one with this summary.")
+    } else {
+        parts.push("The full transcript is not kept. Your next message continues the worker's own session.")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn worker_chat_write(mut s: session.Session, t: agents.TaskItem, record: Option<WorkerRecord>, gone: bool) -> () needs { std.sys.Fs, std.sys.Clock } fails { session.Error } {
+    let agent = match record { .Some(r) => r.agent.clone(), .None => t.agent.clone() }
+    let account = match record { .Some(r) => r.account.clone(), .None => t.account.clone() ?? "" }
+    let model = match record { .Some(r) => r.model.clone(), .None => t.model.clone() ?? "" }
+    let model = if model.is_empty() { AGENT_DEFAULT_MODEL.clone() } else { model }
+    let session_id = match record { .Some(r) => r.session_id.clone(), .None => "" }
+    let resumes = !gone && !session_id.is_empty()
+    let key = session.harness_key(agent, if account.is_empty() || account == "default" { .None } else { .Some(account) })
+    session.Session.set_title(mut s, agents.lead_cap_text(t.title, 80u64))?
+    let _ = session.Session.add(mut s, core.EntryKind.User { blocks: [core.Block.Text { text: "Task: ${t.title}\n\n${t.brief}" }] })?
+    let last = session.Session.add(mut s, core.EntryKind.Assistant { blocks: [core.Block.Text { text: worker_summary(t, record, gone, resumes) }] })?
+    session.Session.set_active_harness(s, key.clone(), model.clone())?
+    if resumes {
+        session.Session.save_harness_cursor(s, key, session.HarnessCursor { backend_session_id: session_id, last_entry_id: last.id.clone(), model })?
+    }
+}
+
+/// Make (once) the chat for a finished worker. A running worker is left alone.
+pub fn worker_tab_open(cfg: OrchConfig, store: session.Store, t: agents.TaskItem) -> Result<WorkerTab, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if !(t.state == core.AgentState.Done || t.state == core.AgentState.Stopped || t.state == core.AgentState.Failed) {
+        return .Ok(.Stay { note: worker_stay_note(t.state) })
+    }
+    for e in orch_pid_read(cfg.graph_dir) {
+        if e.task_id == t.id {
+            return .Ok(.Stay { note: "It is still closing. Try Open again in a moment." })
+        }
+    }
+    let record = worker_record(cfg.graph_dir, t.id)
+    let (folder, gone) = worker_tab_folder(cfg, t, record.clone())
+    let session_id = match record { .Some(r) => r.session_id.clone(), .None => "" }
+    let map_path = worker_file(cfg.graph_dir, t.id, "chat.json")
+    if worker_read(map_path.clone()) is .Some(text) && (try std.json.decode<WorkerChat>(text)) is .Ok(c) {
+        if c.folder == folder && c.session_id == session_id && c.attempt == t.attempt_seq {
+            if (try session.Store.open(store.clone(), c.chat_id.clone())) is .Ok(s) {
+                session.Session.close(move s)
+                return .Ok(.Chat { id: c.chat_id.clone(), cwd: folder })
+            }
+        }
+    }
+    match try session.Store.create(store.clone(), agents.lead_cap_text(t.title, 80u64), folder.clone()) {
+        .Ok(s) => {
+            let id = s.meta.id.clone()
+            let written: Result<(), session.Error> = try { worker_chat_write(mut s, t, record, gone)? }
+            session.Session.close(move s)
+            match written {
+                .Ok(_) => {
+                    let _ = worker_write(cfg.graph_dir, map_path, std.json.encode(WorkerChat { chat_id: id.clone(), folder: folder.clone(), session_id, attempt: t.attempt_seq }))
+                    .Ok(.Chat { id, cwd: folder })
+                },
+                .Err(e) => .Err("Could not make the chat: ${session.Error.message(e)}"),
+            }
+        },
+        .Err(e) => .Err("Could not make the chat: ${session.Error.message(e)}"),
+    }
+}
