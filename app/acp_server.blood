@@ -1,0 +1,1075 @@
+namespace app
+
+// Agent Client Protocol (ACP) v1 stdio server (`bloodrun acp`).
+//
+// Lets any ACP-compliant editor or ADE (Zed, JetBrains, Neovim, Emacs)
+// drive Bloodrun's real `Loop`, `session.Store`, built-in tools, and `Approver`
+// over line-delimited JSON-RPC 2.0 on stdin/stdout.
+//
+// Invariants:
+// - `stdout` carries strictly JSON-RPC 2.0 lines; logs/diagnostics go to stderr.
+// - Approvals route through `session/request_permission` (EOF/cancel always denies).
+// - Folder trust and configured permission modes are always respected.
+
+/// Maximum accepted JSON-RPC line length (16 MiB).
+const ACP_MAX_LINE_BYTES: u64 = 16_777_216u64
+
+/// Poll interval while waiting for a permission reply from the ACP client.
+const ACP_PERM_POLL_NS: u64 = 15_000_000u64
+
+/// Shared state connecting `Approver.Acp`, the stdin reader, stdout writer,
+/// and the active turn's `CancelSource`.
+pub struct AcpBridge {
+    pub out_mu: std.sync.Shared<std.sync.Mutex<bool>>
+    pub next_req_id: u64 = 100_000u64
+    pub session_id: str = ""
+    pub mode: config.Mode = config.Mode.Ask
+    pub closed: bool = false
+    pub cancel_req: bool = false
+    pub replies: Vec<(u64, str)> = []
+    pub cancel_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>
+}
+
+pub fn acp_bridge_new(
+    mode: config.Mode,
+    move out_mu: std.sync.Shared<std.sync.Mutex<bool>>,
+    move cancel_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
+) -> std.sync.Shared<std.sync.Mutex<AcpBridge>> {
+    std.sync.Shared.new_mutex(AcpBridge {
+        out_mu,
+        next_req_id: 100_000u64,
+        session_id: "",
+        mode,
+        closed: false,
+        cancel_req: false,
+        replies: [],
+        cancel_slot,
+    })
+}
+
+/// Release a shared `AcpBridge`, releasing its inner linear mutex handles if last ref.
+priv fn acp_release_bridge(move b: std.sync.Shared<std.sync.Mutex<AcpBridge>>) {
+    std.sync.Shared.release_mutex_with(move b) { move st =>
+        let AcpBridge { out_mu, next_req_id: _, session_id: _, mode: _, closed: _, cancel_req: _, replies: _, cancel_slot } = move st
+        std.sync.Shared.release_mutex(move out_mu)
+        release_csrc_slot(move cancel_slot)
+    }
+}
+
+/// Write one complete JSON-RPC line to stdout atomically under `out_mu`.
+pub fn acp_write_line(move out_mu: std.sync.Shared<std.sync.Mutex<bool>>, line: str) needs { std.sys.Stdio } {
+    let payload = std.bytes.of_str("${line}\n")
+    std.sync.Shared.with_mutex<bool, ()>(out_mu, { mut _lock =>
+        let _ = std.sys.Stdio.write_out(payload.view_of()) ?? ()
+    })
+    std.sync.Shared.release_mutex(move out_mu)
+}
+
+priv fn acp_find_nl(view: [u8]) -> Option<u64> {
+    for i in 0u64..view.len {
+        if view[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// --- JSON-RPC / Value helpers ---
+
+priv fn acp_obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key && i < values.len() {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn acp_val_str(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn acp_str(v: std.json.Value, key: str) -> str {
+    match acp_obj_get(v, key) {
+        .Some(inner) => acp_val_str(inner) ?? "",
+        .None => "",
+    }
+}
+
+priv fn acp_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match acp_obj_get(v, key) {
+        .Some(inner) => acp_val_str(inner),
+        .None => .None,
+    }
+}
+
+priv fn acp_raw_id(v: std.json.Value) -> Option<str> {
+    match acp_obj_get(v, "id") {
+        .Some(std.json.Value.Null) => .None,
+        .Some(id_val) => .Some(std.json.encode(id_val)),
+        .None => .None,
+    }
+}
+
+priv fn acp_id_u64(v: std.json.Value) -> Option<u64> {
+    match acp_obj_get(v, "id") {
+        .Some(std.json.Value.Number { value }) => {
+            let txt = std.json.encode(std.json.Value.Number { value })
+            try { .Some(std.num.parse_u64(txt)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn acp_rpc_ok(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+pub fn acp_rpc_err(id_json: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${std.json.encode(msg)}}}"
+}
+
+pub fn acp_notify(method: str, params_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":${std.json.encode(method)},\"params\":${params_json}}"
+}
+
+pub fn acp_session_update(session_id: str, update_json: str) -> str {
+    acp_notify("session/update", "{\"sessionId\":${std.json.encode(session_id)},\"update\":${update_json}}")
+}
+
+// --- Mode, tool kind, and event mapping ---
+
+pub fn acp_mode_id(m: config.Mode) -> str {
+    match m {
+        config.Mode.Ask => "ask",
+        config.Mode.AutoEdit => "auto",
+        config.Mode.FullAuto => "full",
+    }
+}
+
+pub fn acp_tool_kind(name: str) -> str {
+    if name == "read" || name == "grep" || name == "glob" || name == "list" || name == "ls" || name == "harness" {
+        "read"
+    } else if name == "edit" || name == "write" || name == "delete" {
+        "edit"
+    } else if name == "shell" || name == "bash" {
+        "execute"
+    } else if name == "web_search" || name == "web_fetch" || name == "fetch" {
+        "fetch"
+    } else if name == "todo" {
+        "think"
+    } else {
+        "other"
+    }
+}
+
+priv fn acp_todo_status(status: str) -> str {
+    if status == core.TODO_DONE {
+        "completed"
+    } else if status == core.TODO_ACTIVE {
+        "in_progress"
+    } else {
+        "pending"
+    }
+}
+
+pub fn acp_modes_json(current: config.Mode) -> str {
+    let cur = acp_mode_id(current)
+    "{\"currentModeId\":${std.json.encode(cur)},\"availableModes\":[{\"id\":\"ask\",\"name\":\"Ask\",\"description\":\"Ask before edits and commands\"},{\"id\":\"auto\",\"name\":\"Auto\",\"description\":\"Auto-approve safe edits, ask for risky commands\"},{\"id\":\"full\",\"name\":\"Full auto\",\"description\":\"Run tools without asking (dangerous)\"}]}"
+}
+
+pub fn acp_models_json(settings: config.Settings, cur_provider: str, cur_model: str) -> str {
+    let cur = if cur_provider.is_empty() { cur_model.clone() } else { "${cur_provider}/${cur_model}" }
+    let keys: Vec<str> = []
+    for k in settings.providers.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let items: Vec<str> = []
+    let seen: Vec<str> = []
+    if !cur.is_empty() {
+        seen.push(cur.clone())
+        items.push("{\"modelId\":${std.json.encode(cur)},\"name\":${std.json.encode(cur)}}")
+    }
+    for pname in keys {
+        match settings.providers.lookup(pname.clone()) {
+            .Some(pe) => {
+                if !pe.model.is_empty() {
+                    let full = "${pname}/${pe.model}"
+                    if !seen.contains(full.clone()) {
+                        seen.push(full.clone())
+                        items.push("{\"modelId\":${std.json.encode(full)},\"name\":${std.json.encode(full)}}")
+                    }
+                }
+                for mid in pe.models {
+                    if !mid.is_empty() {
+                        let full = "${pname}/${mid}"
+                        if !seen.contains(full.clone()) {
+                            seen.push(full.clone())
+                            items.push("{\"modelId\":${std.json.encode(full)},\"name\":${std.json.encode(full)}}")
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    "{\"currentModelId\":${std.json.encode(cur)},\"availableModels\":[${std.text.join(items, ",")}]}"
+}
+
+pub fn acp_session_modes_models_json(lp: Loop) -> str {
+    let modes = acp_modes_json(lp.toolbox.context.mode)
+    let models = acp_models_json(lp.toolbox.settings.clone(), lp.model.provider.clone(), lp.model.id.clone())
+    "\"modes\":${modes},\"models\":${models}"
+}
+
+/// Build the `session/request_permission` JSON-RPC request for an approval ask.
+pub fn acp_permission_request_json(req_id: u64, session_id: str, req: ApprovalRequest) -> str {
+    let title = if !req.agent_program.is_empty() {
+        "Start external agent: ${req.agent_program}"
+    } else if !req.why.is_empty() {
+        "${req.name}: ${req.why}"
+    } else {
+        req.name.clone()
+    }
+    let kind = acp_tool_kind(req.name)
+    let raw_input = match try std.json.decode<std.json.Value>(req.args) {
+        .Ok(v) => std.json.encode(v),
+        .Err(_) => std.json.encode(req.args),
+    }
+    let opts = if req.can_always && req.agent_program.is_empty() {
+        "[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"allow_always\",\"name\":\"Allow always\",\"kind\":\"allow_always\"},{\"optionId\":\"reject_once\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]"
+    } else {
+        "[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject_once\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":${req_id},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"toolCall\":{\"toolCallId\":${std.json.encode(req.id)},\"title\":${std.json.encode(title)},\"kind\":${std.json.encode(kind)},\"rawInput\":${raw_input}},\"options\":${opts}}}"
+}
+
+/// Convert an ACP `session/request_permission` response `optionId` to a `Verdict`.
+pub fn acp_parse_permission_verdict(option_id: str) -> Verdict {
+    if option_id == "allow_once" {
+        .Allow
+    } else if option_id == "allow_always" {
+        .AllowAlways
+    } else {
+        .Deny
+    }
+}
+
+priv fn acp_extract_permission_option(v: std.json.Value) -> str {
+    match acp_obj_get(v, "result") {
+        .Some(res) => {
+            match acp_obj_get(res, "outcome") {
+                .Some(out) => {
+                    let kind = acp_str(out, "outcome")
+                    if kind == "selected" {
+                        acp_str(out, "optionId")
+                    } else {
+                        "cancelled"
+                    }
+                },
+                .None => "cancelled",
+            }
+        },
+        .None => "cancelled",
+    }
+}
+
+/// `Approver` implementation that routes permission requests to an ACP client.
+/// Never self-approves; EOF or cancellation always returns `.Deny`.
+pub layer Approver.Acp(bridge: std.sync.Shared<std.sync.Mutex<AcpBridge>>): Approver needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    fn decide(req: ApprovalRequest) -> bool {
+        let v = acp_ask_bridge(bridge.share(), req)
+        match v {
+            .Allow | .AllowAlways => true,
+            _ => false,
+        }
+    }
+    fn ask(req: ApprovalRequest) -> Verdict {
+        acp_ask_bridge(bridge.share(), req)
+    }
+    fn mode() -> Option<config.Mode> {
+        let b = bridge.share()
+        let out = std.sync.Shared.with_mutex<AcpBridge, config.Mode>(b, { mut st => st.mode })
+        acp_release_bridge(move b)
+        .Some(out)
+    }
+    fn has_user() -> bool { true }
+}
+
+priv fn acp_ask_bridge(
+    move bridge: std.sync.Shared<std.sync.Mutex<AcpBridge>>,
+    req: ApprovalRequest,
+) -> Verdict needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let (req_id, sid, out_mu, aborted) = std.sync.Shared.with_mutex<AcpBridge, (u64, str, std.sync.Shared<std.sync.Mutex<bool>>, bool)>(bridge, { mut st =>
+        if st.closed || st.cancel_req {
+            (0u64, "", st.out_mu.share(), true)
+        } else {
+            st.next_req_id += 1u64
+            (st.next_req_id, st.session_id.clone(), st.out_mu.share(), false)
+        }
+    })
+    if aborted || std.tasks.scope_cancelled() {
+        std.sync.Shared.release_mutex(move out_mu)
+        acp_release_bridge(move bridge)
+        return .Deny
+    }
+    let line = acp_permission_request_json(req_id, sid, req)
+    acp_write_line(move out_mu, line)
+
+    loop {
+        if std.tasks.scope_cancelled() {
+            acp_release_bridge(move bridge)
+            return .Deny
+        }
+        let poll = std.sync.Shared.with_mutex<AcpBridge, Option<str>>(bridge, { mut st =>
+            if st.closed || st.cancel_req {
+                return .Some("cancelled".clone())
+            }
+            let found: Option<str> = .None
+            let kept: Vec<(u64, str)> = []
+            for i in 0u64..st.replies.len() {
+                if found.is_none() && st.replies[i].0 == req_id {
+                    found = .Some(st.replies[i].1.clone())
+                } else {
+                    kept.push((st.replies[i].0, st.replies[i].1.clone()))
+                }
+            }
+            if found.is_some() {
+                st.replies = kept
+            }
+            found
+        })
+        match poll {
+            .Some(opt_id) => {
+                acp_release_bridge(move bridge)
+                return acp_parse_permission_verdict(opt_id)
+            },
+            .None => {
+                std.sys.Clock.sleep(std.time.nanos(ACP_PERM_POLL_NS))
+            },
+        }
+    }
+}
+
+/// Map a Bloodrun `LoopEvent` to zero or one ACP `session/update` notification JSON lines.
+pub fn acp_update_for_event(
+    session_id: str,
+    ev: LoopEvent,
+    mut calls: Vec<(str, str, str)>,
+) -> Option<str> {
+    match ev {
+        LoopEvent.Core(core.Event.TextDelta { text }) => {
+            if text.is_empty() { return .None }
+            .Some(acp_session_update(session_id, "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}"))
+        },
+        LoopEvent.Core(core.Event.ThinkDelta { text }) => {
+            if text.is_empty() { return .None }
+            .Some(acp_session_update(session_id, "{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}"))
+        },
+        LoopEvent.Core(core.Event.ToolStart { id, name }) => {
+            calls.push((id.clone(), name.clone(), ""))
+            let kind = acp_tool_kind(name)
+            .Some(acp_session_update(session_id, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":${std.json.encode(id)},\"title\":${std.json.encode(name)},\"kind\":${std.json.encode(kind)},\"status\":\"pending\"}"))
+        },
+        LoopEvent.Core(core.Event.ToolArgs { id, args }) => {
+            for i in 0u64..calls.len() {
+                if calls[i].0 == id {
+                    calls[i] = (id.clone(), calls[i].1.clone(), "${calls[i].2}${args}")
+                    break
+                }
+            }
+            .None
+        },
+        LoopEvent.Core(core.Event.ToolEnd { id }) => {
+            let name = ""
+            let raw_args = ""
+            for c in calls {
+                if c.0 == id {
+                    name = c.1.clone()
+                    raw_args = c.2.clone()
+                    break
+                }
+            }
+            let raw_input = match try std.json.decode<std.json.Value>(raw_args) {
+                .Ok(v) => std.json.encode(v),
+                .Err(_) => std.json.encode(raw_args),
+            }
+            let title = if name.is_empty() { id.clone() } else { name }
+            .Some(acp_session_update(session_id, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${std.json.encode(id)},\"title\":${std.json.encode(title)},\"status\":\"in_progress\",\"rawInput\":${raw_input}}"))
+        },
+        LoopEvent.ToolOutput { id, text, error } => {
+            let st = if error { "failed" } else { "completed" }
+            .Some(acp_session_update(session_id, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${std.json.encode(id)},\"status\":\"${st}\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}]}"))
+        },
+        LoopEvent.Todo { items } => {
+            let parts: Vec<str> = []
+            for it in items {
+                let st = acp_todo_status(it.status)
+                parts.push("{\"content\":${std.json.encode(it.text)},\"priority\":\"medium\",\"status\":\"${st}\"}")
+            }
+            .Some(acp_session_update(session_id, "{\"sessionUpdate\":\"plan\",\"entries\":[${std.text.join(parts, ",")}]}") )
+        },
+        _ => .None,
+    }
+}
+
+priv fn acp_extract_prompt_text(params: std.json.Value) -> str {
+    let out = ""
+    match acp_obj_get(params, "prompt") {
+        .Some(std.json.Value.List { items }) => {
+            for i in 0u64..items.len() {
+                let item = items[i].clone()
+                if acp_str(item, "type") == "text" {
+                    let t = acp_str(item, "text")
+                    if !t.is_empty() {
+                        if !out.is_empty() { out.push("\n") }
+                        out.push(t)
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn acp_replay_entries(move out_mu: std.sync.Shared<std.sync.Mutex<bool>>, session_id: str, entries: [core.Entry]) needs { std.sys.Stdio } {
+    for e in entries {
+        match e.kind {
+            core.EntryKind.User { blocks } => {
+                for b in blocks {
+                    match b {
+                        core.Block.Text { text } => {
+                            if !text.is_empty() {
+                                acp_write_line(out_mu.share(), acp_session_update(session_id, "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}"))
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            core.EntryKind.Assistant { blocks } => {
+                for b in blocks {
+                    match b {
+                        core.Block.Thinking { text, sig: _ } => {
+                            if !text.is_empty() {
+                                acp_write_line(out_mu.share(), acp_session_update(session_id, "{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}"))
+                            }
+                        },
+                        core.Block.Text { text } => {
+                            if !text.is_empty() {
+                                acp_write_line(out_mu.share(), acp_session_update(session_id, "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}"))
+                            }
+                        },
+                        core.Block.ToolUse { id, name, args } => {
+                            let kind = acp_tool_kind(name)
+                            let raw_input = match try std.json.decode<std.json.Value>(args) {
+                                .Ok(v) => std.json.encode(v),
+                                .Err(_) => std.json.encode(args),
+                            }
+                            acp_write_line(out_mu.share(), acp_session_update(session_id, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":${std.json.encode(id)},\"title\":${std.json.encode(name)},\"kind\":${std.json.encode(kind)},\"status\":\"completed\",\"rawInput\":${raw_input}}"))
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            core.EntryKind.Tool { call, blocks, error } => {
+                let text = ""
+                for b in blocks {
+                    match b {
+                        core.Block.ToolResult { id: _, blocks: inner, error: _ } => {
+                            for ib in inner {
+                                match ib {
+                                    core.Block.Text { text: t } => {
+                                        if !text.is_empty() { text.push("\n") }
+                                        text.push(t)
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        },
+                        core.Block.Text { text: t } => {
+                            if !text.is_empty() { text.push("\n") }
+                            text.push(t)
+                        },
+                        _ => {},
+                    }
+                }
+                let st = if error { "failed" } else { "completed" }
+                acp_write_line(out_mu.share(), acp_session_update(session_id, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${std.json.encode(call)},\"status\":\"${st}\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}]}"))
+            },
+            _ => {},
+        }
+    }
+    std.sync.Shared.release_mutex(move out_mu)
+}
+
+/// Build the `initialize` response result JSON.
+pub fn acp_initialize_result_json() -> str {
+    "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},\"mcpCapabilities\":{\"http\":false,\"sse\":false}},\"agentInfo\":{\"name\":\"bloodrun\",\"title\":\"Bloodrun\",\"version\":${std.json.encode(APP_VERSION)}},\"authMethods\":[]}"
+}
+
+/// Build the `session/list` response result JSON for a store and optional `cwd`.
+pub fn acp_session_list_json(store: session.Store, cwd: str) -> str needs { std.sys.Fs } {
+    let items = if cwd.is_empty() {
+        match try session.Store.list_summaries(store) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+    } else {
+        match try session.Store.list_summaries_for_cwd(store, cwd) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+    }
+    let out: Vec<str> = []
+    for back in 0u64..items.len() {
+        let item = items[items.len() - 1u64 - back].clone()
+        if !item.non_empty { continue }
+        let m = item.meta
+        let title = if m.title.trim().is_empty() { "(untitled)" } else { m.title.clone() }
+        out.push("{\"sessionId\":${std.json.encode(m.id)},\"cwd\":${std.json.encode(m.cwd)},\"title\":${std.json.encode(title)}}")
+    }
+    "{\"sessions\":[${std.text.join(out, ",")}]}"
+}
+
+priv fn acp_open_session_loop(
+    base_args: Vec<str>,
+    cwd_override: str,
+    existing_id: str,
+) -> Result<Loop, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let setup = load_app_setup_in(base_args, true, cwd_override)?
+    let .Some(prov) = setup.prov else {
+        return .Err("No provider is configured; run bloodrun /connect or configure ~/.bloodrun/config.toml".clone())
+    }
+    let .Some(model) = setup.model else {
+        return .Err("No model is configured; configure a default model or pass --model".clone())
+    }
+    let sess: session.Session = if existing_id.is_empty() {
+        match try session.Store.create(setup.store, "", setup.cwd.clone()) {
+            .Ok(s) => s,
+            .Err(se) => return .Err(session.Error.message(se)),
+        }
+    } else {
+        match try session.Store.open(setup.store, existing_id.clone()) {
+            .Ok(s) => s,
+            .Err(se) => return .Err(session.Error.message(se)),
+        }
+    }
+    core.log_set_chat(sess.meta.id.clone(), setup.settings.log_enabled)
+    let _ = try session.Session.set_model(mut sess, "${setup.provider_name}/${setup.model_id}")
+    let lp = build_loop(
+        setup.settings,
+        setup.cwd.clone(),
+        setup.root,
+        prov,
+        model,
+        setup.model_price,
+        setup.cache,
+        move sess,
+        setup.max_steps,
+        false,
+        64u64,
+        setup.resources.clone(),
+        .None,
+        setup.mcp_servers.clone(),
+        .None,
+        true,
+        setup.project_trusted,
+    )
+    if setup.extra.thinking is .Some(level) {
+        let _ = apply_thinking_flag(mut lp, level)
+    }
+    let _ = repair_pending(mut lp)
+    .Ok(move lp)
+}
+
+priv fn acp_event_consumer(
+    ch: std.sync.Channel<LoopEvent>,
+    move out_mu: std.sync.Shared<std.sync.Mutex<bool>>,
+    session_id: str,
+    move stop_flag: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs { std.sys.Stdio } {
+    let calls: Vec<(str, str, str)> = []
+    loop {
+        let stop = std.sync.Shared.with_mutex<bool, bool>(stop_flag, { mut b => b })
+        match std.sync.Channel.recv_timeout(ch, 50_000_000u64) {
+            .Ok(ev) => {
+                match acp_update_for_event(session_id, ev, mut calls) {
+                    .Some(line) => acp_write_line(out_mu.share(), line),
+                    .None => {},
+                }
+            },
+            .Err(std.sync.RecvTimeoutError.Timeout) => {
+                if stop { break }
+            },
+            .Err(std.sync.RecvTimeoutError.Closed) => break,
+        }
+    }
+    std.sync.Shared.release_mutex(move stop_flag)
+    std.sync.Shared.release_mutex(move out_mu)
+}
+
+priv fn acp_run_prompt_turn(
+    mut lp: Loop,
+    prompt: str,
+    move out_mu: std.sync.Shared<std.sync.Mutex<bool>>,
+    move bridge: std.sync.Shared<std.sync.Mutex<AcpBridge>>,
+    move cancel_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
+) -> TurnResult needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Stdio,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    Approver,
+    desktop.Backend,
+    std.tasks.Tasks,
+} {
+    let _ = name_new_chat(mut lp.store_session, prompt.clone())
+    let sid = lp.store_session.meta.id.clone()
+    let csrc = std.tasks.CancelSource.new()
+    let csrc_w = csrc.share()
+    set_csrc_slot(cancel_slot, .Some(move csrc))
+    std.sync.Shared.with_mutex<AcpBridge, ()>(bridge, { mut st =>
+        st.cancel_req = false
+        st.session_id = sid.clone()
+    })
+
+    let result = TurnResult { outcome: .Done, text: "", final_reason: .None, usage: .None, steps: 0 }
+    let ch = lp.evt_ch_take()
+    scope {
+        let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+        let sid_c = sid.clone()
+        let consumer = fork {
+            let stop_c = stop_flag.share()
+            let out_c = out_mu.share()
+            acp_event_consumer(ch, move out_c, sid_c, move stop_c)
+        }
+        let tok = std.tasks.scope_token()
+        let cwatch = fork {
+            let cw = csrc_w.share()
+            let ctok = cw.token()
+            let _ = std.tasks.CancelToken.wait(ctok)
+            std.tasks.CancelToken.cancel(tok)
+            std.tasks.CancelSource.close(move cw)
+        }
+        result = Loop.run_turn(mut lp, prompt)
+        std.tasks.CancelSource.cancel(csrc_w)
+        match std.tasks.Task.join(move cwatch) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        std.sync.Shared.with_mutex<bool, ()>(stop_flag, { mut b => b = true })
+        match std.tasks.Task.join(move consumer) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        std.sync.Shared.release_mutex(move stop_flag)
+    }
+    std.sync.Channel.release(move ch)
+    std.tasks.CancelSource.close(move csrc_w)
+    set_csrc_slot(cancel_slot, .None)
+    acp_release_bridge(move bridge)
+    release_csrc_slot(move cancel_slot)
+    std.sync.Shared.release_mutex(move out_mu)
+    result
+}
+
+/// Apply a `session/set_model` request to a live `Loop`.
+pub fn acp_apply_model(mut lp: Loop, model_spec: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let spec = model_spec.trim()
+    if spec.is_empty() {
+        return .Err("modelId must not be empty".clone())
+    }
+    let settings = lp.toolbox.settings.clone()
+    let (sp, sm) = if spec.contains("/") {
+        split_provider_model(spec)
+    } else {
+        (lp.model.provider.clone(), spec.clone())
+    }
+    if sp.is_empty() || sm.is_empty() {
+        return .Err("invalid modelId '${spec}'".clone())
+    }
+    let .Some(entry) = settings.providers.lookup(sp.clone()) else {
+        return .Err("provider '${sp}' is not configured".clone())
+    }
+    let prov = provider.Provider.from_config(sp.clone(), entry.clone())
+    probe_wire_supported(prov.wire)?
+    let cache = match lp.limit_cache.clone() {
+        .Some(c) => c,
+        .None => provider.LimitCache.new(""),
+    }
+    let (new_model, price, _) = build_model(settings.clone(), cache.clone(), prov.clone(), sp.clone(), sm.clone(), session.now_ms())
+    lp.prov = prov.clone()
+    lp.model = new_model.clone()
+    lp.model_price = price
+    lp.ctx.set_model(new_model)
+    configure_summary_model(mut lp, settings, cache, prov, sp.clone())
+    let _ = try session.Session.set_model(mut lp.store_session, "${sp}/${sm}")
+    .Ok(())
+}
+
+/// Reader/dispatcher loop for `bloodrun acp`.
+pub fn acp_serve_main(raw_args: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Unix,
+    transport.Transport,
+    wire.MediaSource,
+    tools.VirtualFiles,
+    desktop.Backend,
+    std.tasks.Tasks,
+} {
+    // Strip leading `acp` subcommand so remaining CLI flags (`--model`, `--mode`, etc.) work.
+    let base_args: Vec<str> = []
+    for i in 1u64..raw_args.len() {
+        base_args.push(raw_args[i].clone())
+    }
+    let init_flags = config.parse_flags(base_args.clone())
+    let init_mode = init_flags.mode ?? config.Mode.Ask
+    let root = data_root()
+    let store = session.Store.new(root.clone())
+
+    let out_mu = std.sync.Shared.new_mutex<bool>(false)
+    let cancel_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
+    let bridge = acp_bridge_new(init_mode, out_mu.share(), cancel_slot.share())
+
+    // Channel of parsed JSON-RPC lines from stdin so `session/cancel` and
+    // permission responses are processed even while a prompt turn runs.
+    let cmd_ch = std.sync.Channel.new<str>(64u64)
+
+    let acp_b = bridge.share()
+    let code: u8 = 0u8
+    provide { Approver.Acp(acp_b) } {
+        scope {
+            let reader = fork {
+                let reader_bridge = bridge.share()
+                let reader_cancel = cancel_slot.share()
+                let cmd_sink = cmd_ch.sink()
+                let buf = std.bytes.Bytes.new()
+                let discarding = false
+                loop {
+                    let view = buf.view_of()
+                    match acp_find_nl(view) {
+                        .Some(idx) => {
+                            if discarding {
+                                discarding = false
+                            } else {
+                                let line: str = std.text.from_utf8_lossy(view[0..idx]).trim().clone()
+                                if !line.is_empty() {
+                                    // Fast-path replies and cancels on the reader task so a running
+                                    // prompt turn never deadlocks waiting on stdin.
+                                    let handled = false
+                                    match try std.json.decode<std.json.Value>(line.clone()) {
+                                        .Ok(msg) => {
+                                            let method = acp_str(msg, "method")
+                                            if method == "session/cancel" {
+                                                std.sync.Shared.with_mutex<AcpBridge, ()>(reader_bridge, { mut st =>
+                                                    st.cancel_req = true
+                                                })
+                                                cancel_csrc_slot(reader_cancel)
+                                                handled = true
+                                            } else if method.is_empty() {
+                                                if acp_id_u64(msg) is .Some(rid) {
+                                                    let opt_id = acp_extract_permission_option(msg)
+                                                    std.sync.Shared.with_mutex<AcpBridge, ()>(reader_bridge, { mut st =>
+                                                        st.replies.push((rid, opt_id))
+                                                    })
+                                                    handled = true
+                                                }
+                                            }
+                                        },
+                                        .Err(_) => {},
+                                    }
+                                    if !handled {
+                                        let _ = std.sync.Sink.send(cmd_sink, line)
+                                    }
+                                }
+                            }
+                            let rest = std.bytes.Bytes.new()
+                            if idx + 1u64 < view.len {
+                                rest.push_bytes(view[idx + 1u64..])
+                            }
+                            buf = rest
+                        },
+                        .None => {
+                            let tmp = std.bytes.Bytes.new()
+                            let n = std.sys.Stdio.read_in_max(mut tmp, 65_536u64) catch { std.sys.IoError { .. } => 0u64 }
+                            if n == 0u64 {
+                                break
+                            }
+                            buf.push_bytes(tmp.view_of())
+                            if buf.len() > ACP_MAX_LINE_BYTES {
+                                discarding = true
+                                buf.clear()
+                            }
+                        },
+                    }
+                }
+                std.sync.Shared.with_mutex<AcpBridge, ()>(reader_bridge, { mut st =>
+                    st.closed = true
+                    st.cancel_req = true
+                })
+                cancel_csrc_slot(reader_cancel)
+                acp_release_bridge(move reader_bridge)
+                release_csrc_slot(move reader_cancel)
+                std.sync.Sink.release(move cmd_sink)
+            }
+
+            let lp_opt: Option<Loop> = .None
+            loop {
+                let line = match try std.sync.Channel.recv(cmd_ch) {
+                    .Ok(l) => l,
+                    .Err(_) => break,
+                }
+                let msg = match try std.json.decode<std.json.Value>(line) {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        acp_write_line(out_mu.share(), acp_rpc_err("null", -32700, "Parse error"))
+                        continue
+                    },
+                }
+                let method = acp_str(msg, "method")
+                let id_opt = acp_raw_id(msg)
+                let params = acp_obj_get(msg, "params") ?? std.json.Value.Null
+
+                if method == "initialize" {
+                    if id_opt is .Some(id_j) {
+                        acp_write_line(out_mu.share(), acp_rpc_ok(id_j, acp_initialize_result_json()))
+                    }
+                } else if method == "session/new" {
+                    let cwd = acp_str(params, "cwd")
+                    match move std.mem.replace(mut lp_opt, .None) {
+                        .Some(prev) => close_loop_at_exit(move prev, root.clone()),
+                        .None => {},
+                    }
+                    match acp_open_session_loop(base_args.clone(), cwd, "") {
+                        .Ok(lp) => {
+                            let sid = lp.store_session.meta.id.clone()
+                            let mm = acp_session_modes_models_json(lp)
+                            let cur_mode = lp.toolbox.context.mode
+                            std.sync.Shared.with_mutex<AcpBridge, ()>(bridge, { mut st =>
+                                st.session_id = sid.clone()
+                                st.mode = cur_mode
+                            })
+                            if id_opt is .Some(id_j) {
+                                acp_write_line(out_mu.share(), acp_rpc_ok(id_j, "{\"sessionId\":${std.json.encode(sid)},${mm}}"))
+                            }
+                            put_lp_opt(mut lp_opt, move lp)
+                        },
+                        .Err(e) => {
+                            if id_opt is .Some(id_j) {
+                                acp_write_line(out_mu.share(), acp_rpc_err(id_j, -32000, e))
+                            }
+                        },
+                    }
+                } else if method == "session/load" {
+                    let req_sid = acp_str(params, "sessionId")
+                    let cwd = acp_str(params, "cwd")
+                    if req_sid.is_empty() {
+                        if id_opt is .Some(id_j) {
+                            acp_write_line(out_mu.share(), acp_rpc_err(id_j, -32602, "sessionId is required"))
+                        }
+                        continue
+                    }
+                    match move std.mem.replace(mut lp_opt, .None) {
+                        .Some(prev) => close_loop_at_exit(move prev, root.clone()),
+                        .None => {},
+                    }
+                    match acp_open_session_loop(base_args.clone(), cwd, req_sid.clone()) {
+                        .Ok(lp) => {
+                            let sid = lp.store_session.meta.id.clone()
+                            let entries = match try load_effective_entries(lp.store_session) {
+                                .Ok(es) => es,
+                                .Err(_) => [],
+                            }
+                            acp_replay_entries(out_mu.share(), sid.clone(), entries.view_of())
+                            let mm = acp_session_modes_models_json(lp)
+                            let cur_mode = lp.toolbox.context.mode
+                            std.sync.Shared.with_mutex<AcpBridge, ()>(bridge, { mut st =>
+                                st.session_id = sid.clone()
+                                st.mode = cur_mode
+                            })
+                            if id_opt is .Some(id_j) {
+                                acp_write_line(out_mu.share(), acp_rpc_ok(id_j, "{${mm}}"))
+                            }
+                            put_lp_opt(mut lp_opt, move lp)
+                        },
+                        .Err(e) => {
+                            if id_opt is .Some(id_j) {
+                                acp_write_line(out_mu.share(), acp_rpc_err(id_j, -32000, e))
+                            }
+                        },
+                    }
+                } else if method == "session/list" {
+                    let cwd = acp_str(params, "cwd")
+                    if id_opt is .Some(id_j) {
+                        acp_write_line(out_mu.share(), acp_rpc_ok(id_j, acp_session_list_json(store.clone(), cwd)))
+                    }
+                } else if method == "session/set_mode" {
+                    let mode_raw = acp_str(params, "modeId")
+                    match config.Mode.new(mode_raw.clone()) {
+                        .Some(new_mode) => {
+                            std.sync.Shared.with_mutex<AcpBridge, ()>(bridge, { mut st =>
+                                st.mode = new_mode
+                            })
+                            match move std.mem.replace(mut lp_opt, .None) {
+                                .Some(lp) => {
+                                    lp.toolbox.context.mode = new_mode
+                                    lp.toolbox.settings.mode = new_mode
+                                    put_lp_opt(mut lp_opt, move lp)
+                                },
+                                .None => {},
+                            }
+                            if id_opt is .Some(id_j) {
+                                acp_write_line(out_mu.share(), acp_rpc_ok(id_j, "{}"))
+                            }
+                        },
+                        .None => {
+                            if id_opt is .Some(id_j) {
+                                acp_write_line(out_mu.share(), acp_rpc_err(id_j, -32602, "unknown modeId '${mode_raw}'"))
+                            }
+                        },
+                    }
+                } else if method == "session/set_model" {
+                    let model_id = acp_str(params, "modelId")
+                    let err_msg = ""
+                    match move std.mem.replace(mut lp_opt, .None) {
+                        .Some(lp) => {
+                            match acp_apply_model(mut lp, model_id) {
+                                .Ok(_) => {},
+                                .Err(e) => { err_msg = e },
+                            }
+                            put_lp_opt(mut lp_opt, move lp)
+                        },
+                        .None => { err_msg = "no active session".clone() },
+                    }
+                    if id_opt is .Some(id_j) {
+                        if err_msg.is_empty() {
+                            acp_write_line(out_mu.share(), acp_rpc_ok(id_j, "{}"))
+                        } else {
+                            acp_write_line(out_mu.share(), acp_rpc_err(id_j, -32602, err_msg))
+                        }
+                    }
+                } else if method == "session/set_config_option" {
+                    let cid = acp_str(params, "configId")
+                    let val = acp_str(params, "value")
+                    let err_msg = ""
+                    if cid == "mode" {
+                        match config.Mode.new(val.clone()) {
+                            .Some(new_mode) => {
+                                std.sync.Shared.with_mutex<AcpBridge, ()>(bridge, { mut st =>
+                                    st.mode = new_mode
+                                })
+                                match move std.mem.replace(mut lp_opt, .None) {
+                                    .Some(lp) => {
+                                        lp.toolbox.context.mode = new_mode
+                                        lp.toolbox.settings.mode = new_mode
+                                        put_lp_opt(mut lp_opt, move lp)
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => { err_msg = "unknown mode '${val}'".clone() },
+                        }
+                    } else if cid == "model" {
+                        match move std.mem.replace(mut lp_opt, .None) {
+                            .Some(lp) => {
+                                match acp_apply_model(mut lp, val) {
+                                    .Ok(_) => {},
+                                    .Err(e) => { err_msg = e },
+                                }
+                                put_lp_opt(mut lp_opt, move lp)
+                            },
+                            .None => { err_msg = "no active session".clone() },
+                        }
+                    } else if cid == "thinking" {
+                        match move std.mem.replace(mut lp_opt, .None) {
+                            .Some(lp) => {
+                                match apply_thinking_flag(mut lp, val) {
+                                    .Ok(_) => {},
+                                    .Err(e) => { err_msg = e },
+                                }
+                                put_lp_opt(mut lp_opt, move lp)
+                            },
+                            .None => { err_msg = "no active session".clone() },
+                        }
+                    } else {
+                        err_msg = "unknown configId '${cid}'".clone()
+                    }
+                    if id_opt is .Some(id_j) {
+                        if err_msg.is_empty() {
+                            acp_write_line(out_mu.share(), acp_rpc_ok(id_j, "{}"))
+                        } else {
+                            acp_write_line(out_mu.share(), acp_rpc_err(id_j, -32602, err_msg))
+                        }
+                    }
+                } else if method == "session/prompt" {
+                    let prompt = acp_extract_prompt_text(params)
+                    if prompt.trim().is_empty() {
+                        if id_opt is .Some(id_j) {
+                            acp_write_line(out_mu.share(), acp_rpc_err(id_j, -32602, "prompt must contain text"))
+                        }
+                        continue
+                    }
+                    match move std.mem.replace(mut lp_opt, .None) {
+                        .Some(lp) => {
+                            let res = acp_run_prompt_turn(mut lp, prompt, out_mu.share(), bridge.share(), cancel_slot.share())
+                            put_lp_opt(mut lp_opt, move lp)
+                            if id_opt is .Some(id_j) {
+                                match res.outcome {
+                                    TurnOutcome.Done => acp_write_line(out_mu.share(), acp_rpc_ok(id_j, "{\"stopReason\":\"end_turn\"}")),
+                                    TurnOutcome.Cancelled => acp_write_line(out_mu.share(), acp_rpc_ok(id_j, "{\"stopReason\":\"cancelled\"}")),
+                                    TurnOutcome.StepLimit => acp_write_line(out_mu.share(), acp_rpc_ok(id_j, "{\"stopReason\":\"max_turn_requests\"}")),
+                                    TurnOutcome.Failed { message } => acp_write_line(out_mu.share(), acp_rpc_err(id_j, -32000, message)),
+                                }
+                            }
+                        },
+                        .None => {
+                            if id_opt is .Some(id_j) {
+                                acp_write_line(out_mu.share(), acp_rpc_err(id_j, -32000, "no active session; call session/new or session/load first"))
+                            }
+                        },
+                    }
+                } else if id_opt is .Some(id_j) {
+                    acp_write_line(out_mu.share(), acp_rpc_err(id_j, -32601, "Method not found: ${method}"))
+                }
+            }
+
+            match move lp_opt {
+                .Some(lp) => close_loop_at_exit(move lp, root.clone()),
+                .None => {},
+            }
+            match std.tasks.Task.join(move reader) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+    }
+
+    acp_release_bridge(move acp_b)
+    std.sync.Channel.release(move cmd_ch)
+    acp_release_bridge(move bridge)
+    release_csrc_slot(move cancel_slot)
+    std.sync.Shared.release_mutex(move out_mu)
+    code
+}
