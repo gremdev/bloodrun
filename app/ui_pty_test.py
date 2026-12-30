@@ -377,6 +377,12 @@ class PtyProc:
             os.close(self.master)
         except OSError:
             pass
+        # Let the app write its last log line before the folder is removed.
+        try:
+            self.proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=5.0)
 
 
 def sse(event_type, **fields):
@@ -831,15 +837,13 @@ def test_hover_follows_mouse(srv):
             assert normal in out, out
             assert p.screen.bg[trow][tcol + 2] != ("rgb", 42, 47, 55), p.screen.bg[trow][tcol + 2]
 
-            # A chat tab uses the same hover colour and clears after leaving.
-            lines = p.screen.lines()
-            tab_row = next(i for i, line in enumerate(lines) if "● 1" in line)
-            tab_col = lines[tab_row].index("● 1") + 2
-            out = move_and_bytes(p, tab_col, tab_row)
+            # The Chats button follows the mouse and clears when it leaves.
+            chat_row, chat_col = p.screen.find("Chats")
+            out = move_and_bytes(p, chat_col + 1, chat_row)
             assert hover in out, (out, p.screen_text())
             out = move_and_bytes(p, 5, 1)
             assert normal in out, (out, p.screen_text())
-            assert p.screen.bg[tab_row][tab_col] != ("rgb", 42, 47, 55), p.screen.bg[tab_row][tab_col]
+            assert p.screen.bg[chat_row][chat_col + 1] != ("rgb", 42, 47, 55), p.screen.bg[chat_row][chat_col + 1]
 
             # A side panel worker row follows the mouse too.
             prow, pcol = find_row(p, "w1", lambda line: line.rstrip().endswith("run │") or " run " in line)
@@ -1727,75 +1731,53 @@ def test_clear_chat_and_small_first_message(srv):
         p.close()
 
 
-def test_chat_tabs(srv):
-    """A new chat leaves the earlier one open as a tab; tabs switch and close by click."""
-    def click(p, needle, off=0):
-        rows = p.screen.lines()
-        row = next(i for i, line in enumerate(rows) if "│ ▾ " in line)
-        assert needle in rows[row], f"{needle!r} is not in the tab line:\n{p.screen_text()}"
-        p.mouse_click(rows[row].index(needle) + off, row)
+def click_text(p, label):
+    pos = p.screen.find(label)
+    assert pos is not None, p.screen_text()
+    row, col = pos
+    p.mouse_click(col, row)
 
-    def top(p):
-        return next(line for line in p.screen.lines() if "│ ▾ " in line)
 
+def test_chat_header(srv):
+    """New replaces the visible chat, and Chats switches through history."""
     with tempfile.TemporaryDirectory() as td:
-        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        env, proj, _ = make_env(td, srv.port, with_provider=True)
         srv.set_script([
-            ("fast", reply("FIRST_REPLY", usage=(1000, 50))),
-            ("fast", reply("SECOND_REPLY", usage=(1000, 50))),
-            ("fast", reply("BACK_REPLY", usage=(1000, 50))),
+            ("fast", reply("FIRST_REPLY")),
+            ("fast", reply("SECOND_REPLY")),
+            ("fast", reply("BACK_REPLY")),
         ])
         base = len(srv.seen)
         p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=30)
-        assert p.wait_screen("m1", 5.0), p.screen_text()
+        assert p.wait_screen("+ New", 5.0), p.screen_text()
         p.send("alpha topic\r")
         assert p.wait_screen("FIRST_REPLY", 10.0), p.screen_text()
         p.drain(0.3)
-        click(p, "+")
+        click_text(p, "+ New")
         assert p.wait_gone_screen("FIRST_REPLY", 5.0), p.screen_text()
-        p.drain(0.3)
-        assert "alpha topic" in top(p), p.screen_text()
-        # An empty chat is not kept as a tab, and text typed in it is not lost.
-        p.send("typed early")
-        p.drain(0.2)
-        click(p, "alpha topic")
-        assert p.wait_screen("FIRST_REPLY", 5.0), p.screen_text()
-        assert p.wait_gone_screen("new session", 3.0), p.screen_text()
-        assert "typed early" in p.screen_text(), p.screen_text()
-        p.send("\x7f" * 11)
-        click(p, "+")
-        assert p.wait_gone_screen("FIRST_REPLY", 5.0), p.screen_text()
-        p.drain(0.2)
         p.send("beta topic\r")
         assert p.wait_screen("SECOND_REPLY", 10.0), p.screen_text()
         p.drain(0.3)
-        assert "alpha topic" in top(p) and "beta topic" in top(p), p.screen_text()
-        print("CHAT TABS 120x30:\n" + p.screen_text())
-        click(p, "alpha topic")
+        header = next(line for line in p.screen.lines() if "BLOODRUN" in line)
+        assert "beta topic" in header and "alpha topic" not in header, p.screen_text()
+        p.send("draft for beta")
+        click_text(p, "Chats")
+        assert p.wait_screen("Chat history", 5.0), p.screen_text()
+        p.send("alpha topic\r")
         assert p.wait_screen("FIRST_REPLY", 5.0), p.screen_text()
-        assert "SECOND_REPLY" not in p.screen_text() and "beta topic" in top(p), p.screen_text()
+        assert "SECOND_REPLY" not in p.screen_text(), p.screen_text()
         p.send("more\r")
         assert p.wait_screen("BACK_REPLY", 10.0), p.screen_text()
+        assert p.wait_screen("● ready", 5.0), p.screen_text()
         body = srv.seen[base + 2][1]
         assert "alpha topic" in body and "beta topic" not in body, body
-        p.drain(0.3)
-        # The mark next to the open tab closes it; the chat stays in the history.
-        click(p, "alpha topic ×", len("alpha topic "))
-        assert p.wait_screen("SECOND_REPLY", 5.0), p.screen_text()
-        p.drain(0.3)
-        assert "alpha topic" not in top(p) and "beta topic" in top(p), p.screen_text()
-        p.send("/sessions\r")
+        click_text(p, "Chats")
         assert p.wait_screen("Chat history", 5.0), p.screen_text()
-        assert p.wait_screen("alpha topic", 3.0), p.screen_text()
-        p.send("\x1b")
-        assert p.wait_gone_screen("Chat history", 3.0), p.screen_text()
-        # Closing the only tab leaves a new, empty chat with nothing to close.
-        click(p, "beta topic ×", len("beta topic "))
-        assert p.wait_gone_screen("SECOND_REPLY", 5.0), p.screen_text()
-        p.drain(0.5)
-        assert "beta topic" not in top(p) and "×" not in top(p), p.screen_text()
+        p.send("beta topic\r")
+        assert p.wait_screen("draft for beta", 5.0), p.screen_text()
+        assert "SECOND_REPLY" in p.screen_text(), p.screen_text()
         p.close()
-    print("PASS chat-tabs")
+    print("PASS chat-header")
 
 
 def test_resize_leaves_nothing_behind(srv):
@@ -3764,7 +3746,7 @@ def test_ctrl_g_during_stream_and_approval_isolation(srv):
         p.send("hold reply\r")
         time.sleep(0.25)
         p.send("\x07")
-        assert p.wait_screen("Agents", 4.0), p.screen_text()
+        assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("\x07")
         gate.set()
         assert p.wait_screen("STREAMED_AFTER_CTRL_G", 8.0), p.screen_text()
@@ -3772,7 +3754,7 @@ def test_ctrl_g_during_stream_and_approval_isolation(srv):
         p.send("trigger approval\r")
         assert p.wait_screen("ISOLATION_CHECK", 6.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Agents", 4.0), p.screen_text()
+        assert p.wait_screen("Workers", 4.0), p.screen_text()
         time.sleep(0.5)
         p.send("y\r")
         p.send("n\r")
@@ -3798,7 +3780,7 @@ def test_account_signin_in_term_pane(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Agents", 4.0), p.screen_text()
+        assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("+")
         assert p.wait_screen("Accounts are chosen per worker", 4.0), p.screen_text()
         assert p.wait_screen("fake-acct", 5.0), p.screen_text()
@@ -3806,7 +3788,7 @@ def test_account_signin_in_term_pane(srv):
         p.send("a")
         assert p.wait_screen("Add account", 4.0), p.screen_text()
         p.send("work\r")
-        assert p.wait_screen("fake-acct, work", 5.0), f"New account 'work' did not appear:\n{p.screen_text()}"
+        assert p.wait_screen("Added account 'work'", 5.0), f"New account 'work' did not appear:\n{p.screen_text()}"
         # Move selection down to 'work' and start official sign-in command inside TermPane
         p.send("\x1b[B")
         p.send("s")
@@ -4137,7 +4119,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Agents", 4.0), p.screen_text()
+        assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         p.close()
@@ -4148,7 +4130,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Agents", 4.0), p.screen_text()
+        assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("+")
         assert p.wait_screen("Accounts are chosen per worker", 4.0), p.screen_text()
         p.send("/exit\r")
@@ -4161,7 +4143,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Agents", 4.0), p.screen_text()
+        assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("\x03")
         assert p.wait_screen("Press Ctrl+C again to quit", 3.0), p.screen_text()
         time.sleep(0.15)
@@ -4175,7 +4157,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Agents", 4.0), p.screen_text()
+        assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("+")
         assert p.wait_screen("Accounts are chosen per worker", 4.0), p.screen_text()
         p.send("\x03")
@@ -4188,10 +4170,14 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         assert rc == 0, f"Ctrl+C twice quit on accounts returned {rc}"
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        make_chat_agent(env, td)
+        # Only an agent with a separate account folder can take a second account.
+        with open(os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "connectors", "fixbot", "connector.toml"), "a") as f:
+            f.write('\n[account]\nfolder = "FIXBOT_HOME"\n')
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Agents", 4.0), p.screen_text()
+        assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("+")
         assert p.wait_screen("Accounts are chosen per worker", 4.0), p.screen_text()
         p.send("a")
@@ -4859,10 +4845,10 @@ def test_agent_program_in_chat(srv):
         assert p.wait_screen("PERMIT_ANSWERED", 6.0), p.screen_text()
         assert '"allow":true' in open(log).read(), open(log).read()
         p.send("\x0c")
-        assert p.wait_screen("Add an agent", 5.0), p.screen_text()
+        assert p.wait_screen("Add your own agent", 5.0), p.screen_text()
         assert "agent:" not in p.screen_text() and "Active: fixbot" in p.screen_text(), p.screen_text()
         p.send("\x1b")
-        assert p.wait_gone_screen("Add an agent", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Add your own agent", 3.0), p.screen_text()
         p.drain(1.5)  # an Esc right after a closed popup does not count
         p.send("HOLD this\r")
         assert wait_file_has(log, "HOLD this"), p.screen_text()
@@ -5495,16 +5481,22 @@ def test_chat_history_edges(srv):
         # Opening a chat while a turn is running asks to stop it first.
         gate = threading.Event()
         srv.set_script([("hold", (gate, reply("SLOW_REPLY")))])
+        next_request = len(srv.seen) + 1
         p.send("slow request\r")
-        assert wait_seen(srv, len(srv.seen) + 1, 5.0, p), p.screen_text()
-        p.send("/sessions\r")
+        assert wait_seen(srv, next_request, 5.0, p), p.screen_text()
+        p.send("queued for slow chat\r")
+        click_text(p, "+ New")
+        assert p.wait_screen("Still working. Switching chats will stop it.", 5.0), p.screen_text()
+        click_text(p, "Stay")
+        assert p.wait_gone_screen("Stop and switch", 5.0), p.screen_text()
+        click_text(p, "Chats")
         assert p.wait_screen("Chat history", 5.0), p.screen_text()
         p.send("\t")
         p.send("here")
         p.drain(0.2)
         p.send("\r")
-        assert p.wait_screen("A turn is running.", 5.0), p.screen_text()
-        p.send("y")
+        assert p.wait_screen("Still working. Switching chats will stop it.", 5.0), p.screen_text()
+        click_text(p, "Stop and switch")
         assert p.wait_screen("HERE_REPLY", 8.0), p.screen_text()
         p.drain(0.2)
         assert "SLOW_REPLY" not in p.screen_text(), p.screen_text()
@@ -5512,10 +5504,8 @@ def test_chat_history_edges(srv):
         time.sleep(0.1)
         print("PASS history-stop-running-before-open")
 
-        # + in the tab bar starts a new chat; the old one stays in the list.
-        plus = p.screen.find("+")
-        assert plus is not None, p.screen_text()
-        p.mouse_click(plus[1], plus[0])
+        # The header starts a new chat; the old one stays in the list.
+        click_text(p, "+ New")
         assert p.wait_screen("new session", 5.0), p.screen_text()
         p.drain(0.2)
         assert "HERE_REPLY" not in p.screen_text(), p.screen_text()
@@ -5551,7 +5541,8 @@ def test_chat_history_edges(srv):
         # A chat open in another Bloodrun window is not opened or damaged.
         p2 = PtyProc(["--session", here_id, "--model", "local/m1"], env, cwd=proj)
         assert p2.wait_screen("HERE_REPLY", 5.0), p2.screen_text()
-        p.send("/sessions\r")
+        assert "queued for slow chat" in p.screen_text(), p.screen_text()
+        click_text(p, "Chats")
         assert p.wait_screen("Chat history", 5.0), p.screen_text()
         p.send("here")
         p.drain(0.2)
@@ -6876,11 +6867,13 @@ bloodrun.key("ctrl+k", "ship")
             assert p.wait_screen("theme from night", 3.0), p.screen_text()
             p.send("\x1b")
             assert p.wait_gone_screen("Command Palette", 3.0), p.screen_text()
-            # Apply the plugin theme with /theme NAME: the header badge names it,
-            # and the new background color is drawn.
+            # Apply the plugin theme with /theme NAME: the new background
+            # color is drawn.
             n = len(p.buf)
             p.send("/theme midnight\r")
-            assert p.wait_screen("◐ midnight", 4.0), p.screen_text()
+            end = time.time() + 4.0
+            while b"48;2;16;16;16" not in bytes(p.buf[n:]) and time.time() < end:
+                p.drain(0.1)
             assert b"48;2;16;16;16" in bytes(p.buf[n:]), "plugin theme bg not drawn"
             # Plugin key ctrl+y runs the plugin command.
             m = p.mark()
@@ -6936,24 +6929,27 @@ bloodrun.key("ctrl+k", "ship")
         srv.set_script([("fast", reply("P2_TURN_DONE", usage=(1000, 50)))])
         p2 = PtyProc(["--model", "local/m1"], env, cwd=proj)
         try:
-            assert p2.wait_screen("◐ midnight", 6.0), p2.screen_text()
+            end = time.time() + 6.0
+            while b"48;2;16;16;16" not in bytes(p2.buf) and time.time() < end:
+                p2.drain(0.1)
+            assert b"48;2;16;16;16" in bytes(p2.buf), p2.screen_text()
             assert b"48;2;16;16;16" in bytes(p2.buf), "plugin theme setting not drawn at start"
             # A theme picked during the run is not reverted when a new chat loads plugins.
             p2.send("hi\r")
             assert p2.read_until("P2_TURN_DONE", 8.0), p2.screen_text()
             p2.send("/theme dark\r")
-            assert p2.wait_screen("◐ dark", 4.0), p2.screen_text()
+            p2.drain(0.8)
+            n0 = len(p2.buf)
             p2.send("/new\r")
             assert p2.wait_gone_screen("P2_TURN_DONE", 5.0), p2.screen_text()
             assert p2.wait_screen("new session", 5.0), p2.screen_text()
             p2.drain(0.6)
-            assert "◐ dark" in p2.screen_text(), p2.screen_text()
-            assert "◐ midnight" not in p2.screen_text(), p2.screen_text()
+            assert b"48;2;16;16;16" not in bytes(p2.buf[n0:]), "plugin theme came back"
             p2.send("/quit\r")
             assert p2.wait_exit(5.0) == 0
         finally:
             p2.close()
-        # A long plugin theme name is cut to fit the modal bar at 80 columns.
+        # A long plugin theme name never spills onto the screen at 80 columns.
         with open(cfg_path, "w") as f:
             f.write('mode = "ask"\ntheme = "%s"\n\n[provider.local]\nwire = "anthropic-messages"\nurl = "http://127.0.0.1:%d"\nkey = ""\n\n[model."local/m1"]\ncontext = 100000\n\n[cache]\ncatalog = false\n' % (long_theme, srv.port))
         p3 = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
@@ -6961,8 +6957,6 @@ bloodrun.key("ctrl+k", "ship")
             assert p3.read_until("m1", 5.0), p3.screen_text()
             p3.send("\x0b")
             assert p3.wait_screen("Type a command", 4.0), p3.screen_text()
-            label = "◐ " + "a" * 13 + "…"
-            assert p3.wait_screen(label, 3.0), p3.screen_text()
             assert long_theme not in p3.screen_text(), p3.screen_text()
             bottom = p3.screen_text().splitlines()[-1]
             assert "● ready" in bottom or "● no model" in bottom, p3.screen_text()
@@ -8037,7 +8031,9 @@ def test_question_cancel_quit_new(srv):
         assert p.wait_screen("New test?", 8.0), p.screen_text()
         time.sleep(0.35)
         p.send("/new\r")
-        assert p.wait_screen("stopping the current turn before starting a new chat", 5.0), p.screen_text()
+        assert p.wait_screen("Switching chats will stop it.", 5.0), p.screen_text()
+        p.drain(0.4)
+        p.send("y")
         assert p.wait_gone_screen("New test?", 6.0), p.screen_text()
         p.drain(0.4)
         p.send("hello again\r")
@@ -9307,7 +9303,15 @@ def test_subagents_concurrent_approvals_and_mode_change(srv):
                 assert "Subagent work-2:" in p.screen_text(), p.screen_text()
                 time.sleep(0.4)
                 p.send("y\r")
-                assert p.wait_screen("BOTH_DONE", 10.0), p.screen_text()
+                # Each worker's changes are shown and brought in only after a yes.
+                end = time.time() + 30.0
+                while ("BOTH_DONE" not in p.screen_text() or not os.path.exists(os.path.join(proj, "b.txt"))) and time.time() < end:
+                    if "Apply these changes" in p.screen_text():
+                        time.sleep(0.8)
+                        p.send("y\r")
+                        time.sleep(0.4)
+                    p.drain(0.2)
+                assert p.wait_screen("BOTH_DONE", 5.0), p.screen_text()
                 assert open(os.path.join(proj, "a.txt")).read() == "A\n"
                 assert open(os.path.join(proj, "b.txt")).read() == "B\n"
                 p.send("/quit\r")
@@ -9342,7 +9346,17 @@ def test_subagents_concurrent_approvals_and_mode_change(srv):
                 assert "Subagent work-1:" in p.screen_text(), p.screen_text()
                 time.sleep(0.4)
                 p.send("\x1b[Z")
-                assert p.wait_screen("MODE_DONE", 10.0), p.screen_text()
+                # Edits are now allowed, but bringing a worker's changes in still asks.
+                assert p.wait_screen("Apply these changes", 10.0), p.screen_text()
+                # The first "y" may only show the rest of a long diff.
+                end = time.time() + 15.0
+                while "MODE_DONE" not in p.screen_text() and time.time() < end:
+                    if "Apply these changes" in p.screen_text():
+                        time.sleep(0.8)
+                        p.send("y\r")
+                        time.sleep(0.4)
+                    p.drain(0.2)
+                assert p.wait_screen("MODE_DONE", 5.0), p.screen_text()
                 assert open(os.path.join(proj, "mode.txt")).read() == "M\n"
                 p.send("/quit\r")
                 assert p.wait_exit(5.0) == 0
@@ -9674,6 +9688,27 @@ def test_balance_error_message(srv):
     print("PASS balance-error-message")
 
 
+def test_folder_lock_released_after_exit(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port, with_provider=True)
+        srv.set_script([("fast", reply("LOCK_REPLY")), ("fast", reply("LOCK_REPLY"))])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.wait_screen("m1", 5.0), p.screen_text()
+        p.send("lock check\r")
+        assert p.wait_screen("LOCK_REPLY", 10.0), p.screen_text()
+        p.send("/quit\r")
+        assert p.wait_exit(8.0) == 0
+        p.close()
+        p2 = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p2.wait_screen("m1", 5.0), p2.screen_text()
+        p2.send("lock reacquired\r")
+        assert p2.wait_screen("LOCK_REPLY", 10.0), p2.screen_text()
+        p2.send("/quit\r")
+        assert p2.wait_exit(8.0) == 0
+        p2.close()
+    print("PASS folder-lock-release")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -9689,7 +9724,8 @@ def main():
         ("test_api_key_cleanup", test_api_key_cleanup),
         ("test_reading_needs_no_question", test_reading_needs_no_question),
         ("test_resize_leaves_nothing_behind", test_resize_leaves_nothing_behind),
-        ("test_chat_tabs", test_chat_tabs),
+        ("test_chat_header", test_chat_header),
+        ("test_folder_lock_released_after_exit", test_folder_lock_released_after_exit),
         ("test_clear_chat_and_small_first_message", test_clear_chat_and_small_first_message),
         ("test_cancelled_shown_after_reopening", test_cancelled_shown_after_reopening),
         ("test_hidden_banner_compact", test_hidden_banner_compact),
