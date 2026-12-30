@@ -1,0 +1,389 @@
+namespace app
+
+// Background chat-title generator.
+//
+// When a brand-new chat receives its first user message, `name_new_chat` writes
+// the immediate local clipped title (`first_chat_title`) so tabs and history
+// look right immediately. The background `title_worker_loop` then fires one
+// small request (reusing `compact.model` when configured, otherwise the active
+// model) with no retries and no tools. If that request fails for any reason
+// (subscription/auth/quota error, network issue, timeout, refusal, empty or
+// invalid output), it silently does nothing and keeps the clipped fallback.
+
+/// System prompt for generating a short session title.
+pub const TITLE_SYSTEM: str = "Write a concise 3-6 word title for this coding chat. Return only the title: no quotes, no trailing punctuation, no prefix."
+
+/// Max output tokens requested for the one-shot title call.
+pub const TITLE_MAX_TOKENS: u64 = 128u64
+
+/// Max bytes of the opening user prompt sent to the title generator.
+const TITLE_PROMPT_MAX_BYTES: u64 = 600u64
+
+/// Max bytes kept for a generated title.
+pub const TITLE_MAX_LEN: u64 = 40u64
+
+/// One background title generation request.
+pub struct TitleJob {
+    pub session_id: str
+    pub prompt: str
+    pub prov: provider.Provider
+    pub model_id: str
+    pub fallback_title: str
+}
+
+/// Commands accepted by `title_worker_loop`.
+pub enum TitleCommand {
+    Generate(TitleJob)
+    Stop
+}
+
+/// Strip leading `[attachment ...]` marker lines before inspecting prompt text.
+priv fn strip_leading_attachments(prompt: str) -> str {
+    let out = ""
+    let past_head = false
+    for raw_line in prompt.split("\n") {
+        let trimmed = raw_line.trim()
+        if !past_head && (trimmed.is_empty() || (trimmed.starts_with("[attachment ") && trimmed.ends_with("]"))) {
+            continue
+        }
+        past_head = true
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        out.push(raw_line)
+    }
+    out
+}
+
+/// True when the opening message is worth spending a small title API call on.
+/// Skips empty text, slash commands, and tiny greetings/noise.
+pub fn should_generate_title(prompt: str) -> bool {
+    let stripped = strip_leading_attachments(plain_text(prompt))
+    let clean = stripped.trim()
+    if clean.is_empty() || clean.starts_with("/") {
+        return false
+    }
+    let low = std.text.lower(clean)
+    if low == "hi" || low == "hello" || low == "hey" || low == "yo" || low == "ok" || low == "okay" || low == "test" || low == "thanks" || low == "thank you" {
+        return false
+    }
+    clean.len() >= 8u64
+}
+
+/// Clip the opening prompt to a safe UTF-8 boundary for the title request.
+priv fn clip_title_prompt(prompt: str, max_bytes: u64) -> str {
+    let stripped = strip_leading_attachments(plain_text(prompt))
+    let clean = stripped.trim()
+    if clean.len() <= max_bytes {
+        clean.clone()
+    } else {
+        let cut = clean.floor_char_boundary(max_bytes)
+        clean[0u64..cut].trim().clone()
+    }
+}
+
+priv fn strip_title_prefix(s: str) -> str {
+    let low = std.text.lower(s)
+    if low.starts_with("title:") && s.len() > 6u64 {
+        return s[6u64..s.len()].trim().clone()
+    }
+    if s.starts_with("# ") && s.len() > 2u64 {
+        return s[2u64..s.len()].trim().clone()
+    }
+    if (s.starts_with("- ") || s.starts_with("* ")) && s.len() > 2u64 {
+        return s[2u64..s.len()].trim().clone()
+    }
+    s.clone()
+}
+
+priv fn strip_wrapping_quotes(s: str) -> str {
+    let out = s.trim().clone()
+    if out.len() >= 2u64 {
+        let first = out.byte(0u64)
+        let last = out.byte(out.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) || (first == 96u8 && last == 96u8) {
+            return out[1u64..out.len() - 1u64].trim().clone()
+        }
+    }
+    out
+}
+
+priv fn trim_trailing_title_punct(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == 46u8 || b == 33u8 || b == 63u8 || b == 58u8 || b == 59u8 || b == 44u8 || b == 32u8 || b == 9u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+/// Collapse internal ASCII whitespace runs into single spaces.
+priv fn collapse_title_ws(s: str) -> str {
+    let out = ""
+    let prev_space = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            if !prev_space && !out.is_empty() {
+                out.push(" ")
+                prev_space = true
+            }
+        } else {
+            let cut_end = s.floor_char_boundary(i + 1u64)
+            let cut_start = s.floor_char_boundary(i)
+            if cut_end > cut_start {
+                out.push(s[cut_start..cut_end])
+                prev_space = false
+            }
+        }
+    }
+    out.trim().clone()
+}
+
+/// Normalize a model-generated title into a short single-line label, or `""`
+/// when the output is empty or looks broken.
+pub fn clean_generated_title(raw: str, max_len: u64) -> str {
+    let line = ""
+    for raw_line in plain_text(raw).split("\n") {
+        let cand = bloodrun_tui.clean_text(raw_line).trim().clone()
+        if !cand.is_empty() {
+            line = cand
+            break
+        }
+    }
+    if line.is_empty() {
+        return ""
+    }
+    line = strip_title_prefix(line)
+    line = strip_wrapping_quotes(line)
+    line = collapse_title_ws(line)
+    line = trim_trailing_title_punct(line)
+    line = strip_wrapping_quotes(line)
+    if line.len() < 2u64 || line.contains("{") || line.contains("}") {
+        return ""
+    }
+    if line.len() > max_len {
+        bloodrun_tui.tab_title_from_prompt(line, max_len)
+    } else {
+        line
+    }
+}
+
+/// Choose the provider and model for title generation: reuse `compact.model`
+/// when configured, otherwise fall back to the active session model.
+pub fn pick_title_target(lp: Loop) -> (provider.Provider, str) {
+    match (lp.summary_provider.clone(), lp.summary_model.clone()) {
+        (.Some(sp), .Some(sm)) => (sp, sm.id.clone()),
+        _ => (lp.prov.clone(), lp.model.id.clone()),
+    }
+}
+
+priv fn blocks_text(blocks: [core.Block]) -> str {
+    let out = ""
+    for b in blocks {
+        match b {
+            core.Block.Text { text } => out.push(text),
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Run a single non-retried title generation request. Returns `.None` on any
+/// error (auth, subscription, quota, network, refusal, empty/bad output) so
+/// the caller silently keeps the clipped fallback title.
+pub fn generate_title_text(
+    prov: provider.Provider,
+    model_id: str,
+    prompt: str,
+) -> Option<str> needs {
+    wire.MediaSource,
+    transport.Transport,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Fs,
+} {
+    match probe_wire_supported(prov.wire) {
+        .Ok(_) => {},
+        .Err(_) => return .None,
+    }
+    let body = clip_title_prompt(prompt, TITLE_PROMPT_MAX_BYTES)
+    if body.is_empty() {
+        return .None
+    }
+    let msgs: Vec<wire.Message> = [wire.Message.user([core.Block.Text { text: body }])]
+    let req = wire.Request.new(model_id)
+        .with_system(TITLE_SYSTEM)
+        .with_max_tokens(TITLE_MAX_TOKENS)
+    req.messages = msgs
+    let reason: Option<core.StopReason> = .None
+    let got: Result<provider.Reply, provider.Error> = try provider.stream_with(
+        prov,
+        req,
+        .None,
+        provider.RetryPolicy.none(),
+        { move ev => {
+            match ev {
+                core.Event.Done { reason: r } => {
+                    reason = .Some(r)
+                },
+                _ => {},
+            }
+        } },
+    )
+    match got {
+        .Err(_) => .None,
+        .Ok(reply) => {
+            if reply.failed.is_some() || reason == .Some(core.StopReason.Refusal) {
+                return .None
+            }
+            let raw = blocks_text(reply.blocks.view_of())
+            let cleaned = clean_generated_title(raw, TITLE_MAX_LEN)
+            if cleaned.is_empty() {
+                .None
+            } else {
+                .Some(cleaned)
+            }
+        },
+    }
+}
+
+/// Apply a generated title only if the session still holds `expected_title`,
+/// so a manual `/rename` always wins. Returns `true` when persisted.
+pub fn apply_generated_title_job(
+    mut lp_opt: Option<Loop>,
+    store: session.Store,
+    session_id: str,
+    expected_title: str,
+    title: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if session_id.is_empty() || title.is_empty() || title == expected_title {
+        return false
+    }
+    let applied = false
+    let handled_live = false
+    match move std.mem.replace(mut lp_opt, .None) {
+        .Some(lp) => {
+            let cur = lp
+            if cur.store_session.meta.id == session_id {
+                handled_live = true
+                if cur.store_session.meta.title == expected_title {
+                    match try session.Session.set_title(mut cur.store_session, title.clone()) {
+                        .Ok(_) => { applied = true },
+                        .Err(_) => {},
+                    }
+                }
+            }
+            put_lp_opt(mut lp_opt, move cur)
+        },
+        .None => {},
+    }
+    if handled_live {
+        return applied
+    }
+    // The user already switched away: update the closed session if still at fallback.
+    match try session.Store.open(store, session_id) {
+        .Ok(sess) => {
+            let s = sess
+            if s.meta.title == expected_title {
+                match try session.Session.set_title(mut s, title.clone()) {
+                    .Ok(_) => { applied = true },
+                    .Err(_) => {},
+                }
+            }
+            session.Session.close(move s)
+        },
+        .Err(_) => {},
+    }
+    applied
+}
+
+priv fn generate_title_cancelled(
+    move cancel_src: std.tasks.CancelSource,
+    prov: provider.Provider,
+    model_id: str,
+    prompt: str,
+) -> Option<str> needs {
+    wire.MediaSource,
+    transport.Transport,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Fs,
+    std.tasks.Tasks,
+} {
+    let outcome: Option<str> = .None
+    scope {
+        let tok = std.tasks.scope_token()
+        let cwatch = fork {
+            let csrc_w = cancel_src.share()
+            let ctok = csrc_w.token()
+            let _ = std.tasks.CancelToken.wait(ctok)
+            std.tasks.CancelToken.cancel(tok)
+            std.tasks.CancelSource.close(move csrc_w)
+        }
+        outcome = generate_title_text(prov, model_id, prompt)
+        cancel_src.cancel()
+        match std.tasks.Task.join(move cwatch) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+    outcome
+}
+
+/// Background worker that generates short chat titles without blocking turns
+/// or the UI. Silently drops failures so the clipped local title stays intact.
+pub fn title_worker_loop(
+    requests: std.sync.Channel<TitleCommand>,
+    move ui_sink: std.sync.Sink<UiEvent>,
+    waker: terminal.Waker,
+    move cancel_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
+) needs {
+    wire.MediaSource,
+    transport.Transport,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Fs,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    loop {
+        let cmd = match try std.sync.Channel.recv(requests) {
+            .Ok(c) => c,
+            .Err(_) => break,
+        }
+        match cmd {
+            TitleCommand.Stop => break,
+            TitleCommand.Generate(job) => {
+                let csrc = std.tasks.CancelSource.new()
+                let slot_handle = csrc.share()
+                set_csrc_slot(cancel_slot, .Some(move slot_handle))
+                let generated = generate_title_cancelled(move csrc, job.prov, job.model_id, job.prompt)
+                set_csrc_slot(cancel_slot, .None)
+                match generated {
+                    .Some(title) => {
+                        if title != job.fallback_title {
+                            let _ = std.sync.Sink.send(ui_sink, UiEvent.TitleGenerated {
+                                session_id: job.session_id,
+                                expected_title: job.fallback_title,
+                                title,
+                            })
+                            let _ = waker.wake()
+                        }
+                    },
+                    .None => {},
+                }
+            },
+        }
+    }
+    std.sync.Sink.release(move ui_sink)
+    release_csrc_slot(move cancel_slot)
+}

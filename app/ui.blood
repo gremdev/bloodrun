@@ -68,6 +68,8 @@ pub enum UiEvent {
     ComputerDone { res: ComputerStatusResult }
     ReloadDone { summary: ReloadSummary }
     SafeSettingsSynced { compact: config.Compact, models: Map<str, config.ModelLimit>, skills_added: Vec<str> }
+    TitleGenerated { session_id: str, expected_title: str, title: str }
+    TitleApplied { session_id: str, title: str }
 }
 
 /// One approval question waiting its turn while another is on screen.
@@ -239,6 +241,8 @@ pub enum WorkerJob {
     Reload { added_skills: Vec<str> }
     /// Refresh the UI's plugin, theme, skill, and MCP snapshots after an in-turn reload.
     ReloadSync
+    /// Persist a background-generated chat title if the session still has its fallback title.
+    ApplyGeneratedTitle { session_id: str, expected_title: str, title: str }
 }
 
 /// Interactive `Approver`: generates a unique question id, marks the tool as
@@ -2128,6 +2132,7 @@ priv fn ui_worker_loop(
     move att_reg: AttachRegistry,
     waker: terminal.Waker,
     mcp_servers_init: Vec<mcpc.Server>,
+    move title_sink: std.sync.Sink<TitleCommand>,
 ) needs {
     std.sys.Unix,
     std.sys.Net,
@@ -2235,7 +2240,17 @@ priv fn ui_worker_loop(
                 }
                 match move std.mem.replace(mut lp_opt, .None) {
                     .Some(lp) => {
-                        name_new_chat(mut lp.store_session, prompt.clone())
+                        let fallback_title = name_new_chat(mut lp.store_session, prompt.clone())
+                        if !fallback_title.is_empty() && should_generate_title(prompt.clone()) {
+                            let (tprov, tmodel_id) = pick_title_target(lp)
+                            let _ = std.sync.Sink.try_send(title_sink, TitleCommand.Generate(TitleJob {
+                                session_id: lp.store_session.meta.id.clone(),
+                                prompt: prompt.clone(),
+                                prov: tprov,
+                                model_id: tmodel_id,
+                                fallback_title,
+                            }))
+                        }
                         let csrc = std.tasks.CancelSource.new()
                         let csrc_task = csrc.share()
                         set_csrc_slot(csrc_slot, .Some(move csrc))
@@ -3079,6 +3094,12 @@ priv fn ui_worker_loop(
                     .None => {},
                 }
             },
+            WorkerJob.ApplyGeneratedTitle { session_id, expected_title, title } => {
+                if apply_generated_title_job(mut lp_opt, store.clone(), session_id.clone(), expected_title, title.clone()) {
+                    let _ = std.sync.Sink.send(ui_sink, UiEvent.TitleApplied { session_id, title })
+                    let _ = waker.wake()
+                }
+            },
         }
     }
     clear_reply_slot(rep_sink_slot)
@@ -3097,6 +3118,7 @@ priv fn ui_worker_loop(
     std.sync.Shared.release_mutex(move orch_inbox)
     BangQueue.release(bang_q)
     AttachRegistry.release(att_reg)
+    std.sync.Sink.release(move title_sink)
     std.sync.Sink.release(move ui_sink)
 }
 
@@ -4014,6 +4036,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     let job_sink = job_ch.sink()
     let cat_ch = std.sync.Channel.new<CatalogCommand>(4u64)
     let cat_sink = cat_ch.sink()
+    let title_ch = std.sync.Channel.new<TitleCommand>(4u64)
+    let title_sink = title_ch.sink()
+    let title_csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
     let computer_ch = std.sync.Channel.new<ComputerCommand>(4u64)
     let computer_sink = computer_ch.sink()
     let computer_csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
@@ -4167,10 +4192,14 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                 move w_reg,
                 waker,
                 setup.mcp_servers.clone(),
+                move title_sink.share(),
             )
         }
         let catalog_worker = fork {
             catalog_fetch_worker(cat_ch, ui_sink.share(), waker, root.clone(), catalog_url.clone(), move cat_csrc_slot.share())
+        }
+        let title_worker = fork {
+            title_worker_loop(title_ch, ui_sink.share(), waker, move title_csrc_slot.share())
         }
         let computer_worker = fork {
             computer_worker(computer_ch, ui_sink.share(), waker, move computer_csrc_slot.share())
@@ -4977,6 +5006,29 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     active_tab_title = new_title.clone()
                                 }
                                 apply_chat_action(mut state, ok, message, new_title)
+                                if state.active_screen == .Sessions {
+                                    refresh_history(mut state, store.clone(), cwd.clone())
+                                }
+                            },
+                            UiEvent.TitleGenerated { session_id, expected_title, title } => {
+                                let _ = job_sink.try_send(WorkerJob.ApplyGeneratedTitle {
+                                    session_id: session_id.clone(),
+                                    expected_title: expected_title.clone(),
+                                    title: title.clone(),
+                                })
+                            },
+                            UiEvent.TitleApplied { session_id, title } => {
+                                if session_id == current_sid {
+                                    active_tab_title = title.clone()
+                                    let tab_title = bloodrun_tui.tab_title_from_prompt(title.clone(), 32u64)
+                                    let shown = if tab_title.is_empty() { title.clone() } else { tab_title }
+                                    for ti in 0u64..state.tabs.len() {
+                                        if state.tabs[ti].active {
+                                            state.tabs[ti].title = shown.clone()
+                                        }
+                                    }
+                                    state.input_dirty = true
+                                }
                                 if state.active_screen == .Sessions {
                                     refresh_history(mut state, store.clone(), cwd.clone())
                                 }
@@ -7219,9 +7271,11 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         }
         flag_set(signin_quit, true)
         let _ = cat_sink.try_send(CatalogCommand.Stop)
+        let _ = title_sink.try_send(TitleCommand.Stop)
         let _ = computer_sink.try_send(ComputerCommand.Stop)
         let _ = files_req_sink.try_send(FileListCommand.Stop)
         cancel_csrc_slot(cat_csrc_slot)
+        cancel_csrc_slot(title_csrc_slot)
         cancel_csrc_slot(computer_csrc_slot)
         cancel_csrc_slot(signin_csrc_slot)
         let _ = signin_sink.try_send(SignInCommand.Stop)
@@ -7231,6 +7285,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
             .Err(_) => {},
         }
         match std.tasks.Task.join(move catalog_worker) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match std.tasks.Task.join(move title_worker) {
             .Ok(_) => {},
             .Err(_) => {},
         }
@@ -7279,6 +7337,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     release_reply_slot(move rep_sink_slot)
     release_csrc_slot(move csrc_slot)
     release_csrc_slot(move cat_csrc_slot)
+    release_csrc_slot(move title_csrc_slot)
     release_csrc_slot(move computer_csrc_slot)
     release_csrc_slot(move signin_csrc_slot)
     std.sync.Shared.release_mutex(move signin_quit)
@@ -7296,6 +7355,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     std.sync.Channel.release(move job_ch)
     std.sync.Sink.release(move cat_sink)
     std.sync.Channel.release(move cat_ch)
+    std.sync.Sink.release(move title_sink)
+    std.sync.Channel.release(move title_ch)
     std.sync.Sink.release(move signin_sink)
     std.sync.Channel.release(move signin_ch)
     BangQueue.release(bang_q)
