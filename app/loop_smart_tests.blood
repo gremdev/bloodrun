@@ -313,3 +313,139 @@ test "finished work that ends without a word is done, not failed" {
         close_loop_session(move lp)
     }
 }
+
+test "stuck tracker normalizes error durations and gives early hint on second failure" {
+    let t = StuckTracker.new()
+    let a1 = t.record("shell", "{\"command\":\"test\"}", true, "2 failed in 0.12s\n")
+    assert a1 is StuckAction.None
+    assert t.early_hint() is .None
+    let a2 = t.record("shell", "{\"command\":\"test\"}", true, "  2 failed in 1.95s  \n\n")
+    assert a2 is StuckAction.None
+    match t.early_hint() {
+        .Some(hint) => assert hint.contains("failed the same way twice in a row"),
+        .None => assert false,
+    }
+}
+
+test "unchanged re-read returns dedup stub and invalidates after edit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, desktop.Backend.Platform, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-dedup-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        std.sys.Fs.write(std.path.join(dir.clone(), "note.txt"), std.bytes.of_str("ALPHA_BODY\n"))?
+        let (lp, _store) = make_loop(dir.clone(), std.path.join(dir.clone(), "data"), config.Mode.AutoEdit, ["read(*)", "edit(*)"], 10)?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("r1", "read", "{\"path\":\"note.txt\"}", "m1")))
+        transport.FakeControl.push(sse(200, tool_sse("r2", "read", "{\"path\":\"note.txt\"}", "m2")))
+        transport.FakeControl.push(sse(200, tool_sse("e1", "edit", "{\"path\":\"note.txt\",\"edits\":[{\"old\":\"ALPHA_BODY\",\"new\":\"BETA_BODY\"}]}", "m3")))
+        transport.FakeControl.push(sse(200, tool_sse("r3", "read", "{\"path\":\"note.txt\"}", "m4")))
+        transport.FakeControl.push(sse(200, done_sse("DONE")))
+        let result = Loop.run_turn(mut lp, "read twice")
+        assert result.outcome is TurnOutcome.Done
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("ALPHA_BODY")
+        assert texts.contains("is unchanged since your earlier read")
+        assert texts.contains("BETA_BODY")
+        close_loop_session(move lp)
+    }
+}
+
+priv fn two_file_reads_sse() -> str {
+    let out = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"mpar\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-1\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n"
+    out.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"p0\",\"name\":\"read\",\"input\":{}}}\n\n")
+    out.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}\n\n")
+    out.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+    out.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"p1\",\"name\":\"read\",\"input\":{}}}\n\n")
+    out.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}\n\n")
+    out.push("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n")
+    out.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    out
+}
+
+test "parallel read-only batch preserves original call order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, desktop.Backend.Platform, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-par-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        std.sys.Fs.write(std.path.join(dir.clone(), "a.txt"), std.bytes.of_str("FIRST_FILE"))?
+        std.sys.Fs.write(std.path.join(dir.clone(), "b.txt"), std.bytes.of_str("SECOND_FILE"))?
+        let (lp, _store) = make_loop(dir.clone(), std.path.join(dir.clone(), "data"), config.Mode.AutoEdit, ["read(*)"], 10)?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, two_file_reads_sse()))
+        transport.FakeControl.push(sse(200, done_sse("BOTH_READ")))
+        let result = Loop.run_turn(mut lp, "read both")
+        assert result.outcome is TurnOutcome.Done
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        let ids: Vec<str> = []
+        for e in entries {
+            match e.kind {
+                core.EntryKind.Tool { call, .. } => ids.push(call.clone()),
+                _ => {},
+            }
+        }
+        assert ids.len() == 2u64
+        assert ids[0] == "p0"
+        assert ids[1] == "p1"
+        close_loop_session(move lp)
+    }
+}
+
+test "failed check reminder fires once when stopping after failing check" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, desktop.Backend.Platform, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-failchk-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let (lp, _store) = make_loop(dir.clone(), std.path.join(dir.clone(), "data"), config.Mode.FullAuto, ["read(*)", "shell(*)"], 10)?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, tool_sse("chk1", "shell", "{\"command\":\"echo 'test failed'; exit 1\"}", "mc1")))
+        transport.FakeControl.push(sse(200, done_sse("stopping early")))
+        transport.FakeControl.push(sse(200, done_sse("explaining failure")))
+        let result = Loop.run_turn(mut lp, "run tests")
+        assert result.outcome is TurnOutcome.Done
+        assert result.text == "explaining failure"
+        let entries = session.Session.entries(lp.store_session) ?? Vec.new()
+        let texts = entry_texts(entries.view_of())
+        assert texts.contains("about to stop while your last check failed")
+        close_loop_session(move lp)
+    }
+}
+
+test "transient empty stream drop retries once and pure text drop continues once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty, desktop.Backend.Platform, Approver.Headless } {
+        let tmp = std.r#test.TempDir.with_prefix("brs-drop-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        let (lp, _store) = make_loop(dir.clone(), std.path.join(dir.clone(), "data"), config.Mode.AutoEdit, ["read(*)"], 10)?
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, ""))
+        transport.FakeControl.push(sse(200, done_sse("RECOVERED")))
+        let r1 = Loop.run_turn(mut lp, "hello")
+        assert r1.outcome is TurnOutcome.Done
+        assert r1.text == "RECOVERED"
+        assert transport.FakeControl.requests().len() == 2u64
+        close_loop_session(move lp)
+
+        let (lp2, _store2) = make_loop(dir.clone(), std.path.join(dir.clone(), "data2"), config.Mode.AutoEdit, ["read(*)"], 10)?
+        let partial_text = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"mp1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-1\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Part one \"}}\n\n"
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, partial_text))
+        transport.FakeControl.push(sse(200, done_sse("Part two.")))
+        let r2 = Loop.run_turn(mut lp2, "tell me")
+        assert r2.outcome is TurnOutcome.Done
+        let entries2 = session.Session.entries(lp2.store_session) ?? Vec.new()
+        let texts2 = entry_texts(entries2.view_of())
+        assert texts2.contains("cut off mid-sentence due to a connection drop")
+        assert texts2.contains("Part two.")
+        close_loop_session(move lp2)
+
+        let (lp3, _store3) = make_loop(dir.clone(), std.path.join(dir.clone(), "data3"), config.Mode.AutoEdit, ["read(*)"], 10)?
+        let partial_tool = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"mt1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fake-1\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"ct1\",\"name\":\"read\",\"input\":{}}}\n\n"
+        transport.FakeControl.reset()
+        transport.FakeControl.push(sse(200, partial_tool))
+        let r3 = Loop.run_turn(mut lp3, "call tool")
+        assert r3.outcome is TurnOutcome.Failed { .. }
+        assert transport.FakeControl.requests().len() == 1u64
+        close_loop_session(move lp3)
+    }
+}

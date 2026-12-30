@@ -403,6 +403,11 @@ pub struct Loop {
     pub data_root: str = ""
     pub screen_mode: bool = false
     pub harness_resources: Option<SessionResources> = .None
+    /// Hashes of text file ranges already read since the last edit, shell, or compaction.
+    priv read_ranges: Map<str, str> = Map.new()
+    /// Whether the most recent check command in this turn failed, and its summary line.
+    priv last_check_failed: bool = false
+    priv last_check_summary: str = ""
 }
 
 /// Build a loop ready to run turns against `prov`/`model` in session `sess`.
@@ -1214,6 +1219,7 @@ priv fn run_compaction(
         }
     }
     lp.ctx.note_compacted()
+    lp.read_ranges.clear()
     credit_summary_usage(mut lp, att.usage, att.cost)
     emit_summary_usage(mut lp, att.usage)
     let after_tokens: u64 = match refresh_entries_cache(mut lp) {
@@ -2358,6 +2364,28 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
         core.Decision.Allow => {},
     }
     let args_for_pdf = args.clone()
+    let read_dedup: Option<(str, str)> = if name == "read" {
+        tools.read_dedup_key(lp.toolbox, args_for_pdf.clone())
+    } else {
+        .None
+    }
+    let pre_hash: Option<str> = match read_dedup {
+        .Some((real, key)) => match tools.hash_file(real.clone()) {
+            .Ok(h) => match lp.read_ranges.lookup(key.clone()) {
+                .Some(prev) => {
+                    if prev == h {
+                        let stub = tools.result_ok(unchanged_read_stub(real))
+                        emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: stub.text.clone(), error: false })
+                        return tool_outcome(id, stub)
+                    }
+                    .Some(h)
+                },
+                .None => .Some(h),
+            },
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
     let r: tools.ToolResult = if name == "computer" {
         tools.run_computer(mut lp.toolbox, args)
     } else {
@@ -2367,6 +2395,13 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
         convert_pdf_media_for_text_model(lp.toolbox.context.project.clone(), args_for_pdf, r)
     } else {
         r
+    }
+    if out_r.ok && out_r.blocks.is_empty() {
+        if read_dedup is .Some((_, key)) {
+            if pre_hash is .Some(h) {
+                let _ = lp.read_ranges.insert(key, h)
+            }
+        }
     }
     emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: out_r.text.clone(), error: !out_r.ok })
     tool_outcome(id, out_r)
@@ -2452,11 +2487,314 @@ priv fn run_changed_command(mut lp: Loop, id: str, command: str) -> (core.Block,
     tool_outcome(id, tools.ToolResult { text, ..r })
 }
 
+priv fn is_parallel_readonly_tool(name: str) -> bool {
+    name == "read" || name == "search" || name == "web_fetch" || name == "web_search"
+}
+
+priv fn unchanged_read_stub(real: str) -> str {
+    "read: ${real} is unchanged since your earlier read in this session. Reuse the earlier content."
+}
+
+priv fn is_transient_stream_drop(pe: provider.Error) -> bool {
+    match pe {
+        provider.Error.Transport { cause } => match cause {
+            transport.Error.UnexpectedEof => true,
+            transport.Error.Timeout => true,
+            transport.Error.CurlFailed { exit_code, .. } => {
+                exit_code == 6 || exit_code == 7 || exit_code == 16 || exit_code == 18 || exit_code == 28 || exit_code == 35 || exit_code == 52 || exit_code == 55 || exit_code == 56 || exit_code == 92
+            },
+            _ => false,
+        },
+        provider.Error.Wire { cause } => cause is wire.Error.UnexpectedEof,
+        _ => false,
+    }
+}
+
+priv fn is_pure_text_blocks(blocks: [core.Block]) -> bool {
+    if blocks.is_empty() {
+        return false
+    }
+    for b in blocks {
+        if b is core.Block.ToolUse { .. } {
+            return false
+        }
+    }
+    !collect_text(blocks).trim().is_empty()
+}
+
+priv struct ParallelJob {
+    idx: u64
+    id: str
+    name: str
+    args: str
+    tb: tools.Toolbox
+    takes_pdf: bool
+    project: str
+    dedup_key: Option<str>
+    pre_hash: Option<str>
+}
+
+priv struct ParallelDone {
+    idx: u64
+    result: tools.ToolResult
+    tb: tools.Toolbox
+    dedup_key: Option<str>
+    pre_hash: Option<str>
+}
+
+priv struct ParallelItem {
+    id: str
+    name: str
+    raw_args: str
+    norm_args: str
+    dedup_key: Option<str>
+    pre_hash: Option<str>
+    cached_stub: Option<tools.ToolResult>
+}
+
+priv fn parallel_readonly_worker(
+    job_ch: std.sync.Channel<ParallelJob>,
+    done_ch: std.sync.Channel<ParallelDone>,
+) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Env, tools.VirtualFiles } {
+    loop {
+        let job = match try std.sync.Channel.recv(job_ch) {
+            .Ok(j) => j,
+            .Err(_) => break,
+        }
+        let tb = job.tb
+        let r = tb.execute_readonly(job.name.clone(), job.args.clone())
+        let _ = std.sync.Channel.try_send(done_ch, ParallelDone {
+            idx: job.idx,
+            result: r,
+            tb,
+            dedup_key: job.dedup_key,
+            pre_hash: job.pre_hash,
+        })
+    }
+}
+
+priv fn run_parallel_readonly(
+    mut lp: Loop,
+    items: [ParallelItem],
+) -> Vec<tools.ToolResult> needs { std.sys.Fs, std.sys.Process, std.sys.Env, tools.VirtualFiles, std.tasks.Tasks } {
+    let n = items.len()
+    let results: Vec<tools.ToolResult> = []
+    let takes_pdf = model_takes_pdf(lp.model.clone())
+    let project = lp.toolbox.context.project.clone()
+    let before_spill = lp.toolbox.spill_total()
+    let job_ch = std.sync.Channel.new<ParallelJob>(if n > 0u64 { n } else { 1u64 })
+    let pending: u64 = 0u64
+    for i in 0u64..n {
+        let it = items[i].clone()
+        match it.cached_stub {
+            .Some(stub) => results.push(stub),
+            .None => {
+                results.push(tools.result_error("parallel tool did not finish"))
+                let _ = std.sync.Channel.try_send(job_ch, move ParallelJob {
+                    idx: i,
+                    id: it.id,
+                    name: it.name,
+                    args: it.norm_args,
+                    tb: lp.toolbox.fork_readonly(),
+                    takes_pdf,
+                    project: project.clone(),
+                    dedup_key: it.dedup_key,
+                    pre_hash: it.pre_hash,
+                })
+                pending += 1u64
+            },
+        }
+    }
+    std.sync.Channel.close(job_ch)
+    if pending == 0u64 {
+        std.sync.Channel.release(move job_ch)
+        return results
+    }
+    let done_ch = std.sync.Channel.new<ParallelDone>(pending)
+    let workers: u64 = if pending > 4u64 { 4u64 } else { pending }
+    let completed: Vec<ParallelDone> = []
+    provide { std.sys.Env.Snapshot } {
+    scope {
+        let w1 = fork { parallel_readonly_worker(job_ch, done_ch) }
+        let w2 = fork { parallel_readonly_worker(job_ch, done_ch) }
+        if workers == 2u64 {
+            for _ in 0u64..pending {
+                match try std.sync.Channel.recv(done_ch) {
+                    .Ok(d) => completed.push(d),
+                    .Err(_) => break,
+                }
+            }
+        } else if workers == 3u64 {
+            let w3 = fork { parallel_readonly_worker(job_ch, done_ch) }
+            for _ in 0u64..pending {
+                match try std.sync.Channel.recv(done_ch) {
+                    .Ok(d) => completed.push(d),
+                    .Err(_) => break,
+                }
+            }
+            match std.tasks.Task.join(move w3) { .Ok(_) => {}, .Err(_) => {} }
+        } else {
+            let w3 = fork { parallel_readonly_worker(job_ch, done_ch) }
+            let w4 = fork { parallel_readonly_worker(job_ch, done_ch) }
+            for _ in 0u64..pending {
+                match try std.sync.Channel.recv(done_ch) {
+                    .Ok(d) => completed.push(d),
+                    .Err(_) => break,
+                }
+            }
+            match std.tasks.Task.join(move w3) { .Ok(_) => {}, .Err(_) => {} }
+            match std.tasks.Task.join(move w4) { .Ok(_) => {}, .Err(_) => {} }
+        }
+        match std.tasks.Task.join(move w1) { .Ok(_) => {}, .Err(_) => {} }
+        match std.tasks.Task.join(move w2) { .Ok(_) => {}, .Err(_) => {} }
+    }
+    }
+    std.sync.Channel.release(move job_ch)
+    std.sync.Channel.release(move done_ch)
+    for d in completed {
+        lp.toolbox.merge_readonly(d.tb, before_spill)
+        if d.result.ok && d.result.blocks.is_empty() {
+            if d.dedup_key is .Some(key) {
+                if d.pre_hash is .Some(h) {
+                    let _ = lp.read_ranges.insert(key.clone(), h.clone())
+                }
+            }
+        }
+        if d.idx < results.len() {
+            results[d.idx] = d.result.clone()
+        }
+    }
+    results
+}
+
+priv fn finish_tool_call(
+    mut lp: Loop,
+    reply_blocks: [core.Block],
+    cid: str,
+    name: str,
+    args: str,
+    blk: core.Block,
+    err: bool,
+    remaining_calls: bool,
+) -> Option<TurnOutcome> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    if err {
+        log_tool_failure(lp, name.clone(), block_plain_text(blk.clone()))
+    }
+    if name == "shell" {
+        let jobs = lp.toolbox.running_jobs()
+        if jobs != lp.jobs_told {
+            lp.jobs_told = jobs.clone()
+            emit(mut lp, LoopEvent.Jobs { items: jobs })
+        }
+    }
+    let result_text = block_plain_text(blk.clone())
+    let mut_saved_blk = blk.clone()
+    if name == "shell" && contains_balance_text(result_text.clone()) && !result_text.contains(BALANCE_TOOL_NOTE) {
+        mut_saved_blk = append_tool_result_text(blk.clone(), BALANCE_TOOL_NOTE.clone())
+        result_text.push("\n")
+        result_text.push(BALANCE_TOOL_NOTE.clone())
+    }
+    let saved_blk = mut_saved_blk.clone()
+    if lp.plugins.present() {
+        let payload = tool_result_payload(name.clone(), args.clone(), result_text.clone(), err)
+        let hr = lp.plugins.run_hook("tool_result".clone(), payload)
+        emit_plugin_notices(mut lp)
+        if !hr.text.trim().is_empty() {
+            saved_blk = append_tool_result_text(saved_blk, hr.text.clone())
+            result_text.push("\n")
+            result_text.push(hr.text.clone())
+        }
+    }
+    let norm_args = tools.repair_args(name.clone(), args.clone())
+    let action = lp.stuck.record(name.clone(), norm_args.clone(), err, result_text.clone())
+    if action is StuckAction.None {
+        if lp.stuck.early_hint() is .Some(hint) {
+            saved_blk = append_tool_result_text(saved_blk, hint.clone())
+        }
+    }
+    let _ = cid
+    match save_one_result(mut lp, saved_blk, err) {
+        .Ok(_) => {},
+        .Err(se) => {
+            return .Some(TurnOutcome.Failed { message: "could not save the result of ${name}: ${session.Error.message(se)}" })
+        },
+    }
+    lp.tool_seq += 1u64
+    match action {
+        StuckAction.None => {},
+        // Saved after all results of this step: nothing may stand between
+        // a call and its result.
+        StuckAction.Remind { text } => lp.stuck_note = text,
+        StuckAction.Stop { message } => {
+            match settle_pending(mut lp, reply_blocks, "not run: stopped because the agent was stuck") {
+                .Ok(_) => {},
+                .Err(se) => {
+                    return .Some(TurnOutcome.Failed { message: "could not save a stopped result: ${session.Error.message(se)}" })
+                },
+            }
+            return .Some(TurnOutcome.Failed { message: message.clone() })
+        },
+    }
+    if !err && (name == "edit" || name == "write") {
+        lp.read_ranges.clear()
+        match tools.arg_text(norm_args.clone(), "path".clone()) {
+            .Some(path) => {
+                let paths: Vec<str> = [path.clone()]
+                if name == "edit" {
+                    for p in tools.edit_also(norm_args.clone()) {
+                        paths.push(p.clone())
+                    }
+                }
+                for one in paths {
+                    if is_code_file(one.clone()) {
+                        lp.changed_code.push(one.clone())
+                        lp.change_seq = lp.tool_seq
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if name == "shell" && !result_text.starts_with("denied:") && !result_text.starts_with("cancelled") {
+        lp.read_ranges.clear()
+        match tools.arg_text(norm_args.clone(), "command".clone()) {
+            .Some(cmd) => {
+                if looks_like_check_command(cmd) {
+                    let said = failing_line(result_text.clone())
+                    lp.last_check_summary = said.clone()
+                    lp.last_check_failed = err || !said.is_empty()
+                    let step_back = lp.stuck.record_check(result_text.clone(), lp.change_seq > lp.check_seq)
+                    lp.check_seq = lp.tool_seq
+                    if !step_back.is_empty() && lp.stuck_note.is_empty() {
+                        lp.stuck_note = step_back
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if std.tasks.scope_cancelled() {
+        match settle_pending(mut lp, reply_blocks, "cancelled after this tool call; remaining calls did not run") {
+            .Ok(_) => return .Some(TurnOutcome.Cancelled),
+            .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a cancelled result: ${session.Error.message(se)}" }),
+        }
+    }
+    // Pivot cleanly between individual tool calls when a follow-up is waiting.
+    if lp.queued.len() > 0u64 && remaining_calls {
+        match settle_pending(mut lp, reply_blocks, "skipped: user sent a follow-up message — acknowledge it briefly right away in one short sentence before continuing") {
+            .Ok(_) => return .Some(TurnOutcome.Done),
+            .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a skipped result: ${session.Error.message(se)}" }),
+        }
+    }
+    .None
+}
+
 /// Save the assistant entry has already happened in the caller. Run each
 /// tool call, saving its result immediately after it finishes and before
-/// the next one starts. A cancel settles only the calls that did not run
-/// (settle re-reads the session, so results just saved are never doubled).
-/// Some(outcome) means the turn must stop now.
+/// the next one starts. Contiguous allowed read-only calls run concurrently
+/// and are saved in original call order. A cancel settles only the calls that
+/// did not run (settle re-reads the session, so results just saved are never
+/// doubled). Some(outcome) means the turn must stop now.
 priv fn run_tools_phase(mut lp: Loop, reply_blocks: [core.Block], calls: Vec<(str, str, str)>, bad_args: [str], max_steps: u64, step: u64) -> Option<TurnOutcome> needs {
     std.sys.Fs,
     std.sys.Clock,
@@ -2485,12 +2823,17 @@ priv fn run_tools_phase(mut lp: Loop, reply_blocks: [core.Block], calls: Vec<(st
         }
     }
     let ci: u64 = 0u64
-    for (cid, name, args) in calls {
+    let total = calls.len()
+    while ci < total {
+        let (cid, name, args) = calls[ci].clone()
         if vec_contains(bad_args, cid.clone()) {
             let text = "tool call cut off: its arguments were not complete JSON, so it did not run"
             emit(mut lp, LoopEvent.ToolOutput { id: cid.clone(), text: text.clone(), error: true })
             match save_one_result(mut lp, tool_result_block(cid.clone(), text, true), true) {
-                .Ok(_) => continue,
+                .Ok(_) => {
+                    ci += 1u64
+                    continue
+                },
                 .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a tool result: ${session.Error.message(se)}" }),
             }
         }
@@ -2500,105 +2843,78 @@ priv fn run_tools_phase(mut lp: Loop, reply_blocks: [core.Block], calls: Vec<(st
                 .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a cancelled result: ${session.Error.message(se)}" }),
             }
         }
-        let (blk, err) = run_one_tool(mut lp, cid.clone(), name.clone(), args.clone())
-        if err {
-            log_tool_failure(lp, name.clone(), block_plain_text(blk.clone()))
-        }
-        if name == "shell" {
-            let jobs = lp.toolbox.running_jobs()
-            if jobs != lp.jobs_told {
-                lp.jobs_told = jobs.clone()
-                emit(mut lp, LoopEvent.Jobs { items: jobs })
-            }
-        }
-        let result_text = block_plain_text(blk.clone())
-        let mut_saved_blk = blk.clone()
-        if name == "shell" && contains_balance_text(result_text.clone()) && !result_text.contains(BALANCE_TOOL_NOTE) {
-            mut_saved_blk = append_tool_result_text(blk.clone(), BALANCE_TOOL_NOTE.clone())
-            result_text.push("\n")
-            result_text.push(BALANCE_TOOL_NOTE.clone())
-        }
-        let saved_blk = mut_saved_blk.clone()
-        if lp.plugins.present() {
-            let payload = tool_result_payload(name.clone(), args.clone(), result_text.clone(), err)
-            let hr = lp.plugins.run_hook("tool_result".clone(), payload)
-            emit_plugin_notices(mut lp)
-            if !hr.text.trim().is_empty() {
-                saved_blk = append_tool_result_text(saved_blk, hr.text.clone())
-                result_text.push("\n")
-                result_text.push(hr.text.clone())
-            }
-        }
-        match save_one_result(mut lp, saved_blk, err) {
-            .Ok(_) => {},
-            .Err(se) => {
-                return .Some(TurnOutcome.Failed { message: "could not save the result of ${name}: ${session.Error.message(se)}" })
-            },
-        }
-        lp.tool_seq += 1u64
-        let action = lp.stuck.record(name.clone(), args.clone(), err, result_text.clone())
-        match action {
-            StuckAction.None => {},
-            // Saved after all results of this step: nothing may stand between
-            // a call and its result.
-            StuckAction.Remind { text } => lp.stuck_note = text,
-            StuckAction.Stop { message } => {
-                match settle_pending(mut lp, reply_blocks, "not run: stopped because the agent was stuck") {
-                    .Ok(_) => {},
-                    .Err(se) => {
-                        return .Some(TurnOutcome.Failed { message: "could not save a stopped result: ${session.Error.message(se)}" })
-                    },
+        // Batch contiguous allowed read-only calls and run them in parallel.
+        if lp.batch_out.is_none() && is_parallel_readonly_tool(name.clone()) && ci + 1u64 < total && !lp.plugins.present() {
+            let batch: Vec<ParallelItem> = []
+            let look = ci
+            while look < total {
+                let (lcid, lname, largs) = calls[look].clone()
+                if vec_contains(bad_args, lcid.clone()) || !is_parallel_readonly_tool(lname.clone()) {
+                    break
                 }
-                return .Some(TurnOutcome.Failed { message: message.clone() })
-            },
-        }
-        if !err && (name == "edit" || name == "write") {
-            let fixed = tools.repair_args(name.clone(), args.clone())
-            match tools.arg_text(fixed, "path".clone()) {
-                .Some(path) => {
-                    let paths: Vec<str> = [path.clone()]
-                    if name == "edit" {
-                        for p in tools.edit_also(fixed.clone()) {
-                            paths.push(p.clone())
+                let lnorm = tools.repair_args(lname.clone(), largs.clone())
+                let base_dec = lp.toolbox.decide(lname.clone(), lnorm.clone())
+                if !(base_dec is core.Decision.Allow) {
+                    break
+                }
+                let dkey: Option<str> = .None
+                let phash: Option<str> = .None
+                let stub: Option<tools.ToolResult> = .None
+                if lname == "read" {
+                    if tools.read_dedup_key(lp.toolbox, lnorm.clone()) is .Some((real, key)) {
+                        dkey = .Some(key.clone())
+                        if tools.hash_file(real.clone()) is .Ok(h) {
+                            phash = .Some(h.clone())
+                            if lp.read_ranges.lookup(key.clone()) is .Some(prev) {
+                                if prev == h {
+                                    stub = .Some(tools.result_ok(unchanged_read_stub(real)))
+                                }
+                            }
                         }
                     }
-                    for one in paths {
-                        if is_code_file(one.clone()) {
-                            lp.changed_code.push(one.clone())
-                            lp.change_seq = lp.tool_seq
-                        }
+                }
+                batch.push(ParallelItem {
+                    id: lcid,
+                    name: lname,
+                    raw_args: largs,
+                    norm_args: lnorm,
+                    dedup_key: dkey,
+                    pre_hash: phash,
+                    cached_stub: stub,
+                })
+                look += 1u64
+            }
+            if batch.len() >= 2u64 {
+                let batch_results = run_parallel_readonly(mut lp, batch.view_of())
+                let takes_pdf = model_takes_pdf(lp.model.clone())
+                let project = lp.toolbox.context.project.clone()
+                for k in 0u64..batch.len() {
+                    let it = batch[k].clone()
+                    let raw_r = batch_results[k].clone()
+                    let out_r = if it.name == "read" && !takes_pdf {
+                        convert_pdf_media_for_text_model(project.clone(), it.norm_args.clone(), raw_r)
+                    } else {
+                        raw_r
                     }
-                },
-                .None => {},
-            }
-        }
-        if name == "shell" && !result_text.starts_with("denied:") && !result_text.starts_with("cancelled") {
-            let fixed = tools.repair_args("shell", args.clone())
-            match tools.arg_text(fixed, "command".clone()) {
-                .Some(cmd) => {
-                    if looks_like_check_command(cmd) {
-                        let step_back = lp.stuck.record_check(result_text.clone(), lp.change_seq > lp.check_seq)
-                        lp.check_seq = lp.tool_seq
-                        if !step_back.is_empty() && lp.stuck_note.is_empty() {
-                            lp.stuck_note = step_back
-                        }
+                    emit(mut lp, LoopEvent.ToolOutput { id: it.id.clone(), text: out_r.text.clone(), error: !out_r.ok })
+                    let (blk, err) = tool_outcome(it.id.clone(), out_r)
+                    let rem = ci + k + 1u64 < total
+                    match finish_tool_call(mut lp, reply_blocks, it.id, it.name, it.raw_args, blk, err, rem) {
+                        .Some(TurnOutcome.Done) => return .None,
+                        .Some(oc) => return .Some(oc),
+                        .None => {},
                     }
-                },
-                .None => {},
+                }
+                ci += batch.len()
+                continue
             }
         }
-        if std.tasks.scope_cancelled() {
-            match settle_pending(mut lp, reply_blocks, "cancelled after this tool call; remaining calls did not run") {
-                .Ok(_) => return .Some(TurnOutcome.Cancelled),
-                .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a cancelled result: ${session.Error.message(se)}" }),
-            }
-        }
-        // Pivot cleanly between individual tool calls when a follow-up is waiting.
-        if lp.queued.len() > 0u64 && ci + 1u64 < calls.len() {
-            match settle_pending(mut lp, reply_blocks, "skipped: user sent a follow-up message — acknowledge it briefly right away in one short sentence before continuing") {
-                .Ok(_) => return .None,
-                .Err(se) => return .Some(TurnOutcome.Failed { message: "could not save a skipped result: ${session.Error.message(se)}" }),
-            }
+        let (blk, err) = run_one_tool(mut lp, cid.clone(), name.clone(), args.clone())
+        let rem = ci + 1u64 < total
+        match finish_tool_call(mut lp, reply_blocks, cid, name, args, blk, err, rem) {
+            .Some(TurnOutcome.Done) => return .None,
+            .Some(oc) => return .Some(oc),
+            .None => {},
         }
         ci += 1u64
     }
@@ -2643,6 +2959,7 @@ priv fn send_step_request(mut lp: Loop) -> StepSend needs {
     wire.MediaSource,
 } {
     let overflow_retried = false
+    let stream_retried = false
     loop {
         if lp.cfg.compact_auto && !overflow_retried && lp.compact_blocked is .None {
             match auto_compact_before_request(mut lp, now_ms()) {
@@ -2850,6 +3167,11 @@ priv fn send_step_request(mut lp: Loop) -> StepSend needs {
                         }
                     },
                     other => {
+                        if partial_blocks.is_empty() && !stream_retried && is_transient_stream_drop(other.clone()) {
+                            stream_retried = true
+                            emit_notice(mut lp, "connection dropped before the reply started; retrying once")
+                            continue
+                        }
                         return StepSend {
                             failure: .None,
                             used_ids,
@@ -3106,8 +3428,11 @@ priv fn Loop.run_turn_body(mut lp: Loop, text: str) -> TurnResult needs {
     lp.change_seq = 0u64
     lp.check_seq = 0u64
     lp.check_reminded = false
+    lp.last_check_failed = false
+    lp.last_check_summary = ""
     let empty_nudged = false
     let cutoff_nudges: u64 = 0u64
+    let drop_continued = false
     let cancelled = std.tasks.scope_cancelled()
 
     // Edits made to memory or skills since the previous turn become a note at
@@ -3218,6 +3543,7 @@ priv fn Loop.run_turn_body(mut lp: Loop, text: str) -> TurnResult needs {
 
         if stream_error is .Some(pe) {
             let steered_cancel = pe is provider.Error.Cancelled && lp.queued.len() > 0u64
+            let can_continue_drop = !drop_continued && is_transient_stream_drop(pe.clone()) && is_pure_text_blocks(norm_blocks.view_of())
             if norm_blocks.len() > 0 {
                 match add_entry(mut lp, core.EntryKind.Assistant { blocks: norm_blocks.clone() }) {
                     .Ok(_) => {},
@@ -3226,6 +3552,21 @@ priv fn Loop.run_turn_body(mut lp: Loop, text: str) -> TurnResult needs {
                         outcome = .Failed { message: failed_message.clone() }
                         break
                     },
+                }
+                if can_continue_drop {
+                    drop_continued = true
+                    let note = "Your previous reply was cut off mid-sentence due to a connection drop. Continue from where it stopped without repeating what you already wrote.".clone()
+                    match save_note(mut lp, note) {
+                        .Ok(_) => {
+                            emit_notice(mut lp, "connection dropped mid-reply; asked the model to continue")
+                            continue
+                        },
+                        .Err(se) => {
+                            failed_message = "could not save the continuation note: ${session.Error.message(se)}"
+                            outcome = .Failed { message: failed_message.clone() }
+                            break
+                        },
+                    }
                 }
                 let settle_msg = if steered_cancel { "skipped: user sent a follow-up message — acknowledge it briefly right away in one short sentence before continuing".clone() } else { settle_text(pe) }
                 match settle_pending(mut lp, norm_blocks.view_of(), settle_msg) {
@@ -3340,19 +3681,36 @@ priv fn Loop.run_turn_body(mut lp: Loop, text: str) -> TurnResult needs {
 
         let calls = tool_calls_of(norm_blocks.view_of())
         if calls.is_empty() {
-            if lp.cfg.check_reminder && !lp.check_reminded && !lp.changed_code.is_empty() && lp.change_seq > lp.check_seq {
-                let rem = reminder_text(lp.changed_code.view_of(), lp.toolbox.context.project.clone())
-                match save_note(mut lp, rem.clone()) {
-                    .Ok(_) => {
-                        lp.check_reminded = true
-                        emit_notice(mut lp, "asked the agent to check its changes")
-                        continue
-                    },
-                    .Err(se) => {
-                        failed_message = "could not save the check reminder: ${session.Error.message(se)}"
-                        outcome = .Failed { message: failed_message.clone() }
-                        break
-                    },
+            if lp.cfg.check_reminder && !lp.check_reminded {
+                if !lp.changed_code.is_empty() && lp.change_seq > lp.check_seq {
+                    let rem = reminder_text(lp.changed_code.view_of(), lp.toolbox.context.project.clone())
+                    match save_note(mut lp, rem.clone()) {
+                        .Ok(_) => {
+                            lp.check_reminded = true
+                            emit_notice(mut lp, "asked the agent to check its changes")
+                            continue
+                        },
+                        .Err(se) => {
+                            failed_message = "could not save the check reminder: ${session.Error.message(se)}"
+                            outcome = .Failed { message: failed_message.clone() }
+                            break
+                        },
+                    }
+                } else if lp.last_check_failed && lp.check_seq >= lp.change_seq && lp.check_seq > 0u64 {
+                    let detail = if lp.last_check_summary.is_empty() { "your last check command failed".clone() } else { "your last check failed (${lp.last_check_summary})".clone() }
+                    let rem = "You are about to stop while ${detail}. Fix the failure and re-run the check, or explain plainly why you are stopping.".clone()
+                    match save_note(mut lp, rem.clone()) {
+                        .Ok(_) => {
+                            lp.check_reminded = true
+                            emit_notice(mut lp, "asked the agent to address the failing check")
+                            continue
+                        },
+                        .Err(se) => {
+                            failed_message = "could not save the check reminder: ${session.Error.message(se)}"
+                            outcome = .Failed { message: failed_message.clone() }
+                            break
+                        },
+                    }
                 }
             }
             outcome = .Done
