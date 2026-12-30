@@ -1,0 +1,107 @@
+namespace agents
+
+@derive(Eq, Show)
+pub enum AcpProbeResult {
+    Ready {
+        protocol_version: u64,
+        name: str,
+        title: str,
+        version: str,
+        load_session: bool,
+        auth_methods: Vec<str>,
+    }
+    Failed { message: str }
+}
+
+priv fn probe_reply(line: plugin.Value) -> AcpProbeResult {
+    let result = field(line, "result")
+    let protocol = acp_id_u64(field(result, "protocolVersion"))
+    if val_str(line, "jsonrpc") != "2.0" || protocol.is_none() || has_field(line, "error") || has_field(line, "method") {
+        return .Failed { message: "Not an ACP initialize reply." }
+    }
+    let version = protocol ?? 0u64
+    if version != 1u64 {
+        return .Failed { message: "Unsupported ACP protocol version ${version}." }
+    }
+    let info = field(result, "agentInfo")
+    let caps = field(result, "agentCapabilities")
+    let sessions = field(caps, "sessionCapabilities")
+    let methods = field(result, "authMethods")
+    let names: Vec<str> = []
+    if methods is .Table {
+        for i in 1u64..=plugin.Value.len(methods) {
+            if plugin.Value.at(methods, i) is .Some(item) {
+                let name = val_str(item.to_owned(), "name")
+                if !name.is_empty() {
+                    names.push(name)
+                }
+            }
+        }
+    }
+    .Ready {
+        protocol_version: version,
+        name: val_str(info, "name"),
+        title: val_str(info, "title"),
+        version: val_str(info, "version"),
+        load_session: val_bool(caps, "loadSession") || has_field(sessions, "load"),
+        auth_methods: names,
+    }
+}
+
+priv fn probe_initialize(mut child: Managed, timeout_ms: u64) -> AcpProbeResult needs { std.sys.Process, std.sys.Clock } {
+    let limit = std.num.min(timeout_ms, 60_000u64)
+    let deadline = std.perf.now_ns() + limit * 1_000_000u64
+    child.send_line_within(acp_client_initialize_line(1u64), limit) catch {
+        e => {
+            if e.kind == .WriteTimeout {
+                return .Failed { message: "ACP initialize timed out after ${limit} ms." }
+            }
+            return .Failed { message: "The program exited or closed stdin before accepting initialize." }
+        },
+    }
+    let received = 0u64
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            return .Failed { message: "ACP initialize timed out after ${limit} ms." }
+        }
+        let wait = std.num.min(100u64, (deadline - now + 999_999u64) / 1_000_000u64)
+        let lines = child.read_lines(wait) catch { e => return .Failed { message: e.detail } }
+        for line in lines {
+            received += line.len() + 1u64
+            if received > 1_048_576u64 {
+                return .Failed { message: "Too much output before ACP initialize." }
+            }
+            let value = json_value_of_str(line.trim()) catch { _ => continue }
+            if acp_id_u64(field(value, "id")) == .Some(1u64) && !has_field(value, "method") {
+                return probe_reply(value)
+            }
+        }
+        if !child.meta.alive {
+            if received > 0u64 {
+                return .Failed { message: "Not an ACP agent. The program exited without an initialize reply." }
+            }
+            return .Failed { message: "The program exited before answering initialize." }
+        }
+    }
+}
+
+/// Ask for capabilities without opening a session or sending a prompt.
+pub fn acp_probe(program: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str, timeout_ms: u64) -> AcpProbeResult needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let path = if program.contains("/") && !std.path.is_abs(program) && !cwd.is_empty() {
+        std.path.join(cwd, program)
+    } else {
+        program.clone()
+    }
+    let connector = Connector { id: "probe", program: path.clone(), speaks: .Acp, start: args.clone(), env: env.clone() }
+    validate(connector, false) catch { e => return .Failed { message: e.detail } }
+    if std.sys.which(path, .BinaryOnly).is_none() {
+        return .Failed { message: "Program not found or not executable: ${program}" }
+    }
+    let child = Managed.spawn(ProcessSpec { connector: connector, cwd: cwd.clone() }, SpawnArgs {}) catch {
+        e => return .Failed { message: e.detail },
+    }
+    let result = probe_initialize(mut child, timeout_ms)
+    child.kill()
+    result
+}
