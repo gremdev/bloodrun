@@ -425,6 +425,11 @@ pub fn lead_mcp_stdio_serve(env: Vec<(str, str)>) -> () needs { std.sys.Unix, st
     let discarding = false
     loop (outer: u64 = 0u64) {
         if outer >= 1_000_000u64 { break }
+        let tmp = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in_max(mut tmp, 65_536u64) catch { std.sys.IoError { .. } => 0u64 }
+        if n > 0u64 {
+            buf.push_bytes(tmp.view_of())
+        }
         loop (guard_in: u64 = 0u64) {
             if guard_in > 10_000u64 { break }
             let view = buf.view_of()
@@ -432,6 +437,9 @@ pub fn lead_mcp_stdio_serve(env: Vec<(str, str)>) -> () needs { std.sys.Unix, st
             let idx = (lc_find_nl_local(view) ?? 0u64)
             if discarding {
                 discarding = false
+            } else if idx > lead_max_line_bytes() {
+                let err_line = "${mcp_rpc_error(std.json.Value.Null, -32600, "Request line too large")}\n"
+                std.sys.Stdio.write_out(std.bytes.of_str(err_line).view_of()) ?? ()
             } else {
                 let line: str = std.text.from_utf8_lossy(view[0..idx])
                 if !line.starts_with("Content-Length:") {
@@ -448,12 +456,8 @@ pub fn lead_mcp_stdio_serve(env: Vec<(str, str)>) -> () needs { std.sys.Unix, st
             buf = rest
             continue(guard_in + 1u64)
         }
-        let tmp = std.bytes.Bytes.new()
-        let n = std.sys.Stdio.read_in_max(mut tmp, 65_536u64) catch { std.sys.IoError { .. } => 0u64 }
-        if n == 0u64 { break }
-        buf.push_bytes(tmp.view_of())
+        // Only the remaining incomplete line (no '\n' present) can be checked here.
         if buf.len() > lead_max_line_bytes() {
-            // Oversized line: emit parse error once and discard until newline.
             if !discarding {
                 let err_line = "${mcp_rpc_error(std.json.Value.Null, -32600, "Request line too large")}\n"
                 std.sys.Stdio.write_out(std.bytes.of_str(err_line).view_of()) ?? ()
@@ -461,6 +465,205 @@ pub fn lead_mcp_stdio_serve(env: Vec<(str, str)>) -> () needs { std.sys.Unix, st
             }
             buf.clear()
         }
+        if n == 0u64 { break }
+        continue(outer + 1u64)
+    }
+}
+
+// --- Chat MCP proxy (`bloodrun mcp chat`) ------------------------------------
+// Proxies MCP JSON-RPC 2.0 requests from an external agent chat over the
+// private per-process Unix socket (`BLOODRUN_SOCK`, `BLOODRUN_TOKEN`) to the
+// running Bloodrun app, which holds the live session, tools and approval box.
+
+@derive(Eq, Show, std.Json)
+pub struct ChatMcpRequest {
+    pub token: str = ""
+    pub op: str = ""
+    pub name: str = ""
+    pub arguments: str = "{}"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ChatMcpResponse {
+    pub ok: bool
+    pub text: str
+    pub is_error: bool = false
+}
+
+/// Sends one chat MCP request over the private Unix socket and waits in the
+/// kernel for the app to reply (a call may wait on the user's approval box).
+/// Never includes the token in any error text.
+pub fn chat_mcp_socket_call(sock_path: str, req: ChatMcpRequest) -> ChatMcpResponse needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    if sock_path.is_empty() || req.token.is_empty() {
+        return ChatMcpResponse { ok: false, text: "bloodrun: chat tool server is not configured", is_error: true }
+    }
+    let cfd = match try std.sys.Unix.connect(sock_path) {
+        .Ok(fd) => fd,
+        .Err(_) => return ChatMcpResponse { ok: false, text: lead_no_server_message(), is_error: true },
+    }
+    let line = "${std.json.encode(req)}\n"
+    let payload = std.bytes.Bytes.from_vec(std.bytes.of_str(line))
+    let sr: Result<(), std.sys.IoError> = try std.sys.Net.send(cfd, payload.view_of())
+    if sr.is_err() {
+        std.sys.Fs.close_quiet(move cfd)
+        return ChatMcpResponse { ok: false, text: lead_no_server_message(), is_error: true }
+    }
+    let acc = std.bytes.Bytes.new()
+    let reply = ChatMcpResponse { ok: false, text: lead_no_server_message(), is_error: true }
+    loop (guard: u64 = 0u64) {
+        if guard > 100_000u64 || acc.len() > lead_max_out_bytes() { break }
+        if lc_find_nl_local(acc.view_of()) is .Some(nl_idx) {
+            let text: str = std.text.from_utf8_lossy(acc.view_of()[0..nl_idx])
+            match try std.json.decode<ChatMcpResponse>(text) {
+                .Ok(r) => reply = r,
+                .Err(_) => reply = ChatMcpResponse { ok: false, text: "bloodrun: invalid reply from chat tool server", is_error: true },
+            }
+            break
+        }
+        let rr: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(cfd, mut acc, 65_536u64)
+        match move rr {
+            .Ok(n) => {
+                if lc_find_nl_local(acc.view_of()) is .Some(_) { continue(guard + 1u64) }
+                if n == 0u64 { break }
+            },
+            .Err(_) => break,
+        }
+        continue(guard + 1u64)
+    }
+    std.sys.Fs.close_quiet(move cfd)
+    reply
+}
+
+fn chat_mcp_tool_result_value(res: ChatMcpResponse) -> std.json.Value {
+    let item_o = std.json.object()
+    item_o.push("type", mcp_s("text"))
+    item_o.push("text", mcp_s(res.text))
+    let b = std.buf.new<std.json.Value>()
+    b.push(item_o.finish())
+    let out = std.json.object()
+    out.push("content", std.json.Value.List { items: b })
+    out.push("isError", std.json.Value.Bool { value: !res.ok || res.is_error })
+    out.finish()
+}
+
+/// Handles one newline-delimited JSON-RPC message for `bloodrun mcp chat`.
+pub fn chat_mcp_handle_json(line: str, env: Vec<(str, str)>) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let t = line.trim()
+    if t.is_empty() { return .None }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.decode<std.json.Value>(t)
+    let root = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return .Some(mcp_rpc_error(std.json.Value.Null, -32700, "Parse error")),
+    }
+    let method = mcp_str_field(root, "method")
+    let id_res: Result<std.json.Value, std.NotFound> = try root.get("id")
+    let has_id = id_res is .Ok(_)
+    let id_v = root.get("id") ?? std.json.Value.Null
+    if method.is_empty() { return .Some(mcp_rpc_error(id_v, -32600, "Invalid Request")) }
+
+    if method.starts_with("notifications/") || (!has_id && method != "initialize") {
+        if !has_id { return .None }
+    }
+
+    let sock = lc_env_lookup(env, lead_env_sock_key())
+    let tok = lc_env_lookup(env, lead_env_token_key())
+
+    match method {
+        "initialize" => {
+            let params = mcp_field(root, "params")
+            let want_pv = mcp_str_field(params, "protocolVersion")
+            let pv = if want_pv.is_empty() { "2025-06-18" } else { want_pv }
+            let caps = mcp_obj1("tools", mcp_empty_obj())
+            let server_info = std.json.object()
+            server_info.push("name", mcp_s("bloodrun-chat"))
+            server_info.push("version", mcp_s("0.1.0"))
+            let res = std.json.object()
+            res.push("protocolVersion", mcp_s(pv))
+            res.push("capabilities", caps)
+            res.push("serverInfo", server_info.finish())
+            .Some(mcp_rpc_result(id_v, res.finish()))
+        }
+        "ping" => .Some(mcp_rpc_result(id_v, mcp_empty_obj()))
+        "tools/list" => {
+            let resp = chat_mcp_socket_call(sock, ChatMcpRequest { token: tok, op: "list" })
+            if !resp.ok {
+                return .Some(mcp_rpc_error(id_v, -32603, resp.text))
+            }
+            let tv: std.json.Value = std.json.decode<std.json.Value>(resp.text) catch {
+                std.json.Bad { .. } => return .Some(mcp_rpc_error(id_v, -32603, "Internal error decoding tools")),
+            }
+            .Some(mcp_rpc_result(id_v, mcp_obj1("tools", tv)))
+        }
+        "tools/call" => {
+            if !has_id { return .None }
+            let params = mcp_field(root, "params")
+            let tname = mcp_str_field(params, "name")
+            if tname.is_empty() {
+                return .Some(mcp_rpc_error(id_v, -32602, "Missing tool name"))
+            }
+            let args_v = mcp_field(params, "arguments")
+            let args_json = match args_v {
+                std.json.Value.Object { .. } => std.json.encode(args_v),
+                _ => "{}".clone(),
+            }
+            let resp = chat_mcp_socket_call(sock, ChatMcpRequest { token: tok, op: "call", name: tname, arguments: args_json })
+            .Some(mcp_rpc_result(id_v, chat_mcp_tool_result_value(resp)))
+        }
+        _ => {
+            if !has_id { return .None }
+            .Some(mcp_rpc_error(id_v, -32601, "Method not found: ${method}"))
+        }
+    }
+}
+
+/// MCP stdio loop for `bloodrun mcp chat`. Reads newline-delimited JSON from
+/// stdin and writes JSON-RPC responses to stdout only (never logs or tokens).
+pub fn chat_mcp_stdio_serve(env: Vec<(str, str)>) -> () needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let discarding = false
+    loop (outer: u64 = 0u64) {
+        if outer >= 1_000_000u64 { break }
+        let tmp = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in_max(mut tmp, 65_536u64) catch { std.sys.IoError { .. } => 0u64 }
+        if n > 0u64 {
+            buf.push_bytes(tmp.view_of())
+        }
+        loop (guard_in: u64 = 0u64) {
+            if guard_in > 10_000u64 { break }
+            let view = buf.view_of()
+            if lc_find_nl_local(view) is .None { break }
+            let idx = lc_find_nl_local(view) ?? 0u64
+            if discarding {
+                discarding = false
+            } else if idx > lead_max_line_bytes() {
+                let err_line = "${mcp_rpc_error(std.json.Value.Null, -32600, "Request line too large")}\n"
+                std.sys.Stdio.write_out(std.bytes.of_str(err_line).view_of()) ?? ()
+            } else {
+                let line: str = std.text.from_utf8_lossy(view[0..idx])
+                if !line.starts_with("Content-Length:") {
+                    if chat_mcp_handle_json(line, env) is .Some(resp_json) {
+                        let out_b = std.bytes.of_str("${resp_json}\n")
+                        std.sys.Stdio.write_out(out_b.view_of()) ?? ()
+                    }
+                }
+            }
+            let rest = std.bytes.Bytes.new()
+            if idx + 1u64 < view.len {
+                rest.push_bytes(view[idx + 1u64..])
+            }
+            buf = rest
+            continue(guard_in + 1u64)
+        }
+        // Only the remaining incomplete line (no '\n' present) can be checked here.
+        if buf.len() > lead_max_line_bytes() {
+            if !discarding {
+                let err_line = "${mcp_rpc_error(std.json.Value.Null, -32600, "Request line too large")}\n"
+                std.sys.Stdio.write_out(std.bytes.of_str(err_line).view_of()) ?? ()
+                discarding = true
+            }
+            buf.clear()
+        }
+        if n == 0u64 { break }
         continue(outer + 1u64)
     }
 }

@@ -17,6 +17,8 @@ pub struct AgentSources {
     pub accounts_root: Option<str> = .None
     /// The note for a fresh session; `.None` builds it from the user's setup.
     pub guide: Option<str> = .None
+    /// Override command used for `mcp chat` (tests pass a fake or built binary).
+    pub mcp_command: Option<str> = .None
 }
 
 /// A model a running agent says it can use.
@@ -27,6 +29,7 @@ pub struct AgentModel {
 
 priv linear struct LiveAgent {
     hs: HarnessSession
+    mcp_srv: Option<ChatToolServer>
     chat_id: str
     key: str
     model: str
@@ -45,8 +48,12 @@ pub fn AgentChat.new(src: AgentSources) -> AgentChat {
 }
 
 priv fn close_live(move l: LiveAgent) needs { std.sys.Process, std.sys.Fs } {
-    let LiveAgent { hs, chat_id: _, key: _, model: _, seen: _ } = move l
+    let LiveAgent { hs, mcp_srv, chat_id: _, key: _, model: _, seen: _ } = move l
     HarnessSession.close(move hs)
+    match move mcp_srv {
+        .Some(srv) => ChatToolServer.close(move srv),
+        .None => {},
+    }
 }
 
 priv fn AgentChat.keep(mut c: AgentChat, move l: LiveAgent) needs { std.sys.Process, std.sys.Fs } {
@@ -381,7 +388,7 @@ priv fn save_unsent(mut lp: Loop, prompt: str) needs { std.sys.Fs, std.sys.Clock
     let _ = try session.Session.add(mut lp.store_session, core.EntryKind.User { blocks: [core.Block.Text { text: prompt.clone() }] })
 }
 
-priv fn open_agent(src: AgentSources, key: str, model: str, session_id: Option<str>) -> HarnessSession needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { HarnessError } {
+priv fn open_agent(src: AgentSources, key: str, model: str, session_id: Option<str>, mut lp: Loop, mode: config.Mode) -> (HarnessSession, Option<ChatToolServer>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Random, std.tasks.Tasks, desktop.Backend, Approver } fails { HarnessError } {
     let loaded = match agent_connector(src, key) {
         .Ok(l) => l,
         .Err(why) => fail HarnessError.Driver { message: why },
@@ -389,13 +396,83 @@ priv fn open_agent(src: AgentSources, key: str, model: str, session_id: Option<s
     let (_, account) = split_agent_key(key)
     let (folder, why, _) = orch_account_dir_for(agent_accounts(src), loaded.connector, .Some(account ?? "default"))
     if !why.is_empty() { fail HarnessError.Driver { message: why } }
-    HarnessSession.open(HarnessConfig {
+    let mcp_servers: Vec<agents.AcpMcpServer> = []
+    let extra_env: Vec<(str, str)> = []
+    let allow_secret = false
+    let wants_mcp = loaded.connector.speaks == agents.Speaks.Acp || loaded.connector.id == "claude-code"
+    let mcp_srv: Option<ChatToolServer> = if wants_mcp {
+        match try ChatToolServer.start(false) {
+            .Ok(srv) => {
+                let cmd = match src.mcp_command {
+                    .Some(p) => p.clone(),
+                    .None => std.sys.Process.self_path() catch { _ => "bloodrun".clone() },
+                }
+                let senv = srv.env()
+                mcp_servers.push(agents.AcpMcpServer {
+                    name: "bloodrun",
+                    command: cmd,
+                    args: ["mcp", "chat"],
+                    env: senv.clone(),
+                })
+                if loaded.connector.id == "claude-code" {
+                    extra_env = senv
+                    allow_secret = true
+                }
+                .Some(move srv)
+            },
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let hcfg = HarnessConfig {
         loaded,
         account_dir: folder,
         model: if model == AGENT_DEFAULT_MODEL { .None } else { .Some(model.clone()) },
         cwd: src.cwd.clone(),
         session_id: session_id.clone(),
-    })?
+        extra_env,
+        allow_secret_extra: allow_secret,
+        mcp_servers,
+    }
+    let opened: Result<HarnessSession, HarnessError> = match move mcp_srv {
+        .Some(srv) => {
+            // Serve MCP requests (tools/list, tools/call) while the agent
+            // completes its ACP handshake (session/new, session/resume, session/load).
+            let done = std.sync.Atomic.new<bool>(false)
+            let env_map = std.sys.Env.snapshot()
+            let res: Result<HarnessSession, HarnessError> = provide { std.sys.Env.Fixed(move env_map) } {
+                scope {
+                    let th = fork {
+                        let r = try HarnessSession.open(hcfg)
+                        done.store(true, std.sync.Ordering.Relaxed)
+                        r
+                    }
+                    while !done.load(std.sync.Ordering.Relaxed) {
+                        srv.poll(mut lp, mode)
+                        std.sys.Clock.sleep(std.time.millis(5))
+                    }
+                    srv.poll(mut lp, mode)
+                    match std.tasks.Task.join(move th) {
+                        .Ok(r) => r,
+                        .Err(_) => .Err(HarnessError.Driver { message: "agent handshake task failed" }),
+                    }
+                }
+            }
+            match move res {
+                .Ok(hs) => return (hs, .Some(move srv)),
+                .Err(e) => {
+                    ChatToolServer.close(move srv)
+                    fail e
+                },
+            }
+        },
+        .None => try HarnessSession.open(hcfg),
+    }
+    match move opened {
+        .Ok(hs) => (hs, .None),
+        .Err(e) => fail e,
+    }
 }
 
 priv fn harness_error_text(e: HarnessError) -> str {
@@ -416,18 +493,20 @@ priv fn start_live(
     model: str,
     cursor: Option<session.HarnessCursor>,
     sink: std.sync.Sink<LoopEvent>,
-) -> Result<LiveAgent, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    mut lp: Loop,
+    mode: config.Mode,
+) -> Result<LiveAgent, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Random, std.tasks.Tasks, desktop.Backend, Approver } {
     if cursor is .Some(cur) && !cur.backend_session_id.is_empty() {
-        match try open_agent(src, key, model, .Some(cur.backend_session_id.clone())) {
-            .Ok(hs) => return .Ok(LiveAgent { hs, chat_id: chat_id.clone(), key: key.clone(), model: model.clone(), seen: .Some(cur.last_entry_id.clone()) }),
+        match try open_agent(src, key, model, .Some(cur.backend_session_id.clone()), mut lp, mode) {
+            .Ok((hs, mcp_srv)) => return .Ok(LiveAgent { hs, mcp_srv, chat_id: chat_id.clone(), key: key.clone(), model: model.clone(), seen: .Some(cur.last_entry_id.clone()) }),
             .Err(e) => {
                 if std.tasks.scope_cancelled() || e is HarnessError.Driver { .. } { return .Err(harness_error_text(e)) }
                 harness_emit(sink, LoopEvent.Notice { text: resume_notice(key) })
             },
         }
     }
-    match try open_agent(src, key, model, .None) {
-        .Ok(hs) => .Ok(LiveAgent { hs, chat_id: chat_id.clone(), key: key.clone(), model: model.clone(), seen: .None }),
+    match try open_agent(src, key, model, .None, mut lp, mode) {
+        .Ok((hs, mcp_srv)) => .Ok(LiveAgent { hs, mcp_srv, chat_id: chat_id.clone(), key: key.clone(), model: model.clone(), seen: .None }),
         .Err(e) => .Err(harness_error_text(e)),
     }
 }
@@ -451,7 +530,7 @@ priv fn agent_message(src: AgentSources, seen: Option<str>, entries: Vec<core.En
 /// Run one turn with the chat's agent.
 pub fn AgentChat.run_turn(
     mut c: AgentChat, mut lp: Loop, prompt: str, sink: std.sync.Sink<LoopEvent>, mode: config.Mode,
-) -> TurnResult needs { Approver, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, tools.VirtualFiles, std.os.Libc } {
+) -> TurnResult needs { Approver, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Random, std.tasks.Tasks, desktop.Backend, transport.Transport, wire.MediaSource, tools.VirtualFiles, std.os.Libc } {
     let first = session.Session.count(lp.store_session)
     let store = agent_snapshot_store(lp.store_session)
     let project = tools.resolved_project(lp.toolbox)
@@ -479,7 +558,7 @@ priv fn agent_snapshot_store(s: session.Session) -> SnapshotStore needs { std.sy
 
 priv fn run_agent_turn(
     mut c: AgentChat, mut lp: Loop, prompt: str, sink: std.sync.Sink<LoopEvent>, mode: config.Mode,
-) -> TurnResult needs { Approver, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, tools.VirtualFiles } {
+) -> TurnResult needs { Approver, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Random, std.tasks.Tasks, desktop.Backend, transport.Transport, wire.MediaSource, tools.VirtualFiles } {
     let .Some((provider_name, model)) = chat_agent(lp.store_session) else { return agent_failed("No agent is chosen for this chat.") }
     let key = provider_name[AGENT_PREFIX.len()..provider_name.len()].clone()
     let chat_id = lp.store_session.meta.id.clone()
@@ -518,7 +597,7 @@ priv fn run_agent_turn(
     loop {
         let l = match move std.mem.replace(mut c.live, .None) {
             .Some(l) => l,
-            .None => match start_live(c.src, chat_id, key, model, if retried { .None } else { cursor.clone() }, sink) {
+            .None => match start_live(c.src, chat_id, key, model, if retried { .None } else { cursor.clone() }, sink, mut lp, mode) {
                 .Ok(l) => l,
                 .Err(why) => {
                     if save_user { save_unsent(mut lp, prompt) }
@@ -533,7 +612,18 @@ priv fn run_agent_turn(
         // Only a session picked up from before may turn out to be gone.
         let resumed = l.seen.is_some() && !retried
         let sent = agent_message(c.src, l.seen.clone(), entries.clone(), text.clone())
-        let result = l.hs.run_turn(mut lp.store_session, prompt, sent, sink, mode, save_user, resumed)
+        let taken_srv = std.mem.replace(mut l.mcp_srv, .None)
+        let result = match move taken_srv {
+            .Some(srv) => {
+                let r = l.hs.run_turn_with_mcp(mut lp, mut srv, prompt, sent, sink, mode, save_user, resumed)
+                match move std.mem.replace(mut l.mcp_srv, .Some(move srv)) {
+                    .Some(old) => ChatToolServer.close(move old),
+                    .None => {},
+                }
+                r
+            },
+            .None => l.hs.run_turn(mut lp.store_session, prompt, sent, sink, mode, save_user, resumed),
+        }
         if resumed && result.outcome is .Failed { message } && result.text.is_empty() && result.tools == 0u64 && !l.hs.is_live() {
             let _ = try session.Session.remove_harness_cursor(lp.store_session, key.clone())
             close_live(move l)

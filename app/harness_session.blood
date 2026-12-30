@@ -8,6 +8,8 @@ pub struct HarnessConfig {
     pub session_id: Option<str> = .None
     pub skill_dir: Option<str> = .None
     pub extra_env: Vec<(str, str)> = []
+    pub allow_secret_extra: bool = false
+    pub mcp_servers: Vec<agents.AcpMcpServer> = []
 }
 
 @derive(Eq, Show)
@@ -31,6 +33,8 @@ pub fn HarnessSession.open(cfg: HarnessConfig) -> HarnessSession needs { std.sys
     let opts = agents.JsonlStartOptions {
         cwd: cfg.cwd.clone(), account_dir: cfg.account_dir.clone(), model: cfg.model.clone(),
         session_id: cfg.session_id.clone(), skill_dir: cfg.skill_dir.clone(), extra_env: cfg.extra_env.clone(),
+        allow_secret_extra: cfg.allow_secret_extra,
+        mcp_servers: cfg.mcp_servers.clone(),
     }
     let can_resume = cfg.loaded.connector.speaks != .Jsonl || !cfg.loaded.connector.resume.is_empty()
     if !can_resume && cfg.session_id.is_some() {
@@ -591,6 +595,201 @@ pub fn HarnessSession.run_turn(
     } else if outcome == .Done && empty {
         let note = harness_empty_note(hs, t.reason)
         harness_save_note(mut store, note, sink)
+        harness_emit(sink, LoopEvent.Notice { text: note })
+    }
+    let cost: Option<f64> = if t.usage is .Some(u) { u.cost } else { .None }
+    let prev_cost: Option<f64> = if hs.usage is .Some(u) { u.cost } else { .None }
+    let total_cost = merge_cost_opt(prev_cost, cost)
+    hs.usage = merge_usage_opt(hs.usage, t.usage)
+    if hs.usage is .Some(sum) { hs.usage = .Some(core.Usage { cost: total_cost, ..sum }) }
+    TurnResult {
+        outcome, text, final_reason: t.reason, usage: t.usage,
+        steps, tools: t.tool_count, session_usage: hs.usage, session_cost: total_cost, turn_cost: cost,
+    }
+}
+
+/// Like `harness_stream`, but also polls the chat's private `ChatToolServer`
+/// so MCP tool calls run on this turn with the live `Loop` and `Approver`.
+priv fn harness_stream_mcp(mut hs: HarnessSession, mut lp: Loop, mut srv: ChatToolServer, mut t: HarnessTurn, sink: std.sync.Sink<LoopEvent>, mode: config.Mode) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Env, std.tasks.Tasks, desktop.Backend, Approver } fails { agents.Error } {
+    let bytes = 0u64
+    let split_calls = 0u64
+    while true {
+        srv.poll(mut lp, mode)
+        if !t.cancelled && std.tasks.scope_cancelled() {
+            t.cancelled = true
+            hs.driver.cancel()
+        }
+        let events = if t.cancelled {
+            harness_cancel_poll(mut hs)?
+        } else {
+            harness_poll(mut hs)?
+        }
+        srv.poll(mut lp, mode)
+        for ev in events {
+            bytes = std.u64.saturating_add(bytes, orch_event_bytes(ev) + 128u64)
+            if bytes > 33_554_432u64 {
+                t.failed = "The external agent exceeded the turn output limit."
+                break
+            }
+            match ev {
+                .Event(e) => {
+                    if (e is core.Event.TextDelta || e is core.Event.ThinkDelta) && t.open_calls == 0u64 && t.calls.len() > split_calls {
+                        harness_flush_text(mut t)
+                        split_calls = t.calls.len()
+                        t.reply_ends.push((t.blocks.len(), split_calls))
+                    }
+                    if harness_core(mut t, e, sink) is .Some(mapped) { harness_emit(sink, LoopEvent.Core(mapped)) }
+                },
+                .ToolInput { id, args, ready } => {
+                    if harness_call_index(t, id) is .Some(i) {
+                        t.calls[i].args = [args.clone()]
+                        if ready && t.blocks[t.calls[i].block] is core.Block.ToolUse { name, .. } {
+                            harness_show_args(mut t.calls[i], name, sink)
+                        }
+                    }
+                },
+                .ToolOutput { id, text, error } => {
+                    if harness_output_index(t, id, text) is .Some(i) {
+                        let bounded = agents.lead_cap_text(text, tools.OUTPUT_LIMIT)
+                        t.calls[i].output = .Some((bounded.clone(), error))
+                        while t.ready_calls < t.calls.len() {
+                            let .Some((output, error)) = t.calls[t.ready_calls].output else { break }
+                            if output.is_empty() && error { break }
+                            t.ready_calls += 1u64
+                        }
+                        harness_emit(sink, LoopEvent.ToolOutput { id: t.calls[i].id.clone(), text: bounded, error })
+                    }
+                },
+                .Approval(a) => harness_approval(mut hs.driver, mut t, a, mode, sink)?,
+                .ApprovalCancelled { id: _ } => harness_emit(sink, LoopEvent.Notice { text: "The external agent cancelled an approval request." }),
+                .ApprovalDenied { id: _, why } => harness_emit(sink, LoopEvent.Notice { text: agents.lead_cap_text(why, 240u64) }),
+                .Cancelled => t.cancelled = true,
+                .LineError { message: "unmapped agent response", .. } => {},
+                .LineError { .. } => {
+                    t.bad_lines += 1u64
+                    if t.bad_lines == 1u64 { harness_emit(sink, LoopEvent.Notice { text: "The external agent sent an invalid response." }) }
+                    if t.bad_lines > 50u64 {
+                        t.failed = "The external agent sent too many invalid responses."
+                        break
+                    }
+                },
+                .ReadyFailed { message } => t.failed = harness_error_detail("External agent startup failed: ${message}"),
+                _ => {},
+            }
+            if !t.save_failed {
+                let saved = try harness_save_ready(mut lp.store_session, mut t, sink, false)
+                t.save_failed = saved.is_err()
+            }
+        }
+        if t.save_failed { break }
+        if !t.failed.is_empty() || !hs.driver.busy { break }
+    }
+}
+
+/// Run a turn while serving Bloodrun's chat MCP tools over `srv`.
+pub fn HarnessSession.run_turn_with_mcp(
+    mut hs: HarnessSession, mut lp: Loop, mut srv: ChatToolServer, user_text: str, sent_text: str,
+    sink: std.sync.Sink<LoopEvent>, mode: config.Mode, save_user: bool = true, hold_failure: bool = false,
+) -> TurnResult needs { Approver, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.tasks.Tasks, desktop.Backend, transport.Transport, wire.MediaSource, tools.VirtualFiles } {
+    let t = HarnessTurn {}
+    let steps = 0u64
+    let ready: Result<(), HarnessError> = try {
+        if !std.tasks.scope_cancelled() && !hs.driver.is_live() { harness_resume(mut hs, false, .None)? }
+    }
+    match ready {
+        .Err(HarnessError.ResumeFailed { message }) => t.failed = harness_error_detail(srv.scrub("${HARNESS_RESUME_FAILED}${message}")),
+        .Err(HarnessError.Driver { message }) => t.failed = harness_error_detail(srv.scrub(message)),
+        .Ok(_) => {
+            let saved: Result<(), session.Error> = try {
+                harness_collect_ids(mut t, lp.store_session)?
+                if save_user {
+                    let _ = lp.store_session.add(core.EntryKind.User { blocks: [core.Block.Text { text: user_text.clone() }] })?
+                }
+            }
+            if saved.is_err() { t.failed = "Could not save the user message." }
+        },
+    }
+    if t.failed.is_empty() {
+        if std.tasks.scope_cancelled() {
+            t.cancelled = true
+        } else {
+            match try hs.driver.prompt(sent_text) {
+                .Err(e) => {
+                    hs.driver.stop()
+                    t.failed = harness_error_detail(srv.scrub(e.detail))
+                },
+                .Ok(_) => {
+                    steps = 1u64
+                    if !srv.is_subagent && lp.agent_id.is_empty() {
+                        subagents_begin_turn(mut lp)
+                        let cmd_ch = std.sync.Channel.new<SubagentCommand>(0u64)
+                        let cmd_sink = cmd_ch.sink()
+                        let cmd_for_loop = cmd_sink.share()
+                        match std.mem.replace(mut lp.subagent_cmds, .Some(move cmd_for_loop)) {
+                            .Some(old_s) => std.sync.Sink.release(move old_s),
+                            .None => {},
+                        }
+                        let coord_sh_outer = lp.subagent_shared.share()
+                        let coord_psink_outer = lp.sink.share()
+                        let env_map = std.sys.Env.snapshot()
+                        provide { std.sys.Env.Fixed(move env_map) } {
+                            scope {
+                                let coord = fork {
+                                    subagent_coordinator(cmd_ch, coord_sh_outer.share(), coord_psink_outer.share())
+                                }
+                                harness_stream_mcp(mut hs, mut lp, mut srv, mut t, sink, mode) catch {
+                                    agents.Error { detail, .. } => if t.failed.is_empty() { t.failed = harness_error_detail(srv.scrub(detail)) },
+                                }
+                                subagents_stop_unfinished(mut lp)
+                                let sink_opt = std.mem.replace(mut lp.subagent_cmds, .None)
+                                match sink_opt {
+                                    .Some(s) => {
+                                        let _ = s.try_send(SubagentCommand.Shutdown)
+                                        std.sync.Sink.release(move s)
+                                    },
+                                    .None => {},
+                                }
+                                match std.tasks.Task.join(move coord) { .Ok(_) => {}, .Err(_) => {} }
+                            }
+                        }
+                        std.sync.Channel.release(move cmd_ch)
+                        std.sync.Shared.release_mutex(move coord_sh_outer)
+                        std.sync.Sink.release(move coord_psink_outer)
+                        std.sync.Sink.release(move cmd_sink)
+                        subagents_sync_totals(mut lp)
+                    } else {
+                        harness_stream_mcp(mut hs, mut lp, mut srv, mut t, sink, mode) catch {
+                            agents.Error { detail, .. } => if t.failed.is_empty() { t.failed = harness_error_detail(srv.scrub(detail)) },
+                        }
+                    }
+                    if hs.driver.busy { hs.driver.stop() }
+                    t.cancelled = t.cancelled || std.tasks.scope_cancelled()
+                },
+            }
+        }
+        if !t.save_failed {
+            let saved: Result<(), session.Error> = try {
+                harness_save_reply(mut lp.store_session, mut t, sink)?
+                if t.cancelled { let _ = lp.store_session.add(core.EntryKind.Note { text: CANCELLED_NOTE })? }
+            }
+            t.save_failed = saved.is_err()
+        }
+        if t.save_failed {
+            if t.failed.is_empty() { t.failed = "Could not save the external agent's reply." }
+            if t.cancelled { harness_emit(sink, LoopEvent.Notice { text: t.failed.clone() }) }
+        }
+    }
+    let outcome: TurnOutcome = if t.cancelled { .Cancelled } else if !t.failed.is_empty() { .Failed { message: t.failed.clone() } } else { .Done }
+    let text = std.text.join(t.text, "")
+    let empty = text.trim().is_empty() && t.tool_count == 0u64
+    if outcome is .Failed { message } {
+        if !(hold_failure && text.is_empty() && t.tool_count == 0u64 && !hs.driver.is_live()) {
+            harness_save_note(mut lp.store_session, "error: ${message}", sink)
+            harness_emit(sink, LoopEvent.Core(core.Event.Failed { message: message.clone() }))
+        }
+    } else if outcome == .Done && empty {
+        let note = harness_empty_note(hs, t.reason)
+        harness_save_note(mut lp.store_session, note, sink)
         harness_emit(sink, LoopEvent.Notice { text: note })
     }
     let cost: Option<f64> = if t.usage is .Some(u) { u.cost } else { .None }

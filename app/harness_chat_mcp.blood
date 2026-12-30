@@ -1,0 +1,591 @@
+namespace app
+
+// Private Unix socket server owned by a running Bloodrun agent chat.
+// Serves MCP tool calls from `bloodrun mcp chat` directly against the live
+// `Loop` and its `Approver` effect so approvals appear in Bloodrun's normal
+// approval box and obey the chat's permission mode.
+
+priv linear struct ChatToolConn {
+    fd: std.os.Fd
+    in_buf: std.bytes.Bytes
+}
+
+pub linear struct ChatToolServer {
+    listener: std.os.Fd
+    sock_dir: str
+    sock_path: str
+    sock_dev: u64
+    sock_ino: u64
+    token_str: str
+    conns: Vec<ChatToolConn>
+    pub is_subagent: bool
+    call_seq: u64
+}
+
+priv fn chat_find_nl(view: [u8]) -> Option<u64> {
+    for i in 0u64..view.len {
+        if view[i] == 10u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn chat_temp_base(dir_name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let t = std.sys.Env.var("TMPDIR") ?? ""
+    let trimmed = if t.ends_with("/") && t.len() > 1u64 { t[0u64..t.len() - 1u64].clone() } else { t }
+    // Keep the final socket path safely under UNIX_PATH_MAX (104 bytes on macOS),
+    // matching app/orch_engine.blood's /tmp/brs-... fallback.
+    let resolved = if trimmed.is_empty() { "" } else { std.path.resolve(trimmed) ?? trimmed }
+    if !resolved.is_empty() && resolved.len() + 1u64 + dir_name.len() + 10u64 <= 96u64 {
+        resolved
+    } else {
+        std.path.resolve("/tmp") ?? "/tmp"
+    }
+}
+
+priv fn chat_mcp_def(name: str, desc: str, schema_json: str) -> agents.LeadMcpToolDef {
+    let schema = std.json.decode<std.json.Value>(schema_json) catch {
+        std.json.Bad { .. } => {
+            let o = std.json.object()
+            o.push("type", std.json.Value.Str { value: "object" })
+            o.finish()
+        },
+    }
+    agents.LeadMcpToolDef { name: name.clone(), description: desc.clone(), inputSchema: schema }
+}
+
+/// Start a private per-chat socket server (0700 folder, 0600 socket, 128-bit
+/// random token held only in memory).
+pub fn ChatToolServer.start(is_subagent: bool) -> ChatToolServer needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Process } fails { agents.TaskFail } {
+    let tok = agents.lead_random_token()
+    let pid = std.sys.Process.pid()
+    let dir_nonce = agents.lead_random_token()
+    let short_nonce = if dir_nonce.len() > 12u64 { dir_nonce[0u64..12u64].clone() } else { dir_nonce }
+    let dir_name = "brs-chat-${pid}-${short_nonce}"
+    let sock_dir = std.path.join(chat_temp_base(dir_name), dir_name)
+    agents.ls_make_dir_0700(sock_dir, true)?
+    let sp = std.path.join(sock_dir, "chat.sock")
+    agents.ls_clear_stale_socket(sp)?
+    let lfd = std.sys.Unix.listen_with_mode(sp, 16, 0o600u32) catch {
+        std.sys.IoError { .. } => fail agents.TaskFail { reason: "could not bind private chat tool socket" },
+    }
+    let st_after: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(sp)
+    let (dev, ino) = match st_after {
+        .Ok(st) => {
+            if (st.mode & 0o777u16) != 0o600u16 || !agents.ls_is_socket_stat(st) {
+                std.sys.Fs.close_quiet(move lfd)
+                agents.ls_remove_own_socket(sp, st.dev, st.inode)
+                fail agents.TaskFail { reason: "chat tool socket failed 0600 verification" }
+            }
+            (st.dev, st.inode)
+        },
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move lfd)
+            fail agents.TaskFail { reason: "could not inspect chat tool socket" }
+        },
+    }
+    let nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(lfd, true)
+    if nb.is_err() {
+        std.sys.Fs.close_quiet(move lfd)
+        agents.ls_remove_own_socket(sp, dev, ino)
+        fail agents.TaskFail { reason: "could not set chat tool socket non-blocking" }
+    }
+    ChatToolServer {
+        listener: lfd,
+        sock_dir,
+        sock_path: sp,
+        sock_dev: dev,
+        sock_ino: ino,
+        token_str: tok,
+        conns: [],
+        is_subagent,
+        call_seq: 0u64,
+    }
+}
+
+pub fn ChatToolServer.socket_path(s: ChatToolServer) -> str { s.sock_path.clone() }
+pub fn ChatToolServer.token(s: ChatToolServer) -> str { s.token_str.clone() }
+
+/// Environment pairs passed ONLY to the MCP server child process.
+pub fn ChatToolServer.env(s: ChatToolServer) -> Vec<(str, str)> {
+    [(agents.lead_env_sock_key(), s.sock_path.clone()), (agents.lead_env_token_key(), s.token_str.clone())]
+}
+
+/// Remove the private socket token from any text before showing or logging it.
+pub fn ChatToolServer.scrub(s: ChatToolServer, text: str) -> str {
+    if s.token_str.is_empty() { return text.clone() }
+    text.replace(s.token_str, "[redacted]")
+}
+
+pub fn ChatToolServer.close(move s: ChatToolServer) needs { std.sys.Fs } {
+    let ChatToolServer { listener, sock_dir, sock_path, sock_dev, sock_ino, token_str: _, conns, is_subagent: _, call_seq: _ } = move s
+    for c in move conns {
+        let ChatToolConn { fd, in_buf: _ } = move c
+        std.sys.Fs.close_quiet(move fd)
+    }
+    std.sys.Fs.close_quiet(move listener)
+    agents.ls_remove_own_socket(sock_path, sock_dev, sock_ino)
+    if (std.path.file_name(sock_dir) ?? "").starts_with("brs-") {
+        std.sys.Fs.remove(sock_dir) ?? ()
+    }
+}
+
+/// Tools offered to this chat's external agent. Subagents never get `agent`.
+pub fn ChatToolServer.tool_defs(s: ChatToolServer, lp: Loop) -> Vec<agents.LeadMcpToolDef> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<agents.LeadMcpToolDef> = []
+    if !s.is_subagent {
+        let has_ext = lp.orch_tool.is_some() && lp.project_trusted && !lp.read_only_force && lp.agent_id.is_empty()
+        let def = agent_definition(has_ext)
+        out.push(chat_mcp_def(def.name, def.description, def.parameters))
+    }
+    let has_skill = false
+    for sk in lp.skill_catalog.skills {
+        if sk.path != context.BUILTIN_HELP_PATH {
+            has_skill = true
+            break
+        }
+    }
+    if has_skill {
+        out.push(chat_mcp_def("skill_list", "List available Bloodrun skills.", r#"{"type":"object","properties":{},"additionalProperties":false}"#))
+        out.push(chat_mcp_def("skill_read", "Read a Bloodrun skill by name.", r#"{"type":"object","properties":{"name":{"type":"string"},"offset":{"type":"integer"}},"required":["name"],"additionalProperties":false}"#))
+    }
+    let has_mcp = match lp.mcp {
+        .Some(h) => !h.servers.is_empty(),
+        .None => false,
+    }
+    if has_mcp {
+        let md = tools.mcp_definition()
+        out.push(chat_mcp_def(md.name, md.description, md.parameters))
+    }
+    let has_mem = match lp.memory_snapshot.clone() {
+        .Some(m) => !m.frozen.is_empty(),
+        .None => false,
+    }
+    if has_mem {
+        out.push(chat_mcp_def("memory_read", "Read saved Bloodrun memory.", r#"{"type":"object","properties":{},"additionalProperties":false}"#))
+    }
+    out.push(chat_mcp_def("memory_add", "Save a note to Bloodrun memory (asks permission unless allowed).", r#"{"type":"object","properties":{"text":{"type":"string"},"project":{"type":"boolean"}},"required":["text"],"additionalProperties":false}"#))
+    if !lp.plugins.tools().is_empty() {
+        out.push(chat_mcp_def("plugin_tool_list", "List plugin tools configured in Bloodrun.", r#"{"type":"object","properties":{},"additionalProperties":false}"#))
+        out.push(chat_mcp_def("plugin_tool_call", "Call a Bloodrun plugin tool by name with JSON object arguments.", r#"{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name"],"additionalProperties":false}"#))
+    }
+    if should_offer_computer(lp.toolbox.settings.clone(), false, desktop.helper_installed()) {
+        let cd = tools.computer_definition()
+        out.push(chat_mcp_def(cd.name, cd.description, cd.parameters))
+    }
+    out
+}
+
+priv fn chat_tool_defs_json(defs: Vec<agents.LeadMcpToolDef>) -> str {
+    std.json.encode(defs)
+}
+
+priv fn chat_ask_approval(mode: config.Mode, id: str, name: str, args: str, why: str) -> Result<(), str> needs { Approver } {
+    let now = Approver.mode() ?? mode
+    if now == config.Mode.FullAuto { return .Ok(()) }
+    let req = ApprovalRequest {
+        id: id.clone(),
+        name: name.clone(),
+        args: args.clone(),
+        why: if why.is_empty() { "This tool call needs permission." } else { why.clone() },
+        free_modes: [config.Mode.FullAuto],
+        as_is: true,
+    }
+    loop {
+        if std.tasks.scope_cancelled() { return .Err("cancelled") }
+        let cur = Approver.mode() ?? mode
+        if cur == config.Mode.FullAuto { return .Ok(()) }
+        match Approver.ask(req) {
+            .Allow | .AllowAlways => return .Ok(()),
+            .Deny => return .Err("denied: user did not allow ${name}"),
+            .AllowChanged { command: _ } => return .Err("denied: edited commands are not supported here"),
+            .ModeChanged => {},
+        }
+    }
+}
+
+priv fn chat_arg_str(obj: std.json.Value, key: str) -> str {
+    match obj.get(key) ?? std.json.Value.Null {
+        std.json.Value.Str { value } => value,
+        _ => "",
+    }
+}
+
+priv fn chat_arg_bool(obj: std.json.Value, key: str) -> bool {
+    match obj.get(key) ?? std.json.Value.Null {
+        std.json.Value.Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn chat_arg_u64(obj: std.json.Value, key: str) -> u64 {
+    match obj.get(key) ?? std.json.Value.Null {
+        std.json.Value.Number { value } => std.text.parse_u64(value.text) ?? 0u64,
+        _ => 0u64,
+    }
+}
+
+priv fn chat_res(ok: bool, text: str) -> agents.ChatMcpResponse {
+    agents.ChatMcpResponse { ok, text: text.clone(), is_error: !ok }
+}
+
+priv fn chat_run_skill_list(lp: Loop) -> agents.ChatMcpResponse {
+    let (listing, _) = context.render_listing(lp.skill_catalog.skills.view_of(), context.DEFAULT_MAX_LISTING_BYTES)
+    chat_res(true, if listing.is_empty() { "No skills." } else { listing })
+}
+
+priv fn chat_sync_mode(mut lp: Loop, mode: config.Mode) -> config.Mode needs { Approver } {
+    let live = Approver.mode() ?? mode
+    lp.toolbox.context.mode = live
+    lp.toolbox.settings.mode = live
+    live
+}
+
+priv fn chat_run_skill_read(mut lp: Loop, call_id: str, args_json: str, mode: config.Mode) -> agents.ChatMcpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, Approver } {
+    let live = chat_sync_mode(mut lp, mode)
+    let obj = std.json.decode<std.json.Value>(args_json) catch { _ => return chat_res(false, "skill_read arguments must be a JSON object") }
+    let name = chat_arg_str(obj, "name")
+    if name.trim().is_empty() { return chat_res(false, "skill_read needs a non-empty name") }
+    let offset = chat_arg_u64(obj, "offset")
+    let read_args = if offset > 0u64 {
+        "{\"path\":${std.json.encode("skill:${name}")},\"offset\":${offset}}"
+    } else {
+        "{\"path\":${std.json.encode("skill:${name}")}}"
+    }
+    match lp.plugins.decide_permission("read", read_args.clone(), lp.toolbox.decide("read", read_args.clone())) {
+        core.Decision.Deny { why } => return chat_res(false, "denied: ${why}"),
+        core.Decision.Ask { why } => {
+            if chat_ask_approval(live, call_id, "read", read_args.clone(), why) is .Err(msg) {
+                return chat_res(false, msg)
+            }
+        },
+        core.Decision.Allow => {},
+    }
+    let cat = lp.skill_catalog.clone()
+    let out = chat_res(false, "could not read skill")
+    provide { ManualFiles(cat) } {
+        let r = tools.Toolbox.execute(mut lp.toolbox, "read", read_args)
+        out = chat_res(r.ok, r.text)
+    }
+    out
+}
+
+priv fn chat_run_memory_add(mut lp: Loop, call_id: str, args_json: str, mode: config.Mode) -> agents.ChatMcpResponse needs { std.sys.Fs, std.sys.Env, Approver } {
+    let live = chat_sync_mode(mut lp, mode)
+    let obj = std.json.decode<std.json.Value>(args_json) catch { _ => return chat_res(false, "memory_add arguments must be a JSON object") }
+    let entry = chat_arg_str(obj, "text")
+    if entry.trim().is_empty() { return chat_res(false, "memory_add needs non-empty text") }
+    let project = chat_arg_bool(obj, "project")
+    let .Some(opts) = lp.memory_opts.clone() else {
+        return chat_res(false, "memory is not configured for this chat")
+    }
+    let origin = if project { context.MemoryOrigin.Project } else { context.MemoryOrigin.User }
+    if project && !opts.trusted {
+        return chat_res(false, "refused: this folder is not trusted, so its memory is not used.")
+    }
+    let path = context.memory_path(opts.clone(), origin)
+    let write_args = "{\"path\":${std.json.encode(path)},\"content\":${std.json.encode(entry)}}"
+    match lp.plugins.decide_permission("write", write_args.clone(), lp.toolbox.decide("write", write_args.clone())) {
+        core.Decision.Deny { why } => return chat_res(false, "denied: ${why}"),
+        core.Decision.Ask { why } => {
+            if chat_ask_approval(live, call_id, "write", write_args.clone(), why) is .Err(msg) {
+                return chat_res(false, msg)
+            }
+        },
+        core.Decision.Allow => {},
+    }
+    let suggestion = match try context.suggest(opts.clone(), origin, entry) {
+        .Ok(s) => s,
+        .Err(e) => return chat_res(false, context.MemoryError.message(e)),
+    }
+    match try context.save(opts, suggestion) {
+        .Ok(_) => chat_res(true, "Saved to ${path}."),
+        .Err(e) => chat_res(false, context.MemoryError.message(e)),
+    }
+}
+
+priv fn chat_run_plugin_tool_list(lp: Loop) -> agents.ChatMcpResponse {
+    let out = ""
+    for t in lp.plugins.tools() {
+        out.push("${t.name}: ${t.description}\n")
+        if !t.input_schema.is_empty() {
+            out.push("  input: ${t.input_schema}\n")
+        }
+    }
+    chat_res(true, if out.is_empty() { "No plugin tools." } else { out })
+}
+
+priv fn chat_run_plugin_tool_call(mut lp: Loop, call_id: str, args_json: str, mode: config.Mode) -> agents.ChatMcpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, Approver } {
+    let live = chat_sync_mode(mut lp, mode)
+    let obj = std.json.decode<std.json.Value>(args_json) catch { _ => return chat_res(false, "plugin_tool_call arguments must be a JSON object") }
+    let name = chat_arg_str(obj, "name")
+    if name.trim().is_empty() { return chat_res(false, "plugin_tool_call needs a tool name") }
+    if !lp.plugins.has_tool(name.clone()) {
+        return chat_res(false, "no plugin tool named ${name}")
+    }
+    let inner_v = obj.get("arguments") ?? std.json.Value.Null
+    let raw_args = match inner_v {
+        std.json.Value.Object { .. } => std.json.encode(inner_v),
+        _ => "{}".clone(),
+    }
+    let args: str = tools.repair_args(name, raw_args)
+    let base = perm.decide_other(lp.toolbox.settings.clone(), lp.toolbox.context.clone(), name.clone(), name.clone())
+    let always = lp.toolbox.settings.clone()
+    always.allow.push("other(${name})")
+    let can_always = perm.decide_other(always, lp.toolbox.context.clone(), name.clone(), name.clone()) is core.Decision.Allow
+    if can_always && base is core.Decision.Ask { .. } && lp.plugins.tool_is_contained(name.clone()) {
+        base = core.Decision.Allow
+    }
+    match lp.plugins.decide_permission(name.clone(), args.clone(), base) {
+        core.Decision.Deny { why } => return chat_res(false, "denied: ${why}"),
+        core.Decision.Ask { why } => {
+            if chat_ask_approval(live, call_id, name.clone(), args.clone(), why) is .Err(msg) {
+                return chat_res(false, msg)
+            }
+        },
+        core.Decision.Allow => {},
+    }
+    let tr = lp.plugins.call_tool(name.clone(), args)
+    if tr.error {
+        return chat_res(false, if tr.output.is_empty() { "plugin tool failed" } else { tr.output.clone() })
+    }
+    let text = tr.output.clone()
+    if tr.program.is_empty() {
+        return chat_res(true, text)
+    }
+    let command = plugin_program_command(tr.program.clone(), tr.args.view_of())
+    let args_changed = true
+    for t in lp.plugins.tools() {
+        if t.name == name {
+            args_changed = t.program != tr.program || t.args != tr.args
+        }
+    }
+    let live2 = chat_sync_mode(mut lp, live)
+    match perm.decide_tool(lp.toolbox.settings.clone(), lp.toolbox.context.clone(), "shell", "", command.clone()) {
+        core.Decision.Deny { why } => return chat_res(false, "denied: ${why}"),
+        core.Decision.Ask { why } => {
+            if args_changed || !(why.starts_with("mode ") || why.starts_with("no rule allows:")) {
+                if chat_ask_approval(live2, "${call_id}-prog", "shell", command.clone(), "plugin tool '${name}' wants to run: ${command}; ${why}") is .Err(msg) {
+                    return chat_res(false, msg)
+                }
+            }
+        },
+        core.Decision.Allow => {},
+    }
+    let (output, ok) = run_program_tool(tr.program.clone(), tr.args.clone(), lp.toolbox.context.project.clone(), 30_000u64, tools.shell_env(lp.toolbox))
+    if !text.is_empty() && !output.is_empty() { text.push("\n") }
+    text.push(output)
+    chat_res(ok, text)
+}
+
+priv fn chat_run_mcp(mut lp: Loop, call_id: str, args_json: str, mode: config.Mode) -> agents.ChatMcpResponse needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, Approver } {
+    let live = chat_sync_mode(mut lp, mode)
+    let hook_ask = ""
+    match lp.plugins.decide_permission(tools.MCP_TOOL_NAME, args_json.clone(), core.Decision.Allow) {
+        core.Decision.Deny { why } => return chat_res(false, "denied: ${why}"),
+        core.Decision.Ask { why } => hook_ask = why,
+        core.Decision.Allow => {},
+    }
+    let ctx = lp.toolbox.context.clone()
+    ctx.mode = live
+    let taken = std.mem.replace(mut lp.mcp, .None)
+    let result = match move taken {
+        .Some(host) => {
+            let r = run_mcp_tool(mut host, call_id, args_json, hook_ask, lp.toolbox.settings.clone(), ctx, { move _ => () })
+            match move std.mem.replace(mut lp.mcp, .Some(move host)) {
+                .Some(old) => McpHost.close(move old),
+                .None => {},
+            }
+            chat_res(r.ok, r.text)
+        },
+        .None => chat_res(false, "no MCP servers are configured"),
+    }
+    result
+}
+
+priv fn chat_run_computer(mut lp: Loop, call_id: str, args_json: str, mode: config.Mode) -> agents.ChatMcpResponse needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, desktop.Backend, Approver } {
+    let live = chat_sync_mode(mut lp, mode)
+    let decision = lp.plugins.decide_permission("computer", args_json.clone(), tools.computer_decision_for_toolbox(lp.toolbox.clone(), args_json.clone()))
+    match decision {
+        core.Decision.Deny { why } => return chat_res(false, "denied: ${why}"),
+        core.Decision.Ask { why } => {
+            if chat_ask_approval(live, call_id, "computer", args_json.clone(), why.clone()) is .Err(msg) {
+                return chat_res(false, msg)
+            }
+            let r = tools.run_computer_approved(mut lp.toolbox, args_json, why)
+            return chat_res(r.ok, r.text)
+        },
+        core.Decision.Allow => {
+            let r = tools.run_computer(mut lp.toolbox, args_json)
+            return chat_res(r.ok, r.text)
+        },
+    }
+}
+
+/// Execute one MCP tool call against the live chat `Loop` and `Approver`.
+pub fn ChatToolServer.call_tool(
+    mut s: ChatToolServer,
+    mut lp: Loop,
+    name: str,
+    args_json: str,
+    mode: config.Mode,
+) -> agents.ChatMcpResponse needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.tasks.Tasks,
+    desktop.Backend,
+    Approver,
+} {
+    let live_mode = chat_sync_mode(mut lp, mode)
+    s.call_seq += 1u64
+    let call_id = "mcp-${name}-${s.call_seq}"
+    let raw_resp = match name {
+        "agent" => {
+            if s.is_subagent {
+                chat_res(false, "subagents cannot start subagents")
+            } else {
+                let r = run_agent_tool(mut lp, call_id, args_json)
+                chat_res(r.ok, r.text)
+            }
+        },
+        "skill_list" => chat_run_skill_list(lp),
+        "skill_read" => chat_run_skill_read(mut lp, call_id, args_json, live_mode),
+        "mcp" => chat_run_mcp(mut lp, call_id, args_json, live_mode),
+        "memory_read" => {
+            let mem = match lp.memory_snapshot.clone() {
+                .Some(m) => m.frozen.clone(),
+                .None => "".clone(),
+            }
+            chat_res(true, if mem.is_empty() { "No saved memory." } else { mem })
+        },
+        "memory_add" => chat_run_memory_add(mut lp, call_id, args_json, live_mode),
+        "plugin_tool_list" => chat_run_plugin_tool_list(lp),
+        "plugin_tool_call" => chat_run_plugin_tool_call(mut lp, call_id, args_json, live_mode),
+        "computer" => chat_run_computer(mut lp, call_id, args_json, live_mode),
+        _ => chat_res(false, "unknown tool '${name}'"),
+    }
+    agents.ChatMcpResponse { ok: raw_resp.ok, text: s.scrub(raw_resp.text), is_error: raw_resp.is_error }
+}
+
+priv fn chat_send_reply_and_close(move fd: std.os.Fd, resp: agents.ChatMcpResponse) needs { std.sys.Net, std.sys.Fs } {
+    let line = "${std.json.encode(resp)}\n"
+    let payload = std.bytes.Bytes.from_vec(std.bytes.of_str(line))
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    let _ = try std.sys.Net.send(fd, payload.view_of())
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Accept pending connections and handle any complete request lines without
+/// blocking on idle clients. Tool execution runs with the caller's `Approver`.
+pub fn ChatToolServer.poll(
+    mut s: ChatToolServer,
+    mut lp: Loop,
+    mode: config.Mode,
+) needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.tasks.Tasks,
+    desktop.Backend,
+    Approver,
+} {
+    // Accept up to 16 queued connections per poll.
+    for _ in 0u64..16u64 {
+        let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(s.listener)
+        match move acc {
+            .Ok(afd) => {
+                if s.conns.len() >= 16u64 {
+                    std.sys.Fs.close_quiet(move afd)
+                    break
+                }
+                let _ = try std.sys.Net.set_nonblocking(afd, true)
+                s.conns.push(ChatToolConn { fd: afd, in_buf: std.bytes.Bytes.new() })
+            },
+            .Err(_) => break,
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < s.conns.len() {
+        let done = false
+        let failed_read = false
+        let tmp = std.bytes.Bytes.new()
+        let rr: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(s.conns[i].fd, mut tmp, 65_536u64)
+        match move rr {
+            .Ok(n) => {
+                if n > 0u64 {
+                    s.conns[i].in_buf.push_bytes(tmp.view_of())
+                }
+                if n == 0u64 && chat_find_nl(s.conns[i].in_buf.view_of()).is_none() {
+                    failed_read = true
+                }
+            },
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.WouldBlock {
+                    failed_read = true
+                }
+            },
+        }
+        if s.conns[i].in_buf.len() > agents.lead_max_line_bytes() {
+            failed_read = true
+        }
+        if chat_find_nl(s.conns[i].in_buf.view_of()) is .Some(nl_idx) {
+            let line = std.text.from_utf8_lossy(s.conns[i].in_buf.view_of()[0u64..nl_idx])
+            let resp = chat_handle_request(mut s, mut lp, line, mode)
+            let conn = s.conns.try_remove(i)
+            match move conn {
+                .Some(c) => {
+                    let ChatToolConn { fd, in_buf: _ } = move c
+                    chat_send_reply_and_close(move fd, resp)
+                },
+                .None => {},
+            }
+            done = true
+        } else if failed_read {
+            let conn = s.conns.try_remove(i)
+            match move conn {
+                .Some(c) => {
+                    let ChatToolConn { fd, in_buf: _ } = move c
+                    std.sys.Fs.close_quiet(move fd)
+                },
+                .None => {},
+            }
+            done = true
+        }
+        if !done {
+            i += 1u64
+        }
+    }
+}
+
+priv fn chat_handle_request(
+    mut s: ChatToolServer,
+    mut lp: Loop,
+    line: str,
+    mode: config.Mode,
+) -> agents.ChatMcpResponse needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.tasks.Tasks,
+    desktop.Backend,
+    Approver,
+} {
+    let req = match try std.json.decode<agents.ChatMcpRequest>(line.trim()) {
+        .Ok(r) => r,
+        .Err(_) => return agents.ChatMcpResponse { ok: false, text: "invalid request", is_error: true },
+    }
+    if !agents.lead_token_ct_eq(req.token, s.token_str) {
+        return agents.ChatMcpResponse { ok: false, text: "unauthorized", is_error: true }
+    }
+    match req.op {
+        "list" => agents.ChatMcpResponse { ok: true, text: chat_tool_defs_json(s.tool_defs(lp)) },
+        "call" => s.call_tool(mut lp, req.name, req.arguments, mode),
+        _ => agents.ChatMcpResponse { ok: false, text: "unknown op", is_error: true },
+    }
+}

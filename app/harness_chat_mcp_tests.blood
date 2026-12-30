@@ -1,0 +1,610 @@
+namespace app
+
+// Tests for ChatToolServer and `bloodrun mcp chat` proxy.
+
+layer Approver.RecordDeny: Approver {
+    fn decide(_req: ApprovalRequest) -> bool { false }
+    fn has_user() -> bool { true }
+    fn ask(_req: ApprovalRequest) -> Verdict { .Deny }
+}
+
+priv fn hcm_rpc(id: i64, method: str, params_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${std.json.encode(method)},\"params\":${params_json}}"
+}
+
+priv fn hcm_poll_until_done(mut srv: ChatToolServer, mut lp: Loop, mode: config.Mode, stop: std.sync.Atomic<bool>) needs {
+    std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks, desktop.Backend, Approver,
+} {
+    for _ in 0u64..2000u64 {
+        srv.poll(mut lp, mode)
+        if stop.load(std.sync.Ordering.Relaxed) { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+priv fn hcm_get_str(v: std.json.Value, k: str) -> str {
+    match v.get(k) ?? std.json.Value.Null {
+        std.json.Value.Str { value } => value,
+        _ => "",
+    }
+}
+
+priv fn hcm_tool_result(resp_json: str) -> (bool, str) {
+    let v = std.json.decode<std.json.Value>(resp_json) catch { _ => return (true, "bad json") }
+    let res = v.get("result") ?? std.json.Value.Null
+    let is_err_v = res.get("isError") ?? std.json.Value.Bool { value: true }
+    let is_err = match is_err_v {
+        std.json.Value.Bool { value } => value,
+        _ => true,
+    }
+    let text = match res.get("content") ?? std.json.Value.Null {
+        std.json.Value.List { items } => {
+            if items.len() > 0u64 { hcm_get_str(items[0].clone(), "text") } else { "" }
+        },
+        _ => "",
+    }
+    (is_err, text)
+}
+
+test "chat MCP server lists agent tool, hides it from subagents, rejects bad token, and routes approval" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Approver.RecordDeny, desktop.Backend.Platform } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("chatmcp")?
+            defer ou_rm_tree(root)
+            let fixture = ou_setup(root, ["fake-a"])?
+            let cfg = fixture.cfg.clone()
+            cfg.initial_tasks = []
+            let (lp, _) = make_loop(fixture.repo, std.path.join(root, "sessions"), .Ask, [], 10u64)?
+            run_orch(cfg, { move rt =>
+                lp.project_trusted = true
+                match move std.mem.replace(mut lp.orch_tool, .Some(rt.tool_bridge())) {
+                    .Some(old) => orch_tool_bridge_close(old),
+                    .None => {},
+                }
+                let srv = ChatToolServer.start(false) catch { _ => { assert false; return rt } }
+                let env = srv.env()
+                let tok = srv.token()
+                let sock = srv.socket_path()
+                assert !tok.is_empty() && !sock.is_empty()
+                assert srv.scrub("oops ${tok} here") == "oops [redacted] here"
+
+                let stop = std.sync.Atomic.new<bool>(false)
+                let results = std.sync.Shared.new_mutex<Vec<str>>([])
+                let env_c = env.clone()
+                let sock_c = sock.clone()
+                scope(max_concurrency = 2) {
+                    let th = fork {
+                        let out: Vec<str> = []
+                        // 1. Initialize works without touching socket.
+                        out.push(agents.chat_mcp_handle_json(hcm_rpc(1, "initialize", "{\"protocolVersion\":\"2025-06-18\"}"), env_c) ?? "")
+                        // 2. Notification gets no reply.
+                        out.push(if agents.chat_mcp_handle_json("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", env_c).is_none() { "NONE" } else { "SOME" })
+                        // 3. tools/list returns `agent`.
+                        out.push(agents.chat_mcp_handle_json(hcm_rpc(2, "tools/list", "{}"), env_c) ?? "")
+                        // 4. tools/call agent list succeeds.
+                        out.push(agents.chat_mcp_handle_json(hcm_rpc(3, "tools/call", r#"{"name":"agent","arguments":{"action":"list"}}"#), env_c) ?? "")
+                        // 5. tools/call agent start external reaches Approver.RecordDeny.
+                        out.push(agents.chat_mcp_handle_json(hcm_rpc(4, "tools/call", r#"{"name":"agent","arguments":{"action":"start","harness":"fake-a","task":"hi","worktree":false}}"#), env_c) ?? "")
+                        // 6. Wrong token rejected without leaking token.
+                        let bad_env: Vec<(str, str)> = [(agents.lead_env_sock_key(), sock_c.clone()), (agents.lead_env_token_key(), "00000000000000000000000000000000")]
+                        out.push(agents.chat_mcp_handle_json(hcm_rpc(5, "tools/list", "{}"), bad_env) ?? "")
+                        let r_hold = results.share()
+                        std.sync.Shared.with_mutex<Vec<str>, ()>(r_hold, { mut v => v = out })
+                        std.sync.Shared.release_mutex(move r_hold)
+                        stop.store(true, std.sync.Ordering.Relaxed)
+                    }
+                    hcm_poll_until_done(mut srv, mut lp, config.Mode.Ask, stop)
+                    let _ = th.join()
+                }
+                let out_vec = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(results, { mut v => v.clone() })
+                std.sync.Shared.release_mutex(move results)
+                assert out_vec.len() == 6u64
+                assert out_vec[0].contains("bloodrun-chat")
+                assert out_vec[1] == "NONE"
+                let list_out = out_vec[2].clone()
+                let agent_list_out = out_vec[3].clone()
+                let deny_out = out_vec[4].clone()
+                let bad_tok_out = out_vec[5].clone()
+                assert list_out.contains("\"name\":\"agent\"")
+                assert !list_out.contains(tok)
+                let (e_list, t_list) = hcm_tool_result(agent_list_out)
+                assert !e_list && !t_list.is_empty()
+                let (e_deny, t_deny) = hcm_tool_result(deny_out)
+                assert e_deny && t_deny.contains("did not allow")
+                assert bad_tok_out.contains("unauthorized") && !bad_tok_out.contains(tok)
+                ChatToolServer.close(move srv)
+
+                // Subagent server must NOT expose the `agent` tool.
+                let sub_srv = ChatToolServer.start(true) catch { _ => { assert false; return rt } }
+                let sub_defs = sub_srv.tool_defs(lp)
+                for td in sub_defs {
+                    assert td.name != "agent"
+                }
+                let sub_call = sub_srv.call_tool(mut lp, "agent", r#"{"action":"list"}"#, config.Mode.Ask)
+                assert !sub_call.ok && sub_call.text.contains("subagents cannot start subagents")
+                // Step 3: memory_add routes through Approver.RecordDeny in Ask mode.
+                lp.memory_opts = .Some(context.MemoryOptions {
+                    home: std.path.join(root, "home"),
+                    xdg_config_home: "",
+                    project: fixture.repo.clone(),
+                    trusted: true,
+                    max_bytes: 4096u64,
+                })
+                let mem_deny = sub_srv.call_tool(mut lp, "memory_add", r#"{"text":"remember me"}"#, config.Mode.Ask)
+                assert !mem_deny.ok && mem_deny.text.contains("did not allow")
+                ChatToolServer.close(move sub_srv)
+                rt
+            })
+            close_loop_session(move lp)
+        }
+    }
+}
+
+priv fn hcm_acp_fixture(root: str, id: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.join(root, "connectors"), id)
+    std.sys.Fs.make_dir_all(dir)?
+    let run = std.path.join(dir, "fake_acp")
+    let py = std.path.join(dir, "fake_acp.py")
+    std.sys.write_text(py, r#"
+import json, os, socket, sys
+
+mcp_sock = ""
+mcp_tok = ""
+mcp_name = ""
+mcp_args = []
+
+def call_mcp(req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(mcp_sock)
+    s.sendall((json.dumps(req) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.split(b"\n", 1)[0].decode())
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": False}}})
+    elif method == "session/new":
+        servers = msg.get("params", {}).get("mcpServers", [])
+        if servers:
+            srv = servers[0]
+            mcp_name = srv.get("name", "")
+            mcp_args = srv.get("args", [])
+            for kv in srv.get("env", []):
+                if kv.get("name") == "BLOODRUN_SOCK":
+                    mcp_sock = kv.get("value", "")
+                elif kv.get("name") == "BLOODRUN_TOKEN":
+                    mcp_tok = kv.get("value", "")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-acp-sess"}})
+    elif method == "session/prompt":
+        r_list = call_mcp({"token": mcp_tok, "op": "list"})
+        r_agent = call_mcp({"token": mcp_tok, "op": "call", "name": "agent", "arguments": json.dumps({"action": "list"})})
+        r_deny = call_mcp({"token": mcp_tok, "op": "call", "name": "agent", "arguments": json.dumps({"action": "start", "harness": "fake-a", "task": "hi", "worktree": False})})
+        r_bad = call_mcp({"token": "bad", "op": "list"})
+        summary = json.dumps({
+            "name": mcp_name,
+            "args": mcp_args,
+            "has_sock": bool(mcp_sock),
+            "has_tok": len(mcp_tok) == 32,
+            "tok_in_list": mcp_tok in r_list.get("text", ""),
+            "list_ok": r_list.get("ok"),
+            "list_has_agent": '"name":"agent"' in r_list.get("text", ""),
+            "agent_ok": r_agent.get("ok"),
+            "deny_ok": r_deny.get("ok"),
+            "deny_text": r_deny.get("text", ""),
+            "bad_ok": r_bad.get("ok"),
+            "bad_text": r_bad.get("text", ""),
+        })
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "fake-acp-sess", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": summary}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#)?
+    ou_write_exec(run, """
+#!/bin/sh
+exec python3 '${py}'
+""")?
+    std.sys.write_text(std.path.join(dir, "connector.toml"), """
+[connector]
+id = "${id}"
+program = "${run}"
+speaks = "acp"
+start = []
+resume = []
+enabled = true
+""")?
+}
+
+test "ACP agent chat receives mcpServers, calls agent tool, and hits approval path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Approver.RecordDeny, desktop.Backend.Platform, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty } {
+        provide { std.os.Libc, std.sys.Env.Snapshot } {
+            let root = ou_new_root("acpmcp")?
+            defer ou_rm_tree(root)
+            let fixture = ou_setup(root, ["fake-a"])?
+            hcm_acp_fixture(root, "fake-acp")?
+            let cfg = fixture.cfg.clone()
+            cfg.initial_tasks = []
+            let (lp, _) = make_loop(fixture.repo, std.path.join(root, "sessions"), .Ask, [], 10u64)?
+            run_orch(cfg, { move rt =>
+                lp.project_trusted = true
+                match move std.mem.replace(mut lp.orch_tool, .Some(rt.tool_bridge())) {
+                    .Some(old) => orch_tool_bridge_close(old),
+                    .None => {},
+                }
+                let src = AgentSources {
+                    cwd: root.clone(),
+                    connectors_dir: .Some(std.path.join(root, "connectors")),
+                    accounts_root: .Some(std.path.join(root, "accounts")),
+                    guide: .Some("GUIDE\n"),
+                    mcp_command: .Some("/fake/bloodrun"),
+                }
+                let agent = AgentChat.new(src)
+                let chosen = agent.choose(mut lp, "agent:fake-acp", AGENT_DEFAULT_MODEL)
+                assert chosen.is_ok()
+                let ch = std.sync.Channel.new<LoopEvent>(256u64)
+                let sink = ch.sink()
+                let res = agent.run_turn(mut lp, "test mcp", sink, config.Mode.Ask)
+                std.sync.Sink.release(move sink)
+                std.sync.Channel.release(move ch)
+                AgentChat.close(move agent)
+                assert res.outcome == TurnOutcome.Done
+                assert res.text.contains("\"name\": \"bloodrun\"")
+                assert res.text.contains("\"args\": [\"mcp\", \"chat\"]")
+                assert res.text.contains("\"has_sock\": true")
+                assert res.text.contains("\"has_tok\": true")
+                assert res.text.contains("\"tok_in_list\": false")
+                assert res.text.contains("\"list_ok\": true")
+                assert res.text.contains("\"list_has_agent\": true")
+                assert res.text.contains("\"agent_ok\": true")
+                assert res.text.contains("\"deny_ok\": false")
+                assert res.text.contains("did not allow")
+                assert res.text.contains("\"bad_ok\": false")
+                assert res.text.contains("unauthorized")
+                rt
+            })
+            close_loop_session(move lp)
+        }
+    }
+}
+
+priv fn hcm_claude_fixture(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.join(root, "connectors"), "claude-code")
+    std.sys.Fs.make_dir_all(dir)?
+    let run = std.path.join(dir, "fake_claude")
+    let py = std.path.join(dir, "fake_claude.py")
+    std.sys.write_text(py, r#"
+import json, os, socket, sys
+
+args = sys.argv[1:]
+mcp_cfg = ""
+for i, a in enumerate(args):
+    if a == "--mcp-config" and i + 1 < len(args):
+        mcp_cfg = args[i + 1]
+
+sock_path = os.environ.get("BLOODRUN_SOCK", "")
+tok = os.environ.get("BLOODRUN_TOKEN", "")
+
+def call_mcp(req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    s.sendall((json.dumps(req) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.split(b"\n", 1)[0].decode())
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    r_list = call_mcp({"token": tok, "op": "list"})
+    r_agent = call_mcp({"token": tok, "op": "call", "name": "agent", "arguments": json.dumps({"action": "list"})})
+    r_deny = call_mcp({"token": tok, "op": "call", "name": "agent", "arguments": json.dumps({"action": "start", "harness": "fake-a", "task": "hi", "worktree": False})})
+    summary = json.dumps({
+        "has_mcp_cfg": bool(mcp_cfg),
+        "cfg_has_bloodrun": '"bloodrun"' in mcp_cfg,
+        "cfg_has_env_ref": '${BLOODRUN_TOKEN}' in mcp_cfg,
+        "tok_leaked_in_args": (bool(tok) and (tok in " ".join(args))),
+        "list_ok": r_list.get("ok"),
+        "list_has_agent": '"name":"agent"' in r_list.get("text", ""),
+        "agent_ok": r_agent.get("ok"),
+        "deny_ok": r_deny.get("ok"),
+        "deny_text": r_deny.get("text", ""),
+    })
+    sys.stdout.write(json.dumps({"type": "Session", "id": "fake-claude-sess"}) + "\n")
+    sys.stdout.write(json.dumps({"type": "TextDelta", "text": summary}) + "\n")
+    sys.stdout.write(json.dumps({"type": "Done", "reason": "end_turn"}) + "\n")
+    sys.stdout.flush()
+"#)?
+    ou_write_exec(run, """
+#!/bin/sh
+exec python3 '${py}' "\u{24}@"
+""")?
+    std.sys.write_text(std.path.join(dir, "connector.toml"), """
+[connector]
+id = "claude-code"
+program = "${run}"
+speaks = "jsonl"
+start = []
+resume = []
+enabled = true
+""")?
+    std.sys.write_text(std.path.join(dir, "map.lua"), """
+function map(line) return line end
+function prompt(text) return {type='prompt',text=text} end
+function cancel() return {type='cancel'} end
+function approval(id, allow, why) return {type='reply',id=id,allow=allow,why=why} end
+""")?
+}
+
+test "Claude-like agent chat gets --mcp-config without token on CLI and reaches approval path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Approver.RecordDeny, desktop.Backend.Platform, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty } {
+        provide { std.os.Libc, std.sys.Env.Snapshot } {
+            let root = ou_new_root("claudemcp")?
+            defer ou_rm_tree(root)
+            let fixture = ou_setup(root, ["fake-a"])?
+            hcm_claude_fixture(root)?
+            let cfg = fixture.cfg.clone()
+            cfg.initial_tasks = []
+            let (lp, _) = make_loop(fixture.repo, std.path.join(root, "sessions"), .Ask, [], 10u64)?
+            run_orch(cfg, { move rt =>
+                lp.project_trusted = true
+                match move std.mem.replace(mut lp.orch_tool, .Some(rt.tool_bridge())) {
+                    .Some(old) => orch_tool_bridge_close(old),
+                    .None => {},
+                }
+                let src = AgentSources {
+                    cwd: root.clone(),
+                    connectors_dir: .Some(std.path.join(root, "connectors")),
+                    accounts_root: .Some(std.path.join(root, "accounts")),
+                    guide: .Some("GUIDE\n"),
+                    mcp_command: .Some("/fake/bloodrun"),
+                }
+                let agent = AgentChat.new(src)
+                let chosen = agent.choose(mut lp, "agent:claude-code", AGENT_DEFAULT_MODEL)
+                assert chosen.is_ok()
+                let ch = std.sync.Channel.new<LoopEvent>(256u64)
+                let sink = ch.sink()
+                let res = agent.run_turn(mut lp, "test claude mcp", sink, config.Mode.Ask)
+                std.sync.Sink.release(move sink)
+                std.sync.Channel.release(move ch)
+                AgentChat.close(move agent)
+                assert res.outcome == TurnOutcome.Done
+                assert res.text.contains("\"has_mcp_cfg\": true")
+                assert res.text.contains("\"cfg_has_bloodrun\": true")
+                assert res.text.contains("\"cfg_has_env_ref\": true")
+                assert res.text.contains("\"tok_leaked_in_args\": false")
+                assert res.text.contains("\"list_ok\": true")
+                assert res.text.contains("\"list_has_agent\": true")
+                assert res.text.contains("\"agent_ok\": true")
+                assert res.text.contains("\"deny_ok\": false")
+                assert res.text.contains("did not allow")
+                rt
+            })
+            close_loop_session(move lp)
+        }
+    }
+}
+
+layer Approver.LiveAsk: Approver {
+    fn decide(_req: ApprovalRequest) -> bool { false }
+    fn has_user() -> bool { true }
+    fn mode() -> Option<config.Mode> { .Some(config.Mode.Ask) }
+    fn ask(_req: ApprovalRequest) -> Verdict { .Deny }
+}
+
+test "Fix 1: chat MCP obeys live Approver.mode even when lp.toolbox.context.mode is stale FullAuto" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Approver.LiveAsk, desktop.Backend.Platform } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("chatlivemode")?
+            defer ou_rm_tree(root)
+            let fixture = ou_setup(root, ["fake-a"])?
+            let (lp, _) = make_loop(fixture.repo, std.path.join(root, "sessions"), .FullAuto, [], 10u64)?
+            lp.project_trusted = true
+            // Simulate stale FullAuto on lp.toolbox while Approver.mode() is now Ask.
+            lp.toolbox.context.mode = config.Mode.FullAuto
+            lp.toolbox.settings.mode = config.Mode.FullAuto
+            lp.memory_opts = .Some(context.MemoryOptions {
+                home: std.path.join(root, "home"),
+                xdg_config_home: "",
+                project: fixture.repo.clone(),
+                trusted: true,
+                max_bytes: 4096u64,
+            })
+            let srv = ChatToolServer.start(false) catch { _ => { assert false; close_loop_session(move lp); return } }
+            let mem_r = srv.call_tool(mut lp, "memory_add", r#"{"text":"should ask"}"#, config.Mode.FullAuto)
+            assert !mem_r.ok && mem_r.text.contains("did not allow")
+            lp.toolbox.settings.computer.enabled = true
+            let comp_r = srv.call_tool(mut lp, "computer", r#"{"action":"click","app":"Finder","n":1}"#, config.Mode.FullAuto)
+            assert !comp_r.ok && comp_r.text.contains("did not allow")
+            ChatToolServer.close(move srv)
+            close_loop_session(move lp)
+        }
+    }
+}
+
+priv fn hcm_acp_handshake_mcp_fixture(root: str, id: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.join(root, "connectors"), id)
+    std.sys.Fs.make_dir_all(dir)?
+    let run = std.path.join(dir, "fake_acp_hs")
+    let py = std.path.join(dir, "fake_acp_hs.py")
+    std.sys.write_text(py, r#"
+import json, socket, sys
+
+mcp_sock = ""
+mcp_tok = ""
+hs_list_ok = False
+hs_has_agent = False
+
+def call_mcp(req):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3.0)
+    s.connect(mcp_sock)
+    s.sendall((json.dumps(req) + "\n").encode())
+    buf = b""
+    while b"\n" not in buf:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return json.loads(buf.split(b"\n", 1)[0].decode())
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": False}}})
+    elif method == "session/new":
+        servers = msg.get("params", {}).get("mcpServers", [])
+        if servers:
+            for kv in servers[0].get("env", []):
+                if kv.get("name") == "BLOODRUN_SOCK":
+                    mcp_sock = kv.get("value", "")
+                elif kv.get("name") == "BLOODRUN_TOKEN":
+                    mcp_tok = kv.get("value", "")
+        # Call tools/list DURING session/new handshake BEFORE responding!
+        r_hs = call_mcp({"token": mcp_tok, "op": "list"})
+        hs_list_ok = bool(r_hs.get("ok"))
+        hs_has_agent = '"name":"agent"' in r_hs.get("text", "")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "hs-sess"}})
+    elif method == "session/prompt":
+        r_start = call_mcp({"token": mcp_tok, "op": "call", "name": "agent", "arguments": json.dumps({"action": "start", "kind": "explore", "task": "hello"})})
+        summary = json.dumps({
+            "hs_list_ok": hs_list_ok,
+            "hs_has_agent": hs_has_agent,
+            "start_ok": r_start.get("ok"),
+            "start_text": r_start.get("text", ""),
+        })
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "hs-sess", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": summary}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#)?
+    ou_write_exec(run, """
+#!/bin/sh
+exec python3 '${py}'
+""")?
+    std.sys.write_text(std.path.join(dir, "connector.toml"), """
+[connector]
+id = "${id}"
+program = "${run}"
+speaks = "acp"
+start = []
+resume = []
+enabled = true
+""")?
+}
+
+test "Fix 2 and 3: ACP handshake serves MCP tools/list and turn starts subagent coordinator" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Approver.RecordDeny, desktop.Backend.Platform, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty } {
+        provide { std.os.Libc, std.sys.Env.Snapshot } {
+            let root = ou_new_root("acphsmcp")?
+            defer ou_rm_tree(root)
+            hcm_acp_handshake_mcp_fixture(root, "fake-acp-hs")?
+            let (lp, _) = make_loop(root, std.path.join(root, "sessions"), .Ask, [], 10u64)?
+            let src = AgentSources {
+                cwd: root.clone(),
+                connectors_dir: .Some(std.path.join(root, "connectors")),
+                accounts_root: .Some(std.path.join(root, "accounts")),
+                guide: .Some("GUIDE\n"),
+                mcp_command: .Some("/fake/bloodrun"),
+            }
+            let agent = AgentChat.new(src)
+            assert agent.choose(mut lp, "agent:fake-acp-hs", AGENT_DEFAULT_MODEL).is_ok()
+            let ch = std.sync.Channel.new<LoopEvent>(256u64)
+            let sink = ch.sink()
+            let res = agent.run_turn(mut lp, "go", sink, config.Mode.Ask)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move ch)
+            AgentChat.close(move agent)
+            assert res.outcome == TurnOutcome.Done
+            assert res.text.contains("\"hs_list_ok\": true")
+            assert res.text.contains("\"hs_has_agent\": true")
+            assert res.text.contains("\"start_ok\": true")
+            assert res.text.contains("started sa-")
+            assert !res.text.contains("coordinator is not running")
+            close_loop_session(move lp)
+        }
+    }
+}
+
+priv fn hcm_acp_secret_stderr_fixture(root: str, id: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.join(root, "connectors"), id)
+    std.sys.Fs.make_dir_all(dir)?
+    let run = std.path.join(dir, "fake_acp_err")
+    ou_write_exec(run, """
+#!/bin/sh
+echo "safe diagnostic line" >&2
+echo "api_key=sk-supersecretvalue999" >&2
+echo "Authorization: Bearer eyJsecretjwtvalue" >&2
+exit 1
+""")?
+    std.sys.write_text(std.path.join(dir, "connector.toml"), """
+[connector]
+id = "${id}"
+program = "${run}"
+speaks = "acp"
+start = []
+resume = []
+enabled = true
+""")?
+}
+
+test "Fix 4: ACP stderr redacts secret lines matching jsonl filter" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Approver.RecordDeny, desktop.Backend.Platform, transport.Transport.Fake, wire.MediaSource.Empty, tools.VirtualFiles.Empty } {
+        provide { std.os.Libc, std.sys.Env.Snapshot } {
+            let root = ou_new_root("acpsec")?
+            defer ou_rm_tree(root)
+            hcm_acp_secret_stderr_fixture(root, "fake-acp-err")?
+            let (lp, _) = make_loop(root, std.path.join(root, "sessions"), .Ask, [], 10u64)?
+            let src = AgentSources {
+                cwd: root.clone(),
+                connectors_dir: .Some(std.path.join(root, "connectors")),
+                accounts_root: .Some(std.path.join(root, "accounts")),
+                guide: .Some("GUIDE\n"),
+                mcp_command: .Some("/fake/bloodrun"),
+            }
+            let agent = AgentChat.new(src)
+            assert agent.choose(mut lp, "agent:fake-acp-err", AGENT_DEFAULT_MODEL).is_ok()
+            let ch = std.sync.Channel.new<LoopEvent>(256u64)
+            let sink = ch.sink()
+            let res = agent.run_turn(mut lp, "fail", sink, config.Mode.Ask)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move ch)
+            AgentChat.close(move agent)
+            match res.outcome {
+                TurnOutcome.Failed { message } => {
+                    assert message.contains("[hidden]")
+                    assert !message.contains("sk-supersecretvalue999")
+                    assert !message.contains("eyJsecretjwtvalue")
+                },
+                _ => assert false,
+            }
+            close_loop_session(move lp)
+        }
+    }
+}
