@@ -1,0 +1,409 @@
+namespace app
+
+// A fixture agent program logs how it was started, its process id and every
+// message it was given.
+
+priv fn hc_connector(root: str, id: str, extra: str = "", program: str = "") -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(std.path.join(root, "connectors"), id)
+    std.sys.Fs.make_dir_all(dir)?
+    let run = std.path.join(dir, "fixture")
+    let dollar = "\u{24}"
+    ou_write_exec(run, """
+#!/bin/sh
+echo "start ${dollar}*" >> '${root}/starts'
+echo ${dollar}${dollar} >> '${root}/pids'
+session="sess-${dollar}${dollar}"
+if [ "${dollar}1" = "--resume" ]; then
+  session="${dollar}2"
+  if [ -f '${root}/fail_resume' ]; then exit 1; fi
+fi
+while IFS= read -r line; do
+  case "${dollar}line" in
+    *'"cancel"'*) printf '%s\n' '{"type":"Done","cancelled":true}' ;;
+    *'"reply"'*)
+      printf '%s\n' '{"type":"TextDelta","text":"answered"}' '{"type":"Done","reason":"end_turn"}' ;;
+    *)
+      printf '%s\n' "${dollar}line" >> '${root}/got'
+      printf '{"type":"Session","id":"%s"}\n' "${dollar}session"
+      case "${dollar}line" in
+        *PERMISSION*) printf '%s\n' '{"type":"Approval","id":"p1","tool":"write","input":{"path":"note"},"description":"Write a note"}' ;;
+        *HOLD*) : > '${root}/waiting' ;;
+        *) printf '%s\n' '{"type":"ThinkDelta","text":"secret-thought"}' '{"type":"TextDelta","text":"agent reply"}' '{"type":"Done","reason":"end_turn"}' ;;
+      esac ;;
+  esac
+done
+""")?
+    std.sys.write_text(std.path.join(dir, "connector.toml"), """
+[connector]
+id = "${id}"
+program = "${if program.is_empty() { run } else { program }}"
+speaks = "jsonl"
+start = []
+resume = ["--resume", "{session}"]
+${extra}
+""")?
+    std.sys.write_text(std.path.join(dir, "map.lua"), """
+function map(line) return line end
+function prompt(text) return {type='prompt',text=text} end
+function cancel() return {type='cancel'} end
+function approval(id, allow, why) return {type='reply',id=id,allow=allow,why=why} end
+""")?
+}
+
+priv fn hc_sources(root: str) -> AgentSources {
+    AgentSources {
+        cwd: root.clone(),
+        connectors_dir: .Some(std.path.join(root, "connectors")),
+        accounts_root: .Some(std.path.join(root, "accounts")),
+        guide: .Some("GUIDE\n"),
+    }
+}
+
+priv fn hc_resources(root: str) -> SessionResources needs { std.sys.Fs, std.sys.Env } {
+    let home = std.path.join(root, "home")
+    let mem = context.MemoryOptions { home: home.clone(), xdg_config_home: "", project: root.clone(), trusted: false, max_bytes: 1024u64 }
+    let skills = context.SkillOptions { home: home.clone(), project: root.clone(), trusted: false, max_listing_bytes: 1024u64, max_description: 100u64, max_skill_bytes: 1024u64 }
+    SessionResources { catalog: context.discover(skills.clone()), memory: context.load(mem.clone()), memory_opts: mem.clone(), skill_opts: skills.clone(), frozen_system: "sys".clone(), warnings: [] }
+}
+
+/// A chat with no API provider at all.
+priv fn hc_loop(root: str) -> Loop needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { session.Error } {
+    let data = std.path.join(root, "data")
+    let settings = config.Settings.defaults()
+    let cache = provider.LimitCache.new("")
+    let (prov, model) = agent_only_model(settings.clone(), cache.clone())
+    let sess = session.Store.new(data).create("", root)?
+    build_loop(settings, root.clone(), data, prov, model, .None, cache, move sess, 4u64, false, 64u64, hc_resources(root), .None, [], .None, false, false, false, .Some(([], [])))
+}
+
+priv fn hc_drop_slot(move slot: Option<Loop>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move slot {
+        .Some(l) => close_loop_session(move l),
+        .None => {},
+    }
+}
+
+priv fn hc_turn(mut agent: AgentChat, mut lp: Loop, text: str) -> (TurnResult, Vec<str>) needs { Approver, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, tools.VirtualFiles } {
+    let ch = std.sync.Channel.new<LoopEvent>(256u64)
+    let sink = ch.sink()
+    let result = agent.run_turn(mut lp, text, sink, config.Mode.Ask)
+    let notices: Vec<str> = []
+    while ch.try_recv() is .Ok(ev) {
+        if ev is LoopEvent.Notice { text: n } { notices.push(n.clone()) }
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move ch)
+    (result, notices)
+}
+
+/// The text of every message the program was given.
+priv fn hc_got(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(std.path.join(root, "got")) ?? ""
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let v = agents.json_value_of_str(line) catch { _ => continue }
+        if plugin.Value.get(v, "text") is .Some(.Str(t)) { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn hc_lines(root: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for line in (std.sys.Fs.read_text(std.path.join(root, name)) ?? "").lines() {
+        out.push(line.clone())
+    }
+    out
+}
+
+priv fn hc_no_process(root: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    for line in hc_lines(root, "pids") {
+        let pid = std.num.parse_u64(line.trim()) catch { _ => continue }
+        if ou_pid_alive(pid) { return false }
+    }
+    true
+}
+
+priv fn hc_user_texts(lp: Loop) -> Vec<str> needs { std.sys.Fs } fails { session.Error } {
+    let out: Vec<str> = []
+    for e in lp.store_session.entries()? {
+        if e.kind is core.EntryKind.User { blocks } {
+            for b in blocks {
+                if b is core.Block.Text { text } { out.push(text.clone()) }
+            }
+        }
+    }
+    out
+}
+
+test "picker lists agents with their state and starts nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("br-hc-rows-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path().clone())?
+        hc_connector(root, "claude-code")?
+        hc_connector(root, "off-agent", "enabled = false")?
+        hc_connector(root, "gone", "", std.path.join(root, "no-such-program"))?
+        let rows: Vec<bloodrun_tui.ModelEntry> = []
+        add_agent_entries(mut rows, hc_sources(root), "agent:claude-code", [AgentModel { id: "big", name: "Big" }], "agent:claude-code", "big")
+        let shown: Vec<str> = []
+        for r in rows {
+            shown.push("${r.provider}|${r.name}|${r.id}|${r.harness_status}|${r.harness_ready}|${r.active}")
+        }
+        assert shown == [
+            "agent:claude-code|Claude Code|default|installed|true|false",
+            "agent:claude-code|Claude Code|big|installed|true|true",
+            "agent:gone|gone|default|not installed|false|false",
+            "agent:off-agent|off-agent|default|off|false|false",
+            "|Add an agent|add-agent||true|false",
+        ]
+        assert rows[rows.len() - 1u64].add_harness
+        assert !std.sys.Fs.exists(std.path.join(root, "starts"))?
+    }
+}
+
+test "an agent chat works with no API provider and sends only what is new" {
+    provide { std.sys.Host, Approver.Headless, tools.VirtualFiles.Empty, wire.MediaSource.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("br-hc-switch-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path().clone())?
+        hc_connector(root, "fix")?
+        let lp = hc_loop(root)?
+        defer close_loop_session(move lp)
+        let agent = AgentChat.new(hc_sources(root))
+        defer AgentChat.close(move agent)
+
+        // Choosing starts and sends nothing.
+        assert agent.choose(mut lp, "agent:fix", "default") == .Ok("fix")
+        assert !std.sys.Fs.exists(std.path.join(root, "starts"))?
+        assert chat_agent(lp.store_session) == .Some(("agent:fix", "default"))
+        assert lp.store_session.entry(0u64)?.kind == core.EntryKind.Model { provider: "fix", model: "default" }
+
+        let (first, _) = hc_turn(mut agent, mut lp, "hello")
+        assert first.outcome == .Done && first.text == "agent reply"
+        assert first.turn_cost.is_none() && first.session_cost.is_none()
+        assert hc_got(root) == ["GUIDE\n\nhello"]
+        assert hc_user_texts(lp)? == ["hello"]
+        assert lp.store_session.meta.title == "hello"
+
+        let (second, _) = hc_turn(mut agent, mut lp, "again")
+        assert second.outcome == .Done
+        assert hc_got(root)[1] == "again"
+        assert hc_lines(root, "starts").len() == 1u64
+
+        // Over to our own model: the program closes, its turns are in the chat.
+        assert agent.use_api(lp.store_session) == .Ok(())
+        assert chat_agent(lp.store_session).is_none()
+        assert hc_no_process(root)
+        let api = provider.Provider.from_config("p", config.Provider { wire: core.Wire.AnthropicMessages, url: "http://127.0.0.1:1/v1", key: "" })
+        let (api_model, _, _) = build_model(config.Settings.defaults(), provider.LimitCache.new(""), api.clone(), "p", "claude-x", 0u64)
+        lp.ctx.set_model(api_model)
+        let entries = load_effective_entries(lp.store_session)?
+        let built = lp.ctx.preview(entries.view_of(), 0u64)?
+        assert built.body.contains("hello") && built.body.contains("agent reply")
+        assert !built.body.contains("secret-thought")
+
+        let _ = session.Session.add(mut lp.store_session, core.EntryKind.User { blocks: [core.Block.Text { text: "api question" }] })?
+        let _ = session.Session.add(mut lp.store_session, core.EntryKind.Assistant { blocks: [core.Block.Text { text: "api answer" }] })?
+
+        // Back again: the saved session continues and gets only what it missed.
+        assert agent.choose(mut lp, "agent:fix", "default").is_ok()
+        let cursors = lp.store_session.load_harness_cursors()?
+        let cursor = cursors.get("fix")?
+        let missed = context.build_handoff_context(load_effective_entries(lp.store_session)?, .Some(cursor.last_entry_id.clone()), [], context.handoff_default_max_bytes())
+        assert missed.contains("User: api question") && missed.contains("Assistant: api answer")
+        assert !missed.contains("hello")
+        let (third, notices) = hc_turn(mut agent, mut lp, "back")
+        assert third.outcome == .Done && notices.is_empty()
+        assert hc_got(root)[2] == context.with_handoff(missed, "back")
+        assert hc_lines(root, "starts")[1] == "start --resume ${cursor.backend_session_id}"
+
+        // Quit and reopen: resumed, and nothing to repeat.
+        agent.stop()
+        assert hc_no_process(root)
+        let (fourth, _) = hc_turn(mut agent, mut lp, "once more")
+        assert fourth.outcome == .Done
+        assert hc_got(root)[3] == "once more"
+
+        agent.stop()
+        assert hc_no_process(root)
+    }
+}
+
+test "a failed resume starts fresh with the whole handoff and one notice" {
+    provide { std.sys.Host, Approver.Headless, tools.VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("br-hc-resume-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path().clone())?
+        hc_connector(root, "fix")?
+        let lp = hc_loop(root)?
+        defer close_loop_session(move lp)
+        let agent = AgentChat.new(hc_sources(root))
+        defer AgentChat.close(move agent)
+        assert agent.choose(mut lp, "agent:fix", "default").is_ok()
+        let (first, _) = hc_turn(mut agent, mut lp, "hello")
+        assert first.outcome == .Done
+        agent.stop()
+        std.sys.write_text(std.path.join(root, "fail_resume"), "")?
+        let block = context.build_handoff_context(load_effective_entries(lp.store_session)?, .None, [], context.handoff_default_max_bytes())
+        let (second, notices) = hc_turn(mut agent, mut lp, "next")
+        assert second.outcome == .Done && second.text == "agent reply"
+        assert notices == ["Could not continue the earlier fix session, so it starts a new one with a summary of this chat."]
+        let got = hc_got(root)
+        assert got[got.len() - 1u64] == context.with_handoff("GUIDE", context.with_handoff(block, "next"))
+        assert hc_user_texts(lp)? == ["hello", "next"]
+        agent.stop()
+        assert hc_no_process(root)
+    }
+}
+
+test "an agent turn can be cancelled and asks before writing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("br-hc-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path().clone())?
+        hc_connector(root, "fix")?
+        let lp = hc_loop(root)?
+        defer close_loop_session(move lp)
+        let agent = AgentChat.new(hc_sources(root))
+        defer AgentChat.close(move agent)
+        assert agent.choose(mut lp, "agent:fix", "default").is_ok()
+        let waiting = std.path.join(root, "waiting")
+        let outcome: TurnOutcome = .Done
+        provide { Approver.Headless } {
+            scope {
+                let token = std.tasks.scope_token()
+                let watcher = fork { cancel_when_exists(token, waiting) }
+                let (r, _) = hc_turn(mut agent, mut lp, "HOLD")
+                outcome = r.outcome
+                let _ = std.tasks.Task.join(move watcher)
+            }
+        }
+        assert outcome == .Cancelled
+
+        let ap = scripted_approver_with_modes(config.Mode.Ask, [.Deny], [.None])
+        defer std.sync.Shared.release_mutex(move ap)
+        provide { Approver.Scripted(ap) } {
+            let (r, notices) = hc_turn(mut agent, mut lp, "PERMISSION")
+            assert r.outcome == .Done && r.text == "answered"
+            assert notices == ["Permission denied."]
+        }
+        assert scripted_approver_asked(ap) == 1u64
+        agent.stop()
+        assert hc_no_process(root)
+    }
+}
+
+test "undo makes the agent start over and says files stay changed" {
+    provide { std.sys.Host, Approver.Headless, tools.VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("br-hc-undo-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path().clone())?
+        hc_connector(root, "fix")?
+        let lp = hc_loop(root)?
+        defer close_loop_session(move lp)
+        let agent = AgentChat.new(hc_sources(root))
+        defer AgentChat.close(move agent)
+        assert agent.choose(mut lp, "agent:fix", "default").is_ok()
+        let (first, _) = hc_turn(mut agent, mut lp, "hello")
+        assert first.outcome == .Done
+        assert agent_undo_note(lp.store_session).is_none()
+        let outcome = undo_run(mut lp, "undo", UndoChoice.Auto, "", "")
+        assert outcome is .Done { .. }
+        let note = agent_undo_note(lp.store_session) ?? ""
+        assert note.starts_with("Undo does not restore files that fix changed.")
+        let (second, _) = hc_turn(mut agent, mut lp, "other")
+        assert second.outcome == .Done
+        assert hc_got(root)[1] == "GUIDE\n\nother"
+        let starts = hc_lines(root, "starts")
+        assert starts.len() == 2u64 && starts[1].trim() == "start"
+        agent.stop()
+        assert hc_no_process(root)
+    }
+}
+
+test "a damaged cursor file opens as an ordinary chat and can be chosen again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("br-hc-damaged-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path().clone())?
+        hc_connector(root, "fix")?
+        let lp = hc_loop(root)?
+        defer close_loop_session(move lp)
+        let agent = AgentChat.new(hc_sources(root))
+        defer AgentChat.close(move agent)
+        let file = std.path.join(std.path.join(std.path.join(root, "data"), "sessions"), "${lp.store_session.meta.id}.harness.json")
+        std.sys.write_text(file, "{ not json")?
+        assert chat_agent(lp.store_session).is_none()
+        assert agent.choose(mut lp, "agent:fix", "default").is_ok()
+        assert chat_agent(lp.store_session) == .Some(("agent:fix", "default"))
+        assert agent.choose(mut lp, "agent:nothing", "default") == .Err("nothing is not set up any more.")
+    }
+}
+
+test "a new chat and reopening a chat keep the agent without a provider" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("br-hc-jobs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path().clone())?
+        let data = std.path.join(root, "data")
+        hc_connector(root, "fix")?
+        let lp = hc_loop(root)?
+        let agent = AgentChat.new(hc_sources(root))
+        let chosen = agent.choose(mut lp, "agent:fix", "default")
+        AgentChat.close(move agent)
+        let old = lp.store_session.meta.id.clone()
+        let store = session.Store.new(data)
+        let slot: Option<Loop> = .Some(move lp)
+        defer hc_drop_slot(move slot)
+        assert chosen.is_ok()
+        let inbox = std.sync.Shared.new_mutex<OrchToolInbox>(OrchToolInbox {})
+        defer std.sync.Shared.release_mutex(move inbox)
+        let settings = config.Settings.defaults()
+        let cache = provider.LimitCache.new("")
+        let made = new_chat_job(mut slot, settings.clone(), cache.clone(), data.clone(), root.clone(), store.clone(), 4u64, hc_resources(root), [], false, false, inbox.share())
+        let .SessionOpened { id, provider, .. } = made else { assert false; return }
+        assert provider.is_empty() && id != old
+        hc_drop_slot(std.mem.replace(mut slot, .None))
+        let fresh = store.open(id.clone())?
+        let count = fresh.count()
+        session.Session.close(move fresh)
+        assert count == 0u64
+        assert saved_chat_has_agent(store.clone(), id)
+        // Reopen the first chat with nothing loaded at all.
+        let back = open_chat_job(mut slot, settings, cache, data.clone(), root.clone(), store.clone(), old.clone(), root.clone(), 4u64, hc_resources(root), [], false, false, inbox.share())
+        let .SessionOpened { id: opened, note, .. } = back else { assert false; return }
+        assert opened == old && note.is_empty()
+        match move std.mem.replace(mut slot, .None) {
+            .Some(l) => {
+                let active = chat_agent(l.store_session)
+                close_loop_session(move l)
+                assert active == .Some(("agent:fix", "default"))
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "another model of the same agent keeps its session and sends no handoff" {
+    provide { std.sys.Host, Approver.Headless, tools.VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("br-hc-model-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(tmp.path().clone())?
+        hc_connector(root, "fix", "[model]\noption = [\"--model\", \"{model}\"]")?
+        let lp = hc_loop(root)?
+        defer close_loop_session(move lp)
+        let agent = AgentChat.new(hc_sources(root))
+        defer AgentChat.close(move agent)
+        assert agent.choose(mut lp, "agent:fix", "default").is_ok()
+        let (first, _) = hc_turn(mut agent, mut lp, "hello")
+        assert first.outcome == .Done
+        assert agent.choose(mut lp, "agent:fix", "small") == .Ok("fix/small")
+        let (second, notices) = hc_turn(mut agent, mut lp, "again")
+        assert second.outcome == .Done && notices.is_empty()
+        assert hc_got(root)[1] == "again"
+        let starts = hc_lines(root, "starts")
+        assert starts[starts.len() - 1u64].contains("--resume sess-") && starts[starts.len() - 1u64].contains("--model small")
+        agent.stop()
+        assert hc_no_process(root)
+    }
+}

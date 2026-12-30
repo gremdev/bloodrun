@@ -73,6 +73,29 @@ pub fn HarnessSession.set_model(mut hs: HarnessSession, model: Option<str>) need
     harness_resume(mut hs, true, model)?
 }
 
+pub fn HarnessSession.is_live(mut hs: HarnessSession) -> bool needs { std.sys.Process } {
+    hs.driver.is_live()
+}
+
+/// Models the running agent says it offers.
+pub fn HarnessSession.models(hs: HarnessSession) -> Vec<AgentModel> {
+    let out: Vec<AgentModel> = []
+    if hs.speaks == .Acp {
+        for m in agents.AcpDriver.models(hs.driver) {
+            out.push(AgentModel { id: m.id.clone(), name: m.name.clone() })
+        }
+    }
+    out
+}
+
+/// Change the model, on the running session when the program allows it.
+pub fn HarnessSession.change_model(mut hs: HarnessSession, model: Option<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { HarnessError } {
+    if hs.speaks == .Acp && model is .Some(m) && hs.driver.is_live() {
+        if (try agents.AcpDriver.set_model(mut hs.driver, m.clone())) is .Ok(_) { return }
+    }
+    harness_resume(mut hs, true, model)?
+}
+
 pub fn HarnessSession.close(move hs: HarnessSession) needs { std.sys.Process, std.sys.Fs } {
     let HarnessSession { driver, .. } = move hs
     agents.JsonlDriver.close(move driver)
@@ -105,6 +128,8 @@ priv struct HarnessTurn {
     cancelled: bool = false
     text: Vec<str> = []
     tool_count: u64 = 0u64
+    /// Keep a failure that came before any output back from the screen.
+    hold_failure: bool = false
 }
 
 priv fn harness_collect_ids(mut t: HarnessTurn, store: session.Session) needs { std.sys.Fs } fails { session.Error } {
@@ -172,8 +197,20 @@ priv fn harness_tool_name(name: str) -> str {
         "grep" | "search" | "grep_search" | "rg" => "grep",
         "webfetch" | "web_fetch" | "fetch" | "read_url_content" => "web_fetch",
         "websearch" | "web_search" | "search_web" => "web_search",
-        _ => name.clone(),
+        _ => harness_safe_name(name),
     }
+}
+
+// Saved calls are sent back to API models, which refuse other characters.
+priv fn harness_safe_name(name: str) -> str {
+    let out = ""
+    for i in 0u64..std.num.min(name.len(), 64u64) {
+        let b = name.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    if out.is_empty() { out.push("tool") }
+    out
 }
 
 priv fn harness_tool_args(name: str, args: str) -> str {
@@ -256,6 +293,7 @@ priv fn harness_core(mut t: HarnessTurn, ev: core.Event, sink: std.sync.Sink<Loo
         .Failed { message } => {
             if t.failed.is_empty() {
                 t.failed = if message.is_empty() { "The external agent failed." } else { agents.lead_cap_text(message, 240u64) }
+                if t.hold_failure && t.blocks.is_empty() && t.pending_text.is_empty() { return .None }
                 t.emitted_failure = true
                 return .Some(core.Event.Failed { message: t.failed.clone() })
             }
@@ -269,7 +307,7 @@ priv fn harness_approval(mut d: agents.JsonlDriver, mut t: HarnessTurn, a: agent
     let pending = agents.JsonlDriver.pending_approvals(d)
     if !pending.contains(a) { return }
     let now = Approver.mode() ?? mode
-    let name = if a.tool.is_empty() { "External tool" } else { harness_tool_name(a.tool) }
+    let name = if a.tool.is_empty() { "External_tool" } else { harness_tool_name(a.tool) }
     if harness_call_index(t, a.tool_use_id) is .Some(i) {
         if t.calls[i].args.is_empty() || (!t.calls[i].args_shown && a.args != "{}") {
             t.calls[i].args = [a.args.clone()]
@@ -414,11 +452,14 @@ priv fn harness_stream(mut hs: HarnessSession, mut t: HarnessTurn, sink: std.syn
 }
 
 /// Save what the user typed; send the separate prompt to the external agent.
+/// `save_user` is false when the message is already saved. With `hold_failure`,
+/// a program that stopped without any output is not reported to the screen, so
+/// the caller can try again.
 pub fn HarnessSession.run_turn(
     mut hs: HarnessSession, mut store: session.Session, user_text: str, sent_text: str,
-    sink: std.sync.Sink<LoopEvent>, mode: config.Mode,
+    sink: std.sync.Sink<LoopEvent>, mode: config.Mode, save_user: bool = true, hold_failure: bool = false,
 ) -> TurnResult needs { Approver, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
-    let t = HarnessTurn {}
+    let t = HarnessTurn { hold_failure }
     let steps = 0u64
     let ready: Result<(), HarnessError> = try {
         if !std.tasks.scope_cancelled() && !hs.driver.is_live() { harness_resume(mut hs, false, .None)? }
@@ -429,7 +470,9 @@ pub fn HarnessSession.run_turn(
         .Ok(_) => {
             let saved: Result<(), session.Error> = try {
                 harness_collect_ids(mut t, store)?
-                let _ = store.add(core.EntryKind.User { blocks: [core.Block.Text { text: user_text.clone() }] })?
+                if save_user {
+                    let _ = store.add(core.EntryKind.User { blocks: [core.Block.Text { text: user_text.clone() }] })?
+                }
             }
             if saved.is_err() { t.failed = "Could not save the user message." }
         },
@@ -463,7 +506,8 @@ pub fn HarnessSession.run_turn(
         }
     }
     let outcome: TurnOutcome = if t.cancelled { .Cancelled } else if !t.failed.is_empty() { .Failed { message: t.failed.clone() } } else { .Done }
-    if outcome is .Failed { message } && !t.emitted_failure {
+    let held = t.hold_failure && t.blocks.is_empty() && !hs.driver.is_live()
+    if outcome is .Failed { message } && !t.emitted_failure && !held {
         harness_emit(sink, LoopEvent.Core(core.Event.Failed { message: message.clone() }))
     }
     let cost: Option<f64> = if t.usage is .Some(u) { u.cost } else { .None }

@@ -1,0 +1,556 @@
+namespace app
+
+// Chats driven by an external agent program: the picker rows, choosing one,
+// running a turn (open or resume, hand over what it has not seen, remember its
+// session) and closing the program.
+
+pub const AGENT_PREFIX: str = "agent:"
+/// The model value for "whatever the agent uses by default".
+pub const AGENT_DEFAULT_MODEL: str = "default"
+
+/// Where agent programs and their accounts are looked up.
+pub struct AgentSources {
+    pub cwd: str
+    /// A trusted project folder whose `connectors/` may be used; else empty.
+    pub repo_root: str = ""
+    pub connectors_dir: Option<str> = .None
+    pub accounts_root: Option<str> = .None
+    /// The note for a fresh session; `.None` builds it from the user's setup.
+    pub guide: Option<str> = .None
+}
+
+/// A model a running agent says it can use.
+pub struct AgentModel {
+    pub id: str
+    pub name: str
+}
+
+priv linear struct LiveAgent {
+    hs: HarnessSession
+    chat_id: str
+    key: str
+    model: str
+    /// The last entry the program has seen; `.None` until it was sent a message.
+    seen: Option<str>
+}
+
+/// The one agent program this screen may have running.
+pub linear struct AgentChat {
+    priv src: AgentSources
+    priv live: Option<LiveAgent>
+}
+
+pub fn AgentChat.new(src: AgentSources) -> AgentChat {
+    AgentChat { src: src.clone(), live: .None }
+}
+
+priv fn close_live(move l: LiveAgent) needs { std.sys.Process, std.sys.Fs } {
+    let LiveAgent { hs, chat_id: _, key: _, model: _, seen: _ } = move l
+    HarnessSession.close(move hs)
+}
+
+priv fn AgentChat.keep(mut c: AgentChat, move l: LiveAgent) needs { std.sys.Process, std.sys.Fs } {
+    match move std.mem.replace(mut c.live, .Some(move l)) {
+        .Some(prev) => close_live(move prev),
+        .None => {},
+    }
+}
+
+/// Close the running program, if any.
+pub fn AgentChat.stop(mut c: AgentChat) needs { std.sys.Process, std.sys.Fs } {
+    match move std.mem.replace(mut c.live, .None) {
+        .Some(l) => close_live(move l),
+        .None => {},
+    }
+}
+
+pub fn AgentChat.close(move c: AgentChat) needs { std.sys.Process, std.sys.Fs } {
+    let AgentChat { src: _, live } = move c
+    match move live {
+        .Some(l) => close_live(move l),
+        .None => {},
+    }
+}
+
+/// Models the running agent advertises, with the provider name they belong to.
+pub fn AgentChat.models(mut c: AgentChat) -> (str, Vec<AgentModel>) needs { std.sys.Process, std.sys.Fs } {
+    let provider_name = ""
+    let out: Vec<AgentModel> = []
+    match move std.mem.replace(mut c.live, .None) {
+        .Some(l) => {
+            provider_name = "${AGENT_PREFIX}${l.key}"
+            out = l.hs.models()
+            c.keep(move l)
+        },
+        .None => {},
+    }
+    (provider_name, out)
+}
+
+pub fn is_agent_provider(provider: str) -> bool {
+    provider.starts_with(AGENT_PREFIX)
+}
+
+pub fn agent_display_name(id: str) -> str {
+    match id {
+        "claude-code" => "Claude Code",
+        "opencode" => "OpenCode",
+        "antigravity" => "Antigravity",
+        "codex" => "Codex",
+        "pi" => "Pi",
+        _ => id.clone(),
+    }
+}
+
+/// "connector" or "connector:account" split into its parts.
+priv fn split_agent_key(key: str) -> (str, Option<str>) {
+    let colon = key.find(":") ?? return (key.clone(), .None)
+    (key[0u64..colon].clone(), .Some(key[colon + 1u64..key.len()].clone()))
+}
+
+priv fn agent_shown(key: str) -> str {
+    let (id, account) = split_agent_key(key)
+    match account {
+        .Some(a) => "${agent_display_name(id)} (${a})",
+        .None => agent_display_name(id),
+    }
+}
+
+/// What the top and bottom of the screen call the active agent.
+pub fn agent_label(provider: str, model: str) -> str {
+    let shown = if is_agent_provider(provider) { agent_shown(provider[AGENT_PREFIX.len()..provider.len()]) } else { provider.clone() }
+    if model.is_empty() || model == AGENT_DEFAULT_MODEL { shown } else { "${shown}/${model}" }
+}
+
+priv fn agent_connectors(src: AgentSources) -> Vec<agents.LoadedConnector> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let cfg = OrchConfig {
+        repo_root: src.repo_root.clone(),
+        graph_dir: "",
+        sock_dir: "",
+        title: "",
+        connectors_dir: src.connectors_dir.clone(),
+        lead_agent: "builtin",
+        step_approval: agents.StepApproval.Ask,
+        max_workers: 1u64,
+        host_handles_open: true,
+    }
+    let (loaded, _) = orch_scan_connectors(cfg)
+    loaded
+}
+
+priv fn agent_accounts(src: AgentSources) -> Option<agents.AccountStore> needs { std.sys.Env, std.sys.Fs } {
+    match src.accounts_root {
+        .Some(root) => .Some(agents.AccountStore.new(root)),
+        .None => match try agents.AccountStore.from_env() {
+            .Ok(st) => .Some(st),
+            .Err(_) => .None,
+        },
+    }
+}
+
+/// The connector behind a key, when it can be started now.
+priv fn agent_connector(src: AgentSources, key: str) -> Result<agents.LoadedConnector, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (id, _) = split_agent_key(key)
+    let name = agent_display_name(id)
+    for l in agent_connectors(src) {
+        if l.connector.id != id { continue }
+        if !l.connector.enabled { return .Err("${name} is switched off.") }
+        if l.connector.speaks == agents.Speaks.Screen { return .Err("${name} cannot be used in a chat.") }
+        if !orch_program_installed(l.connector.program) { return .Err("${name} is not installed.") }
+        return .Ok(l.clone())
+    }
+    .Err("${name} is not set up any more.")
+}
+
+priv fn agent_row(provider_name: str, name: str, model: str, connector: str, account: str, status: str, ready: bool, custom: bool) -> bloodrun_tui.ModelEntry {
+    bloodrun_tui.ModelEntry {
+        id: model.clone(),
+        name: name.clone(),
+        provider: provider_name.clone(),
+        limits: unknown_limits(),
+        price: .None,
+        modalities: .None,
+        tools: .None,
+        provider_label: name.clone(),
+        harness: connector.clone(),
+        harness_account: account.clone(),
+        harness_status: status.clone(),
+        harness_ready: ready,
+        harness_custom: custom,
+    }
+}
+
+priv fn unknown_limits() -> core.Limits {
+    core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 }
+}
+
+/// Add the agent rows and the "Add an agent" row to the model list. Nothing is
+/// started and no status command is run.
+pub fn add_agent_entries(
+    mut out: Vec<bloodrun_tui.ModelEntry>,
+    src: AgentSources,
+    live_provider: str,
+    live_models: [AgentModel],
+    current_provider: str,
+    current_model: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let store = agent_accounts(src)
+    for l in agent_connectors(src) {
+        let c = l.connector.clone()
+        if c.speaks == agents.Speaks.Screen { continue }
+        let installed = orch_program_installed(c.program)
+        let accounts: Vec<(str, str)> = []
+        if store is .Some(st) {
+            if (try agents.AccountStore.list(st.clone(), c.clone())) is .Ok(list) {
+                for a in list {
+                    if !a.half_removed {
+                        accounts.push((if a.is_default { "" } else { a.name.clone() }, a.status.clone()))
+                    }
+                }
+            }
+        }
+        if accounts.is_empty() {
+            accounts.push(("", ""))
+        }
+        for (account, cached) in accounts {
+            let key = session.harness_key(c.id.clone(), if account.is_empty() { .None } else { .Some(account.clone()) })
+            let provider_name = "${AGENT_PREFIX}${key}"
+            let status = if !c.enabled { "off" } else if !installed { "not installed" } else if orch_signed_in_text(cached) { "signed in" } else { "installed" }
+            let name = agent_shown(key)
+            let ready = c.enabled && installed
+            let custom = agents.is_custom_connector(l.clone())
+            out.push(agent_row(provider_name.clone(), name.clone(), AGENT_DEFAULT_MODEL, c.id.clone(), account.clone(), status.clone(), ready, custom))
+            if provider_name == live_provider {
+                for m in live_models {
+                    if m.id.is_empty() || m.id == AGENT_DEFAULT_MODEL { continue }
+                    out.push(agent_row(provider_name.clone(), name.clone(), m.id.clone(), c.id.clone(), account.clone(), status.clone(), ready, custom))
+                }
+            }
+        }
+    }
+    for e in mut out {
+        if is_agent_provider(e.provider.clone()) {
+            e.active = e.provider == current_provider && e.id == current_model
+        }
+    }
+    let add = agent_row("", "Add an agent", "add-agent", "", "", "", true, false)
+    add.add_harness = true
+    out.push(add)
+}
+
+/// The agent this chat uses, as (provider name, model).
+pub fn chat_agent(sess: session.Session) -> Option<(str, str)> needs { std.sys.Fs } {
+    match try session.Session.active_harness(sess) {
+        .Ok(pair) => {
+            let (key, model) = pair
+            if key.is_empty() {
+                .None
+            } else {
+                .Some(("${AGENT_PREFIX}${key}", if model.is_empty() { AGENT_DEFAULT_MODEL.clone() } else { model.clone() }))
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Whether the saved chat with this id is driven by an agent.
+pub fn saved_chat_has_agent(store: session.Store, id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if id.is_empty() { return false }
+    match try session.Store.open(store, id.clone()) {
+        .Ok(sess) => {
+            let found = chat_agent(sess).is_some()
+            session.Session.close(move sess)
+            found
+        },
+        .Err(_) => false,
+    }
+}
+
+/// The stand-in provider and model of a chat that has no API model.
+pub fn agent_only_model(settings: config.Settings, cache: provider.LimitCache) -> (provider.Provider, core.Model) needs { std.sys.Clock } {
+    let prov = provider.Provider.from_config("", config.Provider { wire: core.Wire.OpenAiChat, url: "", key: "" })
+    let (model, _, _) = build_model(settings, cache, prov.clone(), "", "", session.now_ms())
+    (prov, core.Model { limits: unknown_limits(), ..model })
+}
+
+/// Save the choice for this chat and note it in the transcript. Nothing is
+/// started or sent. Returns the label for the screen.
+pub fn AgentChat.choose(mut c: AgentChat, mut lp: Loop, provider_name: str, model: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if !is_agent_provider(provider_name) { return .Err("that is not an agent") }
+    let key = provider_name[AGENT_PREFIX.len()..provider_name.len()].clone()
+    if agent_connector(c.src, key) is .Err(why) { return .Err(why) }
+    let model = if model.is_empty() { AGENT_DEFAULT_MODEL.clone() } else { model.clone() }
+    match move std.mem.replace(mut c.live, .None) {
+        .Some(l) => {
+            if l.key == key && l.chat_id == lp.store_session.meta.id {
+                c.keep(move l)
+            } else {
+                close_live(move l)
+            }
+        },
+        .None => {},
+    }
+    let saved: Result<(), session.Error> = try {
+        session.Session.set_active_harness(lp.store_session, key.clone(), model.clone())?
+        let _ = session.Session.add(mut lp.store_session, core.EntryKind.Model { provider: agent_shown(key), model: model.clone() })?
+        if lp.model.provider.is_empty() {
+            session.Session.set_model(mut lp.store_session, agent_shown(key))?
+        }
+    }
+    match saved {
+        .Ok(_) => .Ok(agent_label(provider_name, model)),
+        .Err(e) => .Err(session.Error.message(e)),
+    }
+}
+
+/// Go back to our own model; the agent's saved session stays for later.
+pub fn AgentChat.use_api(mut c: AgentChat, sess: session.Session) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    c.stop()
+    if chat_agent(sess).is_none() { return .Ok(()) }
+    match try session.Session.set_active_harness(sess, "", "") {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(session.Error.message(e)),
+    }
+}
+
+priv fn has_entry_id(entries: [core.Entry], id: str) -> bool {
+    for e in entries {
+        if e.id == id { return true }
+    }
+    false
+}
+
+/// Files this chat's tool calls wrote or edited.
+priv fn chat_changed_files(entries: [core.Entry]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries {
+        let .Assistant { blocks } = e.kind else { continue }
+        for b in blocks {
+            if b is core.Block.ToolUse { id: _, name, args } && (name == "write" || name == "edit") {
+                let v = agents.json_value_of_str(args) catch { _ => continue }
+                if plugin.Value.get(v, "path") is .Some(.Str(p)) && !out.contains(p.clone()) {
+                    out.push(p.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What to say when an undo removed turns an agent took part in.
+pub fn agent_undo_note(sess: session.Session) -> Option<str> needs { std.sys.Fs } {
+    let active = load_effective_entries(sess) catch { _ => return .None }
+    let cursors = session.Session.load_harness_cursors(sess) catch { _ => return .None }
+    for key in cursors.keys_view() {
+        if cursors.lookup(key.clone()) is .Some(cur) && !has_entry_id(active.view_of(), cur.last_entry_id) {
+            return .Some("Undo does not restore files that ${agent_shown(key.clone())} changed. Check them yourself. Its next message starts a new session.")
+        }
+    }
+    .None
+}
+
+/// The message as typed, with attached and mentioned files spelled out.
+priv fn agent_prompt_text(mut lp: Loop, prompt: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, tools.VirtualFiles, Approver } {
+    let reg = match lp.attach_registry {
+        .Some(r) => r.share(),
+        .None => return prompt.clone(),
+    }
+    let blocks = build_user_blocks(mut lp.toolbox, reg, prompt, false, false)
+    AttachRegistry.release(reg)
+    let parts: Vec<str> = []
+    for b in blocks {
+        match b {
+            core.Block.Text { text } => parts.push(text.clone()),
+            core.Block.Media { .. } => parts.push("(the image was not sent)"),
+            _ => {},
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn agent_failed(message: str) -> TurnResult {
+    TurnResult { outcome: .Failed { message: message.clone() }, text: "", final_reason: .None, usage: .None, steps: 0 }
+}
+
+priv fn agent_cancelled() -> TurnResult {
+    TurnResult { outcome: .Cancelled, text: "", final_reason: .None, usage: .None, steps: 0 }
+}
+
+/// Keep the user's message when the program could not take it.
+priv fn save_unsent(mut lp: Loop, prompt: str) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try session.Session.add(mut lp.store_session, core.EntryKind.User { blocks: [core.Block.Text { text: prompt.clone() }] })
+}
+
+priv fn open_agent(src: AgentSources, key: str, model: str, session_id: Option<str>) -> HarnessSession needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { HarnessError } {
+    let loaded = match agent_connector(src, key) {
+        .Ok(l) => l,
+        .Err(why) => fail HarnessError.Driver { message: why },
+    }
+    let (_, account) = split_agent_key(key)
+    let (folder, why, _) = orch_account_dir_for(agent_accounts(src), loaded.connector, .Some(account ?? "default"))
+    if !why.is_empty() { fail HarnessError.Driver { message: why } }
+    HarnessSession.open(HarnessConfig {
+        loaded,
+        account_dir: folder,
+        model: if model == AGENT_DEFAULT_MODEL { .None } else { .Some(model.clone()) },
+        cwd: src.cwd.clone(),
+        session_id: session_id.clone(),
+    })?
+}
+
+priv fn harness_error_text(e: HarnessError) -> str {
+    match e {
+        .Driver { message } => agents.lead_cap_text(message, 240u64),
+        .ResumeFailed { message } => agents.lead_cap_text(message, 240u64),
+    }
+}
+
+priv fn resume_notice(key: str) -> str {
+    "Could not continue the earlier ${agent_shown(key)} session, so it starts a new one with a summary of this chat."
+}
+
+/// Open the program for this chat, resuming its saved session when possible.
+priv fn start_live(
+    src: AgentSources,
+    chat_id: str,
+    key: str,
+    model: str,
+    cursor: Option<session.HarnessCursor>,
+    sink: std.sync.Sink<LoopEvent>,
+) -> Result<LiveAgent, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if cursor is .Some(cur) && !cur.backend_session_id.is_empty() {
+        match try open_agent(src, key, model, .Some(cur.backend_session_id.clone())) {
+            .Ok(hs) => return .Ok(LiveAgent { hs, chat_id: chat_id.clone(), key: key.clone(), model: model.clone(), seen: .Some(cur.last_entry_id.clone()) }),
+            .Err(e) => {
+                if std.tasks.scope_cancelled() || e is HarnessError.Driver { .. } { return .Err(harness_error_text(e)) }
+                harness_emit(sink, LoopEvent.Notice { text: resume_notice(key) })
+            },
+        }
+    }
+    match try open_agent(src, key, model, .None) {
+        .Ok(hs) => .Ok(LiveAgent { hs, chat_id: chat_id.clone(), key: key.clone(), model: model.clone(), seen: .None }),
+        .Err(e) => .Err(harness_error_text(e)),
+    }
+}
+
+/// What the program gets: the note about this app on a new session, what it has
+/// not seen of the chat, then the user's message.
+priv fn agent_message(src: AgentSources, seen: Option<str>, entries: Vec<core.Entry>, text: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let files = chat_changed_files(entries.view_of())
+    let block = context.build_handoff_context(entries, seen.clone(), files, context.handoff_default_max_bytes())
+    let out = context.with_handoff(block, text)
+    if seen.is_none() {
+        let guide = match src.guide {
+            .Some(g) => g.clone(),
+            .None => bridge_guide(src.cwd.clone()),
+        }
+        out = context.with_handoff(guide.trim().clone(), out)
+    }
+    out
+}
+
+/// Run one turn with the chat's agent.
+pub fn AgentChat.run_turn(
+    mut c: AgentChat, mut lp: Loop, prompt: str, sink: std.sync.Sink<LoopEvent>, mode: config.Mode,
+) -> TurnResult needs { Approver, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, tools.VirtualFiles } {
+    let .Some((provider_name, model)) = chat_agent(lp.store_session) else { return agent_failed("No agent is chosen for this chat.") }
+    let key = provider_name[AGENT_PREFIX.len()..provider_name.len()].clone()
+    let chat_id = lp.store_session.meta.id.clone()
+    let _ = lp.persist_bang_notes()
+    let entries = load_effective_entries(lp.store_session) catch { e => return agent_failed(session.Error.message(e)) }
+    let cursors = session.Session.load_harness_cursors(lp.store_session) catch { e => return agent_failed(session.Error.message(e)) }
+    // A cursor that points at an undone entry is of no use.
+    let cursor: Option<session.HarnessCursor> = .None
+    if cursors.lookup(key.clone()) is .Some(cur) && has_entry_id(entries.view_of(), cur.last_entry_id) {
+        cursor = .Some(cur.clone())
+    }
+
+    match move std.mem.replace(mut c.live, .None) {
+        .Some(l) => {
+            let undone = match l.seen { .Some(id) => !has_entry_id(entries.view_of(), id), .None => false }
+            if l.chat_id != chat_id || l.key != key || undone {
+                close_live(move l)
+            } else if l.model == model {
+                c.keep(move l)
+            } else if (try l.hs.change_model(if model == AGENT_DEFAULT_MODEL { .None } else { .Some(model.clone()) })) is .Ok(_) {
+                l.model = model.clone()
+                c.keep(move l)
+            } else {
+                close_live(move l)
+            }
+        },
+        .None => {},
+    }
+
+    if !entries_have_user(entries.view_of()) {
+        name_agent_chat(mut lp.store_session, prompt)
+    }
+    let text = agent_prompt_text(mut lp, prompt)
+    let retried = false
+    let save_user = true
+    loop {
+        let l = match move std.mem.replace(mut c.live, .None) {
+            .Some(l) => l,
+            .None => match start_live(c.src, chat_id, key, model, if retried { .None } else { cursor.clone() }, sink) {
+                .Ok(l) => l,
+                .Err(why) => {
+                    if save_user { save_unsent(mut lp, prompt) }
+                    if std.tasks.scope_cancelled() { return agent_cancelled() }
+                    return agent_failed("Could not start ${agent_shown(key)}: ${why}")
+                },
+            },
+        }
+        // Only a session picked up from before may turn out to be gone.
+        let resumed = l.seen.is_some() && !retried
+        let sent = agent_message(c.src, l.seen.clone(), entries.clone(), text.clone())
+        let result = l.hs.run_turn(mut lp.store_session, prompt, sent, sink, mode, save_user, resumed)
+        if resumed && result.outcome is .Failed { message } && result.text.is_empty() && result.tools == 0u64 && !l.hs.is_live() {
+            let _ = try session.Session.remove_harness_cursor(lp.store_session, key.clone())
+            close_live(move l)
+            harness_emit(sink, LoopEvent.Notice { text: resume_notice(key) })
+            save_user = message.starts_with(HARNESS_RESUME_FAILED)
+            retried = true
+            continue
+        }
+        if result.steps > 0u64 {
+            remember_turn(mut lp, mut l, sink)
+        }
+        c.keep(move l)
+        lp.session_cost = merge_cost_opt(lp.session_cost, result.turn_cost)
+        lp.session_usage = merge_usage_opt(.Some(lp.session_usage), result.usage) ?? lp.session_usage
+        return TurnResult { session_cost: lp.session_cost, session_usage: .Some(lp.session_usage), ..result }
+    }
+}
+
+/// Note what the program has now seen, for this run and for the next one.
+priv fn remember_turn(mut lp: Loop, mut l: LiveAgent, sink: std.sync.Sink<LoopEvent>) needs { std.sys.Fs } {
+    let count = session.Session.count(lp.store_session)
+    if count == 0u64 { return }
+    let last = session.Session.entry(lp.store_session, count - 1u64) catch { _ => return }
+    l.seen = .Some(last.id.clone())
+    let .Some(sid) = l.hs.backend_session_id() else { return }
+    let cursor = session.HarnessCursor { backend_session_id: sid.clone(), last_entry_id: last.id.clone(), model: l.model.clone() }
+    if (try session.Session.save_harness_cursor(lp.store_session, l.key.clone(), cursor)) is .Err(_) {
+        harness_emit(sink, LoopEvent.Notice { text: "Could not save the agent's session; reopening this chat will start a new one." })
+    }
+}
+
+priv fn entries_have_user(entries: [core.Entry]) -> bool {
+    for e in entries {
+        if e.kind is core.EntryKind.User { .. } { return true }
+    }
+    false
+}
+
+/// Name a new agent chat after its first message.
+priv fn name_agent_chat(mut s: session.Session, prompt: str) needs { std.sys.Fs } {
+    if !(s.meta.title.is_empty() || s.meta.model.ends_with(s.meta.title)) { return }
+    let title = first_chat_title(prompt.trim().clone())
+    if title.is_empty() { return }
+    let _ = try session.Session.set_title(mut s, title)
+}
+
+/// What to say when a setting for our own model is used while an agent is active.
+pub fn agent_ignores_line(provider_name: str) -> str {
+    "${agent_label(provider_name, "")} manages its own context and thinking, so this does nothing here."
+}

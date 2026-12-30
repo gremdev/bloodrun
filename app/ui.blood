@@ -70,6 +70,10 @@ pub enum UiEvent {
     SafeSettingsSynced { compact: config.Compact, models: Map<str, config.ModelLimit>, skills_added: Vec<str> }
     TitleGenerated { session_id: str, expected_title: str, title: str }
     TitleApplied { session_id: str, title: str }
+    /// This chat is driven by an agent program.
+    AgentActive { provider: str, model: str, chosen: bool }
+    /// The models the running agent offers; empty when none is running.
+    AgentModels { provider: str, models: Vec<AgentModel> }
 }
 
 /// One approval question waiting its turn while another is on screen.
@@ -1829,6 +1833,134 @@ priv fn exec_turn(
     (result, dur)
 }
 
+/// Before a newly connected provider takes over: end the agent for that chat,
+/// and let go of a chat that has no model so it can be opened again with one.
+/// Returns the chat to open.
+priv fn leave_agent_for_provider(mut lp_opt: Option<Loop>, mut agent: AgentChat, fallback: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move std.mem.replace(mut lp_opt, .None) {
+        .Some(lp) => {
+            let id = lp.store_session.meta.id.clone()
+            let only_agent = lp.model.provider.is_empty()
+            if only_agent || id == fallback {
+                let _ = agent.use_api(lp.store_session)
+            }
+            if only_agent {
+                close_loop_session(move lp)
+                id
+            } else {
+                put_lp_opt(mut lp_opt, move lp)
+                fallback.clone()
+            }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+/// Tell the screen this chat is driven by an agent, when it is.
+priv fn send_agent_state(mut lp_opt: Option<Loop>, ui_sink: std.sync.Sink<UiEvent>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move std.mem.replace(mut lp_opt, .None) {
+        .Some(lp) => {
+            let active = chat_agent(lp.store_session)
+            put_lp_opt(mut lp_opt, move lp)
+            let _ = std.sync.Sink.send(ui_sink, UiEvent.AgentModels { provider: "", models: [] })
+            if active is .Some((provider, model)) {
+                let _ = std.sync.Sink.send(ui_sink, UiEvent.AgentActive { provider, model, chosen: false })
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn send_agent_undo_note(sess: session.Session, outcome: UndoOutcome, ui_sink: std.sync.Sink<UiEvent>) needs { std.sys.Fs } {
+    if !(outcome is .Done { .. }) { return }
+    if agent_undo_note(sess) is .Some(text) {
+        let _ = std.sync.Sink.send(ui_sink, UiEvent.LoopEv(LoopEvent.Notice { text }))
+    }
+}
+
+/// `exec_turn` for a chat driven by an agent program.
+priv fn exec_agent_turn(
+    mut agent: AgentChat,
+    mut lp: Loop,
+    prompt: str,
+    ui_sink: std.sync.Sink<UiEvent>,
+    move reply_slot: std.sync.Shared<std.sync.Mutex<Vec<ApprovalReply>>>,
+    move cancel_src: std.tasks.CancelSource,
+    next_qid: std.sync.Shared<std.sync.Mutex<u64>>,
+    cancel_req: std.sync.Shared<std.sync.Mutex<bool>>,
+    mode_now: std.sync.Shared<std.sync.Mutex<config.Mode>>,
+    grants: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    waker: terminal.Waker,
+) -> (TurnResult, u64) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    tools.VirtualFiles,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    let start_ms = session.now_ms()
+    let ch = lp.evt_ch_take()
+    let stop_flag = std.sync.Shared.new_mutex<bool>(false)
+    let wait_ns = std.sync.Shared.new_mutex<u64>(0u64)
+    let result: TurnResult = agent_cancelled()
+    let approve_sink = ui_sink.share()
+    let loop_sink = lp.sink.share()
+    let waker_relay = waker
+    let waker_approve = waker
+    scope {
+        let relay = fork {
+            let relay_sink = ui_sink.share()
+            let stop_w = stop_flag.share()
+            loop_event_relay(ch, move relay_sink, waker_relay, move stop_w, false)
+        }
+        scope {
+            let turn_tok = std.tasks.scope_token()
+            let cwatch = fork {
+                let csrc_w = cancel_src.share()
+                let ctok = csrc_w.token()
+                let _ = std.tasks.CancelToken.wait(ctok)
+                std.tasks.CancelToken.cancel(turn_tok)
+                std.tasks.CancelSource.close(move csrc_w)
+            }
+            if flag_get(cancel_req) {
+                cancel_src.cancel()
+            }
+            let chat = lp.store_session.meta.id.clone()
+            let mode = mode_get(mode_now)
+            provide { Approver.Ui(approve_sink, reply_slot, waker_approve, next_qid, cancel_req, mode_now, wait_ns, chat, grants) } {
+                result = agent.run_turn(mut lp, prompt, loop_sink, mode)
+            }
+            cancel_src.cancel()
+            match std.tasks.Task.join(move cwatch) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        std.sync.Shared.with_mutex<bool, ()>(stop_flag, { mut b => b = true })
+        match std.tasks.Task.join(move relay) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    std.sync.Sink.release(move loop_sink)
+    std.sync.Sink.release(move approve_sink)
+    std.sync.Shared.release_mutex(move reply_slot)
+    match move std.mem.replace(mut lp.evt_ch, .Some(ch)) {
+        .Some(old_ch) => std.sync.Channel.release(move old_ch),
+        .None => {},
+    }
+    std.sync.Shared.release_mutex(move stop_flag)
+    std.tasks.CancelSource.close(move cancel_src)
+    let dur = if session.now_ms() >= start_ms { session.now_ms() - start_ms } else { 0u64 }
+    let waited_ms = wait_get(wait_ns) / 1_000_000u64
+    std.sync.Shared.release_mutex(move wait_ns)
+    (result, if dur > waited_ms { dur - waited_ms } else { 0u64 })
+}
+
 /// Run `Loop.compact` with a cancel watcher and event relay so Esc and Quit
 /// interrupt compaction promptly and loop events never stall the worker.
 priv fn exec_compact(
@@ -2134,6 +2266,7 @@ priv fn ui_worker_loop(
     waker: terminal.Waker,
     mcp_servers_init: Vec<mcpc.Server>,
     move title_sink: std.sync.Sink<TitleCommand>,
+    agent_sources: AgentSources,
 ) needs {
     std.sys.Unix,
     std.sys.Net,
@@ -2161,6 +2294,7 @@ priv fn ui_worker_loop(
     let approx_sys: u64 = (SYSTEM_PROMPT.len().to_f64() / 4.0).to_u64()
     let resources_init = setup_resources.clone()
     let pending_conflict: Option<PendingConflict> = .None
+    let agent = AgentChat.new(agent_sources)
 
     loop {
         let job = match try std.sync.Channel.recv(job_ch) {
@@ -2172,6 +2306,7 @@ priv fn ui_worker_loop(
                 match move std.mem.replace(mut lp_opt, .None) {
                     .Some(lp) => {
                         let outcome = exec_undo(mut lp, action.clone(), UndoChoice.Auto, "", "", ui_sink)
+                        send_agent_undo_note(lp.store_session, outcome.clone(), ui_sink)
                         pending_conflict = pending_of(outcome.clone())
                         last_usage = .None
                         put_lp_opt(mut lp_opt, move lp)
@@ -2195,6 +2330,7 @@ priv fn ui_worker_loop(
                             .Some(lp) => {
                                 let choice = if restore { UndoChoice.Restore } else { UndoChoice.Keep }
                                 let outcome = exec_undo(mut lp, p.action.clone(), choice, p.target.clone(), p.undo_id.clone(), ui_sink)
+                                send_agent_undo_note(lp.store_session, outcome.clone(), ui_sink)
                                 last_usage = .None
                                 put_lp_opt(mut lp_opt, move lp)
                                 let _ = std.sync.Sink.send(ui_sink, UiEvent.UndoDone { outcome })
@@ -2215,6 +2351,7 @@ priv fn ui_worker_loop(
                 let _ = waker.wake()
             },
             WorkerJob.Shutdown { note } => {
+                agent.stop()
                 match move std.mem.replace(mut lp_opt, .None) {
                     .Some(lp) => {
                         if !note.is_empty() {
@@ -2241,6 +2378,31 @@ priv fn ui_worker_loop(
                 }
                 match move std.mem.replace(mut lp_opt, .None) {
                     .Some(lp) => {
+                        if chat_agent(lp.store_session).is_some() {
+                            let csrc = std.tasks.CancelSource.new()
+                            let csrc_task = csrc.share()
+                            set_csrc_slot(csrc_slot, .Some(move csrc))
+                            clear_reply_slot(rep_sink_slot)
+                            let (result, dur) = exec_agent_turn(mut agent, mut lp, prompt, ui_sink, rep_sink_slot.share(), move csrc_task, next_qid, cancel_req, mode_now, grants, waker)
+                            clear_reply_slot(rep_sink_slot)
+                            set_csrc_slot(csrc_slot, .None)
+                            flag_set(cancel_req, false)
+                            put_lp_opt(mut lp_opt, move lp)
+                            let (live_provider, live_models) = agent.models()
+                            let _ = std.sync.Sink.send(ui_sink, UiEvent.AgentModels { provider: live_provider, models: live_models })
+                            let _ = std.sync.Sink.send(ui_sink, UiEvent.TurnDone { result, duration_ms: dur })
+                            let _ = waker.wake()
+                            continue
+                        }
+                        if lp.model.provider.is_empty() {
+                            put_lp_opt(mut lp_opt, move lp)
+                            let _ = std.sync.Sink.send(ui_sink, UiEvent.TurnDone {
+                                result: agent_failed("No model is connected. Pick an agent or a model first."),
+                                duration_ms: 0u64,
+                            })
+                            let _ = waker.wake()
+                            continue
+                        }
                         let fallback_title = name_new_chat(mut lp.store_session, prompt.clone())
                         if !fallback_title.is_empty() && should_generate_title(prompt.clone()) {
                             let (tprov, tmodel_id) = pick_title_target(lp)
@@ -2355,6 +2517,52 @@ priv fn ui_worker_loop(
                 }
             },
             WorkerJob.SwitchModel { provider: sp, model: sm, summarize_first } => {
+                if is_agent_provider(sp) {
+                    let created = false
+                    if lp_opt.is_none() {
+                        match try open_or_create(store, sess_id_arg, cwd, "") {
+                            .Ok(sess) => {
+                                let (prov, model) = agent_only_model(settings.clone(), cache.clone())
+                                let ot_bridge: Option<OrchToolBridge> = if orch_tools_on { .Some(OrchToolBridge { inbox: orch_inbox.share() }) } else { .None }
+                                let new_lp = build_loop(settings.clone(), cwd.clone(), root.clone(), prov, model, .None, cache, move sess, max_steps, false, 64u64, resources_init.clone(), move ot_bridge, mcp_servers_init.clone(), .None, true, project_trusted, true)
+                                configure_loop(mut new_lp, bang_q, att_reg)
+                                put_lp_opt(mut lp_opt, move new_lp)
+                                created = true
+                            },
+                            .Err(_) => {},
+                        }
+                    }
+                    let failed = "could not open a chat"
+                    match move std.mem.replace(mut lp_opt, .None) {
+                        .Some(lp) => {
+                            if created {
+                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ChatStarted { id: lp.store_session.meta.id.clone() })
+                            }
+                            match agent.choose(mut lp, sp.clone(), sm.clone()) {
+                                .Ok(_) => failed = "",
+                                .Err(why) => failed = why,
+                            }
+                            put_lp_opt(mut lp_opt, move lp)
+                        },
+                        .None => {},
+                    }
+                    if failed.is_empty() {
+                        let (live_provider, live_models) = agent.models()
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.AgentModels { provider: live_provider, models: live_models })
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.AgentActive { provider: sp, model: sm, chosen: true })
+                    } else {
+                        let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelSwitched {
+                            provider: sp,
+                            model: sm,
+                            limits: core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 },
+                            price: .None,
+                            ok: false,
+                            message: failed,
+                        })
+                    }
+                    let _ = waker.wake()
+                    continue
+                }
                 match move std.mem.replace(mut lp_opt, .None) {
                     .Some(lp) => {
                         let entry_opt = settings.providers.lookup(sp.clone())
@@ -2390,6 +2598,8 @@ priv fn ui_worker_loop(
                                         } else {
                                             let (new_model, new_price, _) = build_model(settings, cache, prov.clone(), sp.clone(), sm.clone(), session.now_ms())
                                             let save_err = ""
+                                            if agent.use_api(lp.store_session) is .Err(why) { save_err = why }
+                                            let _ = std.sync.Sink.send(ui_sink, UiEvent.AgentModels { provider: "", models: [] })
                                             match try session.Session.set_model(mut lp.store_session, "${sp}/${sm}") {
                                                 .Ok(_) => {
                                                     match try session.Session.add(mut lp.store_session, core.EntryKind.Model { provider: sp.clone(), model: sm.clone() }) {
@@ -2550,7 +2760,8 @@ priv fn ui_worker_loop(
                         settings.providers.insert(provider_id.clone(), runtime_entry.clone())
                         let prov = provider.Provider.from_config(provider_id.clone(), runtime_entry)
                         let (new_model, price, _) = build_model(settings, cache, prov.clone(), provider_id.clone(), model.clone(), session.now_ms())
-                        match try open_or_create(store, sess_id_arg, cwd, model.clone()) {
+                        let chat = leave_agent_for_provider(mut lp_opt, mut agent, sess_id_arg)
+                        match try open_or_create(store, chat, cwd, model.clone()) {
                             .Ok(sess) => {
                                 let _ = std.sync.Sink.send(ui_sink, UiEvent.ChatStarted { id: sess.meta.id.clone() })
                                 match try session.Session.set_model(mut sess, "${provider_id}/${model}") {
@@ -2633,7 +2844,8 @@ priv fn ui_worker_loop(
                             settings.providers.insert(provider_name.clone(), runtime_entry.clone())
                             let prov = provider.Provider.from_config(provider_name.clone(), runtime_entry)
                             let (new_model, price, _) = build_model(settings, cache, prov.clone(), provider_name.clone(), model_id.clone(), session.now_ms())
-                            match try open_or_create(store, sess_id_arg, cwd, model_id.clone()) {
+                            let chat = leave_agent_for_provider(mut lp_opt, mut agent, sess_id_arg)
+                            match try open_or_create(store, chat, cwd, model_id.clone()) {
                                 .Ok(sess) => {
                                 let _ = std.sync.Sink.send(ui_sink, UiEvent.ChatStarted { id: sess.meta.id.clone() })
                                     match try session.Session.set_model(mut sess, "${provider_name}/${model_id}") {
@@ -2866,8 +3078,10 @@ priv fn ui_worker_loop(
                 let lims: core.Limits = core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 }
                 let pr: Option<core.Price> = .None
                 let th: core.ThinkingSupport = core.ThinkingSupport.Unknown
+                let agent_on = false
                 match move std.mem.replace(mut lp_opt, .None) {
                     .Some(lp) => {
+                        agent_on = chat_agent(lp.store_session).is_some()
                         changed_provider = lp.model.provider.clone()
                         changed_model = lp.model.id.clone()
                         match settings.providers.lookup(changed_provider.clone()) {
@@ -2884,7 +3098,9 @@ priv fn ui_worker_loop(
                                 lims = new_model.limits
                                 pr = new_price
                                 th = new_model.thinking
-                                let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelInputs { accepts_images: model_takes_images(new_model.clone()), accepts_pdf: model_takes_pdf(new_model.clone()) })
+                                if !agent_on {
+                                    let _ = std.sync.Sink.send(ui_sink, UiEvent.ModelInputs { accepts_images: model_takes_images(new_model.clone()), accepts_pdf: model_takes_pdf(new_model.clone()) })
+                                }
                             },
                             .None => {},
                         }
@@ -2892,16 +3108,19 @@ priv fn ui_worker_loop(
                     },
                     .None => {},
                 }
-                let _ = std.sync.Sink.send(ui_sink, UiEvent.CatalogUpdated {
-                    provider: changed_provider,
-                    model: changed_model,
-                    limits: lims,
-                    price: pr,
-                    thinking: th,
-                })
+                if !agent_on {
+                    let _ = std.sync.Sink.send(ui_sink, UiEvent.CatalogUpdated {
+                        provider: changed_provider,
+                        model: changed_model,
+                        limits: lims,
+                        price: pr,
+                        thinking: th,
+                    })
+                }
                 let _ = waker.wake()
             },
             WorkerJob.OpenSession { id, cwd: target_cwd } => {
+                agent.stop()
                 last_usage = .None
                 pending_conflict = .None
                 match move std.mem.replace(mut lp_opt, .None) {
@@ -2919,13 +3138,18 @@ priv fn ui_worker_loop(
                     },
                     .None => {},
                 }
+                let opened = ev is UiEvent.SessionOpened { .. }
                 let _ = std.sync.Sink.send(ui_sink, ev)
+                if opened {
+                    send_agent_state(mut lp_opt, ui_sink)
+                }
                 if plugins_loaded_event(mut lp_opt) is .Some(pev) {
                     let _ = std.sync.Sink.send(ui_sink, pev)
                 }
                 let _ = waker.wake()
             },
             WorkerJob.NewSession => {
+                agent.stop()
                 last_usage = .None
                 pending_conflict = .None
                 match move std.mem.replace(mut lp_opt, .None) {
@@ -2943,7 +3167,11 @@ priv fn ui_worker_loop(
                     },
                     .None => {},
                 }
+                let opened = ev is UiEvent.SessionOpened { .. }
                 let _ = std.sync.Sink.send(ui_sink, ev)
+                if opened {
+                    send_agent_state(mut lp_opt, ui_sink)
+                }
                 if plugins_loaded_event(mut lp_opt) is .Some(pev) {
                     let _ = std.sync.Sink.send(ui_sink, pev)
                 }
@@ -2963,8 +3191,13 @@ priv fn ui_worker_loop(
                 let est_opt: Option<u64> = .None
                 let lims: core.Limits = match move std.mem.replace(mut lp_opt, .None) {
                     .Some(lp) => {
-                        let l = lp.model.limits
-                        est_opt = Loop.preview_tokens(mut lp, session.now_ms())
+                        let active = chat_agent(lp.store_session).is_some()
+                        let l = if active { core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 } } else { lp.model.limits }
+                        if active {
+                            last_usage = .None
+                        } else {
+                            est_opt = Loop.preview_tokens(mut lp, session.now_ms())
+                        }
                         put_lp_opt(mut lp_opt, move lp)
                         l
                     },
@@ -3098,6 +3331,7 @@ priv fn ui_worker_loop(
             },
         }
     }
+    AgentChat.close(move agent)
     clear_reply_slot(rep_sink_slot)
     set_csrc_slot(csrc_slot, .None)
     release_reply_slot(move rep_sink_slot)
@@ -3647,6 +3881,38 @@ priv fn dispatch_pdf_jobs(
     sent
 }
 
+priv fn current_shown_name(settings: config.Settings, provider: str) -> str {
+    if is_agent_provider(provider) { agent_label(provider, "") } else { provider_shown_name(settings, provider) }
+}
+
+/// Show an agent as what this chat talks to. It has no price or known size.
+priv fn apply_agent_active(mut state: bloodrun_tui.SessionState, provider: str, model: str) {
+    let label = bloodrun_tui.clean_text(agent_label(provider, model))
+    state.model_label = label
+    state.model_screen.current_provider = provider.clone()
+    state.model_screen.current_provider_label = bloodrun_tui.clean_text(agent_label(provider, ""))
+    state.model_screen.current_model = model.clone()
+    state.model_screen.current_price = .None
+    state.no_model = false
+    state.thinking_support = core.ThinkingSupport.Unsupported
+    state.thinking_level = ""
+    state.usage = core.Usage { fresh: 0u64, cache_read: 0u64, cache_write: 0u64, output: 0u64, reasoning: 0u64 }
+    state.used_tokens = 0u64
+    let unknown = core.Limits { window: .None, input: .None, output: .None, source: .Unknown, checked_at: 0 }
+    bloodrun_tui.set_limits(mut state, unknown)
+    state.context_screen.limits = unknown
+    bloodrun_tui.refresh_attachment_support(mut state, false, false)
+    state.input_dirty = true
+}
+
+/// Say that an API setting does nothing while an agent is active.
+priv fn note_agent_ignores(mut state: bloodrun_tui.SessionState) -> bool {
+    if !is_agent_provider(state.model_screen.current_provider) { return false }
+    let _ = bloodrun_tui.push_inline_row(mut state, agent_ignores_line(state.model_screen.current_provider), bloodrun_tui.KIND_NOTE)
+    state.input_dirty = true
+    true
+}
+
 /// One run of the screen. Always restores the terminal before returning.
 priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_override: str, mut again: bool, mut chat_id: str, mut next_cwd: str, mut next_chat: str) -> u8 needs {
     desktop.Backend,
@@ -3837,11 +4103,22 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         }
     }
 
-    if setup.prov is .Some(prov) && setup.model is .Some(model) {
-        if !saved_key_missing {
+    let start_agent: Option<(str, str)> = .None
+    let agent_sources = AgentSources { cwd: cwd.clone(), repo_root: if project_trusted { cwd.clone() } else { "" } }
+    let start_model: Option<(provider.Provider, core.Model, Option<core.Price>)> = .None
+    if setup.prov is .Some(prov) && setup.model is .Some(model) && !saved_key_missing {
+        start_model = .Some((prov.clone(), model.clone(), setup.model_price))
+    } else if saved_chat_has_agent(store.clone(), setup.sess_id.clone()) {
+        let (prov, model) = agent_only_model(settings.clone(), cache.clone())
+        start_model = .Some((prov, model, .None))
+    }
+
+    if start_model is .Some((prov, model, start_price)) {
         match try open_or_create(store.clone(), setup.sess_id.clone(), cwd.clone(), setup.model_id.clone()) {
             .Ok(sess) => {
-                let _ = try session.Session.set_model(mut sess, "${setup.provider_name}/${setup.model_id}")
+                if !model.provider.is_empty() {
+                    let _ = try session.Session.set_model(mut sess, "${setup.provider_name}/${setup.model_id}")
+                }
                 match try load_transcript_tail(sess) {
                     .Ok(TranscriptTail { entries: visible, earlier_entries, earlier_turns, next_attachment }) => {
                         bloodrun_tui.set_earlier_info(mut state, earlier_entries, earlier_turns)
@@ -3874,7 +4151,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                     root.clone(),
                     prov,
                     model.clone(),
-                    setup.model_price,
+                    start_price,
                     cache.clone(),
                     move sess,
                     setup.max_steps,
@@ -3890,6 +4167,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                     .Some((setup.subagent_defs.clone(), setup.subagent_def_warnings.clone())),
                 )
                 configure_loop(mut lp, bang_q, attach_reg)
+                start_agent = chat_agent(lp.store_session)
                 session_catalog = lp.skill_catalog.clone()
                 plugin_palette_cmds = plugin_palette_commands(lp.plugins)
                 plugin_themes_start = plugin_theme_defs(lp.plugins)
@@ -3922,7 +4200,6 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
             .Err(se) => {
                 let _ = bloodrun_tui.push_inline_row(mut state, "could not open session: ${session.Error.message(se)}", bloodrun_tui.KIND_ERROR)
             },
-        }
         }
     }
 
@@ -3977,6 +4254,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     }
 
     let model_entries = build_model_entries(settings.clone(), cache.clone(), model_lists.clone(), setup.provider_name.clone(), setup.model_id.clone())
+    add_agent_entries(mut model_entries, agent_sources.clone(), "", [], setup.provider_name.clone(), setup.model_id.clone())
     let ms = bloodrun_tui.ModelSwitchState.new(model_entries)
     ms.current_provider = setup.provider_name.clone()
     ms.current_provider_label = if setup.provider_name.is_empty() { "".clone() } else { provider_shown_name(settings.clone(), setup.provider_name.clone()) }
@@ -4005,6 +4283,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     state.context_screen.limits = state.limits
     state.context_screen.limit_source_label = ""
     apply_context_from_estimate(mut state, 0u64, approx_system_tokens())
+    if start_agent is .Some((ap, am)) {
+        apply_agent_active(mut state, ap, am)
+    }
     if !restored_queue.is_empty() {
         bloodrun_tui.restore_composer_text(mut state, restored_queue)
     }
@@ -4187,6 +4468,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                 waker,
                 setup.mcp_servers.clone(),
                 move title_sink.share(),
+                agent_sources.clone(),
             )
         }
         let catalog_worker = fork {
@@ -4202,6 +4484,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
             mcp_signin_worker(signin_ch, ui_sink.share(), waker, signin_csrc_slot.share(), signin_quit.share())
         }
         let catalog_job_sent = false
+        let agent_models_from = ""
+        let agent_models: Vec<AgentModel> = []
         while !state.quit && h.is_tty() {
             match std.sync.Channel.try_recv(files_ch) {
                 .Ok(list) => {
@@ -4615,8 +4899,31 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 }
                                 state.input_dirty = true
                             },
+                            UiEvent.AgentModels { provider: from, models } => {
+                                agent_models_from = from.clone()
+                                agent_models = models.clone()
+                            },
+                            UiEvent.AgentActive { provider: ap, model: am, chosen } => {
+                                has_loop = true
+                                model_switch_running = false
+                                if !active_turn_running {
+                                    state.working = false
+                                    state.status_note = "idle"
+                                }
+                                apply_agent_active(mut state, ap.clone(), am.clone())
+                                if chosen {
+                                    let _ = bloodrun_tui.push_inline_row(mut state, "model: ${plain_text(agent_label(ap, ""))}/${plain_text(am)}", bloodrun_tui.KIND_NOTE)
+                                }
+                                if !state.quit && queued.len() > 0u64 && !active_turn_running {
+                                    if start_queued_turn(mut state, queued, job_sink, mut active_turn_running) {
+                                        ort.set_lead_busy(true)
+                                    }
+                                }
+                                state.input_dirty = true
+                            },
                             UiEvent.ModelSwitched { provider: sp, model: sm, limits, price, ok, message } => {
                                 if ok {
+                                    state.no_model = false
                                     settings.default_model = "${sp}/${sm}"
                                 }
                                 model_switch_running = false
@@ -4954,6 +5261,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 let draft = drafts.lookup(id.clone()) ?? ""
                                 state.thinking_support = thinking
                                 state.thinking_level = initial_thinking_level(settings.clone(), provider.clone(), model_id.clone(), thinking)
+                                state.no_model = provider.is_empty()
+                                has_loop = true
                                 let opened_label = provider_shown_name(settings.clone(), provider.clone())
                                 apply_opened(mut state, id.clone(), title.clone(), provider, model_id, limits, price, transcript.entries.clone(), note, draft, tcwd, opened_label, transcript.earlier_entries, transcript.earlier_turns, transcript.next_attachment)
                                 bloodrun_tui.refresh_attachment_support(mut state, accepts_images, accepts_pdf)
@@ -5745,7 +6054,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                             ort.set_lead_busy(true)
                                         }
                                     } else {
-                                        let _ = bloodrun_tui.push_inline_row(mut state, "No model connected yet. Connect a provider, then send this again.", bloodrun_tui.KIND_ERROR)
+                                        let _ = bloodrun_tui.push_inline_row(mut state, "No model connected yet. Press Ctrl+L to pick an agent, or connect a provider, then send this again.", bloodrun_tui.KIND_ERROR)
                                         bloodrun_tui.restore_composer_text(mut state, text.clone())
                                         bloodrun_tui.open_first_run(mut state)
                                         sync_provider_name_lists(mut state, settings.clone())
@@ -6034,9 +6343,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 }
                                 if id == "model" {
                                     let entries = build_model_entries(settings.clone(), cache.clone(), model_lists.clone(), state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
+                                    add_agent_entries(mut entries, agent_sources.clone(), agent_models_from.clone(), agent_models.view_of(), state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
                                     let ms_new = bloodrun_tui.ModelSwitchState.new(entries.clone())
                                     ms_new.current_provider = state.model_screen.current_provider.clone()
-                                    ms_new.current_provider_label = provider_shown_name(settings.clone(), state.model_screen.current_provider.clone())
+                                    ms_new.current_provider_label = current_shown_name(settings.clone(), state.model_screen.current_provider.clone())
                                     ms_new.current_model = state.model_screen.current_model.clone()
                                     ms_new.current_price = state.model_screen.current_price
                                     for e in entries {
@@ -6192,7 +6502,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 changed = true
                             },
                             .SetThinking { level } => {
-                                let _ = job_sink.try_send(WorkerJob.SetThinking { level: level.clone() })
+                                if !note_agent_ignores(mut state) {
+                                    let _ = job_sink.try_send(WorkerJob.SetThinking { level: level.clone() })
+                                }
                                 changed = true
                             },
                             .OpenPalette => {
@@ -6426,9 +6738,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                             },
                             .SwitchModel => {
                                 let entries = build_model_entries(settings, cache, model_lists, state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
+                                add_agent_entries(mut entries, agent_sources.clone(), agent_models_from.clone(), agent_models.view_of(), state.model_screen.current_provider.clone(), state.model_screen.current_model.clone())
                                 let ms_new = bloodrun_tui.ModelSwitchState.new(entries)
                                 ms_new.current_provider = state.model_screen.current_provider.clone()
-                                ms_new.current_provider_label = provider_shown_name(settings.clone(), state.model_screen.current_provider.clone())
+                                ms_new.current_provider_label = current_shown_name(settings.clone(), state.model_screen.current_provider.clone())
                                 ms_new.current_model = state.model_screen.current_model.clone()
                                 ms_new.current_price = state.model_screen.current_price
                                 ms_new.cached_tokens = state.usage.cache_read
@@ -6444,17 +6757,19 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 state.context_screen.limits = state.limits
                                 let _ = job_sink.try_send(WorkerJob.SyncContext)
                                 bloodrun_tui.open_context_screen(mut state)
+                                let _ = note_agent_ignores(mut state)
                                 changed = true
                             },
                             .CompactNow { focus } => {
                                 if active_turn_running || model_switch_running {
                                     let _ = bloodrun_tui.push_inline_row(mut state, "cannot compact while a turn is running", bloodrun_tui.KIND_NOTE)
-                                } else if has_loop {
+                                } else if has_loop && !note_agent_ignores(mut state) {
                                     let _ = start_compact_job(mut state, job_sink, focus.clone(), mut active_turn_running)
                                 }
                                 changed = true
                             },
                             .SetAutoCompact { enabled } => {
+                                let _ = note_agent_ignores(mut state)
                                 if active_turn_running {
                                     pending_auto_compact = .Some(enabled)
                                     let _ = bloodrun_tui.push_inline_row(mut state, "auto compact change applies after this turn", bloodrun_tui.KIND_NOTE)
@@ -6464,6 +6779,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 changed = true
                             },
                             .SetCompactPercent { pct } => {
+                                let _ = note_agent_ignores(mut state)
                                 let at = if pct >= 100u64 { "max".clone() } else { "${pct}%".clone() }
                                 settings.compact.at = at.clone()
                                 let _ = config.save_compact_at(setup.user_cfg.clone(), at.clone())
@@ -6476,6 +6792,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 changed = true
                             },
                             .SetContextLimit { tokens } => {
+                                if note_agent_ignores(mut state) {
+                                    changed = true
+                                    continue
+                                }
                                 let lims = core.Limits { window: .Some(tokens), input: .None, output: .None, source: .Setting, checked_at: 0u64 }
                                 state.limits = lims
                                 state.context_screen.limits = lims
@@ -6498,10 +6818,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                 changed = true
                             },
                             .SelectModel { provider: sp, model: sm, summarize_first } => {
-                                if has_loop {
+                                if has_loop || is_agent_provider(sp) {
                                     if active_turn_running || model_switch_running {
                                         pending_model_switch = .Some((sp.clone(), sm.clone(), summarize_first))
-                                        let p_show = provider_message_name(settings.clone(), sp.clone())
+                                        let p_show = current_shown_name(settings.clone(), sp.clone())
                                         let _ = bloodrun_tui.push_inline_row(mut state, "model switch to ${plain_text(p_show)}/${plain_text(sm)} will apply after this turn", bloodrun_tui.KIND_NOTE)
                                     } else {
                                         let _ = start_switch_model_job(mut state, job_sink, sp.clone(), sm.clone(), summarize_first, mut model_switch_running)
@@ -7224,7 +7544,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                 .Ok(UiEvent.TurnDone { .. }) | .Ok(UiEvent.CompactDone { .. }) => {
                     active_turn_running = false
                 },
-                .Ok(UiEvent.ModelSwitched { .. }) => {
+                .Ok(UiEvent.ModelSwitched { .. }) | .Ok(UiEvent.AgentActive { .. }) => {
                     model_switch_running = false
                 },
                 .Ok(UiEvent.ProviderConfigured { .. }) | .Ok(UiEvent.SessionOpened { .. }) | .Ok(UiEvent.SessionOpenFailed { .. }) => {
