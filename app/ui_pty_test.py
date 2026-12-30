@@ -4831,7 +4831,7 @@ def test_agent_program_in_chat(srv):
         p = PtyProc([], env, cwd=proj)
         assert p.wait_screen("No model connected yet", 5.0), p.screen_text()
         pick_model(p, "fixbot")
-        assert p.wait_screen("model: fixbot", 5.0), p.screen_text()
+        assert p.wait_screen("model: [fixbot]", 5.0), p.screen_text()
         assert not os.path.exists(pids), "picking an agent must not start it"
         p.send("hello agent\r")
         assert p.wait_screen("FIXTURE_REPLY", 8.0), p.screen_text()
@@ -4881,7 +4881,7 @@ def test_agent_program_in_chat(srv):
         p.send("first question\r")
         assert p.wait_screen("API_ONE", 8.0), p.screen_text()
         pick_model(p, "fixbot")
-        assert p.wait_screen("model: fixbot", 5.0), p.screen_text()
+        assert p.wait_screen("model: [fixbot]", 5.0), p.screen_text()
         p.send("second question\r")
         assert p.wait_screen("FIXTURE_REPLY", 8.0), p.screen_text()
         got = open(log).read()
