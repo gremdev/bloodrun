@@ -1,0 +1,114 @@
+namespace app
+
+layer Approver.RefuseWorker: Approver {
+    fn decide(req: ApprovalRequest) -> bool { false }
+    fn has_user() -> bool { true }
+    fn ask(req: ApprovalRequest) -> Verdict {
+        assert req.agent_program == "fake-a"
+        assert req.can_always
+        .Deny
+    }
+}
+
+test "agent schema keeps its original shape without external workers" {
+    assert agent_definition().parameters == AGENT_SCHEMA
+    assert agent_definition().description == AGENT_DESCRIPTION
+    assert agent_definition(true).parameters.contains("\"harness\":{\"type\":\"string\"}")
+    assert agent_definition(true).parameters.contains("\"worktree\":{\"type\":\"boolean\"}")
+    let args = std.json.decode<AgentToolArgs>(r#"{"action":"start","harness":"fixture"}"#)?
+    assert args.worktree
+    let shared = std.json.decode<AgentToolArgs>(r#"{"action":"start","worktree":false}"#)?
+    assert !shared.worktree
+}
+
+test "agent checks disabled missing and unknown harnesses" {
+    let catalog: Vec<agents.LeadAgentInfo> = [
+        agents.LeadAgentInfo { id: "fixture" },
+        agents.LeadAgentInfo { id: "off", enabled: false },
+        agents.LeadAgentInfo { id: "missing", available: false, note: "program not found on PATH" },
+    ]
+    assert orch_worker_check("fixture", catalog).ok
+    assert orch_worker_check("off", catalog).text == "harness 'off': switched off; available: fixture"
+    assert orch_worker_check("missing", catalog).text == "harness 'missing': program not found on PATH; available: fixture"
+    assert orch_worker_check("unknown", catalog).text == "unknown harness 'unknown'; available: fixture"
+}
+
+test "agent starts fixture workers and waits with a built-in result" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Approver.RefuseWorker } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("agentharness")?
+            defer ou_rm_tree(root)
+            let fixture = ou_setup(root, ["fake-a"])?
+            let cfg = fixture.cfg.clone()
+            cfg.initial_tasks = []
+            let (lp, _) = make_loop(fixture.repo, std.path.join(root, "sessions"), .Ask, [], 10u64)?
+            run_orch(cfg, { move rt =>
+                lp.project_trusted = true
+                match move std.mem.replace(mut lp.orch_tool, .Some(rt.tool_bridge())) {
+                    .Some(old) => orch_tool_bridge_close(old),
+                    .None => {},
+                }
+                let edit = std.json.encode(AgentToolArgs {
+                    action: "start", harness: "fake-a", model: "fixture-model",
+                    task: "MODE:build\nWRITE_FILE: only-in-worktree.txt\nLOGDIR: ${fixture.logdir}\n",
+                })
+                let denied = run_agent_tool(mut lp, "denied", edit)
+                assert !denied.ok && denied.text.contains("did not allow")
+                assert subagent_snapshot(lp.subagent_shared).is_empty()
+                lp.toolbox.context.mode = .FullAuto
+                let unknown = run_agent_tool(mut lp, "unknown", r#"{"action":"start","harness":"nope","task":"look"}"#)
+                assert !unknown.ok && unknown.text.contains("available: fake-a")
+                std.sync.Shared.with_mutex<SubagentShared, ()>(lp.subagent_shared, { mut state =>
+                    state.entries.push(SubagentEntry {
+                        id: "sa-1", name: "work-1", kind: "work", state: .Done,
+                        thread_done: true, final_text: "built-in result",
+                    })
+                    state.next_id = 2u64
+                })
+                let started = run_agent_tool(mut lp, "editing", edit)
+                assert started.ok && started.text.contains("sa-2") && started.text.contains("own worktree")
+                let shared = std.json.encode(AgentToolArgs {
+                    action: "start", harness: "fake-a", worktree: false,
+                    task: "MODE:listen\nLOGDIR: ${fixture.logdir}\n",
+                })
+                let started_shared = run_agent_tool(mut lp, "shared", shared)
+                assert started_shared.ok && started_shared.text.contains("sa-3") && started_shared.text.contains("read-only")
+                let rows = subagent_snapshot(lp.subagent_shared)
+                let shared_id = rows[2].external_task.clone()
+                assert ou_wait_until(10_000u64, { => ou_file_exists(std.path.join(fixture.logdir, "listening-${shared_id}.txt")) })
+                std.sync.Shared.with_mutex<SubagentShared, ()>(lp.subagent_shared, { mut state => state.max_concurrent = 1u64 })
+                let limited = run_agent_tool(mut lp, "limited", shared)
+                assert !limited.ok && limited.text.contains("subagent limit reached")
+                let sent = run_agent_tool(mut lp, "send", r#"{"action":"message","id":"sa-3","text":"fixture message"}"#)
+                assert sent.ok
+                let waited = run_agent_tool(mut lp, "wait", r#"{"action":"wait","timeout_ms":15000}"#)
+                assert waited.ok && waited.text.contains("built-in result") && waited.text.contains("Build done") && waited.text.contains("fixture message")
+                let listed = run_agent_tool(mut lp, "list", r#"{"action":"list"}"#)
+                assert listed.ok && listed.text.contains("sa-1") && listed.text.contains("sa-2") && listed.text.contains("sa-3")
+                let tree_id = orch_tree_task_id(rows[1].external_task)
+                assert ou_file_exists(ou_path4(root, "wts", tree_id, "only-in-worktree.txt"))
+                assert !ou_file_exists(std.path.join(fixture.repo, "only-in-worktree.txt"))
+                match ou_graph_task(rt.saved_graph(), shared_id) {
+                    .Some(task) => { assert task.read_only && task.worktree.is_none() },
+                    .None => { assert false },
+                }
+                std.sync.Shared.with_mutex<SubagentShared, ()>(lp.subagent_shared, { mut state =>
+                    state.entries.push(SubagentEntry {
+                        id: "sa-old", name: "old", kind: "fake-a", state: .Working, external_task: "sa-worker-gone",
+                    })
+                })
+                let old = run_agent_tool(mut lp, "old", r#"{"action":"wait","id":"sa-old","timeout_ms":15000}"#)
+                assert old.ok && old.text.contains("stopped")
+                let more = run_agent_tool(mut lp, "another", shared)
+                assert more.ok && more.text.contains("sa-4")
+                let stopped = run_agent_tool(mut lp, "stop", r#"{"action":"stop","id":"sa-4"}"#)
+                assert stopped.ok
+                let settled = run_agent_tool(mut lp, "settle", r#"{"action":"wait","id":"sa-4","timeout_ms":15000}"#)
+                assert settled.ok && settled.text.contains("stopped")
+                close_loop_session(move lp)
+                rt.close()
+                rt
+            })
+        }
+    }
+}

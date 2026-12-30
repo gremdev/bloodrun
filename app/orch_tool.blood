@@ -8,6 +8,7 @@ namespace app
 pub struct OrchToolItem {
     pub id: str = ""
     pub args_json: str = ""
+    pub request: Option<agents.LeadRequest> = .None
     pub claimed: bool = false
     pub done: bool = false
     pub text: str = ""
@@ -19,6 +20,8 @@ pub struct OrchToolInbox {
     pub closed: bool = false
     pub items: Vec<OrchToolItem> = []
     pub wake: Option<u64> = .None
+    pub workers: Map<str, SubagentEntry> = Map.new()
+    pub workers_known: bool = false
 }
 
 /// Handle for `Loop` (lives in memory only). Contains a reference-counted
@@ -196,6 +199,31 @@ priv fn ot_tokenize(cmd: str) -> Option<Vec<str>> {
 
 priv fn ot_err_text(msg: str) -> OrchToolOutcome {
     OrchToolOutcome { finished: true, ok: false, text: msg.clone() }
+}
+
+priv fn orch_worker_check(harness: str, known_agents: Vec<agents.LeadAgentInfo>) -> OrchToolOutcome {
+    let available: Vec<str> = []
+    let reason = "unknown harness '${harness}'"
+    for info in known_agents {
+        if info.enabled && info.available {
+            if info.id == harness { return OrchToolOutcome { ok: true } }
+            available.push(info.id.clone())
+        } else if info.id == harness {
+            let why = if !info.enabled { "switched off" } else if info.note.is_empty() { "program unavailable" } else { info.note.clone() }
+            reason = "harness '${harness}': ${why}"
+        }
+    }
+    available.sort()
+    let names = if available.is_empty() { "none" } else { std.text.join(available, ", ") }
+    ot_err_text("${reason}; available: ${names}")
+}
+
+priv fn orch_tool_start_program(args_json: str) -> str {
+    let .Ok(args) = try std.json.decode<OrchToolArgsIn>(args_json) else { return "" }
+    let .Some(tokens) = ot_tokenize(args.command) else { return "" }
+    if tokens.len() < 3u64 || tokens[0] != "task" || tokens[1] != "start" { return "" }
+    let .Ok(flags) = agents.lead_parse_args(tokens[2..].to_vec()) else { return "" }
+    agents.lead_cf_get(flags, "--agent")
 }
 
 priv fn ot_from_response(r: agents.LeadResponse) -> OrchToolOutcome {
@@ -397,25 +425,30 @@ pub fn orch_service_tool_inbox(
     now_ms: u64,
     known_agents: Vec<agents.LeadAgentInfo> = [],
 ) -> () needs { std.sys.Fs, std.sys.Random } {
-    let to_run: Vec<(str, str)> = []
+    let to_run: Vec<OrchToolItem> = []
     std.sync.Shared.with_mutex<OrchToolInbox, ()>(inbox, { mut bx =>
         if !bx.closed {
             for it in mut bx.items {
                 if to_run.len() >= 8u64 { break }
                 if !it.claimed && !it.done {
                     it.claimed = true
-                    to_run.push((it.id.clone(), it.args_json.clone()))
+                    to_run.push(it.clone())
                 }
             }
         }
     })
-    for pair in to_run {
-        let out = orch_tool_exec_on_engine(mut srv, pair.1, now_ms, known_agents)
+    orch_publish_workers(inbox, mut srv, now_ms)
+    for item in to_run {
+        let out = match item.request {
+            .Some(req) => orch_worker_request(mut srv, req, now_ms, known_agents),
+            .None => orch_tool_exec_on_engine(mut srv, item.args_json, now_ms, known_agents),
+        }
+        if item.request.is_some() { orch_publish_workers(inbox, mut srv, now_ms) }
         if out.finished {
-            orch_write_tool_results(inbox, [(pair.0.clone(), out.ok, out.text)])
+            orch_write_tool_results(inbox, [(item.id.clone(), out.ok, out.text)])
         } else {
             waits.push(OrchToolWaitEntry {
-                item_id: pair.0.clone(), task_id: out.task_id.clone(),
+                item_id: item.id.clone(), task_id: out.task_id.clone(),
                 full: out.full, started_ms: out.started_ms, wait_ms: out.wait_ms,
             })
         }
@@ -435,6 +468,44 @@ pub fn orch_service_tool_inbox(
         waits = kept_w
         orch_write_tool_results(inbox, results)
     }
+}
+
+priv fn orch_worker_request(mut srv: agents.LeadServer, req: agents.LeadRequest, now_ms: u64, known_agents: Vec<agents.LeadAgentInfo>) -> OrchToolOutcome needs { std.sys.Fs, std.sys.Random } {
+    if req.op == "check" || req.op == "start" {
+        let check = orch_worker_check(req.agent, known_agents)
+        if !check.ok || req.op == "check" { return check }
+    }
+    let req = req.clone()
+    if req.op == "start" {
+        req.task_id = "sa-worker-${agents.lead_new_request_id()}"
+    }
+    req.request_id = agents.lead_new_request_id()
+    let handled = agents.ls_exec_request(mut srv, agents.LeadRole.Lead, req, now_ms)
+    if req.op == "start" && handled.resp.ok {
+        return OrchToolOutcome { ok: true, text: handled.resp.task_id.clone() }
+    }
+    ot_from_response(handled.resp)
+}
+
+priv fn orch_publish_workers(inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>, mut srv: agents.LeadServer, now_ms: u64) needs { std.sys.Fs, std.sys.Random } {
+    let expired: Vec<str> = []
+    for task in srv.runner.graph.tasks {
+        if task.id.starts_with("sa-worker-") && !agents.lead_task_is_finished(task) && task.used_ms >= SUBAGENT_TIME_LIMIT_MS {
+            expired.push(task.id.clone())
+        }
+    }
+    for id in expired {
+        let _ = orch_worker_request(mut srv, agents.LeadRequest { op: "stop", task_id: id.clone(), text: "subagent time limit reached" }, now_ms, [])
+    }
+    // Finished workers never change again, so they are copied only once.
+    std.sync.Shared.with_mutex<OrchToolInbox, ()>(inbox, { mut bx =>
+        for task in srv.runner.graph.tasks {
+            if !task.id.starts_with("sa-worker-") { continue }
+            if bx.workers.get_view(task.id) is .Some(seen) && seen.thread_done { continue }
+            bx.workers.insert(task.id.clone(), subagent_from_external(task))
+        }
+        bx.workers_known = true
+    })
 }
 
 priv fn orch_write_tool_results(inbox: std.sync.Shared<std.sync.Mutex<OrchToolInbox>>, results: Vec<(str, bool, str)>) {
@@ -502,7 +573,11 @@ pub fn orch_tool_execute(bridge: OrchToolBridge, args_json: str, timeout_ms: u64
     }
 }
 
-priv fn orch_tool_call_inner(bridge: OrchToolBridge, args_json: str, timeout_ms: u64) -> (bool, str) needs { std.sys.Clock } {
+priv fn orch_call_worker(bridge: OrchToolBridge, request: agents.LeadRequest) -> (bool, str) needs { std.sys.Clock } {
+    orch_tool_call_inner(bridge, "", agents.lead_client_timeout_ms(), .Some(request.clone()))
+}
+
+priv fn orch_tool_call_inner(bridge: OrchToolBridge, args_json: str, timeout_ms: u64, request: Option<agents.LeadRequest> = .None) -> (bool, str) needs { std.sys.Clock } {
     let id = ""
     let added = std.sync.Shared.with_mutex<OrchToolInbox, bool>(bridge.inbox, { mut bx =>
         if bx.closed || bx.items.len() >= 128u64 {
@@ -510,7 +585,7 @@ priv fn orch_tool_call_inner(bridge: OrchToolBridge, args_json: str, timeout_ms:
         } else {
             bx.seq += 1u64
             id = "t${bx.seq}"
-            bx.items.push(OrchToolItem { id: id.clone(), args_json: args_json.clone() })
+            bx.items.push(OrchToolItem { id: id.clone(), args_json: args_json.clone(), request: request.clone() })
             true
         }
     })

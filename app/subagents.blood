@@ -17,7 +17,11 @@ pub const AGENT_DESCRIPTION: str = "Run subagents (start/wait/message/stop/list/
 
 pub const AGENT_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["start","wait","message","stop","list","config"]},"task":{},"kind":{},"model":{},"id":{},"text":{},"timeout_ms":{"type":"integer"},"max_concurrent":{"type":"integer"}},"required":["action"]}"#
 
-pub fn agent_definition() -> tools.ToolDef {
+pub fn agent_definition(external: bool = false) -> tools.ToolDef {
+    if external {
+        let schema = AGENT_SCHEMA.replace("\"model\":{}", "\"model\":{},\"harness\":{\"type\":\"string\"},\"worktree\":{\"type\":\"boolean\"}")
+        return tools.ToolDef { name: AGENT_TOOL_NAME, description: "${AGENT_DESCRIPTION} Start with a harness ID for an external worker; worktree=false shares the folder read-only.", parameters: schema }
+    }
     tools.ToolDef { name: AGENT_TOOL_NAME, description: AGENT_DESCRIPTION, parameters: AGENT_SCHEMA }
 }
 
@@ -301,6 +305,8 @@ pub struct AgentToolArgs {
     pub task: str = "",
     pub kind: str = "",
     pub model: str = "",
+    pub harness: str = "",
+    pub worktree: bool = true,
     pub id: str = "",
     pub text: str = "",
     pub timeout_ms: u64 = 0u64,
@@ -325,6 +331,8 @@ pub struct SubagentEntry {
     pub finished_ms: u64 = 0u64,
     pub thread_done: bool = false,
     pub session_id: str = "",
+    @std.Json(omit_empty)
+    pub external_task: str = "",
     pub fresh: u64 = 0u64,
     pub cache_read: u64 = 0u64,
     pub cache_write: u64 = 0u64,
@@ -442,7 +450,7 @@ pub fn load_subagent_entries(root: str, parent_sid: str) -> Vec<SubagentEntry> n
     let out: Vec<SubagentEntry> = []
     for e in list {
         let rec = e.clone()
-        if rec.state == core.AgentState.Queued || rec.state == core.AgentState.Working || rec.state == core.AgentState.NeedsYou {
+        if (rec.external_task.is_empty() || rec.external_task == "pending") && (rec.state == core.AgentState.Queued || rec.state == core.AgentState.Working || rec.state == core.AgentState.NeedsYou) {
             rec.state = core.AgentState.Stopped
             rec.activity = "stopped".clone()
             rec.thread_done = true
@@ -518,6 +526,72 @@ pub fn subagent_snapshot(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>>) ->
 pub fn subagent_now_ms() -> u64 {
     let ns = std.perf.now_ns()
     if ns <= 0u64 { 0u64 } else { ns / 1_000_000u64 }
+}
+
+priv fn subagent_live_external(entries: Vec<SubagentEntry>) -> u64 {
+    let count = 0u64
+    for entry in entries {
+        if !entry.external_task.is_empty() && !entry.thread_done { count += 1u64 }
+    }
+    count
+}
+
+priv fn subagent_prune(mut s: SubagentShared) {
+    while s.entries.len() > SUBAGENT_MAX_STORED {
+        let index: Option<u64> = for i in 0u64..s.entries.len() {
+            if s.entries[i].thread_done { break .Some(i) }
+        } else { .None }
+        let .Some(i) = index else { break }
+        let _ = s.entries.try_remove(i)
+    }
+}
+
+priv fn subagent_refresh_external(mut lp: Loop) needs { std.sys.Fs } {
+    let .Some(bridge) = lp.orch_tool else { return }
+    let sh = lp.subagent_shared
+    let changed = std.sync.Shared.with_mutex<OrchToolInbox, bool>(bridge.inbox, { inbox =>
+        std.sync.Shared.with_mutex<SubagentShared, bool>(sh, { mut s =>
+            let changed = false
+            for row in mut s.entries {
+                if row.external_task.is_empty() || row.thread_done { continue }
+                let .Some(worker) = inbox.workers.get_view(row.external_task) else {
+                    // Left over from an earlier run and no longer known.
+                    if inbox.workers_known && row.external_task != "pending" {
+                        row.state = .Stopped
+                        row.activity = "stopped"
+                        row.thread_done = true
+                        row.finished_ms = subagent_now_ms()
+                        changed = true
+                    }
+                    continue
+                }
+                if row.state == worker.state && row.thread_done == worker.thread_done && row.activity == worker.activity { continue }
+                if row.started_ms == 0u64 && worker.state == .Working { row.started_ms = subagent_now_ms() }
+                if worker.thread_done { row.finished_ms = subagent_now_ms() }
+                row.state = worker.state
+                row.activity = worker.activity.clone()
+                row.final_text = worker.final_text.clone()
+                row.error = worker.error.clone()
+                row.thread_done = worker.thread_done
+                changed = true
+            }
+            if changed { persist_locked(s) }
+            changed
+        })
+    })
+    if changed { subagent_emit(lp.sink.share(), sh) }
+}
+
+priv fn subagent_from_external(task: agents.TaskItem) -> SubagentEntry {
+    let error = if task.state == .Failed || task.state == .Stopped { task.detail.clone() } else { "" }
+    SubagentEntry {
+        external_task: task.id.clone(),
+        state: task.state,
+        activity: agents.lead_cap_text(agents.lead_sanitize_worker_text(task.detail), SUBAGENT_STEP_CHARS),
+        final_text: agents.lead_cap_text(agents.lead_sanitize_worker_text(task.report ?? ""), SUBAGENT_FINAL_CHARS),
+        error: agents.lead_cap_text(agents.lead_sanitize_worker_text(error), SUBAGENT_FINAL_CHARS),
+        thread_done: agents.lead_task_is_finished(task) && task.stopping_attempts.is_empty(),
+    }
 }
 
 pub fn cap_text_chars(text: str, max_chars: u64) -> str {
@@ -895,12 +969,12 @@ priv fn subagent_acquire_slot(sh: std.sync.Shared<std.sync.Mutex<SubagentShared>
                     }
                     break
                 }
-                if e.state == .Queued && !e.thread_done {
+                if e.state == .Queued && !e.thread_done && e.external_task.is_empty() {
                     return false
                 }
             }
             let limit = config.clamp_subagent_max_concurrent(s.max_concurrent)
-            if !is_first || s.active >= limit {
+            if !is_first || s.active + subagent_live_external(s.entries) >= limit {
                 return false
             }
             for i in 0u64..s.entries.len() {
@@ -1595,6 +1669,7 @@ pub fn subagents_stop_unfinished(mut lp: Loop) needs { std.sys.Fs, std.sys.Clock
     std.sync.Shared.with_mutex<SubagentShared, ()>(hold, { mut s =>
         s.shutting_down = true
         for i in 0u64..s.entries.len() {
+            if !s.entries[i].external_task.is_empty() { continue }
             if s.entries[i].state == .Queued || s.entries[i].state == .Working || s.entries[i].state == .NeedsYou {
                 let was_queued = s.entries[i].state == .Queued
                 s.entries[i].state = .Stopped

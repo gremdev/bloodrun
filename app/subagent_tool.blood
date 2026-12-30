@@ -64,12 +64,13 @@ priv fn agent_action_name(raw: str) -> str {
 }
 
 /// The `agent` tool: start, wait, message, stop, list.
-pub fn run_agent_tool(mut lp: Loop, _call_id: str, args_json: str) -> tools.ToolResult needs {
+pub fn run_agent_tool(mut lp: Loop, call_id: str, args_json: str) -> tools.ToolResult needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Process,
     std.sys.Env,
     std.tasks.Tasks,
+    Approver,
 } {
     let args: AgentToolArgs = match try std.json.decode<AgentToolArgs>(args_json) {
         .Ok(v) => v,
@@ -77,6 +78,7 @@ pub fn run_agent_tool(mut lp: Loop, _call_id: str, args_json: str) -> tools.Tool
     }
     let action = agent_action_name(args.action.clone())
     let sh = lp.subagent_shared
+    subagent_refresh_external(mut lp)
     if action == "config" || action == "set_limit" {
         if args.max_concurrent == 0u64 {
             let cur = config.clamp_subagent_max_concurrent(lp.toolbox.settings.subagents.max_concurrent)
@@ -110,6 +112,9 @@ pub fn run_agent_tool(mut lp: Loop, _call_id: str, args_json: str) -> tools.Tool
         let task_text = args.task.trim().clone()
         if task_text.is_empty() {
             return agent_error("agent start needs a non-empty task")
+        }
+        if !args.harness.trim().is_empty() {
+            return agent_start_external(mut lp, call_id, args_json, args, task_text)
         }
         let kind = args.kind.trim().clone()
         if kind.is_empty() {
@@ -191,9 +196,7 @@ pub fn run_agent_tool(mut lp: Loop, _call_id: str, args_json: str) -> tools.Tool
                 session_id: "sa-${s.parent_sid}-sa-${n}",
             }
             s.entries.push(entry.clone())
-            while s.entries.len() > SUBAGENT_MAX_STORED {
-                let _gone = try { s.entries.remove(0u64)? } catch { std.NotFound { .. } => entry.clone() }
-            }
+            subagent_prune(mut s)
             persist_locked(s)
             entry
         })
@@ -264,6 +267,7 @@ pub fn run_agent_tool(mut lp: Loop, _call_id: str, args_json: str) -> tools.Tool
             if lp.queued.len() > 0u64 {
                 return agent_ok("stopped waiting because the user sent a follow-up message; the subagents are still running in the background — acknowledge the user's follow-up briefly right away in one short sentence before checking or waiting again")
             }
+            subagent_refresh_external(mut lp)
             let snap = subagent_snapshot(sh)
             let any_live = false
             let target_done = true
@@ -325,6 +329,9 @@ pub fn run_agent_tool(mut lp: Loop, _call_id: str, args_json: str) -> tools.Tool
         if found.state == .Done || found.state == .Failed || found.state == .Stopped {
             return agent_error("subagent ${id} is ${subagent_list_state(found.state)}; it cannot take a message")
         }
+        if !found.external_task.is_empty() {
+            return agent_external_action(lp, found, "send", text, "message queued for ${id}")
+        }
         let _ = subagent_send_message(sh, id.clone(), text)
         return agent_ok("message queued for ${id}")
     }
@@ -339,6 +346,9 @@ pub fn run_agent_tool(mut lp: Loop, _call_id: str, args_json: str) -> tools.Tool
         }
         if found.state == .Done || found.state == .Failed || found.state == .Stopped {
             return agent_ok("subagent ${id} is already ${subagent_list_state(found.state)}")
+        }
+        if !found.external_task.is_empty() {
+            return agent_external_action(lp, found, "stop", "", "stopped ${id}")
         }
         let was_queued = false
         let hold = sh.share()
@@ -378,6 +388,64 @@ pub fn run_agent_tool(mut lp: Loop, _call_id: str, args_json: str) -> tools.Tool
         }
     }
     agent_error("unknown agent action \"${args.action}\"; use start, wait, message, stop or list")
+}
+
+priv fn agent_start_external(mut lp: Loop, call_id: str, args_json: str, args: AgentToolArgs, task: str) -> tools.ToolResult needs { std.sys.Fs, std.sys.Clock, Approver } {
+    let harness = args.harness.trim().clone()
+    if !lp.project_trusted || lp.read_only_force || !lp.agent_id.is_empty() {
+        return agent_error("external workers are unavailable in this session (available: none)")
+    }
+    {
+        let .Some(bridge) = lp.orch_tool else { return agent_error("external harness '${harness}' is unavailable (available: none)") }
+        let (ok, text) = orch_call_worker(bridge, agents.LeadRequest { op: "check", agent: harness.clone() })
+        if !ok { return agent_error(text) }
+    }
+    if args.worktree && !(std.sys.Fs.exists(std.path.join(lp.toolbox.context.project, ".git")) ?? false) {
+        return agent_error("could not make worktree: project folder is not a git repository. Use worktree: false for a read-only worker.")
+    }
+    if !approve_external_worker(mut lp, call_id, AGENT_TOOL_NAME, args_json, harness) {
+        return agent_error("The user did not allow starting ${harness}.")
+    }
+    let .Some(bridge) = lp.orch_tool else { return agent_error("orchestration is unavailable") }
+    let sh = lp.subagent_shared
+    let model = args.model.trim().clone()
+    let reserved = std.sync.Shared.with_mutex<SubagentShared, Option<SubagentEntry>>(sh, { mut s =>
+        if s.shutting_down || s.active + subagent_live_external(s.entries) >= s.max_concurrent {
+            return .None
+        }
+        let n = s.next_id
+        let row = SubagentEntry {
+            id: "sa-${n}", name: "${harness}-${n}", kind: harness.clone(),
+            model: if model.is_empty() { "default" } else { model.clone() }, task: task.clone(),
+            external_task: "pending", queued_ms: subagent_now_ms(),
+        }
+        s.next_id += 1u64
+        s.entries.push(row.clone())
+        .Some(row)
+    })
+    let .Some(row) = reserved else { return agent_error("subagent limit reached; wait for a worker to finish") }
+    let req = agents.LeadRequest { op: "start", agent: harness.clone(), model, text: task.clone(), read_only: !args.worktree }
+    let (ok, text) = orch_call_worker(bridge, req)
+    std.sync.Shared.with_mutex<SubagentShared, ()>(sh, { mut s =>
+        for i in 0u64..s.entries.len() {
+            if s.entries[i].id != row.id { continue }
+            if ok { s.entries[i].external_task = text.clone() }
+            else { let _ = s.entries.try_remove(i) }
+            break
+        }
+        subagent_prune(mut s)
+        persist_locked(s)
+    })
+    subagent_refresh_external(mut lp)
+    if !ok { return agent_error(text) }
+    let folder = if args.worktree { "own worktree" } else { "shared folder, read-only" }
+    agent_ok("started ${row.id} (${harness}, model ${row.model}, ${folder})")
+}
+
+priv fn agent_external_action(lp: Loop, entry: SubagentEntry, op: str, text: str, success: str) -> tools.ToolResult needs { std.sys.Clock } {
+    let .Some(bridge) = lp.orch_tool else { return agent_error("orchestration is unavailable") }
+    let (ok, result) = orch_call_worker(bridge, agents.LeadRequest { op: op.clone(), task_id: entry.external_task.clone(), text: text.clone() })
+    if ok { agent_ok(success) } else { agent_error(result) }
 }
 
 priv fn subagent_list_state(st: core.AgentState) -> str {
