@@ -32,9 +32,7 @@ priv linear struct OrchWorkerSlot {
     agent: str
     account: str
     model: Option<str>
-    read_only: bool
     cwd: str
-    tree_id: str
     drv: agents.JsonlDriver
     activity: str
     nudges: u64
@@ -48,8 +46,8 @@ priv linear struct OrchWorkerSlot {
 
 priv fn orch_close_one_slot(move s: OrchWorkerSlot) needs { std.sys.Process, std.sys.Fs } {
     let OrchWorkerSlot {
-        is_lead: _, task_id: _, attempt: _, agent: _, account: _, model: _, read_only: _,
-        cwd: _, tree_id: _, drv, activity: _, nudges: _, stop_reason: _,
+        is_lead: _, task_id: _, attempt: _, agent: _, account: _, model: _,
+        cwd: _, drv, activity: _, nudges: _, stop_reason: _,
         retired: _, perms_seen: _, pgid: _, mem_bytes: _, out_bytes: _,
     } = move s
     agents.JsonlDriver.close(move drv)
@@ -126,17 +124,22 @@ priv fn orch_pid_write(graph_dir: str, entries: Vec<OrchPidEntry>) -> bool needs
     res.is_ok()
 }
 
-/// Persists worker pid + pgid + exact process start stamp before any task brief
-/// is sent. Refuses if journal file is unreadable or cannot be written durably.
-priv fn orch_pid_add(graph_dir: str, task_id: str, attempt: u64, pid: u32, pgid: u64, stamp: str) -> bool needs { std.sys.Fs } {
-    let cur = orch_pid_read_strict(graph_dir)
-    let .Some(entries) = cur else { return false }
+priv fn orch_pid_without(entries: Vec<OrchPidEntry>, task_id: str, attempt: u64) -> Vec<OrchPidEntry> {
     let kept: Vec<OrchPidEntry> = []
     for e in entries {
         if !(e.task_id == task_id && e.attempt == attempt) {
             kept.push(e.clone())
         }
     }
+    kept
+}
+
+/// Persists worker pid + pgid + exact process start stamp before any task brief
+/// is sent. Refuses if journal file is unreadable or cannot be written durably.
+priv fn orch_pid_add(graph_dir: str, task_id: str, attempt: u64, pid: u32, pgid: u64, stamp: str) -> bool needs { std.sys.Fs } {
+    let cur = orch_pid_read_strict(graph_dir)
+    let .Some(entries) = cur else { return false }
+    let kept = orch_pid_without(entries, task_id, attempt)
     kept.push(OrchPidEntry {
         task_id: task_id.clone(),
         attempt: attempt,
@@ -150,15 +153,7 @@ priv fn orch_pid_add(graph_dir: str, task_id: str, attempt: u64, pid: u32, pgid:
 priv fn orch_pid_remove(graph_dir: str, task_id: str, attempt: u64) -> bool needs { std.sys.Fs } {
     let cur = orch_pid_read_strict(graph_dir)
     match cur {
-        .Some(entries) => {
-            let kept: Vec<OrchPidEntry> = []
-            for e in entries {
-                if !(e.task_id == task_id && e.attempt == attempt) {
-                    kept.push(e.clone())
-                }
-            }
-            orch_pid_write(graph_dir, kept)
-        },
+        .Some(entries) => orch_pid_write(graph_dir, orch_pid_without(entries, task_id, attempt)),
         .None => false,
     }
 }
@@ -229,7 +224,7 @@ priv fn orch_kill_orphan_pgids(graph_dir: str) -> u64 needs { std.sys.Fs, std.sy
         if e.pid <= 1u64 || e.pgid != e.pid || e.start_stamp.is_empty() {
             continue
         }
-        if opt_ps_row(orch_ps_find_pid(ps.1, e.pid)) is .Some(r) {
+        if orch_ps_find_pid(ps.1, e.pid) is .Some(r) {
             if r.pgid == e.pgid && r.stamp == e.start_stamp {
                 let cmd = std.sys.command("/bin/kill")
                 cmd.args = ["-9", "-${e.pgid}"]
@@ -246,8 +241,6 @@ priv fn orch_kill_orphan_pgids(graph_dir: str) -> u64 needs { std.sys.Fs, std.sy
     let _ = orch_pid_write(graph_dir, [])
     mut_killed
 }
-
-priv fn opt_ps_row(move o: Option<OrchPsRow>) -> Option<OrchPsRow> { o }
 
 priv fn orch_account_dir_for(store: Option<agents.AccountStore>, c: agents.Connector, wanted: Option<str>) -> (Option<str>, str, str) needs { std.sys.Fs } {
     match store {
@@ -318,8 +311,7 @@ priv fn orch_append_activity(cur: str, add: str) -> str {
     let clean = agents.lead_sanitize_worker_text(add).replace("\n", " ")
     let joined = if cur.is_empty() { clean } else { "${cur} ${clean}" }
     if joined.len() > 360u64 {
-        let raw_start = joined.len() - 360u64
-        let start = raw_start
+        let start = joined.len() - 360u64
         while start < joined.len() && !joined.is_char_boundary(start) {
             start += 1u64
         }
@@ -586,14 +578,7 @@ priv fn orch_poll_slot(
 /// engine thread and enforces `max_worker_mem_bytes`. Returns (task_id, label)
 /// pairs for the view.
 priv fn orch_check_slot_memory(mut slots: Vec<OrchWorkerSlot>, mut srv: agents.LeadServer, cfg: OrchConfig) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
-    let any_live = false
-    for s in slots {
-        if !s.is_lead && !s.retired {
-            any_live = true
-            break
-        }
-    }
-    if !any_live {
+    if !orch_has_live_workers(slots) {
         return []
     }
     let ps = orch_ps_snapshot()
@@ -649,13 +634,10 @@ priv fn orch_close_agent_auto_perm(mut srv: agents.LeadServer, task_id: str, att
     }
 }
 
-priv fn orch_deliver_to_worker(mut slots: Vec<OrchWorkerSlot>, task_id: str, attempt: u64, text: str, g: agents.TaskGraph) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+priv fn orch_deliver_to_worker(mut slots: Vec<OrchWorkerSlot>, task_id: str, attempt: u64, text: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     for s in mut slots {
         if s.is_lead || s.retired || s.task_id != task_id || s.attempt != attempt {
             continue
-        }
-        if !orch_attempt_live_any(g, task_id, attempt) {
-            return true
         }
         let live = agents.JsonlDriver.is_live(mut s.drv)
         if !live {
