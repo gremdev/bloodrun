@@ -840,7 +840,10 @@ priv fn orch_engine_main(
     cfg: OrchConfig,
     sh: std.sync.Shared<std.sync.Mutex<OrchShared>>,
 ) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.tasks.Tasks } {
+    let wake_sink = job_ch.sink()
+    orch_tool_inbox_set_wake(tool_inbox, move wake_sink)
     orch_engine_dispatch(job_ch, tool_inbox, cancel_flag, cfg, sh)
+    orch_tool_inbox_clear_wake(tool_inbox)
     std.sync.Shared.with_mutex<OrchToolInbox, ()>(tool_inbox, { mut bx =>
         bx.closed = true
         bx.items = []
@@ -903,13 +906,25 @@ priv fn orch_engine_dispatch(
     orch_engine_locked(job_ch, tool_inbox, cancel_flag, cfg, sh, graph_dir_c, move lock_v)
 }
 
-/// How long the engine rests between two looks. With no agent running and
-/// nothing under way it looks ten times a second, not a hundred and twenty.
+/// How long the engine waits for a wakeup before polling pipes and the socket.
+/// Jobs, tool requests and shutdown wake the channel at once; a live worker
+/// still needs a short pipe/socket poll, and idle waits are long.
 priv fn orch_pause(live_slots: u64, waits: Vec<OrchToolWaitEntry>, git: Vec<OrchGitJob>, trees: Set<u64>) -> std.time.Duration {
-    if live_slots == 0u64 && waits.is_empty() && git.is_empty() && trees.is_empty() {
-        return std.time.millis(100)
+    if live_slots > 0u64 {
+        return std.time.millis(8)
     }
-    std.time.millis(8)
+    if waits.is_empty() && git.is_empty() && trees.is_empty() {
+        return std.time.millis(250)
+    }
+    std.time.millis(250)
+}
+
+priv fn orch_wait_job(job_ch: std.sync.Channel<OrchJob>, wait_ns: u64) -> Option<OrchJob> {
+    let got = std.sync.Channel.recv_timeout(job_ch, wait_ns)
+    match move got {
+        .Ok(j) => .Some(move j),
+        .Err(_) => .None,
+    }
 }
 
 priv fn orch_graph_has_working_tasks(g: agents.TaskGraph) -> bool {
@@ -927,25 +942,23 @@ priv fn orch_run_without_agents_loop(job_ch: std.sync.Channel<OrchJob>, sh: std.
         if done || orch_shared_closing(sh) {
             break
         }
-        let mut_stop = false
-        for _ in 0..16u64 {
-            if mut_stop { break }
-            match std.sync.Channel.try_recv(job_ch) {
-                .Ok(j) => {
-                    match j {
-                        .Shutdown => mut_stop = true,
-                        .AccountAdd { .. } => orch_store_status(sh, orch_second_window_notice(), false),
-                        .AccountSignIn { .. } => orch_store_status(sh, orch_second_window_notice(), false),
-                        .AccountRemove { .. } => orch_store_status(sh, orch_second_window_notice(), false),
-                        .RefreshAccounts => orch_store_status(sh, orch_second_window_notice(), false),
-                        _ => {},
-                    }
-                },
-                .Err(_) => { break },
-            }
+        match orch_wait_job(job_ch, 1_000_000_000u64) {
+            .Some(j) => {
+                match j {
+                    .Shutdown => done = true,
+                    .AccountAdd { .. } => orch_store_status(sh, orch_second_window_notice(), false),
+                    .AccountSignIn { .. } => orch_store_status(sh, orch_second_window_notice(), false),
+                    .AccountRemove { .. } => orch_store_status(sh, orch_second_window_notice(), false),
+                    .RefreshAccounts => orch_store_status(sh, orch_second_window_notice(), false),
+                    _ => {},
+                }
+            },
+            .None => {
+                if std.sync.Channel.is_closed(job_ch) {
+                    done = true
+                }
+            },
         }
-        if mut_stop { break }
-        std.time.sleep(std.time.millis(100))
     }
     std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
         sh_v.closed_done = true
@@ -1136,6 +1149,7 @@ priv fn orch_engine_loop(
     // Phase 1: run without any git pool workers or TreeManager until a git job
     // (worktree, diff, or bring-in) is actually requested.
     let need_git = false
+    let first_job: Option<OrchJob> = .None
     loop {
         if loop_done || orch_shared_closing(sh) || need_git {
             break
@@ -1144,7 +1158,7 @@ priv fn orch_engine_loop(
         need_git = orch_engine_tick(
             mut srv, mut slots, mut spawned_keys, mut retry_at, mut inflight_wt,
             mut git_ui_busy, mut pending_git, mut tool_waits,
-            job_ch, false, git_job_ch, git_done_ch, tool_inbox, cancel_flag,
+            mut first_job, job_ch, false, git_job_ch, git_done_ch, tool_inbox, cancel_flag,
             cfg, sh, mut cat, store_opt,
             is_outside_lead, is_builtin_lead, has_git_repo,
             mut recover_held, mut lead_spawned, mut builtin_busy, mut loop_done,
@@ -1153,7 +1167,16 @@ priv fn orch_engine_loop(
             now_ms,
         )
         if !loop_done && !need_git && !orch_shared_closing(sh) {
-            std.time.sleep(orch_pause(orch_live_slot_count(slots), tool_waits, pending_git, inflight_wt))
+            let pause = orch_pause(orch_live_slot_count(slots), tool_waits, pending_git, inflight_wt)
+            let wait_ns = if pause.ns > 0i64 { pause.ns.to_u64() } else { 0u64 }
+            match orch_wait_job(job_ch, wait_ns) {
+                .Some(j) => { first_job = .Some(j) },
+                .None => {
+                    if std.sync.Channel.is_closed(job_ch) {
+                        loop_done = true
+                    }
+                },
+            }
         }
     }
 
@@ -1181,7 +1204,7 @@ priv fn orch_engine_loop(
                 let _ = orch_engine_tick(
                     mut srv, mut slots, mut spawned_keys, mut retry_at, mut inflight_wt,
                     mut git_ui_busy, mut pending_git, mut tool_waits,
-                    job_ch, true, git_job_ch, git_done_ch, tool_inbox, cancel_flag,
+                    mut first_job, job_ch, true, git_job_ch, git_done_ch, tool_inbox, cancel_flag,
                     cfg, sh, mut cat, store_opt,
                     is_outside_lead, is_builtin_lead, has_git_repo,
                     mut recover_held, mut lead_spawned, mut builtin_busy, mut loop_done,
@@ -1190,7 +1213,16 @@ priv fn orch_engine_loop(
                     now_ms,
                 )
                 if !loop_done && !orch_shared_closing(sh) {
-                    std.time.sleep(orch_pause(orch_live_slot_count(slots), tool_waits, pending_git, inflight_wt))
+                    let pause = orch_pause(orch_live_slot_count(slots), tool_waits, pending_git, inflight_wt)
+                    let wait_ns = if pause.ns > 0i64 { pause.ns.to_u64() } else { 0u64 }
+                    match orch_wait_job(job_ch, wait_ns) {
+                        .Some(j) => { first_job = .Some(j) },
+                        .None => {
+                            if std.sync.Channel.is_closed(job_ch) {
+                                loop_done = true
+                            }
+                        },
+                    }
                 }
             }
             std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut s => s.closing = true })
@@ -1223,6 +1255,7 @@ priv fn orch_engine_tick(
     mut git_ui_busy: Set<str>,
     mut pending_git: Vec<OrchGitJob>,
     mut tool_waits: Vec<OrchToolWaitEntry>,
+    mut first_job: Option<OrchJob>,
     job_ch: std.sync.Channel<OrchJob>,
     git_pool_started: bool,
     git_job_ch: std.sync.Channel<OrchGitJob>,
@@ -1248,15 +1281,20 @@ priv fn orch_engine_tick(
     mut last_slot_count: u64,
     now_ms: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Random } {
-
+        std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v => sh_v.loop_turns += 1u64 })
         // 1. Drain UI jobs (bounded per tick). Never runs git on engine thread.
         let break_drain = false
         for _ji in 0..64u64 {
             if break_drain { break }
-            match std.sync.Channel.try_recv(job_ch) {
+            let job_res: std.Result<OrchJob, std.sync.TryRecvError> = match move std.mem.replace(mut first_job, .None) {
+                .Some(j) => .Ok(j),
+                .None => std.sync.Channel.try_recv(job_ch),
+            }
+            match job_res {
                 .Ok(job) => {
                     match job {
                         .Shutdown => { loop_done = true; break_drain = true }
+                        .ToolWake => {}
                         .UserGraph { cmd } => {
                             match try { srv.runner.apply(agents.GraphRequest {
                                 cmd: cmd, now_ms: now_ms, actor: agents.Actor.User, id: "",
@@ -1516,6 +1554,20 @@ priv fn orch_engine_tick(
 
         // 2. In-memory `agents` tool inbox (never uses shell or token).
         orch_service_tool_inbox(tool_inbox, mut srv, mut tool_waits, now_ms, cat.lead_infos)
+        let tool_more = std.sync.Shared.with_mutex<OrchToolInbox, bool>(tool_inbox, { bx =>
+            let more = false
+            if !bx.closed {
+                for it in bx.items {
+                    if !it.claimed && !it.done {
+                        more = true
+                    }
+                }
+            }
+            more
+        })
+        if tool_more {
+            let _ = std.sync.Channel.try_send(job_ch, .ToolWake)
+        }
 
         // 3. Drain background git results (bounded, non-blocking).
         if git_pool_started {
