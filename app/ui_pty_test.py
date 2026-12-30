@@ -4784,12 +4784,14 @@ session="sess-$$"
 if [ "$1" = "--resume" ]; then session="$2"; fi
 while IFS= read -r line; do
   case "$line" in
+    *'"reply"'*) printf '%s\\n' "$line" >> '{log}'; printf '%s\\n' '{{"type":"TextDelta","text":"PERMIT_ANSWERED"}}' '{{"type":"Done","reason":"end_turn"}}' ;;
     *'"cancel"'*) printf '%s\\n' '{{"type":"Done","cancelled":true}}' ;;
     *)
       printf '%s\\n' "$line" >> '{log}'
       printf '{{"type":"Session","id":"%s"}}\\n' "$session"
       case "$line" in
         *HOLD*) ;;
+        *PERMIT*) printf '%s\\n' '{{"type":"Approval","id":"p1","tool":"shell","input":{{"command":"echo hi"}},"description":"Run it"}}' ;;
         *) printf '%s\\n' '{{"type":"TextDelta","text":"FIXTURE_REPLY"}}' '{{"type":"Done","reason":"end_turn"}}' ;;
       esac ;;
   esac
@@ -4811,6 +4813,7 @@ def make_chat_agent(env, td, cid="fixbot"):
 function map(line) return line end
 function prompt(text) return {type='prompt',text=text} end
 function cancel() return {type='cancel'} end
+function approval(id, allow, why) return {type='reply',id=id,allow=allow,why=why} end
 """)
     return log, pids
 
@@ -4847,6 +4850,20 @@ def test_agent_program_in_chat(srv):
         p.send("hello agent\r")
         assert p.wait_screen("FIXTURE_REPLY", 8.0), p.screen_text()
         assert "hello agent" in open(log).read()
+        assert "ctx" not in p.screen_text(), p.screen_text()
+        p.send("PERMIT this\r")
+        assert p.wait_screen("Run this command?", 6.0), p.screen_text()
+        assert "Edit command" not in p.screen_text(), p.screen_text()
+        p.drain(0.5)
+        p.send("y\r")
+        assert p.wait_screen("PERMIT_ANSWERED", 6.0), p.screen_text()
+        assert '"allow":true' in open(log).read(), open(log).read()
+        p.send("\x0c")
+        assert p.wait_screen("Add an agent", 5.0), p.screen_text()
+        assert "agent:" not in p.screen_text() and "Active: fixbot" in p.screen_text(), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Add an agent", 3.0), p.screen_text()
+        p.drain(1.5)  # an Esc right after a closed popup does not count
         p.send("HOLD this\r")
         assert wait_file_has(log, "HOLD this"), p.screen_text()
         p.drain(0.3)
@@ -4884,7 +4901,7 @@ def test_agent_program_in_chat(srv):
         got = open(log).read()
         assert "first question" in got and "API_ONE" in got and "second question" in got, got
         pick_model(p, "m1")
-        assert p.wait_screen("model: local/m1", 5.0), p.screen_text()
+        assert p.wait_screen("switched model to local/m1", 5.0), p.screen_text()
         srv.set_script([("fast", reply("API_TWO"))])
         p.send("third question\r")
         assert p.wait_screen("API_TWO", 8.0), p.screen_text()
