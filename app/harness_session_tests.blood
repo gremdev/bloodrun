@@ -1,0 +1,292 @@
+namespace app
+
+priv fn harness_fixture(root: str, resumable: bool = true) -> HarnessConfig needs { std.sys.Fs } fails { std.sys.IoError, agents.Error } {
+    let program = std.path.join(root, "fixture")
+    let dollar = "\u{24}"
+    ou_write_exec(program, """
+#!/bin/sh
+count=0
+while IFS= read -r line; do
+  case "${dollar}line" in
+    *'"cancel"'*)
+      printf '%s\n' '{"type":"Done","cancelled":true}' ;;
+    *'"reply"'*)
+      case "${dollar}line" in
+        *'"allow":true'*) result=allowed ;;
+        *'edited command'*) result=edited ;;
+        *) result=denied ;;
+      esac
+      printf '{"type":"TextDelta","text":"%s"}\n' "${dollar}result"
+      printf '%s\n' '{"type":"Done","reason":"end_turn"}' ;;
+    *)
+      count=${dollar}((count + 1))
+      printf '%s\n' '{"type":"Session","id":"fixture-session"}'
+      case "${dollar}line" in
+        *'PERMISSION'*)
+          printf '{"type":"Approval","id":"p%s","tool":"write","input":{"path":"note"},"description":"Write a note"}\n' "${dollar}count" ;;
+        *'HOLD'*)
+          printf '%s\n' '{"type":"ToolStart","id":"open!","name":"read"}'
+          : > waiting ;;
+        *'EXIT'*)
+          printf '%s\n' '{"type":"ToolStart","id":"open!","name":"read"}'
+          exit 0 ;;
+        *'BAD_LINE'*)
+          printf '%s\n' 'not JSON' '{"type":"unknown"}' '{"type":"TextDelta","text":"continued"}' '{"type":"Done"}' ;;
+        *'MANY_BAD'*)
+          i=0
+          while [ "${dollar}i" -lt 51 ]; do
+            printf '%s\n' 'not JSON'
+            i=${dollar}((i + 1))
+          done
+          printf '%s\n' '{"type":"Done"}' ;;
+        *'CONTINUE'*)
+          printf '{"type":"TextDelta","text":"turn %s"}\n' "${dollar}count"
+          printf '%s\n' '{"type":"Done","reason":"end_turn"}' ;;
+        *'CONTEXT: hello'*)
+          printf '%s\n' '{"type":"ThinkDelta","text":"thinking"}' '{"type":"TextDelta","text":"pre"}' '{"type":"TextDelta","text":"face"}'
+          printf '%s\n' '{"type":"ToolStart","id":"a/b","name":"read"}' '{"type":"ToolArgs","id":"a/b","input":{"path":"note"}}' '{"type":"ToolEnd","id":"a/b"}'
+          printf '%s\n' '{"type":"ToolStart","id":"a?b","name":"read"}' '{"type":"ToolArgs","id":"a?b","args":"{"}' '{"type":"ToolEnd","id":"a?b"}'
+          printf '%s\n' '{"type":"TextDelta","text":"done"}' '{"type":"ToolOutput","id":"a/b","text":"real result","error":true}' '{"type":"ToolOutput","id":"a/b","text":"duplicate"}'
+          printf '%s\n' '{"type":"Usage","fresh":8,"output":2}' '{"type":"Usage","fresh":3,"output":1}' '{"type":"Done","reason":"end_turn"}' ;;
+        *) exit 1 ;;
+      esac ;;
+  esac
+done
+""")?
+    let resume = if resumable { "[\"--resume\", \"{session}\"]" } else { "[]" }
+    std.sys.write_text(std.path.join(root, "connector.toml"), """
+[connector]
+id = "harness-fixture"
+program = "${program}"
+speaks = "jsonl"
+start = []
+resume = ${resume}
+""")?
+    std.sys.write_text(std.path.join(root, "map.lua"), """
+function map(line) if line.type == "ignored" then return {} elseif line.type == "unknown" then return nil end return line end
+function prompt(text) return {type='prompt',text=text} end
+function cancel() return {type='cancel'} end
+function approval(id, allow, why) return {type='reply',id=id,allow=allow,why=why} end
+""")?
+    HarnessConfig { loaded: agents.load(root, false)?, cwd: root.clone() }
+}
+
+test "external harness saves a paired transcript and forwards usage and safe call ids" {
+    provide { std.sys.Host, Approver.Headless } {
+        let dir = std.r#test.TempDir.with_prefix("br-harness-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = HarnessSession.open(harness_fixture(dir.path())?)?
+        defer HarnessSession.close(move hs)
+        let store = session.Store.new(std.path.join(dir.path(), "chats")).create("Fixture", dir.path())?
+        defer session.Session.close(move store)
+        let ch = std.sync.Channel.new<LoopEvent>(128u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let first = hs.run_turn(mut store, "hello", "CONTEXT: hello", sink, config.Mode.Ask)
+        assert first.outcome == .Done
+        assert first.text == "prefacedone"
+        assert first.usage == .Some(core.Usage { fresh: 11u64, cache_read: 0u64, cache_write: 0u64, output: 3u64, reasoning: 0u64 })
+        assert first.turn_cost.is_none()
+        assert hs.backend_session_id() == .Some("fixture-session")
+        let entries = store.entries()?
+        assert entries.len() == 5u64
+        assert entries[0].kind == core.EntryKind.User { blocks: [core.Block.Text { text: "hello" }] }
+        let .Assistant { blocks } = entries[1].kind else { assert false; return }
+        assert blocks[0] is core.Block.Thinking { text: "thinking", sig: _ }
+        assert blocks[1] == core.Block.Text { text: "preface" }
+        assert blocks[2] == core.Block.ToolUse { id: "a_b", name: "read", args: "{\"path\":\"note\"}" }
+        assert blocks[3] == core.Block.ToolUse { id: "a_b_2", name: "read", args: "{}" }
+        assert entries[2].kind == core.EntryKind.Tool { call: "a_b", blocks: [core.Block.Text { text: "real result" }], error: true }
+        assert entries[3].kind is core.EntryKind.Tool { call: "a_b_2", blocks: _, error: false }
+        assert entries[4].kind == core.EntryKind.Assistant { blocks: [core.Block.Text { text: "done" }] }
+        let seen_usage = 0u64
+        let seen_outputs = 0u64
+        while ch.try_recv() is .Ok(ev) {
+            if ev is LoopEvent.Core(core.Event.Usage { .. }) { seen_usage += 1u64 }
+            if ev is LoopEvent.ToolOutput { .. } { seen_outputs += 1u64 }
+        }
+        assert seen_usage == 2u64 && seen_outputs == 2u64
+        let second = hs.run_turn(mut store, "again", "CONTEXT: hello", sink, config.Mode.Ask)
+        assert second.outcome == .Done
+        assert second.session_usage is .Some(core.Usage { fresh: 22u64, .. })
+        assert store.entry(7u64)?.kind is core.EntryKind.Tool { call: "a_b_3", .. }
+        assert store.entry(8u64)?.kind is core.EntryKind.Tool { call: "a_b_4", .. }
+    }
+}
+
+test "external harness asks about permissions and handles full auto and changed modes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("br-harness-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = HarnessSession.open(harness_fixture(dir.path())?)?
+        defer HarnessSession.close(move hs)
+        let store = session.Store.new(std.path.join(dir.path(), "chats")).create("Fixture", dir.path())?
+        defer session.Session.close(move store)
+        let ch = std.sync.Channel.new<LoopEvent>(128u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let ap = scripted_approver_with_modes(config.Mode.Ask, [.Allow, .Deny, .AllowChanged { command: "edited" }, .ModeChanged], [.None, .None, .None, .Some(config.Mode.FullAuto)])
+        defer std.sync.Shared.release_mutex(move ap)
+        provide { Approver.Scripted(ap) } {
+            for want in ["allowed", "denied", "edited", "allowed", "allowed"] {
+                let r = hs.run_turn(mut store, "run", "PERMISSION", sink, config.Mode.Ask)
+                assert r.outcome == .Done && r.text == want
+            }
+        }
+        assert scripted_approver_asked(ap) == 4u64
+        assert scripted_approver_whys(ap)[0] == "Write a note"
+    }
+}
+
+test "external harness drains cancel and runs the next turn on the same process" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Approver.Headless } {
+        let dir = std.r#test.TempDir.with_prefix("br-harness-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = HarnessSession.open(harness_fixture(dir.path())?)?
+        defer HarnessSession.close(move hs)
+        let store = session.Store.new(std.path.join(dir.path(), "chats")).create("Fixture", dir.path())?
+        defer session.Session.close(move store)
+        let ch = std.sync.Channel.new<LoopEvent>(128u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let waiting = std.path.join(dir.path(), "waiting")
+        let outcome: TurnOutcome = .Done
+        scope {
+            let token = std.tasks.scope_token()
+            let watcher = fork { cancel_when_exists(token, waiting) }
+            outcome = hs.run_turn(mut store, "wait", "HOLD", sink, config.Mode.Ask).outcome
+            let _ = std.tasks.Task.join(move watcher)
+        }
+        assert outcome == .Cancelled
+        assert store.entry(2u64)?.kind is core.EntryKind.Tool { call: "open_", error: true, .. }
+        assert store.entry(3u64)?.kind == core.EntryKind.Note { text: CANCELLED_NOTE }
+        let r = hs.run_turn(mut store, "continue", "CONTINUE", sink, config.Mode.Ask)
+        assert r.outcome == .Done && r.text == "turn 2"
+    }
+}
+
+test "external harness fails on exit and bad lines and reports failed resume" {
+    provide { std.sys.Host, Approver.Headless } {
+        let dir = std.r#test.TempDir.with_prefix("br-harness-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let hs = HarnessSession.open(harness_fixture(dir.path(), false)?)?
+        defer HarnessSession.close(move hs)
+        let store = session.Store.new(std.path.join(dir.path(), "chats")).create("Fixture", dir.path())?
+        defer session.Session.close(move store)
+        let ch = std.sync.Channel.new<LoopEvent>(128u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let r = hs.run_turn(mut store, "exit", "EXIT", sink, config.Mode.Ask)
+        assert r.outcome is .Failed { .. }
+        assert store.entry(2u64)?.kind is core.EntryKind.Tool { call: "open_", error: true, .. }
+        let next = hs.run_turn(mut store, "continue", "CONTINUE", sink, config.Mode.Ask)
+        let .Failed { message } = next.outcome else { assert false; return }
+        assert message.starts_with(HARNESS_RESUME_FAILED)
+        assert store.count() == 3u64
+
+        let hs2 = HarnessSession.open(harness_fixture(dir.path())?)?
+        defer HarnessSession.close(move hs2)
+        let bad = hs2.run_turn(mut store, "bad line", "BAD_LINE", sink, config.Mode.Ask)
+        assert bad.outcome == .Done && bad.text == "continued"
+        let notices = 0u64
+        while ch.try_recv() is .Ok(ev) {
+            if ev is LoopEvent.Notice { .. } { notices += 1u64 }
+        }
+        assert notices == 1u64
+        let many = hs2.run_turn(mut store, "bad lines", "MANY_BAD", sink, config.Mode.Ask)
+        assert many.outcome == TurnOutcome.Failed { message: "The external agent sent too many invalid responses." }
+        let resumed = hs2.run_turn(mut store, "continue", "CONTINUE", sink, config.Mode.Ask)
+        assert resumed.outcome == .Done
+        hs2.set_model(.None)?
+        assert hs2.backend_session_id() == .Some("fixture-session")
+    }
+}
+
+
+test "external harness replays OpenCode arguments and results" {
+    provide { std.sys.Host, Approver.Headless } {
+        let dir = std.r#test.TempDir.with_prefix("br-harness-acp-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sample_path = "connectors/opencode/test.jsonl"
+        let samples = std.sys.Fs.read_text(sample_path) ?? std.sys.Fs.read_text("../${sample_path}")?
+        let lines = Vec.new<str>()
+        for line in samples.lines() {
+            if !line.contains("TOOL_CALL_1") { continue }
+            let row = agents.json_value_of_str(line)?
+            if plugin.Value.get(row, "line") is .Some(raw) && line.contains(r#""method":"session/update""#) {
+                lines.push(agents.json_of_value(raw))
+            }
+        }
+        assert lines.len() > 3u64
+        let script = std.path.join(dir.path(), "fixture")
+        let dollar = "\u{24}"
+        let replay = ""
+        for raw in lines {
+            replay.push("printf '%s\\n' '${raw.replace("'", "'\\''")}'\n")
+        }
+        ou_write_exec(script, """
+#!/bin/sh
+while IFS= read -r line; do
+  case "${dollar}line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+    *'"method":"session/new"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"OC_SESSION_2"}}' ;;
+    *'"method":"session/prompt"'*)
+      ${replay}
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}' ;;
+  esac
+done
+""")?
+        let root = dir.path()
+        std.sys.write_text(std.path.join(root, "connector.toml"), """
+[connector]
+id = "acp-fixture"
+program = "${script}"
+speaks = "acp"
+start = []
+""")?
+        let hs = HarnessSession.open(HarnessConfig { loaded: agents.load(root, false)?, cwd: root.clone() })?
+        defer HarnessSession.close(move hs)
+        let store = session.Store.new(std.path.join(root, "chats")).create("Fixture", root)?
+        defer session.Session.close(move store)
+        let ch = std.sync.Channel.new<LoopEvent>(128u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let turn = hs.run_turn(mut store, "test", "test", sink, config.Mode.Ask)
+        assert turn.outcome == .Done
+        let .Assistant { blocks } = store.entry(1u64)?.kind else { assert false; return }
+        let args = r#"{"command":"touch oc-allow.txt","cwd":"<TMPDIR>"}"#
+        assert blocks[0] == core.Block.ToolUse { id: "TOOL_CALL_1", name: "shell", args: args.clone() }
+        let output = "(no output, exit code 0)"
+        assert store.entry(2u64)?.kind == core.EntryKind.Tool { call: "TOOL_CALL_1", blocks: [core.Block.Text { text: output.clone() }], error: false }
+        let args_events = 0u64
+        let results = 0u64
+        while ch.try_recv() is .Ok(ev) {
+            if ev is LoopEvent.Core(core.Event.ToolArgs { id, args: sent }) {
+                assert id == "TOOL_CALL_1" && sent == args
+                args_events += 1u64
+            }
+            if ev is LoopEvent.ToolOutput { id, text, error } {
+                assert id == "TOOL_CALL_1" && text == output && !error
+                results += 1u64
+            }
+        }
+        assert args_events == 1u64 && results == 1u64
+    }
+}
+
+test "external harness maps common tool names and arguments" {
+    for (name, expected) in [("Bash", "shell"), ("Read", "read"), ("Write", "write"), ("Edit", "edit"), ("Glob", "glob"), ("Grep", "grep"), ("WebFetch", "web_fetch"), ("WebSearch", "web_search"), ("execute", "shell"), ("commandExecution", "shell"), ("fileChange", "edit"), ("CustomTool", "CustomTool")] {
+        assert harness_tool_name(name) == expected
+    }
+    assert harness_tool_args("read", r#"{"file_path":"note"}"#) == r#"{"path":"note"}"#
+    assert harness_tool_args("write", r#"{"file_path":"old","path":"new"}"#) == r#"{"path":"new"}"#
+    assert harness_tool_args("shell", r#"{"CommandLine":"echo hello"}"#) == r#"{"command":"echo hello"}"#
+    assert harness_tool_args("grep", r#"{"SearchDirectory":"src","Query":"hello"}"#) == r#"{"path":"src","pattern":"hello"}"#
+    assert harness_tool_args("web_fetch", r#"{"Url":"https://example.com"}"#) == r#"{"url":"https://example.com"}"#
+    assert harness_tool_args("web_search", r#"{"Query":"hello"}"#) == r#"{"query":"hello"}"#
+}
