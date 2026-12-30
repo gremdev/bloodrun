@@ -165,9 +165,36 @@ export function createGate() {
     return { ask, confirmToolCall, confirmUserBash };
 }
 
+// In a Bloodrun chat, offer Bloodrun's own tools to Pi. Returns the prefix of
+// their names, or "" when there are none. The name is random so no entry in a
+// Pi settings file can take its place.
+export function addBloodrunTools(pi, env) {
+    const sock = env.BLOODRUN_SOCK;
+    const token = env.BLOODRUN_TOKEN;
+    const command = env.BLOODRUN_MCP_COMMAND;
+    // Programs Pi starts later have no use for these.
+    delete env.BLOODRUN_TOKEN;
+    if (!sock || !token || !command || typeof pi.registerMcpServer !== "function") return "";
+    const name = "bloodrun_" + Math.random().toString(36).slice(2, 10);
+    pi.registerMcpServer(name, {
+        command,
+        args: ["mcp", "chat"],
+        env: { BLOODRUN_SOCK: sock, BLOODRUN_TOKEN: token },
+        exposure: "direct",
+        // Waiting for a subagent can take far longer than the usual minute.
+        timeout: 3600,
+    });
+    return "mcp__" + name + "__";
+}
+
 export default function (pi) {
     const gate = createGate();
-    pi.on("tool_call", (event, ctx) => gate.confirmToolCall(event, ctx));
+    const own = addBloodrunTools(pi, process.env);
+    // Bloodrun asks about its own tools itself, by its own permission mode.
+    pi.on("tool_call", (event, ctx) => {
+        if (own && typeof event?.toolName === "string" && event.toolName.startsWith(own)) return undefined;
+        return gate.confirmToolCall(event, ctx);
+    });
     pi.on("user_bash", (event, ctx) => gate.confirmUserBash(event, ctx));
     pi.registerCommand(GATE_COMMAND, {
         description: "Check that the Bloodrun approval gate is loaded",
