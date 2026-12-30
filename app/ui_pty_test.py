@@ -3521,6 +3521,10 @@ if "--status" in sys.argv:
     print("signed in as fake@example.test")
     sys.exit(0)
 
+if "--usage" in sys.argv:
+    print("Fake Models\\tWeekly Limit Remaining\\t40%\\t2030-01-01T00:00:00Z")
+    sys.exit(0)
+
 if "--login" in sys.argv:
     sys.stdout.write("Enter code: ")
     sys.stdout.flush()
@@ -3592,6 +3596,7 @@ enabled = true
 folder = "{account_folder}"
 login = ["--login"]
 status = ["--status"]
+usage = ["--usage"]
 """
     with open(os.path.join(cdir, "connector.toml"), "w") as f:
         f.write(toml_txt)
@@ -3794,14 +3799,18 @@ def test_account_signin_in_term_pane(srv):
         p.send("s")
         assert p.wait_screen("Enter code:", 6.0), f"Sign-in pane did not prompt:\n{p.screen_text()}"
         p.send("my-login-code\r")
-        assert p.wait_screen("SIGNED_IN_OK:my-login-code", 6.0), f"Sign-in pane did not echo result:\n{p.screen_text()}"
-        # Close pane with Ctrl+] and return cleanly to accounts screen
-        p.send("\x1d")
-        assert p.wait_screen("Accounts are chosen per worker", 4.0), f"Did not return to accounts screen:\n{p.screen_text()}"
+        # A successful sign-in leaves the pane by itself and checks the account.
+        assert p.wait_screen("Accounts are chosen per worker", 6.0), f"Pane did not close:\n{p.screen_text()}"
+        assert p.wait_screen("signed in", 6.0), p.screen_text()
+        assert p.wait_screen("Fake week 60% used", 10.0), p.screen_text()
+        rows = p.screen_text().split("\n")
+        heading = next(i for i, r in enumerate(rows) if r.strip() == "fake-acct")
+        first = next(i for i, r in enumerate(rows) if "default" in r)
+        assert heading < first, p.screen_text()
         p.send("\x1b")
-        assert p.wait_screen("Agents", 4.0), p.screen_text()
+        p.drain(1.0)
         p.send("\x1b")
-        assert p.wait_screen("^k palette", 4.0), p.screen_text()
+        assert p.wait_screen("^k menu", 4.0), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(6.0)
         p.close()

@@ -646,10 +646,13 @@ pub fn acct_status_subject(text: str, exit_ok: bool) -> str {
         .Err(_) => {
             // Plain text: keep a state word only, never the line itself.
             let low = lower_ascii(t.clone())
-            if low.contains("not signed in") || low.contains("logged out") || low.contains("signed out") || low.contains("no authenticated") || low.contains("no credentials") {
+            if low.contains("no models available") || low.contains("not signed in") || low.contains("logged out") || low.contains("signed out") || low.contains("no authenticated") || low.contains("no credentials") {
                 "not signed in"
             } else if low.contains("signed in") || low.contains("logged in") {
-                "signed in"
+                match acct_plain_email(t) {
+                    .Some(email) => "signed in ${email}",
+                    .None => "signed in",
+                }
             } else if exit_ok {
                 "signed in"
             } else {
@@ -657,6 +660,25 @@ pub fn acct_status_subject(text: str, exit_ok: bool) -> str {
             }
         },
     }
+}
+
+/// The address in "Signed in as name@host (...)", and nothing else on the line.
+priv fn acct_plain_email(text: str) -> Option<str> {
+    let low = lower_ascii(text.clone())
+    for marker in ["signed in as ", "logged in as "] {
+        let at = low.find(marker) ?? low.len()
+        if at < low.len() {
+            let rest: str = text[(at + marker.len())..text.len()].clone()
+            let end = rest.find(" ") ?? rest.len()
+            let line_end = rest.find("\n") ?? rest.len()
+            let word: str = rest[0u64..std.num.min(end, line_end)].trim()
+            let email: str = if word.ends_with(".") { word[0u64..(word.len() - 1u64)].clone() } else { word }
+            if email.contains("@") && email.len() <= 120u64 && !acct_looks_secret(email) {
+                return .Some(email)
+            }
+        }
+    }
+    .None
 }
 
 priv fn acct_looks_secret(s: str) -> bool {
@@ -1172,4 +1194,97 @@ pub struct AccountLimit {
     pub window: str
     pub used: u64
     pub resets_at_secs: u64 = 0u64
+}
+
+/// Run the connector's usage command for one account. Only the group, the
+/// window, the percentage and the reset time are kept.
+pub fn AccountStore.usage_cancellable(store: AccountStore, c: Connector, name: str, cancel: std.sync.Shared<std.sync.Mutex<bool>>) -> Vec<AccountLimit> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Error } {
+    acct_require_enabled(c)?
+    if c.account.usage.is_empty() { return [] }
+    let folder = ""
+    if name != ACCT_DEFAULT {
+        acct_require_supported(c)?
+        let root = acct_canonical_root(store)
+        match move acct_load_record(root, c, name)? {
+            .Some(rec) => folder = acct_require_folder(root, c, name, rec.folder, false)?,
+            .None => fail acct_err(.NotFound, "no account named ${name} for ${c.id}"),
+        }
+    }
+    let account_dir: Option<str> = if name == ACCT_DEFAULT { .None } else { .Some(folder.clone()) }
+    let env_list = build_env_checked(c, std.sys.Env.vars(), account_dir, [], false)?
+    let cmd = std.sys.command(c.program)
+    cmd.args = c.account.usage.clone()
+    cmd.env = .Some(env_list)
+    if !folder.is_empty() { cmd.cwd = folder.clone() }
+    cmd.timeout_ns = ACCT_STATUS_TIMEOUT_NS
+    let out = acct_status_process(cmd, cancel)
+    if !out.exit_ok || out.timed_out || out.cancelled { return [] }
+    acct_parse_usage(out.stdout)
+}
+
+/// Lines look like "Group<tab>Weekly Limit Remaining<tab>41%<tab>2027-01-02T06:49:16Z".
+pub fn acct_parse_usage(text: str) -> Vec<AccountLimit> {
+    let out: Vec<AccountLimit> = []
+    for line in text.split("\n") {
+        let cells: Vec<str> = []
+        for cell in line.split("\t") { cells.push(cell.trim()) }
+        if cells.len() < 3u64 || !cells[2u64].ends_with("%") { continue }
+        let number: str = cells[2u64][0u64..(cells[2u64].len() - 1u64)].clone()
+        let left = std.num.parse_u64(number) catch { _ => continue }
+        if left > 100u64 { continue }
+        let low = lower_ascii(cells[1u64])
+        let window = if low.contains("five hour") || low.contains("5 hour") { "5h" } else if low.contains("week") { "week" } else { continue }
+        let first: str = cells[0u64]
+        let cut = first.find(" ") ?? first.len()
+        let group: str = first[0u64..cut].clone()
+        if group.len() > 20u64 || acct_looks_secret(group) { continue }
+        let resets = if cells.len() > 3u64 { acct_utc_secs(cells[3u64]) } else { 0u64 }
+        out.push(AccountLimit { group, window, used: 100u64 - left, resets_at_secs: resets })
+    }
+    out
+}
+
+/// Seconds since 1970 for "YYYY-MM-DDTHH:MM:SSZ"; 0 when it is not that.
+priv fn acct_utc_secs(text: str) -> u64 {
+    if text.len() != 20u64 || !text.ends_with("Z") { return 0u64 }
+    let nums: Vec<u64> = []
+    for span in [(0u64, 4u64), (5u64, 7u64), (8u64, 10u64), (11u64, 13u64), (14u64, 16u64), (17u64, 19u64)] {
+        let part: str = text[span.0..span.1].clone()
+        nums.push(std.num.parse_u64(part) catch { _ => return 0u64 })
+    }
+    let (y, m, d) = (nums[0u64], nums[1u64], nums[2u64])
+    if y < 1970u64 || m < 1u64 || m > 12u64 || d < 1u64 || d > 31u64 { return 0u64 }
+    // Count years from March so the leap day falls at the end.
+    let yy = if m <= 2u64 { y - 1u64 } else { y }
+    let mm = if m > 2u64 { m - 3u64 } else { m + 9u64 }
+    let days = 365u64 * yy + yy / 4u64 - yy / 100u64 + yy / 400u64 + (153u64 * mm + 2u64) / 5u64 + d - 1u64 - 719468u64
+    days * 86400u64 + nums[3u64] * 3600u64 + nums[4u64] * 60u64 + nums[5u64]
+}
+
+/// "Gemini 5h 55% used, resets 1h48m · week 59% used, resets 2d13h", one line per group.
+pub fn acct_usage_lines(limits: [AccountLimit], now_secs: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let groups: Vec<str> = []
+    for l in limits {
+        if !groups.contains(l.group) { groups.push(l.group.clone()) }
+    }
+    for g in groups {
+        let parts: Vec<str> = []
+        for window in ["5h", "week"] {
+            for l in limits {
+                if l.group != g || l.window != window { continue }
+                let reset = if l.resets_at_secs > now_secs { ", resets ${acct_span(l.resets_at_secs - now_secs)}" } else { "" }
+                parts.push("${window} ${l.used}% used${reset}")
+            }
+        }
+        out.push("${g} ${std.text.join(parts, " · ")}")
+    }
+    out
+}
+
+priv fn acct_span(secs: u64) -> str {
+    let mins = secs / 60u64
+    if mins >= 1440u64 { return "${mins / 1440u64}d${mins % 1440u64 / 60u64}h" }
+    if mins >= 60u64 { return "${mins / 60u64}h${mins % 60u64}m" }
+    "${mins}m"
 }
