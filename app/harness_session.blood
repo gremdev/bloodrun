@@ -107,14 +107,14 @@ priv struct HarnessCall {
     ended: bool = false
     denied: str = ""
     args: Vec<str> = []
-    args_shown: bool = false
+    shown_args: Option<str> = .None
     output: Option<(str, bool)> = .None
 }
 
 priv struct HarnessTurn {
     blocks: Vec<core.Block> = []
     calls: Vec<HarnessCall> = []
-    call_indices: Map<str, u64> = Map.new()
+    call_indices: Map<str, Vec<u64>> = Map.new()
     pending_text: Vec<str> = []
     reply_ends: Vec<(u64, u64)> = []
     open_calls: u64 = 0u64
@@ -130,6 +130,11 @@ priv struct HarnessTurn {
     tool_count: u64 = 0u64
     /// Keep a failure that came before any output back from the screen.
     hold_failure: bool = false
+    saved_replies: u64 = 0u64
+    saved_blocks: u64 = 0u64
+    saved_calls: u64 = 0u64
+    ready_calls: u64 = 0u64
+    save_failed: bool = false
 }
 
 priv fn harness_collect_ids(mut t: HarnessTurn, store: session.Session) needs { std.sys.Fs } fails { session.Error } {
@@ -140,7 +145,21 @@ priv fn harness_collect_ids(mut t: HarnessTurn, store: session.Session) needs { 
 }
 
 priv fn harness_call_index(t: HarnessTurn, raw_id: str) -> Option<u64> {
-    t.call_indices.lookup(raw_id)
+    let .Some(indices) = t.call_indices.get_view(raw_id) else { return .None }
+    for i in indices {
+        if !t.calls[i].ended { return .Some(i) }
+    }
+    .Some(indices[indices.len() - 1u64])
+}
+
+priv fn harness_output_index(t: HarnessTurn, raw_id: str, text: str) -> Option<u64> {
+    let .Some(indices) = t.call_indices.get_view(raw_id) else { return .None }
+    for i in indices {
+        if i < t.saved_calls { continue }
+        let .Some((previous, _)) = t.calls[i].output else { return .Some(i) }
+        if previous.is_empty() && !text.is_empty() { return .Some(i) }
+    }
+    .None
 }
 
 priv fn harness_call_id(t: HarnessTurn, raw_id: str) -> str {
@@ -242,9 +261,10 @@ priv fn harness_tool_args(name: str, args: str) -> str {
 }
 
 priv fn harness_show_args(mut call: HarnessCall, name: str, sink: std.sync.Sink<LoopEvent>) {
-    if call.args_shown || call.args.is_empty() { return }
-    call.args_shown = true
+    if call.args.is_empty() { return }
     let args = harness_tool_args(name, std.text.join(call.args, ""))
+    if call.shown_args is .Some(shown) && shown == args { return }
+    call.shown_args = .Some(args.clone())
     harness_emit(sink, LoopEvent.Core(core.Event.ToolArgs { id: call.id.clone(), args }))
 }
 
@@ -259,7 +279,9 @@ priv fn harness_core(mut t: HarnessTurn, ev: core.Event, sink: std.sync.Sink<Loo
             harness_flush_text(mut t)
             let call_id = harness_call_id(t, id)
             let _ = t.ids.insert(call_id.clone(), false)
-            t.call_indices.insert(id.clone(), t.calls.len())
+            let indices = t.call_indices.remove(id) ?? []
+            indices.push(t.calls.len())
+            t.call_indices.insert(id.clone(), indices)
             let mapped_name = harness_tool_name(name)
             t.calls.push(HarnessCall { id: call_id.clone(), block: t.blocks.len() })
             t.tool_count += 1u64
@@ -309,10 +331,14 @@ priv fn harness_approval(mut d: agents.JsonlDriver, mut t: HarnessTurn, a: agent
     let now = Approver.mode() ?? mode
     let name = if a.tool.is_empty() { "External_tool" } else { harness_tool_name(a.tool) }
     if harness_call_index(t, a.tool_use_id) is .Some(i) {
-        if t.calls[i].args.is_empty() || (!t.calls[i].args_shown && a.args != "{}") {
+        if t.calls[i].args.is_empty() || (t.calls[i].shown_args.is_none() && a.args != "{}") {
+            let actual = std.mem.take(mut t.calls[i].args)
             t.calls[i].args = [a.args.clone()]
+            harness_show_args(mut t.calls[i], name, sink)
+            t.calls[i].args = actual
+        } else {
+            harness_show_args(mut t.calls[i], name, sink)
         }
-        harness_show_args(mut t.calls[i], name, sink)
     }
     let req = ApprovalRequest {
         id: a.id.clone(), name,
@@ -337,23 +363,25 @@ priv fn harness_approval(mut d: agents.JsonlDriver, mut t: HarnessTurn, a: agent
     agents.JsonlDriver.answer_approval(mut d, a.id, why.is_empty(), why)?
 }
 
-priv fn harness_save_reply(mut store: session.Session, mut t: HarnessTurn, sink: std.sync.Sink<LoopEvent>) needs { std.sys.Fs, std.sys.Clock } fails { session.Error } {
-    harness_flush_text(mut t)
-    for c in mut t.calls {
-        if t.blocks[c.block] is core.Block.ToolUse { id, name, .. } {
-            harness_show_args(mut c, name, sink)
-            let args = harness_tool_args(name, std.text.join(c.args, ""))
-            t.blocks[c.block] = core.Block.ToolUse { id: id.clone(), name: name.clone(), args }
+priv fn harness_save_ready(mut store: session.Session, mut t: HarnessTurn, sink: std.sync.Sink<LoopEvent>, force: bool) needs { std.sys.Fs, std.sys.Clock } fails { session.Error } {
+    let reply_count = t.reply_ends.len()
+    while t.saved_replies < reply_count {
+        let end = t.reply_ends[t.saved_replies]
+        let block_end = end.0
+        let call_end = end.1
+        if !force && call_end > t.ready_calls { break }
+        for i in t.saved_calls..call_end {
+            let block = t.calls[i].block
+            if t.blocks[block] is core.Block.ToolUse { id, name, .. } {
+                harness_show_args(mut t.calls[i], name, sink)
+                let args = t.calls[i].shown_args.clone() ?? "{}"
+                t.blocks[block] = core.Block.ToolUse { id: id.clone(), name: name.clone(), args }
+            }
         }
-    }
-    t.reply_ends.push((t.blocks.len(), t.calls.len()))
-    let block_start = 0u64
-    let call_start = 0u64
-    for (block_end, call_end) in t.reply_ends {
-        if block_end > block_start {
-            let _ = store.add(core.EntryKind.Assistant { blocks: t.blocks.slice(block_start, block_end) })?
+        if block_end > t.saved_blocks {
+            let _ = store.add(core.EntryKind.Assistant { blocks: t.blocks.slice(t.saved_blocks, block_end) })?
         }
-        for i in call_start..call_end {
+        for i in t.saved_calls..call_end {
             let c = t.calls[i]
             let received = c.output.is_some()
             let c_output = c.output.clone()
@@ -365,9 +393,16 @@ priv fn harness_save_reply(mut store: session.Session, mut t: HarnessTurn, sink:
             let _ = store.add(core.EntryKind.Tool { call: c.id.clone(), blocks: [core.Block.Text { text: text.clone() }], error })?
             if !received { harness_emit(sink, LoopEvent.ToolOutput { id: c.id.clone(), text, error }) }
         }
-        block_start = block_end
-        call_start = call_end
+        t.saved_blocks = block_end
+        t.saved_calls = call_end
+        t.saved_replies += 1u64
     }
+}
+
+priv fn harness_save_reply(mut store: session.Session, mut t: HarnessTurn, sink: std.sync.Sink<LoopEvent>) needs { std.sys.Fs, std.sys.Clock } fails { session.Error } {
+    harness_flush_text(mut t)
+    t.reply_ends.push((t.blocks.len(), t.calls.len()))
+    harness_save_ready(mut store, mut t, sink, true)?
 }
 
 priv fn harness_poll(mut hs: HarnessSession) -> Vec<agents.DriverEvent> needs { std.sys.Process, std.sys.Clock } fails { agents.Error } {
@@ -387,7 +422,7 @@ priv fn harness_cancel_poll(mut hs: HarnessSession) -> Vec<agents.DriverEvent> n
     events?
 }
 
-priv fn harness_stream(mut hs: HarnessSession, mut t: HarnessTurn, sink: std.sync.Sink<LoopEvent>, mode: config.Mode) needs { std.sys.Process, std.sys.Clock, Approver } fails { agents.Error } {
+priv fn harness_stream(mut hs: HarnessSession, mut store: session.Session, mut t: HarnessTurn, sink: std.sync.Sink<LoopEvent>, mode: config.Mode) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, Approver } fails { agents.Error } {
     let bytes = 0u64
     let split_calls = 0u64
     while true {
@@ -425,9 +460,15 @@ priv fn harness_stream(mut hs: HarnessSession, mut t: HarnessTurn, sink: std.syn
                     }
                 },
                 .ToolOutput { id, text, error } => {
-                    if harness_call_index(t, id) is .Some(i) && t.calls[i].output.is_none() {
+                    if harness_output_index(t, id, text) is .Some(i) {
                         let bounded = agents.lead_cap_text(text, tools.OUTPUT_LIMIT)
                         t.calls[i].output = .Some((bounded.clone(), error))
+                        while t.ready_calls < t.calls.len() {
+                            let .Some((output, error)) = t.calls[t.ready_calls].output else { break }
+                            // The text of an empty failure may still come.
+                            if output.is_empty() && error { break }
+                            t.ready_calls += 1u64
+                        }
                         harness_emit(sink, LoopEvent.ToolOutput { id: t.calls[i].id.clone(), text: bounded, error })
                     }
                 },
@@ -435,6 +476,7 @@ priv fn harness_stream(mut hs: HarnessSession, mut t: HarnessTurn, sink: std.syn
                 .ApprovalCancelled { id: _ } => harness_emit(sink, LoopEvent.Notice { text: "The external agent cancelled an approval request." }),
                 .ApprovalDenied { id: _, why } => harness_emit(sink, LoopEvent.Notice { text: agents.lead_cap_text(why, 240u64) }),
                 .Cancelled => t.cancelled = true,
+                .LineError { message: "unmapped agent response", .. } => {},
                 .LineError { .. } => {
                     t.bad_lines += 1u64
                     if t.bad_lines == 1u64 { harness_emit(sink, LoopEvent.Notice { text: "The external agent sent an invalid response." }) }
@@ -445,6 +487,10 @@ priv fn harness_stream(mut hs: HarnessSession, mut t: HarnessTurn, sink: std.syn
                 },
                 .ReadyFailed { message } => t.failed = "External agent startup failed: ${agents.lead_cap_text(message, 160u64)}",
                 _ => {},
+            }
+            if !t.save_failed {
+                let saved = try harness_save_ready(mut store, mut t, sink, false)
+                t.save_failed = saved.is_err()
             }
         }
         if !t.failed.is_empty() || !hs.driver.busy { break }
@@ -488,7 +534,7 @@ pub fn HarnessSession.run_turn(
                 },
                 .Ok(_) => {
                     steps = 1u64
-                    harness_stream(mut hs, mut t, sink, mode) catch {
+                    harness_stream(mut hs, mut store, mut t, sink, mode) catch {
                         agents.Error { detail, .. } => t.failed = agents.lead_cap_text(detail, 240u64),
                     }
                     if hs.driver.busy { hs.driver.stop() }
@@ -496,13 +542,17 @@ pub fn HarnessSession.run_turn(
                 },
             }
         }
-        let saved: Result<(), session.Error> = try {
-            harness_save_reply(mut store, mut t, sink)?
-            if t.cancelled { let _ = store.add(core.EntryKind.Note { text: CANCELLED_NOTE })? }
+        if !t.save_failed {
+            let saved: Result<(), session.Error> = try {
+                harness_save_reply(mut store, mut t, sink)?
+                if t.cancelled { let _ = store.add(core.EntryKind.Note { text: CANCELLED_NOTE })? }
+            }
+            t.save_failed = saved.is_err()
         }
-        if saved.is_err() {
+        if t.save_failed {
             t.failed = "Could not save the external agent's reply."
             t.emitted_failure = false
+            if t.cancelled { harness_emit(sink, LoopEvent.Notice { text: t.failed.clone() }) }
         }
     }
     let outcome: TurnOutcome = if t.cancelled { .Cancelled } else if !t.failed.is_empty() { .Failed { message: t.failed.clone() } } else { .Done }
