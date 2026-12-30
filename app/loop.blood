@@ -403,11 +403,30 @@ pub struct Loop {
     pub data_root: str = ""
     pub screen_mode: bool = false
     pub harness_resources: Option<SessionResources> = .None
-    /// Hashes of text file ranges already read since the last edit, shell, or compaction.
-    priv read_ranges: Map<str, str> = Map.new()
+    /// Hashes and stat stamps of text file ranges already read since the last edit, shell, or compaction.
+    priv read_ranges: Map<str, ReadStamp> = Map.new()
     /// Whether the most recent check command in this turn failed, and its summary line.
     priv last_check_failed: bool = false
     priv last_check_summary: str = ""
+    /// Previous prompt-cache hit tracking for sudden cache-miss warnings.
+    priv prev_cache_read: u64 = 0u64
+    priv prev_cache_model: str = ""
+    priv cache_drop_warned: bool = false
+}
+
+const READ_RANGES_MAX: u64 = 256u64
+
+priv struct ReadStamp {
+    len: u64
+    mtime_ns: i64
+    hash: str
+}
+
+priv fn store_read_stamp(mut lp: Loop, key: str, stamp: ReadStamp) {
+    if lp.read_ranges.len() >= READ_RANGES_MAX && !lp.read_ranges.contains(key.clone()) {
+        lp.read_ranges.clear()
+    }
+    let _ = lp.read_ranges.insert(key.clone(), stamp.clone())
 }
 
 /// Build a loop ready to run turns against `prov`/`model` in session `sess`.
@@ -1220,6 +1239,8 @@ priv fn run_compaction(
     }
     lp.ctx.note_compacted()
     lp.read_ranges.clear()
+    lp.prev_cache_read = 0u64
+    lp.cache_drop_warned = false
     credit_summary_usage(mut lp, att.usage, att.cost)
     emit_summary_usage(mut lp, att.usage)
     let after_tokens: u64 = match refresh_entries_cache(mut lp) {
@@ -1407,8 +1428,8 @@ pub fn Loop.compact_now(mut lp: Loop, focus: str) -> CompactOutcome needs {
 }
 
 priv fn user_blocks(mut lp: Loop, text: str) -> Vec<core.Block> needs { std.sys.Fs, std.sys.Process, std.sys.Env, tools.VirtualFiles, Approver } {
-    lp.toolbox.pdf_text_only = !model_takes_pdf(lp.model.clone())
-    lp.toolbox.model_takes_images = model_takes_images(lp.model.clone())
+    lp.toolbox.pdf_text_only = !model_takes_pdf(lp.model)
+    lp.toolbox.model_takes_images = model_takes_images(lp.model)
     match lp.attach_registry {
         .Some(reg) => build_user_blocks(mut lp.toolbox, reg, text, model_takes_images(lp.model), model_takes_pdf(lp.model)),
         .None => [core.Block.Text { text: text.clone() }],
@@ -1896,7 +1917,7 @@ priv fn run_plugin_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Bl
                 core.Decision.Allow => break,
             }
         }
-        let penv = tools.shell_env(lp.toolbox.clone())
+        let penv = tools.shell_env(lp.toolbox)
         let (pout, pok) = run_program_tool(tr.program.clone(), tr.args.clone(), lp.toolbox.context.project.clone(), 30_000u64, penv)
         if !text.is_empty() && !pout.is_empty() {
             text.push("\n")
@@ -2335,7 +2356,7 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
                     lp.toolbox.context.mode = m
                 }
             }
-            if name == "computer" && verdict == .AllowAlways && tools.computer_needs_confirm(lp.toolbox.clone(), args.clone()) is .None {
+            if name == "computer" && verdict == .AllowAlways && tools.computer_needs_confirm(lp.toolbox, args.clone()) is .None {
                 let cr = tools.computer_chat_rule(args.clone())
                 if !cr.is_empty() && !lp.toolbox.computer_chat_allows.contains(cr.clone()) {
                     lp.toolbox.computer_chat_allows.push(cr)
@@ -2364,25 +2385,36 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
         core.Decision.Allow => {},
     }
     let args_for_pdf = args.clone()
-    let read_dedup: Option<(str, str)> = if name == "read" {
+    let read_dedup: Option<(str, str, u64, i64)> = if name == "read" {
         tools.read_dedup_key(lp.toolbox, args_for_pdf.clone())
     } else {
         .None
     }
     let pre_hash: Option<str> = match read_dedup {
-        .Some((real, key)) => match tools.hash_file(real.clone()) {
-            .Ok(h) => match lp.read_ranges.lookup(key.clone()) {
-                .Some(prev) => {
-                    if prev == h {
-                        let stub = tools.result_ok(unchanged_read_stub(real))
-                        emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: stub.text.clone(), error: false })
-                        return tool_outcome(id, stub)
-                    }
-                    .Some(h)
-                },
-                .None => .Some(h),
+        .Some((real, key, flen, mtime_ns)) => match lp.read_ranges.lookup(key.clone()) {
+            .Some(prev) => {
+                if mtime_ns != 0i64 && prev.len == flen && prev.mtime_ns == mtime_ns {
+                    let stub = tools.result_ok(unchanged_read_stub(real))
+                    emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: stub.text.clone(), error: false })
+                    return tool_outcome(id, stub)
+                }
+                match tools.hash_file(real.clone()) {
+                    .Ok(h) => {
+                        if prev.hash == h {
+                            store_read_stamp(mut lp, key.clone(), ReadStamp { len: flen, mtime_ns, hash: h })
+                            let stub = tools.result_ok(unchanged_read_stub(real))
+                            emit(mut lp, LoopEvent.ToolOutput { id: id.clone(), text: stub.text.clone(), error: false })
+                            return tool_outcome(id, stub)
+                        }
+                        .Some(h)
+                    },
+                    .Err(_) => .None,
+                }
             },
-            .Err(_) => .None,
+            .None => match tools.hash_file(real.clone()) {
+                .Ok(h) => .Some(h),
+                .Err(_) => .None,
+            },
         },
         .None => .None,
     }
@@ -2391,15 +2423,15 @@ priv fn run_one_tool(mut lp: Loop, id: str, name: str, args: str) -> (core.Block
     } else {
         lp.toolbox.execute(name, args)
     }
-    let out_r = if name == "read" && !model_takes_pdf(lp.model.clone()) {
+    let out_r = if name == "read" && !model_takes_pdf(lp.model) {
         convert_pdf_media_for_text_model(lp.toolbox.context.project.clone(), args_for_pdf, r)
     } else {
         r
     }
     if out_r.ok && out_r.blocks.is_empty() {
-        if read_dedup is .Some((_, key)) {
+        if read_dedup is .Some((_, key, flen, mtime_ns)) {
             if pre_hash is .Some(h) {
-                let _ = lp.read_ranges.insert(key, h)
+                store_read_stamp(mut lp, key, ReadStamp { len: flen, mtime_ns, hash: h })
             }
         }
     }
@@ -2531,7 +2563,7 @@ priv struct ParallelJob {
     takes_pdf: bool
     project: str
     dedup_key: Option<str>
-    pre_hash: Option<str>
+    pre_stamp: Option<ReadStamp>
 }
 
 priv struct ParallelDone {
@@ -2539,7 +2571,7 @@ priv struct ParallelDone {
     result: tools.ToolResult
     tb: tools.Toolbox
     dedup_key: Option<str>
-    pre_hash: Option<str>
+    pre_stamp: Option<ReadStamp>
 }
 
 priv struct ParallelItem {
@@ -2548,7 +2580,7 @@ priv struct ParallelItem {
     raw_args: str
     norm_args: str
     dedup_key: Option<str>
-    pre_hash: Option<str>
+    pre_stamp: Option<ReadStamp>
     cached_stub: Option<tools.ToolResult>
 }
 
@@ -2568,7 +2600,7 @@ priv fn parallel_readonly_worker(
             result: r,
             tb,
             dedup_key: job.dedup_key,
-            pre_hash: job.pre_hash,
+            pre_stamp: job.pre_stamp,
         })
     }
 }
@@ -2579,7 +2611,7 @@ priv fn run_parallel_readonly(
 ) -> Vec<tools.ToolResult> needs { std.sys.Fs, std.sys.Process, std.sys.Env, tools.VirtualFiles, std.tasks.Tasks } {
     let n = items.len()
     let results: Vec<tools.ToolResult> = []
-    let takes_pdf = model_takes_pdf(lp.model.clone())
+    let takes_pdf = model_takes_pdf(lp.model)
     let project = lp.toolbox.context.project.clone()
     let before_spill = lp.toolbox.spill_total()
     let job_ch = std.sync.Channel.new<ParallelJob>(if n > 0u64 { n } else { 1u64 })
@@ -2599,7 +2631,7 @@ priv fn run_parallel_readonly(
                     takes_pdf,
                     project: project.clone(),
                     dedup_key: it.dedup_key,
-                    pre_hash: it.pre_hash,
+                    pre_stamp: it.pre_stamp,
                 })
                 pending += 1u64
             },
@@ -2655,8 +2687,8 @@ priv fn run_parallel_readonly(
         lp.toolbox.merge_readonly(d.tb, before_spill)
         if d.result.ok && d.result.blocks.is_empty() {
             if d.dedup_key is .Some(key) {
-                if d.pre_hash is .Some(h) {
-                    let _ = lp.read_ranges.insert(key.clone(), h.clone())
+                if d.pre_stamp is .Some(st) {
+                    store_read_stamp(mut lp, key.clone(), st.clone())
                 }
             }
         }
@@ -2858,18 +2890,24 @@ priv fn run_tools_phase(mut lp: Loop, reply_blocks: [core.Block], calls: Vec<(st
                     break
                 }
                 let dkey: Option<str> = .None
-                let phash: Option<str> = .None
+                let pstamp: Option<ReadStamp> = .None
                 let stub: Option<tools.ToolResult> = .None
                 if lname == "read" {
-                    if tools.read_dedup_key(lp.toolbox, lnorm.clone()) is .Some((real, key)) {
+                    if tools.read_dedup_key(lp.toolbox, lnorm.clone()) is .Some((real, key, flen, mtime_ns)) {
                         dkey = .Some(key.clone())
-                        if tools.hash_file(real.clone()) is .Ok(h) {
-                            phash = .Some(h.clone())
-                            if lp.read_ranges.lookup(key.clone()) is .Some(prev) {
-                                if prev == h {
+                        if lp.read_ranges.lookup(key.clone()) is .Some(prev) {
+                            if mtime_ns != 0i64 && prev.len == flen && prev.mtime_ns == mtime_ns {
+                                stub = .Some(tools.result_ok(unchanged_read_stub(real)))
+                            } else if tools.hash_file(real.clone()) is .Ok(h) {
+                                let st = ReadStamp { len: flen, mtime_ns, hash: h.clone() }
+                                pstamp = .Some(st.clone())
+                                if prev.hash == h {
+                                    store_read_stamp(mut lp, key.clone(), st)
                                     stub = .Some(tools.result_ok(unchanged_read_stub(real)))
                                 }
                             }
+                        } else if tools.hash_file(real.clone()) is .Ok(h) {
+                            pstamp = .Some(ReadStamp { len: flen, mtime_ns, hash: h })
                         }
                     }
                 }
@@ -2879,7 +2917,7 @@ priv fn run_tools_phase(mut lp: Loop, reply_blocks: [core.Block], calls: Vec<(st
                     raw_args: largs,
                     norm_args: lnorm,
                     dedup_key: dkey,
-                    pre_hash: phash,
+                    pre_stamp: pstamp,
                     cached_stub: stub,
                 })
                 look += 1u64
@@ -3022,8 +3060,9 @@ priv fn send_step_request(mut lp: Loop) -> StepSend needs {
         let used_ids: Vec<str> = used_call_ids(lp)
         let taken: Vec<str> = used_ids.clone()
         let given: Vec<(str, str)> = []
+        let built_est_tokens: u64 = built.estimated_input_tokens
         let req_thinking: Option<wire.ThinkingLevel> = built.request.thinking
-        let got = try provider.stream(lp.prov, built.request.clone(), lp.model_price, { move raw => {
+        let got = try provider.stream(lp.prov, built.request, lp.model_price, { move raw => {
             let e: core.Event = match raw {
                 core.Event.ToolStart { id, name } => {
                     let new_id = unique_call_id(taken.view_of(), id)
@@ -3119,7 +3158,7 @@ priv fn send_step_request(mut lp: Loop) -> StepSend needs {
                             reply_cost: .None,
                             seen_reason: seen_reason,
                             stream_error: .None,
-                            partial_blocks: partial_blocks.clone(),
+                            partial_blocks: move partial_blocks,
                         }
                     }
                 }
@@ -3129,11 +3168,11 @@ priv fn send_step_request(mut lp: Loop) -> StepSend needs {
                         save_learned_limit(mut lp, limit, now2)
                         if lp.cfg.compact_auto && !overflow_retried && lp.compact_blocked is .None {
                             overflow_retried = true
-                            let plan = lp.ctx.compact_plan_for(lp.active_cache.view_of(), built.estimated_input_tokens)
+                            let plan = lp.ctx.compact_plan_for(lp.active_cache.view_of(), built_est_tokens)
                             if plan.lowered_message is .Some(msg) {
                                 emit_notice(mut lp, msg)
                             }
-                            let out = run_compaction(mut lp, plan, "", built.estimated_input_tokens, now2, true)
+                            let out = run_compaction(mut lp, plan, "", built_est_tokens, now2, true)
                             if out.ok {
                                 continue
                             }
@@ -3148,7 +3187,7 @@ priv fn send_step_request(mut lp: Loop) -> StepSend needs {
                                 reply_cost: .None,
                                 seen_reason: seen_reason,
                                 stream_error: .None,
-                                partial_blocks: partial_blocks.clone(),
+                                partial_blocks: move partial_blocks,
                             }
                         }
                         let suffix = if overflow_retried { " after compacting and retrying once" } else { "" }
@@ -3163,7 +3202,7 @@ priv fn send_step_request(mut lp: Loop) -> StepSend needs {
                             reply_cost: .None,
                             seen_reason: seen_reason,
                             stream_error: .None,
-                            partial_blocks: partial_blocks.clone(),
+                            partial_blocks: move partial_blocks,
                         }
                     },
                     other => {
@@ -3181,7 +3220,7 @@ priv fn send_step_request(mut lp: Loop) -> StepSend needs {
                             reply_cost: .None,
                             seen_reason: seen_reason,
                             stream_error: .Some(other),
-                            partial_blocks: partial_blocks.clone(),
+                            partial_blocks: move partial_blocks,
                         }
                     },
                 }
@@ -3409,8 +3448,8 @@ priv fn Loop.run_turn_body(mut lp: Loop, text: str) -> TurnResult needs {
     std.tasks.Tasks,
     desktop.Backend,
 } {
-    lp.toolbox.pdf_text_only = !model_takes_pdf(lp.model.clone())
-    lp.toolbox.model_takes_images = model_takes_images(lp.model.clone())
+    lp.toolbox.pdf_text_only = !model_takes_pdf(lp.model)
+    lp.toolbox.model_takes_images = model_takes_images(lp.model)
     lp.answer_text = ""
     let turn_start_ms = subagent_now_ms()
     tools.computer_reset_turn(mut lp.toolbox)
@@ -3510,19 +3549,19 @@ priv fn Loop.run_turn_body(mut lp: Loop, text: str) -> TurnResult needs {
             outcome = .Failed { message: fm }
             break
         }
-        let used_ids = sent.used_ids.clone()
-        let reply_blocks: Vec<core.Block> = sent.reply_blocks.clone()
+        let used_ids = sent.used_ids
+        let reply_blocks: Vec<core.Block> = sent.reply_blocks
         let reply_failed: Option<str> = sent.reply_failed
         let reply_usage: Option<core.Usage> = sent.reply_usage
         let reply_cost: Option<f64> = sent.reply_cost
         let seen_reason: Option<core.StopReason> = sent.seen_reason
         let stream_error: Option<provider.Error> = sent.stream_error
-        let partial_blocks = sent.partial_blocks.clone()
+        let partial_blocks = sent.partial_blocks
         if seen_reason is .Some(r) {
             lp.last_reason = .Some(r)
         }
         if reply_blocks.is_empty() && partial_blocks.len() > 0 {
-            reply_blocks = partial_blocks.clone()
+            reply_blocks = move partial_blocks
         }
         let (plain_blocks, bad_args) = normalize_blocks(reply_blocks.view_of(), used_ids.view_of())
         let norm_blocks = mark_reasoning(plain_blocks.view_of(), lp.model)
@@ -3532,6 +3571,19 @@ priv fn Loop.run_turn_body(mut lp: Loop, text: str) -> TurnResult needs {
             if stream_error is .None && reply_failed is .None {
                 lp.last_usage = .Some(u)
                 lp.ctx.note_usage(u)
+                let cur_model = "${lp.prov.name}/${lp.model.id}"
+                if cur_model != lp.prev_cache_model {
+                    lp.prev_cache_model = cur_model
+                    lp.prev_cache_read = 0u64
+                    lp.cache_drop_warned = false
+                }
+                if lp.prev_cache_read >= 10_000u64 && u.cache_read == 0u64 && input >= 10_000u64 && !lp.cache_drop_warned {
+                    lp.cache_drop_warned = true
+                    emit_notice(mut lp, "prompt cache miss: cached tokens dropped from ${lp.prev_cache_read} to 0 on this step (provider may have evicted prefix)")
+                } else if u.cache_read > 0u64 {
+                    lp.cache_drop_warned = false
+                }
+                lp.prev_cache_read = u.cache_read
             } else if input > 0u64 {
                 lp.ctx.note_usage(u)
             } else {

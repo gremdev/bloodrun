@@ -14,8 +14,8 @@ namespace app
 /// Maximum accepted JSON-RPC line length (16 MiB).
 const ACP_MAX_LINE_BYTES: u64 = 16_777_216u64
 
-/// Poll interval while waiting for a permission reply from the ACP client.
-const ACP_PERM_POLL_NS: u64 = 15_000_000u64
+/// Fallback timeout while waiting for a permission reply from the ACP client.
+const ACP_PERM_WAIT_NS: u64 = 250_000_000u64
 
 /// Shared state connecting `Approver.Acp`, the stdin reader, stdout writer,
 /// and the active turn's `CancelSource`.
@@ -28,7 +28,21 @@ pub struct AcpBridge {
     pub closed: bool = false
     pub cancel_req: bool = false
     pub replies: Vec<(u64, str)> = []
+    pub wake_sink: Option<std.sync.Sink<bool>> = .None
     pub cancel_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>
+}
+
+priv fn acp_wake_waiter(mut st: AcpBridge) {
+    if st.wake_sink is .Some(s) {
+        let _ = std.sync.Sink.try_send(s, true)
+    }
+}
+
+priv fn acp_clear_wake(mut st: AcpBridge) {
+    match std.mem.replace(mut st.wake_sink, .None) {
+        .Some(s) => std.sync.Sink.release(move s),
+        .None => {},
+    }
 }
 
 pub fn acp_bridge_new(
@@ -53,7 +67,11 @@ pub fn acp_bridge_new(
 /// Release a shared `AcpBridge`, releasing its inner linear mutex handles if last ref.
 priv fn acp_release_bridge(move b: std.sync.Shared<std.sync.Mutex<AcpBridge>>) {
     std.sync.Shared.release_mutex_with(move b) { move st =>
-        let AcpBridge { out_mu, next_req_id: _, session_id: _, mode: _, zen: _, closed: _, cancel_req: _, replies: _, cancel_slot } = move st
+        let AcpBridge { out_mu, next_req_id: _, session_id: _, mode: _, zen: _, closed: _, cancel_req: _, replies: _, wake_sink: ws, cancel_slot } = move st
+        match ws {
+            .Some(s) => std.sync.Sink.release(move s),
+            .None => {},
+        }
         std.sync.Shared.release_mutex(move out_mu)
         release_csrc_slot(move cancel_slot)
     }
@@ -392,11 +410,18 @@ priv fn acp_ask_bridge(
     }
     let line = acp_permission_request_json(req_id, sid, req)
     acp_write_line(move out_mu, line)
+    let wake_ch = std.sync.Channel.new<bool>(1u64)
+    let wake_sink = wake_ch.sink()
+    std.sync.Shared.with_mutex<AcpBridge, ()>(bridge, { mut st =>
+        match std.mem.replace(mut st.wake_sink, .Some(move wake_sink)) {
+            .Some(old) => std.sync.Sink.release(move old),
+            .None => {},
+        }
+    })
 
-    loop {
+    let verdict: Verdict = loop {
         if std.tasks.scope_cancelled() {
-            acp_release_bridge(move bridge)
-            return .Deny
+            break .Deny
         }
         let poll = std.sync.Shared.with_mutex<AcpBridge, Option<str>>(bridge, { mut st =>
             if st.closed || st.cancel_req {
@@ -417,15 +442,18 @@ priv fn acp_ask_bridge(
             found
         })
         match poll {
-            .Some(opt_id) => {
-                acp_release_bridge(move bridge)
-                return acp_parse_permission_verdict(opt_id)
-            },
+            .Some(opt_id) => break acp_parse_permission_verdict(opt_id),
             .None => {
-                std.sys.Clock.sleep(std.time.nanos(ACP_PERM_POLL_NS))
+                let _ = std.sync.Channel.recv_timeout(wake_ch, ACP_PERM_WAIT_NS)
             },
         }
     }
+    std.sync.Shared.with_mutex<AcpBridge, ()>(bridge, { mut st =>
+        acp_clear_wake(mut st)
+    })
+    std.sync.Channel.release(move wake_ch)
+    acp_release_bridge(move bridge)
+    verdict
 }
 
 priv fn acp_clip_one_line(raw: str, max_bytes: u64) -> str {
@@ -985,6 +1013,7 @@ pub fn acp_serve_main(raw_args: Vec<str>) -> u8 needs {
                                             if method == "session/cancel" {
                                                 std.sync.Shared.with_mutex<AcpBridge, ()>(reader_bridge, { mut st =>
                                                     st.cancel_req = true
+                                                    acp_wake_waiter(mut st)
                                                 })
                                                 cancel_csrc_slot(reader_cancel)
                                                 handled = true
@@ -993,6 +1022,7 @@ pub fn acp_serve_main(raw_args: Vec<str>) -> u8 needs {
                                                     let opt_id = acp_extract_permission_option(msg)
                                                     std.sync.Shared.with_mutex<AcpBridge, ()>(reader_bridge, { mut st =>
                                                         st.replies.push((rid, opt_id))
+                                                        acp_wake_waiter(mut st)
                                                     })
                                                     handled = true
                                                 }
@@ -1028,6 +1058,7 @@ pub fn acp_serve_main(raw_args: Vec<str>) -> u8 needs {
                 std.sync.Shared.with_mutex<AcpBridge, ()>(reader_bridge, { mut st =>
                     st.closed = true
                     st.cancel_req = true
+                    acp_wake_waiter(mut st)
                 })
                 cancel_csrc_slot(reader_cancel)
                 acp_release_bridge(move reader_bridge)
