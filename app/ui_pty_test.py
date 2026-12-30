@@ -3660,7 +3660,7 @@ def test_agents_end_to_end_lead_two_workers_approval_and_quits(srv):
         assert p.wait_screen("STARTED_TWO", 8.0), p.screen_text()
         # Open agents screen with Ctrl+G and wait for worker w1's approval card
         p.send("\x07")
-        assert p.wait_screen("Agents", 4.0), p.screen_text()
+        assert p.wait_screen("Workers", 4.0), p.screen_text()
         assert p.wait_screen("worker-approved", 8.0), f"Worker approval not shown on agents screen:\n{p.screen_text()}"
         time.sleep(0.5)
         p.send("y\r")
@@ -3787,7 +3787,7 @@ def test_account_signin_in_term_pane(srv):
         p.send("\x07")
         assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Accounts are chosen per worker", 4.0), p.screen_text()
+        assert p.wait_screen("Sign in here to use an account.", 4.0), p.screen_text()
         assert p.wait_screen("fake-acct", 5.0), p.screen_text()
         # Add a non-default account 'work' (default is left alone per policy)
         p.send("a")
@@ -3800,22 +3800,119 @@ def test_account_signin_in_term_pane(srv):
         assert p.wait_screen("Enter code:", 6.0), f"Sign-in pane did not prompt:\n{p.screen_text()}"
         p.send("my-login-code\r")
         # A successful sign-in leaves the pane by itself and checks the account.
-        assert p.wait_screen("Accounts are chosen per worker", 6.0), f"Pane did not close:\n{p.screen_text()}"
+        assert p.wait_screen("Sign in here to use an account.", 6.0), f"Pane did not close:\n{p.screen_text()}"
         assert p.wait_screen("signed in", 6.0), p.screen_text()
         assert p.wait_screen("Fake week 60% used", 10.0), p.screen_text()
         rows = p.screen_text().split("\n")
         heading = next(i for i, r in enumerate(rows) if r.strip() == "fake-acct")
-        first = next(i for i, r in enumerate(rows) if "default" in r)
+        first = next(i for i, r in enumerate(rows) if "own sign-in" in r)
         assert heading < first, p.screen_text()
-        p.send("\x1b")
-        p.drain(1.0)
+        # One Esc leaves Accounts and closes the screen.
         p.send("\x1b")
         assert p.wait_screen("^k menu", 4.0), p.screen_text()
+        p.drain(1.0)
         p.send("/quit\r")
         rc = p.wait_exit(6.0)
         p.close()
         assert rc == 0, f"quit returned {rc}:\n{p.screen_text()}"
         print("PASS 36-account-signin-in-term-pane")
+
+def _install_sign_in_here(cfg_dir):
+    """A stand-in program that is only used with accounts signed in here."""
+    cdir = _install_fake_orch_connector(cfg_dir, BIN, cid="fake-here", account_folder="FAKE_HERE_HOME")
+    run = os.path.join(cdir, "fake_worker.py")
+    _write(run, f"""#!{sys.executable}
+import os, sys
+home = os.environ.get("FAKE_HERE_HOME", "")
+mark = os.path.join(home or "/nonexistent", "signed")
+if "--status" in sys.argv:
+    print("signed in as " + open(mark).read() if os.path.exists(mark) else "Not signed in")
+elif "--logout" in sys.argv:
+    if os.path.exists(mark): os.remove(mark)
+elif "--login" in sys.argv:
+    sys.stdout.write("Enter code: "); sys.stdout.flush()
+    code = sys.stdin.readline().strip()
+    if "@" not in code: sys.exit(3)
+    open(mark, "w").write(code)
+""")
+    toml = os.path.join(cdir, "connector.toml")
+    txt = open(toml).read().replace('usage = ["--usage"]', 'logout = ["--logout"]\nsign_in_here = true')
+    _write(toml, txt)
+
+
+def test_accounts_tab_sign_in_cancel_retry_twice_and_sign_out(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        _install_sign_in_here(env["XDG_CONFIG_HOME"])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+
+        def see(text, t=8.0):
+            assert p.wait_screen(text, t), f"no {text!r}:\n{p.screen_text()}"
+
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("\x07")
+        see("Workers")
+        p.send("\t")
+        see("+ Sign in")
+        assert "fake-here" in p.screen_text() and "default" not in p.screen_text(), p.screen_text()
+        # Esc cancels.
+        p.send("\r")
+        see("Enter code:")
+        see("Esc cancel")
+        p.send("\x1b")
+        see("Sign-in cancelled.")
+        see("not signed in")
+        # The close button works too, and no second account appears.
+        p.send("\r")
+        see("Enter code:")
+        click_text(p, "close")
+        see("Sign-in cancelled.")
+        assert "account-2" not in p.screen_text(), p.screen_text()
+        # A sign-in that stops early can be tried again.
+        p.send("\r")
+        see("Enter code:")
+        p.send("nope\r")
+        see("Sign-in not finished")
+        click_text(p, "Try again")
+        # The stopped screen shows the same prompt, so wait for it to go first.
+        assert p.wait_gone_screen("Sign-in not finished", 5.0), p.screen_text()
+        see("Enter code:")
+        # The code can be pasted.
+        p.send("\x1b[200~me@example.test\x1b[201~")
+        see("me@example.test")
+        p.send("\r")
+        see("signed in me@example.test", 12.0)
+        # Rename shows at once.
+        p.send("r")
+        see("Rename account")
+        p.send("\x7f" * 12 + "Work\r")
+        see("Renamed to 'Work'.")
+        # The same email again keeps only the first.
+        p.send("a")
+        see("Enter code:")
+        p.send("me@example.test\r")
+        see("You already added this account as 'Work'.", 12.0)
+        assert p.wait_gone_screen("account-2", 5.0), p.screen_text()
+        # Sign out keeps the row and remembers who it was.
+        p.send("o")
+        see("Sign out 'Work' for fake-here?")
+        p.send("y")
+        see("not signed in · was me@example.test", 12.0)
+        # Added again while signed out: the first one is signed in again.
+        p.send("a")
+        see("Enter code:")
+        p.send("me@example.test\r")
+        see("Sign in to 'Work' again", 12.0)
+        see("Enter code:")
+        p.send("me@example.test\r")
+        see("signed in me@example.test", 12.0)
+        assert "account-2" not in p.screen_text(), p.screen_text()
+        p.send("/quit\r")
+        rc = p.wait_exit(6.0)
+        p.close()
+        assert rc == 0, f"quit returned {rc}:\n{p.screen_text()}"
+        print("PASS accounts-tab-sign-in-cancel-retry-twice-and-sign-out")
+
 
 def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
     with tempfile.TemporaryDirectory() as td:
@@ -3987,12 +4084,12 @@ def test_wire_startup_status_demo_and_quit_during_status(srv):
         assert not os.path.exists(slog), "startup ran connector status before agents were opened"
         # Early Add Account uses real connectors only, never the demo list.
         p.send("\x07")
-        assert p.wait_screen("Agents", 3.0), p.screen_text()
+        assert p.wait_screen("Workers", 3.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Accounts are chosen per worker", 3.0), p.screen_text()
+        assert p.wait_screen("Sign in here to use an account.", 3.0), p.screen_text()
         assert p.wait_screen("fake-slow", 3.0), p.screen_text()
         p.send("a")
-        assert p.wait_screen("Add account", 3.0), p.screen_text()
+        assert p.wait_screen("Pick an agent:", 3.0), p.screen_text()
         scr = p.screen_text()
         for demo in ("Claude Code", "Codex", "Antigravity", "OpenCode", "Pi"):
             assert not re.search(r"\b" + re.escape(demo) + r"\b", scr), f"demo agent {demo} shown on Add account:\n{scr}"
@@ -4028,17 +4125,17 @@ def test_wire_remove_account_off_ui_thread_and_quit(srv):
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
-        assert p.wait_screen("Agents", 4.0), p.screen_text()
+        assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Accounts are chosen per worker", 4.0), p.screen_text()
+        assert p.wait_screen("Sign in here to use an account.", 4.0), p.screen_text()
         assert p.wait_screen("fake-acct", 4.0), p.screen_text()
         p.send("a")
-        assert p.wait_screen("Add account", 4.0), p.screen_text()
+        assert p.wait_screen("Pick an agent:", 4.0), p.screen_text()
         p.send("work\r")
-        assert p.wait_screen("fake-acct, work", 5.0), p.screen_text()
+        assert p.wait_screen("Added account 'work'", 5.0), p.screen_text()
         p.send("\x1b[B")
         time.sleep(0.15)
-        p.send("r")
+        p.send("d")
         assert p.wait_screen("Remove account 'work'", 4.0), p.screen_text()
         p.send("y")
         t0 = time.monotonic()
@@ -4049,13 +4146,13 @@ def test_wire_remove_account_off_ui_thread_and_quit(srv):
         assert os.path.exists(llog) and "logout-end" in open(llog).read()
         # Start another slow sign-out, then quit: quit must not wait for it.
         p.send("a")
-        assert p.wait_screen("Add account", 4.0), p.screen_text()
+        assert p.wait_screen("Pick an agent:", 4.0), p.screen_text()
         p.send("work2\r")
-        assert p.wait_screen("fake-acct, work2", 5.0), p.screen_text()
+        assert p.wait_screen("Added account 'work2'", 5.0), p.screen_text()
         p.send("\x1b[B")
         p.send("\x1b[B")
         time.sleep(0.15)
-        p.send("r")
+        p.send("d")
         assert p.wait_screen("Remove account 'work2'", 4.0), p.screen_text()
         p.send("y")
         assert p.wait_screen("Removing account", 1.5), p.screen_text()
@@ -4141,7 +4238,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p.send("\x07")
         assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Accounts are chosen per worker", 4.0), p.screen_text()
+        assert p.wait_screen("Sign in here to use an account.", 4.0), p.screen_text()
         p.send("/exit\r")
         rc = p.wait_exit(4.0)
         p.close()
@@ -4168,7 +4265,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p.send("\x07")
         assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Accounts are chosen per worker", 4.0), p.screen_text()
+        assert p.wait_screen("Sign in here to use an account.", 4.0), p.screen_text()
         p.send("\x03")
         assert p.wait_screen("Press Ctrl+C again to quit", 3.0), p.screen_text()
         assert "Select a task first" not in p.screen_text(), f"Ctrl+C ran the c shortcut:\n{p.screen_text()}"
@@ -4188,7 +4285,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p.send("\x07")
         assert p.wait_screen("Workers", 4.0), p.screen_text()
         p.send("+")
-        assert p.wait_screen("Accounts are chosen per worker", 4.0), p.screen_text()
+        assert p.wait_screen("Sign in here to use an account.", 4.0), p.screen_text()
         p.send("a")
         assert p.wait_screen("Add account", 4.0), p.screen_text()
         p.send("work")
@@ -4830,6 +4927,41 @@ def pick_model(p, text):
     p.send(text)
     p.drain(0.4)
     p.send("\r")
+
+
+def test_old_chat_with_tools_own_sign_in_asks_for_account(srv):
+    """A chat saved with a tool's own sign-in never uses it again: it asks for an account and keeps the message."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port, with_provider=False)
+        log, pids = make_chat_agent(env, td)
+        p = PtyProc([], env, cwd=proj)
+        assert p.wait_screen("No model connected yet", 5.0), p.screen_text()
+        pick_model(p, "fixbot")
+        assert p.wait_screen("model: [fixbot]", 5.0), p.screen_text()
+        p.send("hello agent\r")
+        assert p.wait_screen("FIXTURE_REPLY", 8.0), p.screen_text()
+        p.send("/quit\r")
+        p.wait_exit(6.0)
+        p.close()
+        toml = os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "connectors", "fixbot", "connector.toml")
+        old = open(toml).read()
+        # The keys Claude Code, Antigravity and Codex have now.
+        _write(toml, old + '\n[account]\nfolder = "FIXBOT_HOME"\nlogin = ["login"]\nstatus = ["status"]\nsign_in_here = true\n')
+        p = PtyProc(["-c"], env, cwd=proj)
+        assert p.wait_screen("Switch Model", 8.0), p.screen_text()
+        p.drain(1.0)
+        print(p.screen_text())
+        p.send("\x1b")
+        assert p.wait_gone_screen("Switch Model", 3.0), p.screen_text()
+        p.drain(0.6)
+        p.send("after the rule\r")
+        p.drain(3.0)
+        print(p.screen_text())
+        assert "after the rule" not in open(log).read(), "the tool's own sign-in was used"
+        assert "after the rule" in p.screen_text(), p.screen_text()
+        p.close()
+        assert agents_alive(pids) == []
+        print("PASS old-chat-asks-for-account")
 
 
 def test_agent_program_in_chat(srv):
@@ -9763,6 +9895,7 @@ def main():
         ("test_agents_end_to_end_lead_two_workers_approval_and_quits", test_agents_end_to_end_lead_two_workers_approval_and_quits),
         ("test_ctrl_g_during_stream_and_approval_isolation", test_ctrl_g_during_stream_and_approval_isolation),
         ("test_account_signin_in_term_pane", test_account_signin_in_term_pane),
+        ("test_accounts_tab_sign_in_cancel_retry_twice_and_sign_out", test_accounts_tab_sign_in_cancel_retry_twice_and_sign_out),
         ("test_folded_tools_short_cmds_and_blood_scrollbar", test_folded_tools_short_cmds_and_blood_scrollbar),
         ("test_wire_startup_status_demo_and_quit_during_status", test_wire_startup_status_demo_and_quit_during_status),
         ("test_wire_remove_account_off_ui_thread_and_quit", test_wire_remove_account_off_ui_thread_and_quit),
@@ -9820,6 +9953,7 @@ def main():
         ("test_full_auto_warning_modes_and_start_note", test_full_auto_warning_modes_and_start_note),
         ("test_agent_program_guard", test_agent_program_guard),
         ("test_agent_program_in_chat", test_agent_program_in_chat),
+        ("test_old_chat_with_tools_own_sign_in_asks_for_account", test_old_chat_with_tools_own_sign_in_asks_for_account),
         ("test_worker_opens_as_chat_tab", test_worker_opens_as_chat_tab),
         ("test_balance_error_message", test_balance_error_message),
         ("test_popups_never_stop_the_answer", test_popups_never_stop_the_answer),

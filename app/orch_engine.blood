@@ -127,6 +127,99 @@ priv fn orch_publish_catalog(mut srv: agents.LeadServer, sh: std.sync.Shared<std
     })
 }
 
+/// The account a plain "+ Sign in" signs in: one that was added but never
+/// signed in, else a new one.
+priv fn orch_account_for_sign_in(store: agents.AccountStore, conn: agents.Connector) -> Result<str, str> needs { std.sys.Fs } {
+    let picked: Result<str, agents.Error> = try {
+        let found = ""
+        for a in agents.AccountStore.list(store, conn)? {
+            if !a.is_default && !a.half_removed && a.email.is_empty() && a.label.is_empty() && !orch_signed_in_text(a.status) && found.is_empty() {
+                found = a.name.clone()
+            }
+        }
+        if found.is_empty() { agents.AccountStore.add(store, conn, agents.AccountStore.free_name(store, conn)?)?.name } else { found }
+    }
+    match picked {
+        .Ok(name) => .Ok(name),
+        .Err(e) => .Err(e.detail),
+    }
+}
+
+/// Ask the screen to open the program's own sign-in for this account.
+priv fn orch_start_sign_in(store: agents.AccountStore, conn: agents.Connector, account: str, say: str, sh: std.sync.Shared<std.sync.Mutex<OrchShared>>) needs { std.sys.Fs } {
+    match try agents.AccountStore.sign_in(store, conn.clone(), account.clone()) {
+        .Ok(launch) => {
+            if !launch.available || launch.program.is_empty() {
+                orch_store_status(sh, if launch.note.is_empty() { "This agent does not provide a sign-in command." } else { launch.note.clone() }, true)
+                return
+            }
+            let shown = agents.AccountStore.shown_name(store, conn.id, account)
+            let titled = agents.AccountLaunch { title: if say.is_empty() { "Sign in to ${agent_display_name(conn.id)} · ${shown}" } else { say.clone() }, ..launch }
+            std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
+                sh_v.host_requests.push(.OpenSignIn { conn: conn.clone(), launch: titled.clone(), account: account.clone() })
+            })
+        },
+        .Err(e) => orch_store_status(sh, "Could not prepare sign-in: ${e.detail}", true),
+    }
+}
+
+/// Check who signed in. The same email twice for one tool keeps only the
+/// first account.
+priv fn orch_after_sign_in(store: agents.AccountStore, conn: agents.Connector, account: str, sh: std.sync.Shared<std.sync.Mutex<OrchShared>>, cancel: std.sync.Shared<std.sync.Mutex<bool>>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let is_new = false
+    let before = agents.AccountStore.list(store, conn) catch { _ => return }
+    for a in before {
+        if a.name == account { is_new = a.email.is_empty() }
+    }
+    let subject = agents.AccountStore.status_cancellable(store, conn, account, cancel) catch { _ => return }
+    if !orch_signed_in_text(subject) {
+        if subject.contains("not signed") { orch_store_status(sh, "'${agents.AccountStore.shown_name(store, conn.id, account)}' is not signed in.", true) }
+        return
+    }
+    let twin = agents.AccountStore.same_email(store, conn, account) catch { _ => return }
+    let .Some(first) = twin else { return }
+    if !is_new {
+        orch_store_status(sh, "This is the same account as '${first.shown()}'.", false)
+        return
+    }
+    // The second copy goes: its own sign-out first, then its folder.
+    let plan = agents.AccountStore.plan_remove(store, conn, account, []) catch { _ => return }
+    if !plan.can_remove { return }
+    if plan.sign_out.available && orch_run_signout_headless(plan.sign_out.clone(), conn.clone(), sh).2 { return }
+    if (try agents.AccountStore.remove_confirmed(store, conn, plan, [])) is .Err(e) {
+        orch_store_status(sh, "You already added this account as '${first.shown()}'. The second one could not be removed: ${e.detail}", true)
+        return
+    }
+    if orch_signed_in_text(first.status) {
+        orch_store_status(sh, "You already added this account as '${first.shown()}'.", false)
+    } else {
+        orch_store_status(sh, "You already added this account as '${first.shown()}'. Sign that one in again.", false)
+        orch_start_sign_in(store, conn, first.name, "You already added this account. Sign in to '${first.shown()}' again", sh)
+    }
+}
+
+/// Sign one account out and keep its row.
+priv fn orch_sign_out_account(store: agents.AccountStore, conn: agents.Connector, account: str, sh: std.sync.Shared<std.sync.Mutex<OrchShared>>, cancel: std.sync.Shared<std.sync.Mutex<bool>>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let launch = agents.AccountStore.sign_out(store, conn, account) catch { e => {
+        orch_store_status(sh, "Could not sign out: ${e.detail}", true)
+        return
+    } }
+    if !launch.available {
+        orch_store_status(sh, launch.note, true)
+        return
+    }
+    let shown = agents.AccountStore.shown_name(store, conn.id, account)
+    orch_store_status(sh, "Signing out '${shown}'…", false)
+    let (ok, why, cancelled) = orch_run_signout_headless(launch, conn.clone(), sh)
+    if cancelled { return }
+    let after = agents.AccountStore.status_cancellable(store, conn, account, cancel) catch { _ => "" }
+    if orch_signed_in_text(after) {
+        orch_store_status(sh, if ok || why.is_empty() { "'${shown}' is still signed in. Try again." } else { "Could not sign out '${shown}': ${why}" }, true)
+    } else {
+        orch_store_status(sh, "Signed out '${shown}'. Press s to sign in again, or d to remove it.", false)
+    }
+}
+
 /// Run the connector's sign-out command off the screen thread, watching
 /// `closing` so quitting aborts the child immediately instead of waiting.
 priv fn orch_run_signout_headless(
@@ -823,7 +916,7 @@ priv fn orch_run_without_agents_loop(job_ch: std.sync.Channel<OrchJob>, sh: std.
             .Some(j) => {
                 match j {
                     .Shutdown => done = true,
-                    .AccountAdd { .. } | .AccountSignIn { .. } | .AccountRemove { .. } | .RefreshAccounts => {
+                    .AccountAdd { .. } | .AccountSignIn { .. } | .AccountRemove { .. } | .AccountSignOut { .. } | .AccountRename { .. } | .AccountUse { .. } | .AccountSignInDone { .. } | .RefreshAccounts => {
                         orch_store_status(sh, orch_second_window_notice(), false)
                     },
                     _ => {},
@@ -1263,7 +1356,7 @@ priv fn orch_engine_tick(
                             let known = false
                             for a in cat.accounts {
                                 let row_acct = if a.account.is_empty() { "default" } else { a.account.clone() }
-                                if a.name == agent && row_acct == account {
+                                if a.name == agent && row_acct == account && !a.is_add {
                                     known = true
                                 }
                             }
@@ -1300,7 +1393,17 @@ priv fn orch_engine_tick(
                                 .None => orch_store_status(sh, "Connector '${agent}' not found.", true),
                                 .Some(conn) => match store_opt.clone() {
                                     .None => orch_store_status(sh, "Account storage is not available.", true),
-                                    .Some(store) => match try { agents.AccountStore.add(store, conn, name.clone())? } {
+                                    .Some(store) => if name.is_empty() {
+                                        // Named for the user, then signed in right away.
+                                        match orch_account_for_sign_in(store, conn.clone()) {
+                                            .Ok(picked) => {
+                                                cat = orch_load_catalog_cheap(cfg.clone())
+                                                orch_publish_catalog(mut srv, sh, cat.clone())
+                                                orch_start_sign_in(store, conn, picked, "", sh)
+                                            },
+                                            .Err(why) => orch_store_status(sh, "Could not add account: ${why}", true),
+                                        }
+                                    } else { match try { agents.AccountStore.add(store, conn, name.clone())? } {
                                         .Ok(info) => {
                                             orch_store_status(sh, "Added account '${info.name}' for ${agent}. Select it and press s to sign in.", false)
                                             let new_cat = orch_load_catalog_cheap(cfg.clone())
@@ -1308,7 +1411,7 @@ priv fn orch_engine_tick(
                                             cat = new_cat.clone()
                                         },
                                         .Err(e) => orch_store_status(sh, "Could not add account: ${e.detail}", true),
-                                    },
+                                    } },
                                 },
                             }
                         }
@@ -1317,20 +1420,53 @@ priv fn orch_engine_tick(
                                 .None => orch_store_status(sh, "Connector '${agent}' not found.", true),
                                 .Some(conn) => match store_opt.clone() {
                                     .None => orch_store_status(sh, "Account storage is not available.", true),
-                                    .Some(store) => match try { agents.AccountStore.sign_in(store, conn.clone(), account.clone())? } {
-                                        .Ok(launch) => {
-                                            if !launch.available || launch.program.is_empty() {
-                                                let msg = if launch.note.is_empty() { "This agent does not provide a sign-in command." } else { launch.note.clone() }
-                                                orch_store_status(sh, msg, true)
-                                            } else {
-                                                std.sync.Shared.with_mutex<OrchShared, ()>(sh, { mut sh_v =>
-                                                    sh_v.host_requests.push(.OpenSignIn { conn: conn.clone(), launch: launch.clone() })
-                                                })
-                                            }
-                                        },
-                                        .Err(e) => orch_store_status(sh, "Could not prepare sign-in: ${e.detail}", true),
-                                    },
+                                    .Some(store) => orch_start_sign_in(store, conn, account, "", sh),
                                 },
+                            }
+                        }
+                        .AccountSignInDone { agent, account } => {
+                            if orch_cat_connector(cat.clone(), agent.clone()) is .Some(conn) && store_opt is .Some(store) {
+                                orch_after_sign_in(store.clone(), conn, account, sh, cancel_flag)
+                                // Show the result before the slower check of every account.
+                                orch_publish_catalog(mut srv, sh, orch_load_catalog_cheap(cfg.clone()))
+                            }
+                            cat = orch_load_catalog_refresh(cfg.clone(), cancel_flag)
+                            orch_publish_catalog(mut srv, sh, cat.clone())
+                        }
+                        .AccountRename { agent, account, label } => {
+                            if orch_cat_connector(cat.clone(), agent.clone()) is .Some(conn) && store_opt is .Some(store) {
+                                match try agents.AccountStore.rename(store.clone(), conn, account, label) {
+                                    .Ok(_) => orch_store_status(sh, "Renamed to '${label.trim()}'.", false),
+                                    .Err(e) => orch_store_status(sh, "Could not rename: ${e.detail}.", true),
+                                }
+                                cat = orch_load_catalog_cheap(cfg.clone())
+                                orch_publish_catalog(mut srv, sh, cat.clone())
+                            }
+                        }
+                        .AccountUse { agent, account } => {
+                            if orch_cat_connector(cat.clone(), agent.clone()) is .Some(conn) && store_opt is .Some(store) {
+                                match try agents.AccountStore.choose(store.clone(), conn, account.clone()) {
+                                    .Ok(_) => orch_store_status(sh, "New ${agent_display_name(agent)} chats and workers use '${agents.AccountStore.shown_name(store.clone(), agent, account)}'.", false),
+                                    .Err(e) => orch_store_status(sh, "Could not use this account: ${e.detail}", true),
+                                }
+                                cat = orch_load_catalog_cheap(cfg.clone())
+                                orch_publish_catalog(mut srv, sh, cat.clone())
+                            }
+                        }
+                        .AccountSignOut { agent, account } => {
+                            if orch_cat_connector(cat.clone(), agent.clone()) is .Some(conn) && store_opt is .Some(store) {
+                                let active_account = match try agents.AccountStore.resolve(store.clone(), conn.clone(), .None) {
+                                    .Ok(sel) => sel.name.clone(),
+                                    .Err(_) => "default".clone(),
+                                }
+                                let in_use = orch_account_in_use(srv.runner.graph, slots, agent.clone(), account.clone(), active_account)
+                                if !in_use.is_empty() {
+                                    orch_store_status(sh, "'${account}' is still in use by ${std.text.join(in_use, ", ")}; stop or finish those tasks first.", true)
+                                } else {
+                                    orch_sign_out_account(store.clone(), conn, account, sh, cancel_flag)
+                                    cat = orch_load_catalog_cheap(cfg.clone())
+                                    orch_publish_catalog(mut srv, sh, cat.clone())
+                                }
                             }
                         }
                         .AccountRemove { agent, account } => {

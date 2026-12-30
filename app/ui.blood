@@ -1906,7 +1906,7 @@ priv fn send_agent_state(mut lp_opt: Option<Loop>, ui_sink: std.sync.Sink<UiEven
     }
 }
 
-priv fn send_agent_undo_note(sess: session.Session, outcome: UndoOutcome, ui_sink: std.sync.Sink<UiEvent>) needs { std.sys.Fs } {
+priv fn send_agent_undo_note(sess: session.Session, outcome: UndoOutcome, ui_sink: std.sync.Sink<UiEvent>) needs { std.sys.Fs, std.sys.Env } {
     if !(outcome is .Done { .. }) { return }
     if agent_undo_note(sess) is .Some(text) {
         let _ = std.sync.Sink.send(ui_sink, UiEvent.LoopEv(LoopEvent.Notice { text }))
@@ -3439,6 +3439,7 @@ priv fn orch_handle_host_request(
     mut ort: OrchRuntime,
     mut agents_open: bool,
     mut signin_pane: Option<bloodrun_tui.TermPane>,
+    mut signin_for: Option<(str, str)>,
     cwd: str,
     cols: u16,
     rows: u16,
@@ -3499,7 +3500,7 @@ priv fn orch_handle_host_request(
             ort.refresh_accounts()
             true
         },
-        .OpenSignIn { conn, launch } => {
+        .OpenSignIn { conn, launch, account } => {
             if !launch.available || launch.program.is_empty() {
                 ort.view.status_msg = if launch.note.is_empty() { "This agent does not provide a sign-in command." } else { launch.note.clone() }
                 ort.view.status_is_error = true
@@ -3507,10 +3508,15 @@ priv fn orch_handle_host_request(
                 let (pr, pc) = bloodrun_tui.pane_inner_size(cols, rows)
                 let p_res = try { bloodrun_tui.TermPane.spawn(launch.title.clone(), launch.program.clone(), launch.args.view_of(), cwd, conn, launch.account_dir.clone(), [], pr, pc)? }
                 match move p_res {
-                    .Ok(p) => {
+                    .Ok(opened) => {
+                        let p = opened
+                        // A program without a sign-in command shows its own
+                        // screen, where Esc has a meaning of its own.
+                        p.leave = if launch.args.is_empty() { .SignInCtrl } else { .SignInEsc }
                         let old_p = std.mem.replace(mut signin_pane, .Some(move p))
                         bloodrun_tui.close_opt_pane(move old_p)
-                        ort.view.status_msg = "Sign-in opened in terminal pane. Press Ctrl+] when finished."
+                        signin_for = .Some((conn.id.clone(), account.clone()))
+                        ort.view.status_msg = ""
                         ort.view.status_is_error = false
                     },
                     .Err(e) => {
@@ -3583,14 +3589,57 @@ priv fn orch_pane_resize(move sp: Option<bloodrun_tui.TermPane>, cols: u16, rows
     }
 }
 
-priv fn orch_pane_key(move sp: Option<bloodrun_tui.TermPane>, code: u32, mods: u8, kind: u8) -> (Option<bloodrun_tui.TermPane>, bool) needs { pty.PtySys, std.os.Libc } {
+/// What an event in the sign-in pane asks of the app.
+@derive(Copy, Eq)
+priv enum PaneDoes {
+    Nothing
+    Draw
+    Leave
+    Retry
+}
+
+priv fn orch_pane_event(move sp: Option<bloodrun_tui.TermPane>, ev: terminal.Event, mut rt: tui.Runtime<bloodrun_tui.UiMsg>, lite: bool) -> (Option<bloodrun_tui.TermPane>, PaneDoes) needs { pty.PtySys, std.os.Libc } {
     match move sp {
         .Some(p) => {
             let mp = p
-            let d = mp.handle_key(code, mods, kind)
-            (.Some(move mp), d)
+            let does = PaneDoes.Nothing
+            match ev {
+                terminal.Event.Key { code, mods, kind, .. } => {
+                    if kind == terminal.KEY_RELEASE {
+                    } else if mp.leaves(code, mods) {
+                        does = .Leave
+                    } else if mp.sign_in_failed() {
+                        if code == terminal.KEY_ENTER { does = .Retry }
+                    } else if mp.handle_key(code, mods, kind) {
+                        does = .Draw
+                    }
+                },
+                terminal.Event.Paste { span } => mp.paste(bloodrun_tui.paste_text_from_runtime(rt, span)),
+                terminal.Event.Mouse { kind, col, row, mods, .. } => {
+                    let hovered = rt.hovered_id()
+                    if kind == terminal.MOUSE_PRESS || kind == terminal.MOUSE_MOVE {
+                        let hit = rt.route_event(ev)
+                        if kind == terminal.MOUSE_PRESS && hit is .Some(ix) {
+                            match rt.msg_at(ix) {
+                                .Some(bloodrun_tui.UiMsg.ClosePane) => does = .Leave,
+                                .Some(bloodrun_tui.UiMsg.RetryPane) => does = .Retry,
+                                _ => (),
+                            }
+                        }
+                    }
+                    if does == .Nothing {
+                        // The program's own area starts below the headers.
+                        let top: u32 = if lite { 1u32 } else { 3u32 }
+                        let left: u32 = if lite { 0u32 } else { 1u32 }
+                        let inside = row >= top && col >= left
+                        if (inside && mp.handle_mouse(kind, (col - left).to_u64(), (row - top).to_u64(), mods)) || rt.hovered_id() != hovered { does = .Draw }
+                    }
+                },
+                _ => (),
+            }
+            (.Some(move mp), does)
         },
-        .None => (.None, false),
+        .None => (.None, .Nothing),
     }
 }
 
@@ -4020,12 +4069,12 @@ priv fn dispatch_pdf_jobs(
     sent
 }
 
-priv fn current_shown_name(settings: config.Settings, provider: str) -> str {
+priv fn current_shown_name(settings: config.Settings, provider: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if is_agent_provider(provider) { agent_tool_name(provider) } else { provider_shown_name(settings, provider) }
 }
 
 /// Show an agent as what this chat talks to. It has no price or known size.
-priv fn apply_agent_active(mut state: bloodrun_tui.SessionState, provider: str, model: str) {
+priv fn apply_agent_active(mut state: bloodrun_tui.SessionState, provider: str, model: str) needs { std.sys.Fs, std.sys.Env } {
     let label = bloodrun_tui.clean_text(agent_label(provider, model))
     state.model_label = label
     state.model_screen.current_provider = provider.clone()
@@ -4045,7 +4094,7 @@ priv fn apply_agent_active(mut state: bloodrun_tui.SessionState, provider: str, 
 }
 
 /// Say that an API setting does nothing while an agent is active.
-priv fn note_agent_ignores(mut state: bloodrun_tui.SessionState) -> bool {
+priv fn note_agent_ignores(mut state: bloodrun_tui.SessionState) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !is_agent_provider(state.model_screen.current_provider) { return false }
     let _ = bloodrun_tui.push_inline_row(mut state, agent_ignores_line(state.model_screen.current_provider), bloodrun_tui.KIND_NOTE)
     state.input_dirty = true
@@ -4564,6 +4613,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
             subagents_apply_items(mut state, subagent_items.clone(), mut ort.view, subagent_now_ms())
         }
         let signin_pane: Option<bloodrun_tui.TermPane> = .None
+        // The agent and account the pane signs in.
+        let signin_for: Option<(str, str)> = .None
         let orch_bridge_for_worker = ort.tool_bridge()
         let orch_tools_on = ort.agents_enabled()
         let agents_cmd_buf = ""
@@ -4645,6 +4696,14 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         let catalog_job_sent = false
         let agent_models_from = ""
         let agent_models: Vec<AgentModel> = []
+        // The reopened chat used a sign-in Bloodrun no longer uses: ask now, not
+        // after the first message fails. Another open screen is left alone.
+        if start_agent is .Some((ap, _)) && state.active_screen == .Session {
+            if agent_needs_account(agent_sources.clone(), ap.clone()) is .Some(why) {
+                show_model_picker(mut state, settings.clone(), cache.clone(), model_lists.clone(), agent_sources.clone(), mut agent_model_cache, probe_cmd_sink, agent_models_from.clone(), agent_models.view_of())
+                bloodrun_tui.model_pick_account(mut state, agent_id_of(ap), why)
+            }
+        }
         while !state.quit && h.is_tty() {
             match std.sync.Channel.try_recv(files_ch) {
                 .Ok(list) => {
@@ -4707,7 +4766,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                 }
             }
             for hr in ort.drain_host_requests() {
-                if orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, cwd, state.cols, state.rows, store.clone(), current_sid, mut pending_open_chat, mut pending_new_chat, mut pick_model, mut host_offer, active_turn_running) {
+                if orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, mut signin_for, cwd, state.cols, state.rows, store.clone(), current_sid, mut pending_open_chat, mut pending_new_chat, mut pick_model, mut host_offer, active_turn_running) {
                     if signin_pane.is_some() {
                         rt = tui.Runtime.new<bloodrun_tui.UiMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
                         state.input_dirty = true
@@ -5103,6 +5162,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     state.status_note = "idle"
                                 }
                                 apply_agent_active(mut state, ap.clone(), am.clone())
+                                if !chosen && queued.len() == 0u64 && agent_needs_account(agent_sources.clone(), ap.clone()) is .Some(why) {
+                                    show_model_picker(mut state, settings.clone(), cache.clone(), model_lists.clone(), agent_sources.clone(), mut agent_model_cache, probe_cmd_sink, agent_models_from.clone(), agent_models.view_of())
+                                    bloodrun_tui.model_pick_account(mut state, agent_id_of(ap), why)
+                                }
                                 if chosen {
                                     let _ = bloodrun_tui.push_inline_row(mut state, "model: ${plain_text(agent_label(ap, am))}", bloodrun_tui.KIND_NOTE)
                                 }
@@ -5642,7 +5705,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
             let (sp_after_done, sp_done) = orch_pane_take_finished(move signin_pane)
             signin_pane = move sp_after_done
             if sp_done {
-                ort.refresh_accounts()
+                if signin_for is .Some((sf_agent, sf_account)) { ort.sign_in_done(sf_agent, sf_account) } else { ort.refresh_accounts() }
+                signin_for = .None
                 ort.view.status_msg = "Done. Checking the account…"
                 ort.view.status_is_error = false
                 agents_open = true
@@ -5856,34 +5920,31 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                         _ => (),
                     }
                     // When an account sign-in command is running in the embedded
-                    // terminal pane, route all input there; Ctrl+] closes it back
-                    // to the accounts screen and refreshes account status.
+                    // terminal pane, all input goes there. Esc or Close cancels it
+                    // and leads back to the accounts.
                     if signin_pane.is_some() {
-                        let close_pane = false
-                        match ev {
-                            terminal.Event.Key { code, mods, kind, .. } => {
-                                if kind != terminal.KEY_RELEASE {
-                                    if bloodrun_tui.is_pane_escape_key(code, mods) {
-                                        close_pane = true
-                                    } else {
-                                        let (sp_after_k, sp_k_dirty) = orch_pane_key(move signin_pane, code, mods, kind)
-                                        signin_pane = move sp_after_k
-                                        if sp_k_dirty {
-                                            state.input_dirty = true
-                                        }
-                                    }
-                                }
-                            },
-                            terminal.Event.Focus { gained } => {
-                                focus_state = if gained { .Focused } else { .Unfocused }
-                                state.focused = gained
-                            },
-                            _ => (),
+                        let (sp_after_ev, sp_does) = orch_pane_event(move signin_pane, ev, mut rt, state.layout_lite)
+                        signin_pane = move sp_after_ev
+                        if ev is terminal.Event.Focus { gained } {
+                            focus_state = if gained { .Focused } else { .Unfocused }
+                            state.focused = gained
                         }
-                        if close_pane {
+                        if sp_does == .Draw { state.input_dirty = true }
+                        if sp_does == .Leave || sp_does == .Retry {
                             let old_p = std.mem.replace(mut signin_pane, .None)
                             bloodrun_tui.close_opt_pane(move old_p)
-                            ort.refresh_accounts()
+                            if sp_does == .Retry && signin_for is .Some((sf_agent, sf_account)) {
+                                ort.view.status_msg = "Opening the sign-in again…"
+                                ort.sign_in_again(sf_agent, sf_account)
+                            } else {
+                                ort.view.status_msg = "Sign-in cancelled."
+                                ort.refresh_accounts()
+                            }
+                            ort.view.status_is_error = false
+                            signin_for = .None
+                            let _ = h.write(std.bytes.of_str("\u{1b}[0m\u{1b}[2J").view_of())
+                            bloodrun_tui.agents_fit(mut ort.view, state, state.cols, state.rows)
+                            bloodrun_tui.agents_open_accounts(mut ort.view)
                             agents_open = true
                             agents_rt = tui.Runtime.new<bloodrun_tui.AgentsMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
                             agents_dirty = true
@@ -5947,7 +6008,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                             }
                                             agents_dirty = true
                                         }
-                                    } else if !agents_cmd_buf.is_empty() || (!hc && !ha && !hs && kind == terminal.KEY_PRESS && code == 47u32) {
+                                    } else if ort.view.mode != .RenameAccount && (!agents_cmd_buf.is_empty() || (!hc && !ha && !hs && kind == terminal.KEY_PRESS && code == 47u32)) {
                                         swallow_key = true
                                         if kind == terminal.KEY_PRESS {
                                             if code == terminal.KEY_ESCAPE {
@@ -5989,7 +6050,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                         agents_dirty = true
                                     }
                                     for hr in ort.drain_host_requests() {
-                                        let _ = orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, cwd, state.cols, state.rows, store.clone(), current_sid, mut pending_open_chat, mut pending_new_chat, mut pick_model, mut host_offer, active_turn_running)
+                                        let _ = orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, mut signin_for, cwd, state.cols, state.rows, store.clone(), current_sid, mut pending_open_chat, mut pending_new_chat, mut pick_model, mut host_offer, active_turn_running)
                                     }
                                     if signin_pane.is_some() {
                                         rt = tui.Runtime.new<bloodrun_tui.UiMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
@@ -6023,7 +6084,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                                     }
                                                     agents_dirty = true
                                                     for hr in ort.drain_host_requests() {
-                                                        let _ = orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, cwd, state.cols, state.rows, store.clone(), current_sid, mut pending_open_chat, mut pending_new_chat, mut pick_model, mut host_offer, active_turn_running)
+                                                        let _ = orch_handle_host_request(hr, mut ort, mut agents_open, mut signin_pane, mut signin_for, cwd, state.cols, state.rows, store.clone(), current_sid, mut pending_open_chat, mut pending_new_chat, mut pick_model, mut host_offer, active_turn_running)
                                                     }
                                                     if signin_pane.is_some() {
                                                         rt = tui.Runtime.new<bloodrun_tui.UiMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
@@ -7225,6 +7286,17 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                         state.web_screen.error = plain_text(msg)
                                     },
                                 }
+                                changed = true
+                            },
+                            .OpenAccounts => {
+                                let _ = h.write(std.bytes.of_str("\u{1b}[0m\u{1b}[2J").view_of())
+                                orch_refresh_view(mut ort, state)
+                                bloodrun_tui.agents_fit(mut ort.view, state, state.cols, state.rows)
+                                bloodrun_tui.agents_open_accounts(mut ort.view)
+                                ort.refresh_accounts()
+                                agents_open = true
+                                agents_rt = tui.Runtime.new<bloodrun_tui.AgentsMsg>(state.cols, state.rows, ui.tokens.Theme.Dark, caps, rcfg)
+                                agents_dirty = true
                                 changed = true
                             },
                             .OpenProviders => {
