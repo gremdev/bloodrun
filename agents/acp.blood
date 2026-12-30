@@ -268,9 +268,9 @@ priv fn acp_id_u64(v: plugin.Value) -> Option<u64> {
     }
 }
 
-priv fn acp_error_message(s: AcpMapper, line: plugin.Value, fallback: str) -> str {
-    let err = field(line, "error")
-    let raw = val_str(err, "message")
+const ACP_ERROR_LIMIT: u64 = 2048u64
+
+priv fn acp_hidden_mask(s: AcpMapper, raw: str) -> Vec<bool> {
     let values = Vec.new<str>()
     for server in s.mcp_servers {
         for arg in server.args {
@@ -292,9 +292,13 @@ priv fn acp_error_message(s: AcpMapper, line: plugin.Value, fallback: str) -> st
             while !raw.is_char_boundary(from) { from += 1u64 }
         }
     }
+    hidden
+}
+
+priv fn acp_clean_masked(raw: str, hidden: Vec<bool>, max_bytes: u64) -> str {
     let message = ""
     let at = 0u64
-    while at < raw.len() && message.len() < 160u64 {
+    while at < raw.len() && message.len() < max_bytes {
         if hidden[at] {
             message.push("[redacted]")
             while at < raw.len() && hidden[at] { at += 1u64 }
@@ -307,7 +311,97 @@ priv fn acp_error_message(s: AcpMapper, line: plugin.Value, fallback: str) -> st
         }
     }
     if at < raw.len() { message.push("...") }
-    let cleaned = short_text(message.trim(), 160u64)
+    short_text(message.trim(), max_bytes)
+}
+
+priv fn acp_clean_text(s: AcpMapper, raw: str, max_bytes: u64) -> str {
+    let hidden = acp_hidden_mask(s, raw)
+    acp_clean_masked(raw, hidden, max_bytes)
+}
+
+// Keep the last few non-empty stderr lines, redacted and cleaned like an error headline.
+priv fn acp_clean_lines(s: AcpMapper, raw: str, max_bytes: u64) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let lines = trimmed.lines()
+    let start = if lines.len() > 5u64 { lines.len() - 5u64 } else { 0u64 }
+    let picked = Vec.new<str>()
+    for i in start..lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() {
+            picked.push(line.clone())
+        }
+    }
+    if picked.is_empty() {
+        return ""
+    }
+    let joined = std.text.join(picked, " | ")
+    let hidden = acp_hidden_mask(s, joined)
+    acp_clean_masked(joined, hidden, max_bytes)
+}
+
+priv fn acp_error_detail(s: AcpMapper, err: plugin.Value) -> str {
+    let data = field(err, "data")
+    if data is .Nil {
+        return ""
+    }
+    let raw = ""
+    if data is .Str(text) {
+        raw = text.clone()
+    } else if data is .Table {
+        let parts = Vec.new<str>()
+        for key in ["message", "details", "error"] {
+            let v = field(data, key)
+            if !plugin.Value.is_nil(v) {
+                let text = if v is .Str(t) { t.clone() } else { json_of_value(v) }
+                if !text.trim().is_empty() {
+                    parts.push(text)
+                }
+            }
+        }
+        if parts.is_empty() {
+            raw = json_of_value(data)
+        } else {
+            raw = std.text.join(parts, ": ")
+        }
+    } else {
+        raw = json_of_value(data)
+    }
+    if raw.trim().is_empty() {
+        return ""
+    }
+    acp_clean_text(s, raw, ACP_ERROR_LIMIT)
+}
+
+priv fn acp_append_stderr(s: AcpMapper, base: str, raw: str) -> str {
+    let budget = if base.len() + 2u64 < ACP_ERROR_LIMIT { ACP_ERROR_LIMIT - base.len() - 2u64 } else { 0u64 }
+    if budget < 8u64 {
+        return base.clone()
+    }
+    let tail = acp_clean_lines(s, raw, budget)
+    if tail.is_empty() {
+        return base.clone()
+    }
+    if base.is_empty() {
+        return tail
+    }
+    "${base}: ${tail}"
+}
+
+priv fn acp_error_message(s: AcpMapper, line: plugin.Value, fallback: str) -> str {
+    let err = field(line, "error")
+    let headline = acp_clean_text(s, val_str(err, "message"), 160u64)
+    let detail = acp_error_detail(s, err)
+    let body = if headline.is_empty() {
+        detail.clone()
+    } else if detail.is_empty() {
+        headline.clone()
+    } else {
+        "${headline}: ${detail}"
+    }
+    let cleaned = short_text(body, ACP_ERROR_LIMIT)
     let lower = std.text.ascii_lower_str(cleaned)
     let code = plugin.Value.as_num(field(err, "code")) ?? 0.0
     let sign_in = lower.contains("authentication required") || lower.contains("not logged in") || lower.contains("sign in required") || lower.contains("login required") || lower.contains("unauthorized")
@@ -315,6 +409,17 @@ priv fn acp_error_message(s: AcpMapper, line: plugin.Value, fallback: str) -> st
         return "${cleaned}. Sign in with the agent program, then send again."
     }
     if cleaned.is_empty() { fallback.clone() } else { cleaned }
+}
+
+fn acp_stderr_suffix(mut d: JsonlDriver, base: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let raw = d.mgr.stderr_tail(d.key.clone())
+    if raw.trim().is_empty() {
+        return base.clone()
+    }
+    if d.mapper.acp is .Some(state) {
+        return acp_append_stderr(state, base, raw)
+    }
+    base.clone()
 }
 
 priv fn acp_bounded_id(value: str) -> bool {
@@ -626,6 +731,10 @@ priv fn acp_emit_prompt_result(mut s: AcpMapper, res: plugin.Value, mut out: Vec
     if stop == "cancelled" {
         out.push(DriverEvent.Cancelled)
         out.push(DriverEvent.Event(core.Event.Done { reason: core.StopReason.Other }))
+        return
+    }
+    if stop == "max_turn_requests" {
+        out.push(DriverEvent.Event(core.Event.Failed { message: "the agent stopped after reaching its turn request limit (max_turn_requests)" }))
         return
     }
     out.push(DriverEvent.Event(core.Event.Done { reason: stop_reason_from_str(stop) }))
@@ -1199,11 +1308,14 @@ priv fn acp_run_handshake(mut d: JsonlDriver, selecting: bool = false) needs { s
             return
         }
         if d.mgr.has_ended(d.key) {
-            if selecting { fail jerr(.Io, "the agent stopped before confirming the ACP selection") }
-            if d.mapper.acp is .Some(state) && state.session_request != 0u64 && state.session_kind != "new" {
-                fail jerr(.Io, "ACP session unavailable: the agent stopped while restoring the session")
+            let stopped = if selecting {
+                "the agent stopped before confirming the ACP selection"
+            } else if d.mapper.acp is .Some(state) && state.session_request != 0u64 && state.session_kind != "new" {
+                "ACP session unavailable: the agent stopped while restoring the session"
+            } else {
+                "the agent stopped before the ACP session was ready"
             }
-            fail jerr(.Io, "the agent stopped before the ACP session was ready")
+            fail jerr(.Io, acp_stderr_suffix(mut d, stopped))
         }
         let now = std.perf.now_ns()
         if now >= deadline {

@@ -24,6 +24,7 @@ pub linear struct HarnessSession {
     priv speaks: agents.Speaks
     priv can_resume: bool
     priv usage: Option<core.Usage>
+    priv agent_name: str
 }
 
 pub fn HarnessSession.open(cfg: HarnessConfig) -> HarnessSession needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { HarnessError } {
@@ -36,7 +37,7 @@ pub fn HarnessSession.open(cfg: HarnessConfig) -> HarnessSession needs { std.sys
         fail HarnessError.ResumeFailed { message: "The connector does not support resuming a session." }
     }
     match try orch_open_driver_for(cfg.loaded, opts) {
-        .Ok(d) => HarnessSession { driver: d, speaks: cfg.loaded.connector.speaks, can_resume, usage: .None },
+        .Ok(d) => HarnessSession { driver: d, speaks: cfg.loaded.connector.speaks, can_resume, usage: .None, agent_name: cfg.loaded.connector.id.clone() },
         .Err(e) => {
             if cfg.session_id.is_some() { fail HarnessError.ResumeFailed { message: e.detail.clone() } }
             fail HarnessError.Driver { message: e.detail.clone() }
@@ -124,17 +125,45 @@ priv struct HarnessTurn {
     usage: Option<core.Usage> = .None
     reason: Option<core.StopReason> = .None
     failed: str = ""
-    emitted_failure: bool = false
     cancelled: bool = false
     text: Vec<str> = []
     tool_count: u64 = 0u64
-    /// Keep a failure that came before any output back from the screen.
-    hold_failure: bool = false
     saved_replies: u64 = 0u64
     saved_blocks: u64 = 0u64
     saved_calls: u64 = 0u64
     ready_calls: u64 = 0u64
     save_failed: bool = false
+}
+
+priv fn harness_error_detail(message: str) -> str {
+    let safe = agents.lead_sanitize_worker_text(bloodrun_tui.clean_multiline(message))
+    if safe.trim().is_empty() { return "The external agent failed." }
+    agents.lead_cap_text(safe, 4096u64)
+}
+
+priv fn harness_stop_reason(reason: core.StopReason) -> str {
+    match reason {
+        .EndTurn => "end_turn",
+        .ToolUse => "tool_use",
+        .MaxTokens => "max_tokens",
+        .Refusal => "refusal",
+        .Other => "other",
+    }
+}
+
+priv fn harness_empty_note(hs: HarnessSession, reason: Option<core.StopReason>) -> str {
+    let name = agent_display_name(hs.agent_name)
+    match reason {
+        .Some(r) if r != .Other => "${name} returned nothing (stopped: ${harness_stop_reason(r)}).",
+        _ => "${name} returned nothing.",
+    }
+}
+
+/// Persist a transcript diagnostic separately from the model's reply.
+priv fn harness_save_note(mut store: session.Session, text: str, sink: std.sync.Sink<LoopEvent>) needs { std.sys.Fs, std.sys.Clock } {
+    if (try store.add(core.EntryKind.Note { text: "${core.AGENT_TURN_NOTE}${text}" })) is .Err(_) {
+        harness_emit(sink, LoopEvent.Notice { text: "Could not save the agent's turn notice." })
+    }
 }
 
 priv fn harness_collect_ids(mut t: HarnessTurn, store: session.Session) needs { std.sys.Fs } fails { session.Error } {
@@ -313,12 +342,7 @@ priv fn harness_core(mut t: HarnessTurn, ev: core.Event, sink: std.sync.Sink<Loo
         },
         .Done { reason } => t.reason = .Some(reason),
         .Failed { message } => {
-            if t.failed.is_empty() {
-                t.failed = if message.is_empty() { "The external agent failed." } else { agents.lead_cap_text(message, 240u64) }
-                if t.hold_failure && t.blocks.is_empty() && t.pending_text.is_empty() { return .None }
-                t.emitted_failure = true
-                return .Some(core.Event.Failed { message: t.failed.clone() })
-            }
+            if t.failed.is_empty() { t.failed = harness_error_detail(message) }
             return .None
         },
     }
@@ -485,7 +509,7 @@ priv fn harness_stream(mut hs: HarnessSession, mut store: session.Session, mut t
                         break
                     }
                 },
-                .ReadyFailed { message } => t.failed = "External agent startup failed: ${agents.lead_cap_text(message, 160u64)}",
+                .ReadyFailed { message } => t.failed = harness_error_detail("External agent startup failed: ${message}"),
                 _ => {},
             }
             if !t.save_failed {
@@ -501,20 +525,20 @@ priv fn harness_stream(mut hs: HarnessSession, mut store: session.Session, mut t
 
 /// Save what the user typed; send the separate prompt to the external agent.
 /// `save_user` is false when the message is already saved. With `hold_failure`,
-/// a program that stopped without any output is not reported to the screen, so
+/// a failed attempt with no reply or tool call is not reported or saved, so
 /// the caller can try again.
 pub fn HarnessSession.run_turn(
     mut hs: HarnessSession, mut store: session.Session, user_text: str, sent_text: str,
     sink: std.sync.Sink<LoopEvent>, mode: config.Mode, save_user: bool = true, hold_failure: bool = false,
 ) -> TurnResult needs { Approver, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
-    let t = HarnessTurn { hold_failure }
+    let t = HarnessTurn {}
     let steps = 0u64
     let ready: Result<(), HarnessError> = try {
         if !std.tasks.scope_cancelled() && !hs.driver.is_live() { harness_resume(mut hs, false, .None)? }
     }
     match ready {
-        .Err(HarnessError.ResumeFailed { message }) => t.failed = "${HARNESS_RESUME_FAILED}${agents.lead_cap_text(message, 200u64)}",
-        .Err(HarnessError.Driver { message }) => t.failed = agents.lead_cap_text(message, 240u64),
+        .Err(HarnessError.ResumeFailed { message }) => t.failed = harness_error_detail("${HARNESS_RESUME_FAILED}${message}"),
+        .Err(HarnessError.Driver { message }) => t.failed = harness_error_detail(message),
         .Ok(_) => {
             let saved: Result<(), session.Error> = try {
                 harness_collect_ids(mut t, store)?
@@ -532,12 +556,12 @@ pub fn HarnessSession.run_turn(
             match try hs.driver.prompt(sent_text) {
                 .Err(e) => {
                     hs.driver.stop()
-                    t.failed = agents.lead_cap_text(e.detail, 240u64)
+                    t.failed = harness_error_detail(e.detail)
                 },
                 .Ok(_) => {
                     steps = 1u64
                     harness_stream(mut hs, mut store, mut t, sink, mode) catch {
-                        agents.Error { detail, .. } => t.failed = agents.lead_cap_text(detail, 240u64),
+                        agents.Error { detail, .. } => if t.failed.is_empty() { t.failed = harness_error_detail(detail) },
                     }
                     if hs.driver.busy { hs.driver.stop() }
                     t.cancelled = t.cancelled || std.tasks.scope_cancelled()
@@ -552,15 +576,22 @@ pub fn HarnessSession.run_turn(
             t.save_failed = saved.is_err()
         }
         if t.save_failed {
-            t.failed = "Could not save the external agent's reply."
-            t.emitted_failure = false
+            if t.failed.is_empty() { t.failed = "Could not save the external agent's reply." }
             if t.cancelled { harness_emit(sink, LoopEvent.Notice { text: t.failed.clone() }) }
         }
     }
     let outcome: TurnOutcome = if t.cancelled { .Cancelled } else if !t.failed.is_empty() { .Failed { message: t.failed.clone() } } else { .Done }
-    let held = t.hold_failure && t.blocks.is_empty() && !hs.driver.is_live()
-    if outcome is .Failed { message } && !t.emitted_failure && !held {
-        harness_emit(sink, LoopEvent.Core(core.Event.Failed { message: message.clone() }))
+    let text = std.text.join(t.text, "")
+    let empty = text.trim().is_empty() && t.tool_count == 0u64
+    if outcome is .Failed { message } {
+        if !(hold_failure && text.is_empty() && t.tool_count == 0u64 && !hs.driver.is_live()) {
+            harness_save_note(mut store, "error: ${message}", sink)
+            harness_emit(sink, LoopEvent.Core(core.Event.Failed { message: message.clone() }))
+        }
+    } else if outcome == .Done && empty {
+        let note = harness_empty_note(hs, t.reason)
+        harness_save_note(mut store, note, sink)
+        harness_emit(sink, LoopEvent.Notice { text: note })
     }
     let cost: Option<f64> = if t.usage is .Some(u) { u.cost } else { .None }
     let prev_cost: Option<f64> = if hs.usage is .Some(u) { u.cost } else { .None }
@@ -568,7 +599,7 @@ pub fn HarnessSession.run_turn(
     hs.usage = merge_usage_opt(hs.usage, t.usage)
     if hs.usage is .Some(sum) { hs.usage = .Some(core.Usage { cost: total_cost, ..sum }) }
     TurnResult {
-        outcome, text: std.text.join(t.text, ""), final_reason: t.reason, usage: t.usage,
+        outcome, text, final_reason: t.reason, usage: t.usage,
         steps, tools: t.tool_count, session_usage: hs.usage, session_cost: total_cost, turn_cost: cost,
     }
 }

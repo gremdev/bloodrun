@@ -20,6 +20,13 @@ local active_prompt_id = nil
 local preflight_state = false
 local preflight_gate = false
 local preflight_done = false
+local pending_error = nil
+local turn_failed = false
+
+local function reset_turn_state()
+    pending_error = nil
+    turn_failed = false
+end
 
 local function str_or_empty(v)
     if type(v) == "string" then return v end
@@ -185,12 +192,44 @@ function map(raw, ctx)
         return out
     end
 
+    if kind == "agent_start" then
+        reset_turn_state()
+        return {}
+    end
+
     if kind == "agent_settled" then
         active_prompt_id = nil
         if raw.aborted == true then
+            reset_turn_state()
             return { type = "Done", reason = "other", cancelled = true }
         end
+        if turn_failed then
+            return {}
+        end
+        if pending_error then
+            local message = pending_error
+            pending_error = nil
+            turn_failed = true
+            return { type = "Failed", message = message }
+        end
+        reset_turn_state()
         return { type = "Done", reason = "end_turn" }
+    end
+
+    if kind == "auto_retry_start" then
+        return {}
+    end
+
+    if kind == "auto_retry_end" then
+        if raw.success == true then
+            pending_error = nil
+            turn_failed = false
+            return {}
+        end
+        local message = non_empty_str(raw.finalError) or non_empty_str(raw.errorMessage) or pending_error or "Unknown error"
+        reset_turn_state()
+        turn_failed = true
+        return { type = "Failed", message = message }
     end
 
     if kind == "message_update" then
@@ -209,7 +248,16 @@ function map(raw, ctx)
     if kind == "message_end" then
         local msg = raw.message
         if type(msg) == "table" and msg.role == "assistant" then
-            return read_usage(msg.usage) or {}
+            local out = {}
+            local usage = read_usage(msg.usage)
+            if usage then out[#out + 1] = usage end
+            if msg.stopReason == "error" then
+                pending_error = non_empty_str(msg.errorMessage) or "Unknown error"
+            elseif msg.stopReason ~= "aborted" then
+                pending_error = nil
+                turn_failed = false
+            end
+            return out
         end
         return {}
     end
@@ -251,10 +299,9 @@ function map(raw, ctx)
         return map_extension_ui(raw) or {}
     end
 
-    if kind == "agent_start" or kind == "agent_end" or kind == "turn_start" or kind == "turn_end"
+    if kind == "agent_end" or kind == "turn_start" or kind == "turn_end"
         or kind == "message_start" or kind == "tool_execution_update" or kind == "thinking_level_changed"
-        or kind == "bash_execution_update" or kind == "auto_compaction_start" or kind == "auto_compaction_end"
-        or kind == "auto_retry_start" or kind == "auto_retry_end" then return {} end
+        or kind == "bash_execution_update" or kind == "auto_compaction_start" or kind == "auto_compaction_end" then return {} end
 
     return nil
 end
@@ -264,6 +311,7 @@ function preflight()
     preflight_gate = false
     preflight_done = false
     active_prompt_id = nil
+    reset_turn_state()
     return {
         { id = PREFLIGHT_STATE_ID, type = "get_state" },
         { id = PREFLIGHT_GATE_ID, type = "get_commands" },
@@ -273,6 +321,7 @@ end
 function prompt(text)
     prompt_seq = prompt_seq + 1
     active_prompt_id = "bloodrun-prompt-" .. tostring(prompt_seq)
+    reset_turn_state()
     return {
         id = active_prompt_id,
         type = "prompt",
