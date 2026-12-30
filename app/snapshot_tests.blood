@@ -1,0 +1,242 @@
+namespace app
+
+test "project snapshot detects and restores byte, mode, creation, deletion, and link changes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("brsnapshot-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        let store = SnapshotStore { root: std.path.join(tmp.path(), "snapshots") }
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.write_text(std.path.join(project, ".gitignore"), "ignore-me\n")?
+        let ignore = std.path.join(project, "ignore-me")
+        let edit = std.path.join(project, "edit")
+        let gone = std.path.join(project, "gone")
+        let link = std.path.join(project, "link")
+        let fresh = std.path.join(project, "fresh\nfile")
+        std.sys.write_text(ignore, "ignored")?
+        std.sys.write_text(edit, "abc")?
+        std.sys.write_text(gone, "gone")?
+        std.sys.Fs.symlink("missing-original-target", link)?
+        let before = store.take(project)?
+        std.sys.write_text(ignore, "still ignored")?
+        std.sys.write_text(edit, "xyz")?
+        let fd = std.sys.Fs.open(edit, .Read)?
+        defer std.os.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o755u32)?
+        std.sys.Fs.remove(gone)?
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink("missing-new-target", link)?
+        std.sys.write_text(fresh, "new")?
+        let after = store.take(project)?
+        let changes = store.changed(before, after)?
+        assert changes.created == ["fresh\nfile"]
+        assert changes.deleted == ["gone"]
+        assert changes.modified == ["edit", "link"]
+        std.sys.write_text(edit, "human")?
+        let stop = store.restore(before, after)?
+        assert !stop.restored
+        assert stop.conflicts == ["edit"]
+        assert std.sys.Fs.exists(fresh)?
+        let result = store.restore(before, after, true)?
+        assert result.restored
+        assert std.sys.Fs.read_text(edit)? == "abc"
+        assert (std.sys.Fs.lstat(edit)?.mode & 0o100u16) == 0u16
+        assert std.sys.Fs.read_text(gone)? == "gone"
+        assert std.sys.Fs.read_link(link)? == "missing-original-target"
+        assert !std.sys.Fs.exists(fresh)?
+        assert std.sys.Fs.read_text(ignore)? == "still ignored"
+    }
+}
+
+test "snapshot overlap detects new content with unchanged marker mtime" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("br-snapshot-token-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        let store = SnapshotStore { root: std.path.join(tmp.path(), "snapshots") }
+        std.sys.Fs.make_dir_all(project)?
+        let seed = snapshot_turn_begin(store, project)
+        let collision = snapshot_turn_begin(store, project)
+        assert snapshot_turn_end(move collision)
+        assert snapshot_turn_end(move seed)
+        let held = snapshot_turn_begin(store, project)
+        let marker = held.marker.clone()
+        let stamp = (try std.sys.Fs.lstat(marker)).ok()
+        let next = snapshot_turn_begin(store, project)
+        assert snapshot_turn_end(move next)
+        let updated = if stamp is .Some(st) { (try std.sys.Fs.set_times_nofollow(marker, .Omit, .At { value: st.modified })).is_ok() } else { false }
+        let overlapped = snapshot_turn_end(move held)
+        assert updated && overlapped
+        assert stamp is .Some(st) && std.sys.Fs.lstat(marker)?.modified == st.modified
+    }
+}
+
+test "broken snapshot folders do not evict good snapshots" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("br-snapshot-broken-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        let store = SnapshotStore { root: std.path.join(tmp.path(), "snapshots") }
+        std.sys.Fs.make_dir_all(project)?
+        let good = store.take(project)?
+        let broken = std.path.join(store.root, "snap-1-1-1")
+        std.sys.Fs.make_dir_all(broken)?
+        let corrupt = std.path.join(store.root, "snap-2-1-1")
+        std.sys.Fs.make_dir_all(corrupt)?
+        std.sys.write_text(std.path.join(corrupt, "manifest.json"), "bad json")?
+        std.sys.write_text(std.path.join(corrupt, "payload"), "")?
+        let latest = store.take(project)?
+        assert store.changed(good, latest)?.modified.is_empty()
+        assert !std.sys.Fs.exists(broken)? && !std.sys.Fs.exists(corrupt)?
+    }
+}
+
+test "snapshot pruning uses creation IDs and keeps the newest pair per project" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("br-snapshot-projects-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = std.path.join(tmp.path(), "a")
+        let b = std.path.join(tmp.path(), "b")
+        let store = SnapshotStore { root: std.path.join(tmp.path(), "snapshots"), keep: 2u64 }
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        let old = store.take(a)?
+        let recent = store.take(a)?
+        let old_path = std.path.join(store.root, old.value)
+        let recent_path = std.path.join(store.root, recent.value)
+        std.sys.Fs.set_times_nofollow(recent_path, .Omit, .At { value: std.time.Timestamp { ns: 0 } })?
+        std.sys.Fs.set_times_nofollow(old_path, .Omit, .Now)?
+        let latest = store.take(a)?
+        assert !std.sys.Fs.exists(old_path)?
+        assert store.changed(recent, latest)?.modified.is_empty()
+        let _ = store.take(b)?
+        let _ = store.take(b)?
+        assert store.changed(recent, latest)?.modified.is_empty()
+    }
+}
+
+test "project snapshot never follows a blocking symlink on force" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("brsnapshot-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        let outside = std.path.join(tmp.path(), "outside")
+        let store = SnapshotStore { root: std.path.join(tmp.path(), "snapshots") }
+        let sub = std.path.join(project, "sub")
+        let file = std.path.join(sub, "file")
+        let other = std.path.join(project, "other")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(file, "before")?
+        let before = store.take(project)?
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.remove_tree(sub)?
+        std.sys.write_text(other, "created")?
+        let after = store.take(project)?
+        std.sys.Fs.symlink(outside, sub)?
+        let stop = store.restore(before, after, true)?
+        assert !stop.restored
+        assert stop.conflicts == ["sub/file"]
+        assert std.sys.Fs.exists(other)?
+        assert !std.sys.Fs.exists(std.path.join(outside, "file"))?
+    }
+}
+
+test "project snapshot bounds and prunes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("brsnapshot-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        let store = SnapshotStore { root: std.path.join(tmp.path(), "snapshots"), max_files: 1, max_bytes: 4, keep: 2 }
+        std.sys.Fs.make_dir_all(project)?
+        let file = std.path.join(project, "file")
+        std.sys.write_text(file, "12345")?
+        let oversized = try store.take(project)
+        assert oversized is .Err(e) && e.message.contains("size limit")
+        std.sys.write_text(file, "1234")?
+        let a = store.take(project)?
+        let b = store.take(project)?
+        let c = store.take(project)?
+        assert (try store.changed(a, b)) is .Err(_)
+        assert store.changed(b, c)?.modified.is_empty()
+        std.sys.write_text(std.path.join(project, "second"), "")?
+        let excessive = try store.take(project)
+        assert excessive is .Err(e) && e.message.contains("exceeds 1 files")
+    }
+}
+
+test "project snapshot keeps many small files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("brsnapshot-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        let store = SnapshotStore { root: std.path.join(tmp.path(), "snapshots"), capture_ms: 20_000u64 }
+        let content = std.bytes.of_str("small synthetic file\n")
+        for d in 0u64..3u64 {
+            let dir = std.path.join(project, "dir-${d}")
+            std.sys.Fs.make_dir_all(dir)?
+            for i in 0u64..200u64 {
+                let fd = std.sys.Fs.open(std.path.join(dir, "file-${i}"), .CreateNew)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, content.view_of())?
+            }
+        }
+        let started = std.perf.now_ns()
+        let id = store.take(project)?
+        let elapsed = (std.perf.now_ns() - started) / 1_000_000u64
+        let snapshot = std.path.join(store.root, id.value)
+        assert snapshot_load(store, id)?.files.len() == 600u64
+        let payload = std.sys.Fs.stat(std.path.join(snapshot, "payload"))?.len
+        let manifest = std.sys.Fs.stat(std.path.join(snapshot, "manifest.json"))?.len
+        std.sys.Stdio.write_out("Snapshot 600 files: ${elapsed} ms, ${payload + manifest} bytes on disk (${payload} payload, ${manifest} manifest)\n")?
+    }
+}
+
+test "project snapshots record overlapping turns and prune by byte budget" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("brsnapshot-budget-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project = std.path.join(tmp.path(), "project")
+        let store = SnapshotStore { root: std.path.join(tmp.path(), "snapshots"), max_total_bytes: 1700u64 }
+        std.sys.Fs.make_dir_all(project)?
+        let first = snapshot_turn_begin(store, project)
+        let second = snapshot_turn_begin(store, project)
+        assert snapshot_turn_end(move second)
+        assert snapshot_turn_end(move first)
+        let third = snapshot_turn_begin(store, project)
+        assert !snapshot_turn_end(move third)
+        let file = std.path.join(project, "file")
+        let content = ""
+        for _ in 0u64..100u64 { content.push("12345678") }
+        std.sys.write_text(file, content)?
+        let old = store.take(project)?
+        let latest = store.take(project)?
+        assert (try store.changed(old, latest)).is_err()
+        assert store.changed(latest, latest)?.modified.is_empty()
+    }
+}
+
+test "snapshot byte pressure preserves another project's newest pair" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("br-snapshot-shared-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let a = std.path.join(tmp.path(), "a")
+        let b = std.path.join(tmp.path(), "b")
+        let store = SnapshotStore { root: std.path.join(tmp.path(), "snapshots") }
+        std.sys.Fs.make_dir_all(a)?
+        std.sys.Fs.make_dir_all(b)?
+        let first = store.take(a)?
+        let second = store.take(a)?
+        let old = store.take(b)?
+        let pair_bytes = snapshot_size(std.path.join(store.root, first.value))? + snapshot_size(std.path.join(store.root, second.value))?
+        let old_bytes = snapshot_size(std.path.join(store.root, old.value))?
+        let limited = SnapshotStore { max_total_bytes: pair_bytes + old_bytes, ..store }
+        let newest = limited.take(b)?
+        assert !(std.sys.Fs.exists(std.path.join(limited.root, old.value))?)
+        assert limited.changed(first, second)?.modified.is_empty()
+        let too_tight = SnapshotStore { max_total_bytes: pair_bytes, ..limited.clone() }
+        assert (try too_tight.take(b)).is_err()
+        assert limited.changed(first, second)?.modified.is_empty()
+        assert limited.changed(newest, newest)?.modified.is_empty()
+    }
+}

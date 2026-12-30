@@ -1,0 +1,796 @@
+namespace app
+
+@derive(Eq, Show, std.Json)
+pub struct SnapshotId {
+    pub value: str
+}
+
+@derive(Show)
+pub struct SnapshotError {
+    pub message: str
+}
+
+@derive(Show)
+pub struct SnapshotChanges {
+    pub created: Vec<str>
+    pub modified: Vec<str>
+    pub deleted: Vec<str>
+}
+
+@derive(Show)
+pub struct SnapshotRestore {
+    pub restored: bool
+    pub conflicts: Vec<str>
+}
+
+pub struct SnapshotStore {
+    pub root: str
+    pub max_files: u64 = 50_000
+    pub max_bytes: u64 = 268_435_456
+    pub keep: u64 = 64
+    pub max_total_bytes: u64 = 2_147_483_648
+    pub capture_ms: u64 = 1_500
+}
+
+@derive(Eq, std.Json)
+priv struct SnapshotEntry {
+    kind: str
+    executable: bool
+    size: u64
+    digest: str
+    offset: u64
+}
+
+@derive(std.Json)
+priv struct SnapshotPair {
+    path: str
+    entry: SnapshotEntry
+}
+
+@derive(std.Json)
+priv struct SnapshotManifest {
+    project: str
+    device: u64
+    inode: u64
+    files: Vec<SnapshotPair>
+}
+
+priv fn snapshot_io(e: std.sys.IoError) -> SnapshotError {
+    SnapshotError { message: "Snapshot: ${e.path}: ${std.sys.IoKind.message(e.kind)}" }
+}
+
+priv fn snapshot_errno(path: str, e: std.os.Errno) -> SnapshotError {
+    SnapshotError { message: "Snapshot: ${path}: filesystem error ${e.code}" }
+}
+
+pub fn SnapshotStore.default() -> SnapshotStore needs { std.sys.Env, std.sys.Fs } {
+    SnapshotStore { root: std.path.join(core.data_root(), "project-snapshots") }
+}
+
+priv fn snapshot_name(path: str) -> bool {
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." || std.text.lower(part) == ".git" || part.contains("\x00") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn snapshot_git(timeout_ms: u64) -> agents.GitCtx needs { std.sys.Env } {
+    agents.GitCtx.new(agents.TreePolicy {
+        timeout_ms,
+        max_capture_bytes: 16_777_216,
+        env_overrides: [
+            ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_SYSTEM", "/dev/null"), ("GIT_ATTR_NOSYSTEM", "1"),
+        ],
+    })
+}
+
+// Git only enumerates paths. Reading and restoring the payload ourselves
+// avoids applying any attributes, filters, or line-ending conversions.
+priv fn snapshot_paths(project: str, root: str, max_files: u64, timeout_ms: u64) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { SnapshotError } {
+    let git = snapshot_git(timeout_ms)
+    let args: Vec<str> = ["-c", "core.autocrlf=false", "-c", "core.preloadindex=false", "-c", "core.excludesFile=/dev/null"]
+    let probe = git.run_git(project, ["rev-parse", "--is-inside-work-tree"], true)
+    if !probe.ok {
+        if !probe.stderr_text().contains("not a git repository") {
+            fail SnapshotError { message: "Cannot find the project Git index: ${agents.git_short_msg(probe)}" }
+        }
+        let empty = std.path.join(root, "empty.git")
+        if !(std.sys.Fs.exists(std.path.join(empty, "HEAD")) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }) {
+            let init = git.run_git(root, ["init", "--bare", "--template=", empty.clone()], false)
+            if !init.ok { fail SnapshotError { message: "Cannot create private Git directory: ${agents.git_short_msg(init)}" } }
+        }
+        args.push("--git-dir=${empty}")
+        args.push("--work-tree=${project}")
+    }
+    for arg in ["ls-files", "-z", "--cached", "--others", "--exclude-standard"] {
+        args.push(arg.clone())
+    }
+    let listed = git.run_git(project, args, true)
+    if listed.out_capped || (!listed.out.is_empty() && listed.out[listed.out.len() - 1u64] != 0u8) {
+        fail SnapshotError { message: "Snapshot file list exceeded its capture limit" }
+    }
+    if !listed.ok { fail SnapshotError { message: "Cannot list project files: ${agents.git_short_msg(listed)}" } }
+    try { std.bytes.validate_utf8(listed.out.view_of())? } catch {
+        std.Malformed { .. } => fail SnapshotError { message: "Snapshot contains a non-UTF-8 file name" },
+    }
+    let paths = agents.split_nul_tokens(listed.out.view_of())
+    paths.sort()
+    let unique: Vec<str> = []
+    let last = ""
+    for path in paths {
+        if path == last { continue }
+        last = path.clone()
+        // Git reports embedded repositories as directory entries. A gitlink
+        // may also appear without a trailing slash; its directory is skipped.
+        if path.ends_with("/") { continue }
+        if !snapshot_name(path) { fail SnapshotError { message: "Unsafe snapshot path: ${path}" } }
+        if unique.len() >= max_files { fail SnapshotError { message: "Snapshot exceeds ${max_files} files" } }
+        unique.push(path.clone())
+    }
+    unique
+}
+
+priv fn snapshot_stat(dir: std.os.BorrowedDirFd, leaf: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { SnapshotError } {
+    match try dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(st) => .Some(std.sys.stat_meta(st)),
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return .None }
+            fail snapshot_errno(leaf, e)
+        },
+    }
+}
+
+priv fn snapshot_read(dir: std.os.BorrowedDirFd, leaf: str, st: std.sys.Stat, limit: u64, mut data: std.bytes.Bytes) -> SnapshotEntry needs { std.sys.Fs, std.os.Libc } fails { SnapshotError } {
+    data.clear()
+    if st.len > limit { fail SnapshotError { message: "Snapshot size limit exceeded at ${leaf}" } }
+    if st.kind == .Symlink {
+        let target: Vec<u8> = Vec.filled(4097u64, 0u8)
+        let n = dir.readlinkat(leaf, mut target[0..]) catch { std.os.Errno { code } => fail snapshot_errno(leaf, std.os.Errno { code: code }) }
+        if n >= target.len() || n > limit { fail SnapshotError { message: "Snapshot size limit exceeded at link ${leaf}" } }
+        data.push_bytes(target.view_of()[0..n])
+    } else {
+        let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+        let fd = dir.open_at_bytes(std.bytes.of_str(leaf).view_of(), flags, 0u32) catch { std.os.Errno { code } => fail snapshot_errno(leaf, std.os.Errno { code: code }) }
+        defer std.os.close_quiet(move fd)
+        let opened = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+        if opened.kind != .File || opened != st { fail SnapshotError { message: "File changed while reading snapshot: ${leaf}" } }
+        while data.len() <= st.len {
+            let n = std.sys.Fs.read_some_max(fd, mut data, st.len + 1u64 - data.len()) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+            if n == 0u64 { break }
+        }
+        let end = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+        if data.len() != st.len || end != st { fail SnapshotError { message: "File changed while reading snapshot: ${leaf}" } }
+    }
+    SnapshotEntry {
+        kind: if st.kind == .Symlink { "link" } else { "file" },
+        executable: st.kind == .File && (st.mode & 0o100u16) != 0u16,
+        size: data.len(), digest: tools.hash_bytes(data.view_of()), offset: 0,
+    }
+}
+
+// Open every parent one component at a time. No operation ever resolves a
+// project-relative path through a symlink, even when force is requested.
+priv fn snapshot_parent(dir: std.os.BorrowedDirFd, parts: [str], make: bool) -> Option<std.os.DirFd> needs { std.os.Libc } fails { SnapshotError } {
+    let leaf = if parts.len() == 1u64 { "." } else { parts[0] }
+    if parts.len() > 1u64 {
+        let st = snapshot_stat(dir, leaf)?
+        if st is .Some(p) {
+            if p.kind != .Dir { return .None }
+        } else {
+            if !make { return .None }
+            dir.mkdir_at_bytes(std.bytes.of_str(leaf).view_of(), 0o755u32) catch { std.os.Errno { code } => fail snapshot_errno(leaf, std.os.Errno { code: code }) }
+        }
+    }
+    let next = dir.open_dir_at_nofollow(leaf) catch { std.os.Errno { code } => fail snapshot_errno(leaf, std.os.Errno { code: code }) }
+    if parts.len() == 1u64 { return .Some(move next) }
+    defer std.os.DirFd.close_quiet(move next)
+    snapshot_parent(next.borrow_dir(), parts[1..], make)?
+}
+
+priv fn snapshot_record(dir: std.os.DirFd, paths: Vec<str>, max_bytes: u64, fd: std.os.Fd, deadline: u64) -> Vec<SnapshotPair> needs { std.sys.Fs, std.os.Libc } fails { SnapshotError } {
+    let entries: Vec<SnapshotPair> = []
+    let offset = 0u64
+    let data = std.bytes.Bytes.with_capacity(4096u64)
+    for path in paths {
+        if std.perf.now_ns() >= deadline { fail SnapshotError { message: "Snapshot capture timed out" } }
+        let parts = path.split("/")
+        let parent = snapshot_parent(dir.borrow_dir(), parts.view_of(), false)?
+        let .Some(p) = move parent else { continue }
+        defer std.os.DirFd.close_quiet(move p)
+        let leaf = parts[parts.len() - 1u64]
+        let .Some(st) = snapshot_stat(p.borrow_dir(), leaf)? else { continue }
+        if st.kind != .File && st.kind != .Symlink { continue }
+        let info = snapshot_read(p.borrow_dir(), leaf, st, max_bytes - offset, mut data)?
+        std.sys.Fs.write_all(fd, data.view_of()) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+        entries.push(SnapshotPair { path: path.clone(), entry: SnapshotEntry { offset: offset, ..info } })
+        offset += info.size
+    }
+    entries
+}
+
+priv fn snapshot_lock(root: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { SnapshotError } {
+    let lock = std.sys.Fs.try_lock_path(std.path.join(root, "lock")) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    let .Some(held) = move lock else { fail SnapshotError { message: "The project snapshot store is busy" } }
+    move held
+}
+
+// Contending turns still run. They leave a marker so the holder also knows
+// that the snapshots can contain changes from another turn.
+priv struct SnapshotTurn {
+    lock: Option<std.sys.Fs.Lock>
+    marker: str
+    started: str
+}
+
+priv fn snapshot_turn_unknown() -> SnapshotTurn {
+    SnapshotTurn { lock: .None, marker: "", started: "" }
+}
+
+priv fn snapshot_overlap_token(marker: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(marker, 128u64) catch { _ => return "" }
+    bytes.to_str() ?? ""
+}
+
+priv fn snapshot_turn_begin(store: SnapshotStore, project: str) -> SnapshotTurn needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(project) catch { _ => return snapshot_turn_unknown() }
+    let root = std.path.resolve(store.root) catch { _ => return snapshot_turn_unknown() }
+    if tools.path_in_project(root, resolved) { return snapshot_turn_unknown() }
+    std.sys.Fs.make_dir_all(root) catch { _ => return snapshot_turn_unknown() }
+    let key = tools.hash_bytes(std.bytes.of_str(resolved).view_of())
+    let marker = std.path.join(root, "overlap-${key}")
+    let lock = std.sys.Fs.try_lock_path(std.path.join(root, "turn-${key}")) catch { _ => return snapshot_turn_unknown() }
+    let started = snapshot_overlap_token(marker)
+    if lock.is_none() {
+        let (pid, nonce) = std.sys.Fs.temp_seed(marker)
+        let token = std.bytes.of_str("${pid}-${nonce}")
+        let _ = try std.sys.Fs.write_atomic(marker, token.view_of())
+    }
+    SnapshotTurn { lock: move lock, marker, started }
+}
+
+priv fn snapshot_turn_end(move turn: SnapshotTurn) -> bool needs { std.sys.Fs } {
+    let SnapshotTurn { lock, marker, started } = move turn
+    let .Some(held) = move lock else { return true }
+    defer std.sys.Fs.Lock.release(move held)
+    snapshot_overlap_token(marker) != started
+}
+
+priv fn snapshot_id_valid(id: str) -> bool {
+    if !id.starts_with("snap-") || id.len() <= 5u64 { return false }
+    for i in 5u64..id.len() {
+        let c = id.byte(i)
+        if (c < 48u8 || c > 57u8) && c != 45u8 { return false }
+    }
+    true
+}
+
+priv fn snapshot_size(path: str) -> u64 needs { std.sys.Fs } fails { SnapshotError } {
+    let payload = std.sys.Fs.lstat(std.path.join(path, "payload")) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    let manifest = std.sys.Fs.lstat(std.path.join(path, "manifest.json")) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    if payload.kind != .File || manifest.kind != .File { fail SnapshotError { message: "Invalid snapshot files: ${path}" } }
+    payload.len + manifest.len
+}
+
+priv fn snapshot_candidate(store: SnapshotStore, id: str, path: str) -> (u64, str, str, u64) needs { std.sys.Fs } fails { SnapshotError } {
+    let pieces = id.split("-")
+    if pieces.len() != 4u64 { fail SnapshotError { message: "Invalid snapshot ID" } }
+    let time = std.num.parse_u64(pieces[1u64]) catch { _ => fail SnapshotError { message: "Invalid snapshot creation time" } }
+    let size = snapshot_size(path)?
+    let manifest = snapshot_load(store, SnapshotId { value: id.clone() })?
+    let payload = std.sys.Fs.lstat(std.path.join(path, "payload")) catch { e => fail snapshot_io(e) }
+    let offset = 0u64
+    for pair in manifest.files {
+        if pair.entry.offset != offset || pair.entry.size > payload.len - offset {
+            fail SnapshotError { message: "Incomplete snapshot payload" }
+        }
+        offset += pair.entry.size
+    }
+    if offset != payload.len { fail SnapshotError { message: "Invalid snapshot payload length" } }
+    (time, manifest.project, path.clone(), size)
+}
+
+priv fn snapshot_prune(store: SnapshotStore, project: str, pending: str) needs { std.sys.Fs } fails { SnapshotError } {
+    let candidates: Vec<(u64, str, str, u64)> = []
+    let counts: Map<str, u64> = Map.new()
+    let root = store.root
+    let budget = store.max_total_bytes
+    let keep = if store.keep < 2u64 { 2u64 } else { store.keep }
+    let total = snapshot_size(pending)?
+    if total > budget { fail SnapshotError { message: "Snapshot exceeds the storage budget" } }
+    counts.insert(project.clone(), 1u64)
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    for item in entries {
+        if item.kind != .Dir { continue }
+        let path = std.path.join(root, item.name)
+        if path == pending { continue }
+        if item.name.starts_with("pending-") && snapshot_id_valid(item.name[8u64..item.name.len()]) {
+            std.sys.Fs.remove_tree(path) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+            continue
+        }
+        if !snapshot_id_valid(item.name) { continue }
+        let item = match try snapshot_candidate(store, item.name, path) {
+            .Ok(candidate) => candidate,
+            .Err(_) => {
+                let _ = try std.sys.Fs.remove_tree(path)
+                continue
+            },
+        }
+        total += item.3
+        counts.insert(item.1.clone(), (counts.lookup(item.1) ?? 0u64) + 1u64)
+        candidates.push(move item)
+    }
+    candidates.sort_by_key({ x => x.0 })
+    let remove: Vec<str> = []
+    for (_, owner, path, size) in candidates {
+        let count = counts.lookup(owner) ?? 0u64
+        if count <= keep { continue }
+        remove.push(path.clone())
+        counts.insert(owner.clone(), count - 1u64)
+        total -= size
+    }
+    // Under byte pressure, preserve the newest pair in other projects.
+    for (_, owner, path, size) in candidates {
+        if total <= budget { break }
+        if remove.contains(path) { continue }
+        let count = counts.lookup(owner) ?? 0u64
+        if owner != project && count <= 2u64 { continue }
+        remove.push(path.clone())
+        counts.insert(owner.clone(), count - 1u64)
+        total -= size
+    }
+    if total > budget { fail SnapshotError { message: "Snapshot exceeds the shared storage budget" } }
+    for path in remove {
+        std.sys.Fs.remove_tree(path) catch { e => fail snapshot_io(e) }
+    }
+}
+
+pub fn SnapshotStore.take(store: SnapshotStore, project_dir: str) -> SnapshotId needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } fails { SnapshotError } {
+    let deadline = std.perf.now_ns() + store.capture_ms * 1_000_000u64
+    let project = std.sys.Fs.resolve(project_dir) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    let dir = snapshot_open_project(project)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let identity = snapshot_identity(dir.borrow_dir(), project)?
+    let planned = std.path.resolve(store.root) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    if tools.path_in_project(planned, project) { fail SnapshotError { message: "The snapshot store must be outside the project folder" } }
+    std.sys.Fs.make_dir_all(store.root) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    let root = std.sys.Fs.resolve(store.root) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    if tools.path_in_project(root, project) { fail SnapshotError { message: "The snapshot store must be outside the project folder" } }
+    let lock = snapshot_lock(root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let paths = snapshot_paths(project, root, store.max_files, store.capture_ms / 4u64 + 1u64)?
+    let (pid, nonce) = std.sys.Fs.temp_seed("project-snapshot")
+    let id = "snap-${std.sys.Clock.now()}-${pid}-${nonce}"
+    let pending = std.path.join(root, "pending-${id}")
+    std.sys.Fs.create_dir_mode(pending, 0o700u32) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    defer { let _ = try std.sys.Fs.remove_tree(pending) }
+    let payload = std.path.join(pending, "payload")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(payload), .CreateNew, 0o600u32) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    defer std.os.close_quiet(move fd)
+    let files = snapshot_record(dir, paths, store.max_bytes, fd, deadline)?
+    let manifest = std.json.encode(SnapshotManifest { project: project.clone(), device: identity.dev, inode: identity.inode, files: files })
+    std.sys.Fs.write_atomic(std.path.join(pending, "manifest.json"), std.bytes.of_str(manifest).view_of()) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    if std.perf.now_ns() >= deadline { fail SnapshotError { message: "Snapshot capture timed out" } }
+    snapshot_prune(SnapshotStore { root: root.clone(), ..store.clone() }, project, pending)?
+    std.sys.Fs.rename(pending, std.path.join(root, id)) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    SnapshotId { value: id }
+}
+
+priv fn snapshot_load(store: SnapshotStore, id: SnapshotId) -> SnapshotManifest needs { std.sys.Fs } fails { SnapshotError } {
+    if !snapshot_id_valid(id.value) { fail SnapshotError { message: "Invalid snapshot ID" } }
+    let path = std.path.join(std.path.join(store.root, id.value), "manifest.json")
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 33_554_432u64) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    let text = data.to_str() catch { std.Malformed { .. } => fail SnapshotError { message: "Invalid snapshot manifest" } }
+    let m = std.json.decode<SnapshotManifest>(text) catch { std.json.Bad { .. } => fail SnapshotError { message: "Invalid snapshot manifest" } }
+    let prev = ""
+    for pair in m.files {
+        if !snapshot_name(pair.path) || pair.path <= prev || (pair.entry.kind != "file" && pair.entry.kind != "link") {
+            fail SnapshotError { message: "Invalid snapshot entry: ${pair.path}" }
+        }
+        prev = pair.path.clone()
+    }
+    m
+}
+
+priv fn snapshot_same(a: SnapshotEntry, b: SnapshotEntry) -> bool {
+    a.kind == b.kind && a.executable == b.executable && a.size == b.size && a.digest == b.digest
+}
+
+priv fn snapshot_open_project(project: str) -> std.os.DirFd needs { std.os.Libc } fails { SnapshotError } {
+    if !project.starts_with("/") { fail SnapshotError { message: "Invalid snapshot project folder" } }
+    let base = std.os.DirFd.open_dir_nofollow("/") catch { std.os.Errno { code } => fail snapshot_errno(project, std.os.Errno { code: code }) }
+    if project == "/" { return move base }
+    defer std.os.DirFd.close_quiet(move base)
+    let rel = project[1u64..].clone()
+    if !snapshot_name(rel) { fail SnapshotError { message: "Invalid snapshot project folder" } }
+    let parts = "${rel}/.".split("/")
+    let parent = snapshot_parent(base.borrow_dir(), parts.view_of(), false)?
+    let .Some(dir) = move parent else { fail SnapshotError { message: "The snapshot project folder has moved" } }
+    move dir
+}
+
+priv fn snapshot_identity(dir: std.os.BorrowedDirFd, project: str) -> std.sys.Stat needs { std.os.Libc } fails { SnapshotError } {
+    let .Some(st) = snapshot_stat(dir, ".")? else { fail SnapshotError { message: "Cannot identify snapshot project: ${project}" } }
+    st
+}
+
+priv fn snapshot_same_project(a: SnapshotManifest, b: SnapshotManifest) -> bool {
+    a.project == b.project && a.device == b.device && a.inode == b.inode
+}
+
+priv fn snapshot_entries(m: SnapshotManifest) -> Map<str, SnapshotEntry> {
+    let entries: Map<str, SnapshotEntry> = Map.new()
+    for pair in m.files { entries.insert(pair.path.clone(), pair.entry.clone()) }
+    entries
+}
+
+priv fn snapshot_diff(before: SnapshotManifest, after: SnapshotManifest, right: Map<str, SnapshotEntry>) -> SnapshotChanges {
+    let diff = SnapshotChanges { created: [], modified: [], deleted: [] }
+    let left = snapshot_entries(before)
+    for pair in before.files {
+        match try right.get(pair.path) {
+            .Ok(r) => { if !snapshot_same(pair.entry, r) { diff.modified.push(pair.path.clone()) } },
+            .Err(_) => diff.deleted.push(pair.path.clone()),
+        }
+    }
+    for pair in after.files {
+        if !left.contains(pair.path) { diff.created.push(pair.path.clone()) }
+    }
+    diff
+}
+
+pub fn SnapshotStore.changed(store: SnapshotStore, before: SnapshotId, after: SnapshotId) -> SnapshotChanges needs { std.sys.Fs } fails { SnapshotError } {
+    let lock = snapshot_lock(store.root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let left = snapshot_load(store, before)?
+    let right = snapshot_load(store, after)?
+    if !snapshot_same_project(left, right) { fail SnapshotError { message: "Snapshots belong to different projects" } }
+    snapshot_diff(left, right, snapshot_entries(right))
+}
+
+priv fn snapshot_current(dir: std.os.BorrowedDirFd, rel: str, expected: Option<SnapshotEntry>, expected_dir: bool, mut scratch: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.os.Libc } fails { SnapshotError } {
+    let parts = rel.split("/")
+    let parent = snapshot_parent(dir, parts.view_of(), false)?
+    let .Some(p) = move parent else { return expected.is_none() }
+    defer std.os.DirFd.close_quiet(move p)
+    let leaf = parts[parts.len() - 1u64]
+    let .Some(st) = snapshot_stat(p.borrow_dir(), leaf)? else { return expected.is_none() }
+    let .Some(info) = expected else { return expected_dir && st.kind == .Dir }
+    if st.len != info.size || (st.kind != .File && st.kind != .Symlink) { return false }
+    snapshot_same(snapshot_read(p.borrow_dir(), leaf, st, info.size, mut scratch)?, info)
+}
+
+priv fn snapshot_removable_dir(root: std.os.BorrowedDirFd, leaf: str, path: str, removals: Map<str, bool>, dirs: Map<str, bool>, mut empty: Vec<str>) -> bool needs { std.os.Libc } fails { SnapshotError } {
+    if !dirs.contains(path) { return false }
+    let dir = root.open_dir_at_nofollow(leaf) catch { std.os.Errno { code } => fail snapshot_errno(path, std.os.Errno { code: code }) }
+    defer std.os.DirFd.close_quiet(move dir)
+    let entries = dir.list_dir() catch { std.os.Errno { code } => fail snapshot_errno(path, std.os.Errno { code: code }) }
+    for child in entries {
+        let name = "${path}/${child.name}"
+        if child.kind == .Dir {
+            if !snapshot_removable_dir(dir.borrow_dir(), child.name, name, removals, dirs, mut empty)? { return false }
+        } else if !removals.contains(name) { return false }
+    }
+    empty.push(path.clone())
+    true
+}
+
+// A blocked parent may be removed only if it is itself a file being undone.
+// Never remove a directory recursively, even in a forced restore.
+priv fn snapshot_parent_clear(dir: std.os.BorrowedDirFd, parts: [str], prefix: str, removals: Map<str, bool>, dirs: Map<str, bool>, mut empty: Vec<str>) -> bool needs { std.os.Libc } fails { SnapshotError } {
+    let leaf = parts[0]
+    let path = if prefix.is_empty() { leaf.clone() } else { "${prefix}/${leaf}" }
+    let .Some(st) = snapshot_stat(dir, leaf)? else { return true }
+    if parts.len() == 1u64 {
+        return st.kind != .Dir || snapshot_removable_dir(dir, leaf, path, removals, dirs, mut empty)?
+    }
+    if st.kind != .Dir { return removals.contains(path) }
+    let next = dir.open_dir_at_nofollow(leaf) catch { std.os.Errno { code } => fail snapshot_errno(leaf, std.os.Errno { code: code }) }
+    defer std.os.DirFd.close_quiet(move next)
+    snapshot_parent_clear(next.borrow_dir(), parts[1..], path, removals, dirs, mut empty)?
+}
+
+priv fn snapshot_payload(fd: std.os.Fd, rel: str, entry: SnapshotEntry, max_bytes: u64, mut data: std.bytes.Bytes) needs { std.sys.Fs } fails { SnapshotError } {
+    if entry.offset > max_bytes || entry.size > max_bytes - entry.offset {
+        fail SnapshotError { message: "Snapshot data exceeds the size limit: ${rel}" }
+    }
+    data.clear()
+    let n = std.sys.Fs.read_at(fd, entry.offset, entry.size, mut data) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind: kind, path: path }) }
+    if n != entry.size || tools.hash_bytes(data.view_of()) != entry.digest {
+        fail SnapshotError { message: "Snapshot data is missing or damaged: ${rel}" }
+    }
+    if entry.kind == "link" {
+        let target = data.to_str() catch { std.Malformed { .. } => fail SnapshotError { message: "Non-UTF-8 link target: ${rel}" } }
+        if target.is_empty() || target.contains("\x00") { fail SnapshotError { message: "Invalid link target: ${rel}" } }
+    }
+}
+
+priv fn snapshot_unlink(parent: std.os.BorrowedDirFd, leaf: str) needs { std.os.Libc } fails { SnapshotError } {
+    parent.unlink_at(leaf, 0i32) catch {
+        std.os.Errno { code } => { if code != std.os.ENOENT { fail snapshot_errno(leaf, std.os.Errno { code: code }) } },
+    }
+}
+
+priv fn snapshot_write(parent: std.os.BorrowedDirFd, leaf: str, entry: SnapshotEntry, data: std.bytes.Bytes, saved_mode: u32 = 0u32) needs { std.sys.Fs, std.os.Libc } fails { SnapshotError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let temp = ".bloodrun-restore-${pid}-${nonce}"
+    let tmp_bytes = std.bytes.of_str(temp)
+    if entry.kind == "link" {
+        let target = data.to_str() catch { std.Malformed { .. } => fail SnapshotError { message: "Non-UTF-8 link target: ${leaf}" } }
+        parent.symlinkat(target, temp) catch { std.os.Errno { code } => fail snapshot_errno(leaf, std.os.Errno { code: code }) }
+    } else {
+        let flags = std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY | std.os.o_nofollow()
+        let out = parent.open_at_bytes(tmp_bytes.view_of(), flags, 0o600u32) catch { std.os.Errno { code } => fail snapshot_errno(leaf, std.os.Errno { code: code }) }
+        defer std.os.close_quiet(move out)
+        errdefer { let _ = try snapshot_unlink(parent, temp) }
+        std.os.write_all(out, data.view_of()) catch { std.os.Errno { code } => fail snapshot_errno(leaf, std.os.Errno { code: code }) }
+        let mode = if saved_mode != 0u32 { saved_mode & 0o7777u32 } else if entry.executable { 0o755u32 } else { 0o644u32 }
+        std.os.fchmod(out.borrow().raw_fd(), mode) catch { std.os.Errno { code } => fail snapshot_errno(leaf, std.os.Errno { code: code }) }
+    }
+    errdefer { let _ = try snapshot_unlink(parent, temp) }
+    parent.rename_at_bytes(tmp_bytes.view_of(), parent, std.bytes.of_str(leaf).view_of()) catch {
+        std.os.Errno { code } => fail snapshot_errno(leaf, std.os.Errno { code: code }),
+    }
+}
+
+/// Check every changed path before touching the worktree. Force overrides a
+/// content conflict, but cannot traverse a blocking symlink or erase a tree.
+pub fn SnapshotStore.restore(store: SnapshotStore, before: SnapshotId, after: SnapshotId, force: bool = false) -> SnapshotRestore needs { std.sys.Fs, std.os.Libc } fails { SnapshotError } {
+    let (restored, _) = snapshot_restore_turns(store, [(before.clone(), after.clone())], force, false)?
+    restored
+}
+
+// Pairs are in application order: newest first for undo, oldest first for redo.
+// Compose only changed paths, keeping the first expected and last desired value.
+priv fn snapshot_restore_turns(store: SnapshotStore, pairs: Vec<(SnapshotId, SnapshotId)>, force: bool, confirm: bool) -> (SnapshotRestore, Vec<str>) needs { std.sys.Fs, std.os.Libc } fails { SnapshotError } {
+    let rollback = snapshot_rollback_empty()
+    snapshot_restore_with_rollback(store, pairs, force, confirm, false, mut rollback)?
+}
+
+priv struct SnapshotOriginal {
+    path: str
+    entry: SnapshotEntry
+    mode: u32
+    data: std.bytes.Bytes
+}
+
+priv struct SnapshotRollback {
+    project: str
+    device: u64
+    inode: u64
+    files: Vec<SnapshotOriginal>
+    dirs: Vec<str>
+    touched: Vec<str>
+    new_dirs: Vec<str>
+}
+
+priv fn snapshot_rollback_empty() -> SnapshotRollback {
+    SnapshotRollback { project: "", device: 0u64, inode: 0u64, files: [], dirs: [], touched: [], new_dirs: [] }
+}
+
+priv fn snapshot_capture_rollback(root: std.os.BorrowedDirFd, paths: [str], limit: u64, mut rollback: SnapshotRollback) needs { std.sys.Fs, std.os.Libc } fails { SnapshotError } {
+    let remaining = limit
+    for rel in paths {
+        let parts = rel.split("/")
+        let parent = snapshot_parent(root, parts.view_of(), false)?
+        let .Some(p) = move parent else { continue }
+        defer std.os.DirFd.close_quiet(move p)
+        let leaf = parts[parts.len() - 1u64]
+        let .Some(st) = snapshot_stat(p.borrow_dir(), leaf)? else { continue }
+        if st.kind == .Dir { continue }
+        if st.kind != .File && st.kind != .Symlink { fail SnapshotError { message: "Cannot back up ${rel} for restore" } }
+        let data = std.bytes.Bytes.with_capacity(0u64)
+        let entry = snapshot_read(p.borrow_dir(), leaf, st, remaining, mut data)?
+        remaining -= data.len()
+        rollback.files.push(SnapshotOriginal { path: rel.clone(), entry, mode: st.mode.to_u32(), data })
+    }
+}
+
+priv fn snapshot_apply_rollback(rollback: SnapshotRollback) needs { std.sys.Fs, std.os.Libc } fails { SnapshotError } {
+    let dir = snapshot_open_project(rollback.project)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let root = dir.borrow_dir()
+    let identity = snapshot_identity(root, rollback.project)?
+    if identity.dev != rollback.device || identity.inode != rollback.inode { fail SnapshotError { message: "The snapshot project folder has been replaced" } }
+    for rel in rollback.touched {
+        let parts = rel.split("/")
+        let parent = snapshot_parent(root, parts.view_of(), false)?
+        if move parent is .Some(p) {
+            defer std.os.DirFd.close_quiet(move p)
+            let leaf = parts[parts.len() - 1u64]
+            if snapshot_stat(p.borrow_dir(), leaf)? is .Some(st) && st.kind != .Dir { snapshot_unlink(p.borrow_dir(), leaf)? }
+        }
+    }
+    let i = rollback.new_dirs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let rel = rollback.new_dirs[i]
+        let parts = rel.split("/")
+        let parent = snapshot_parent(root, parts.view_of(), false)?
+        if move parent is .Some(p) {
+            defer std.os.DirFd.close_quiet(move p)
+            let leaf = parts[parts.len() - 1u64]
+            if snapshot_stat(p.borrow_dir(), leaf)? is .Some(st) && st.kind == .Dir {
+                p.unlink_at(leaf, std.os.AT_REMOVEDIR) catch { e => fail snapshot_errno(rel, e) }
+            }
+        }
+    }
+    for original in rollback.files {
+        let parts = original.path.split("/")
+        let parent = snapshot_parent(root, parts.view_of(), true)?
+        let .Some(p) = move parent else { fail SnapshotError { message: "A parent path blocks rollback: ${original.path}" } }
+        defer std.os.DirFd.close_quiet(move p)
+        let leaf = parts[parts.len() - 1u64]
+        snapshot_write(p.borrow_dir(), leaf, original.entry, original.data, original.mode)?
+    }
+    for rel in rollback.dirs {
+        let parent = snapshot_parent(root, "${rel}/.".split("/").view_of(), true)?
+        if move parent is .Some(p) { std.os.DirFd.close_quiet(move p) }
+    }
+}
+
+priv fn snapshot_restore_with_rollback(store: SnapshotStore, pairs: Vec<(SnapshotId, SnapshotId)>, force: bool, confirm: bool, backup: bool, mut rollback: SnapshotRollback) -> (SnapshotRestore, Vec<str>) needs { std.sys.Fs, std.os.Libc } fails { SnapshotError } {
+    let lock = snapshot_lock(store.root)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let left = snapshot_load(store, pairs[0u64].0)?
+    let desired: Map<str, (SnapshotId, Option<SnapshotEntry>)> = Map.new()
+    let initial: Map<str, Option<SnapshotEntry>> = Map.new()
+    let conflicts: Vec<str> = []
+    for (before, after) in pairs {
+        let destination = snapshot_load(store, before)?
+        let source = snapshot_load(store, after)?
+        if !snapshot_same_project(left, destination) || !snapshot_same_project(left, source) {
+            fail SnapshotError { message: "Snapshots belong to different projects" }
+        }
+        let expected = snapshot_entries(source)
+        let originals = snapshot_entries(destination)
+        let diff = snapshot_diff(destination, source, expected)
+        let paths = diff.created
+        for rel in diff.modified { paths.push(rel.clone()) }
+        for rel in diff.deleted { paths.push(rel.clone()) }
+        for rel in paths {
+            let expected_entry = (try expected.get(rel)).ok()
+            if desired.lookup(rel) is .Some(previous) {
+                if !force && !snapshot_same_optional(previous.1, expected_entry) { push_unique(mut conflicts, rel) }
+            } else {
+                initial.insert(rel.clone(), expected_entry)
+            }
+            desired.insert(rel.clone(), (before.clone(), (try originals.get(rel)).ok()))
+        }
+    }
+    let dir = snapshot_open_project(left.project)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let root = dir.borrow_dir()
+    let identity = snapshot_identity(root, left.project)?
+    if identity.dev != left.device || identity.inode != left.inode { fail SnapshotError { message: "The snapshot project folder has been replaced" } }
+    let writes: Vec<str> = []
+    let deletes: Vec<str> = []
+    let paths = desired.keys_view().to_vec()
+    paths.sort()
+    let removals: Map<str, bool> = Map.new()
+    let dirs: Map<str, bool> = Map.new()
+    for rel in paths {
+        if desired.lookup(rel) is .Some((_, .Some(_))) {
+            writes.push(rel.clone())
+            continue
+        }
+        if (initial.lookup(rel) ?? .None).is_none() { continue }
+        deletes.push(rel.clone())
+        removals.insert(rel.clone(), true)
+        let prefix = ""
+        let parts = rel.split("/")
+        for i in 0u64..parts.len() - 1u64 {
+            if !prefix.is_empty() { prefix.push("/") }
+            prefix.push(parts[i])
+            dirs.insert(prefix.clone(), true)
+        }
+    }
+
+    let data = std.bytes.Bytes.with_capacity(4096u64)
+    for rel in paths {
+        if !force && !snapshot_current(root, rel, initial.lookup(rel) ?? .None, dirs.contains(rel), mut data)? {
+            push_unique(mut conflicts, rel)
+        }
+    }
+    let empty: Vec<str> = []
+    for rel in writes {
+        let parts = rel.split("/")
+        if !snapshot_parent_clear(root, parts.view_of(), "", removals, dirs, mut empty)? && !conflicts.contains(rel) {
+            conflicts.push(rel.clone())
+        }
+    }
+    // A path added by the agent could now be a directory. Reject it upfront
+    // rather than deleting any other paths and then failing to unlink it.
+    for rel in deletes {
+        let parts = rel.split("/")
+        let parent = snapshot_parent(root, parts.view_of(), false)?
+        if move parent is .Some(p) {
+            defer std.os.DirFd.close_quiet(move p)
+            let leaf = parts[parts.len() - 1u64]
+            if snapshot_stat(p.borrow_dir(), leaf)? is .Some(st) && st.kind == .Dir && !conflicts.contains(rel) {
+                conflicts.push(rel.clone())
+            }
+        }
+    }
+    if (confirm && !paths.is_empty()) || !conflicts.is_empty() {
+        conflicts.sort()
+        return (SnapshotRestore { restored: false, conflicts: conflicts }, paths)
+    }
+
+    for rel in writes {
+        let (id, entry) = snapshot_desired(desired, rel)?
+        snapshot_read_payload(store, id, rel, entry, mut data)?
+    }
+    if backup {
+        rollback.project = left.project.clone()
+        rollback.device = identity.dev
+        rollback.inode = identity.inode
+        rollback.dirs = empty.clone()
+        let touched = writes.clone()
+        for rel in deletes { touched.push(rel.clone()) }
+        rollback.touched = touched.clone()
+        snapshot_capture_rollback(root, touched.view_of(), store.max_bytes, mut rollback)?
+        for rel in writes {
+            let parts = rel.split("/")
+            let prefix = ""
+            for i in 0u64..parts.len() - 1u64 {
+                if !prefix.is_empty() { prefix.push("/") }
+                prefix.push(parts[i])
+                let parent = snapshot_parent(root, parts.view_of()[0u64..i + 1u64], false)?
+                if move parent is .Some(p) {
+                    defer std.os.DirFd.close_quiet(move p)
+                    if snapshot_stat(p.borrow_dir(), parts[i])? is .Some(st) && st.kind == .Dir { continue }
+                }
+                push_unique(mut rollback.new_dirs, prefix)
+            }
+        }
+        rollback.new_dirs.sort()
+    }
+    for rel in deletes {
+        let parts = rel.split("/")
+        let parent = snapshot_parent(root, parts.view_of(), false)?
+        if move parent is .Some(p) {
+            defer std.os.DirFd.close_quiet(move p)
+            snapshot_unlink(p.borrow_dir(), parts[parts.len() - 1u64])?
+        }
+    }
+    for rel in empty {
+        let parts = rel.split("/")
+        let parent = snapshot_parent(root, parts.view_of(), false)?
+        if move parent is .Some(p) {
+            defer std.os.DirFd.close_quiet(move p)
+            p.unlink_at(parts[parts.len() - 1u64], std.os.AT_REMOVEDIR) catch {
+                std.os.Errno { code } => fail snapshot_errno(rel, std.os.Errno { code: code }),
+            }
+        }
+    }
+    for rel in writes {
+        let (id, entry) = snapshot_desired(desired, rel)?
+        snapshot_read_payload(store, id, rel, entry, mut data)?
+        let parts = rel.split("/")
+        let parent = snapshot_parent(root, parts.view_of(), true)?
+        let .Some(p) = move parent else { fail SnapshotError { message: "A parent path blocks restore: ${rel}" } }
+        defer std.os.DirFd.close_quiet(move p)
+        snapshot_write(p.borrow_dir(), parts[parts.len() - 1u64], entry, data)?
+    }
+    (SnapshotRestore { restored: true, conflicts: [] }, paths)
+}
+
+priv fn snapshot_same_optional(a: Option<SnapshotEntry>, b: Option<SnapshotEntry>) -> bool {
+    if a is .Some(first) && b is .Some(second) { return snapshot_same(first, second) }
+    a.is_none() && b.is_none()
+}
+
+priv fn snapshot_desired(desired: Map<str, (SnapshotId, Option<SnapshotEntry>)>, rel: str) -> (SnapshotId, SnapshotEntry) fails { SnapshotError } {
+    let .Some((id, .Some(entry))) = desired.lookup(rel) else { fail SnapshotError { message: "Missing snapshot entry: ${rel}" } }
+    (id.clone(), entry.clone())
+}
+
+priv fn snapshot_read_payload(store: SnapshotStore, id: SnapshotId, rel: str, entry: SnapshotEntry, mut data: std.bytes.Bytes) needs { std.sys.Fs, std.os.Libc } fails { SnapshotError } {
+    let payload = std.path.join(std.path.join(store.root, id.value), "payload")
+    let fd = std.sys.Fs.open(payload, .ReadNonBlockNoFollow) catch { std.sys.IoError { kind, path } => fail snapshot_io(std.sys.IoError { kind, path }) }
+    defer std.os.close_quiet(move fd)
+    snapshot_payload(fd, rel, entry, store.max_bytes, mut data)?
+}

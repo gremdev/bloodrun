@@ -1,0 +1,108 @@
+namespace app
+
+priv fn undo_with_snapshots(mut lp: Loop, action: str, choice: UndoChoice, target: str, undo_id: str) -> UndoOutcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let hist = load_effective_history(lp.store_session) catch { e => return .Failed { message: session.Error.message(e) } }
+    if action == "redo" {
+        if !hist.redo.is_empty() {
+            let frame = hist.redo[hist.redo.len() - 1u64]
+            if (target.is_empty() || target == frame.target) && (undo_id.is_empty() || undo_id == frame.undo_id) {
+                if agent_undo_step(mut lp, frame.entries.view_of(), action, choice, frame.target, frame.undo_id) is .Some(outcome) { return outcome.clone() }
+            }
+        }
+    } else {
+        let next = session.Session.next_id(lp.store_session)
+        if undo_id.is_empty() || undo_id == next {
+            let start = hist.active.len()
+            for i in 0u64..hist.active.len() {
+                let entry = hist.active[i]
+                if entry.kind is core.EntryKind.User { .. } && (target.is_empty() || target == entry.id) { start = i }
+            }
+            if start < hist.active.len() {
+                if agent_undo_step(mut lp, hist.active.view_of()[start..], action, choice, hist.active[start].id, next) is .Some(outcome) { return outcome.clone() }
+            }
+        }
+    }
+    undo_run(mut lp, action, choice, target, undo_id)
+}
+
+priv fn agent_undo_step(mut lp: Loop, entries: [core.Entry], action: str, choice: UndoChoice, target: str, undo_id: str) -> Option<UndoOutcome> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let saved = session.Session.load_agent_turn_snapshots(lp.store_session) catch { _ => return .None }
+    let turns: Vec<session.AgentTurnSnapshots> = []
+    for entry in entries {
+        if entry.kind is core.EntryKind.User { .. } && saved.lookup(entry.id) is .Some(pair) { turns.push(pair.clone()) }
+    }
+    if turns.is_empty() { return .None }
+    let redo = action == "redo"
+    let marker_key = "kept-${undo_id}"
+    let marker = saved.lookup(marker_key)
+    let kept = redo && marker is .Some(value) && value.before.is_empty()
+    // An older failed Keep may have left a marker for the next entry ID.
+    // Clear it before publishing an undo that would reuse that ID.
+    if !redo && choice != UndoChoice.Keep && marker is .Some(value) && value.before.is_empty() {
+        let restored = session.AgentTurnSnapshots { before: "restored", after: "" }
+        if (try session.Session.save_agent_turn_snapshots(lp.store_session, marker_key, restored)).is_err() {
+            return .Some(.Failed { message: "Could not clear the stale Keep marker." })
+        }
+    }
+    let notes: Vec<str> = []
+    let files: Vec<str> = []
+    let overlap = false
+    let store = agent_snapshot_store(lp.store_session)
+    let rollback = snapshot_rollback_empty()
+    if !kept && choice != UndoChoice.Keep {
+        let pairs: Vec<(SnapshotId, SnapshotId)> = []
+        for i in 0u64..turns.len() {
+            let pair = turns[if redo { i } else { turns.len() - 1u64 - i }]
+            let before = SnapshotId { value: pair.before.clone() }
+            let after = SnapshotId { value: pair.after.clone() }
+            overlap = overlap || pair.overlap
+            if (try store.changed(before, after)).is_err() {
+                notes.push("Could not restore files for a turn: its snapshots are unavailable (missing, expired, or too large to save).")
+                continue
+            }
+            pairs.push(if redo { (after, before) } else { (before, after) })
+        }
+        if !pairs.is_empty() {
+            let restored = try snapshot_restore_with_rollback(store, pairs, choice == UndoChoice.Restore, overlap && choice == UndoChoice.Auto, true, mut rollback)
+            match restored {
+                .Ok((result, paths)) => {
+                    if !result.restored {
+                        if choice == UndoChoice.Auto {
+                            return .Some(.Conflict { action: action.clone(), target: target.clone(), undo_id: undo_id.clone(), files: if result.conflicts.is_empty() { paths.clone() } else { result.conflicts.clone() }, overlap })
+                        }
+                        return .Some(.Failed { message: "A file or folder blocks restore: ${std.text.join(result.conflicts, ", ")}" })
+                    }
+                    files = paths.clone()
+                },
+                .Err(error) => return .Some(.Failed { message: "Could not restore files: ${error.message}" }),
+            }
+        }
+    }
+    if append_command(mut lp, if redo { REDO_TARGET.clone() } else { target.clone() }) is .Err(message) {
+        if (!rollback.touched.is_empty() || !rollback.dirs.is_empty()) && (try snapshot_apply_rollback(rollback)).is_err() {
+            return .Some(.Failed { message: "Could not save the ${action}: ${message}; could not roll back the file changes." })
+        }
+        return .Some(.Failed { message: "Could not save the ${action}: ${message}" })
+    }
+    if !redo && choice == UndoChoice.Keep {
+        let marker = session.AgentTurnSnapshots { before: "", after: "" }
+        if (try session.Session.save_agent_turn_snapshots(lp.store_session, marker_key, marker)).is_err() {
+            notes.push("Could not save which files undo kept; use caution when redoing this turn.")
+        }
+    }
+    let active = match read_active(mut lp) {
+        .Ok(active) => active,
+        .Err(message) => return .Some(.Failed { message }),
+    }
+    follow_todos(mut lp, active.view_of())
+    let transcript = load_transcript_tail(lp.store_session) catch { e => return .Some(.Failed { message: session.Error.message(e) }) }
+    let verb = if redo { "Brought back" } else { "Took back" }
+    let restored_text = if redo { "" } else { user_text_of(entries[0u64], lp.attach_registry) }
+    if kept || choice == UndoChoice.Keep { notes.push("Kept the current files.") }
+    if turns.len() < count_users(entries) { notes.push("Some turns in this selection had no agent snapshots; their file changes were not restored.") }
+    notes.push("Ignored files, files outside the project, and effects that are not files are not restored.")
+    .Some(.Done {
+        action: action.clone(), message: "${verb} ${plural(count_users(entries), "message")}${file_segment(files, "")}",
+        shell_note: std.text.join(notes, "\n"), not_undone: [], in_git: false, restored_text, files, transcript,
+    })
+}

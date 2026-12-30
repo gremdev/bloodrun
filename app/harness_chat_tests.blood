@@ -28,6 +28,12 @@ while IFS= read -r line; do
       case "${dollar}line" in
         *PERMISSION*) printf '%s\n' '{"type":"Approval","id":"p1","tool":"write","input":{"path":"note"},"description":"Write a note"}' ;;
         *HOLD*) : > '${root}/waiting' ;;
+        *CHANGE*)
+          echo changed >> '${root}/edit'
+          echo created > '${root}/new'
+          rm -f '${root}/gone'
+          sh -c "echo shell >> '${root}/shell'"
+          printf '%s\n' '{"type":"Done","reason":"end_turn"}' ;;
         *) printf '%s\n' '{"type":"ThinkDelta","text":"secret-thought"}' '{"type":"TextDelta","text":"agent reply"}' '{"type":"Done","reason":"end_turn"}' ;;
       esac ;;
   esac
@@ -68,7 +74,10 @@ priv fn hc_resources(root: str) -> SessionResources needs { std.sys.Fs, std.sys.
 
 /// A chat with no API provider at all.
 priv fn hc_loop(root: str) -> Loop needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { session.Error } {
-    let data = std.path.join(root, "data")
+    hc_loop_in(root, std.path.join(root, "data"))?
+}
+
+priv fn hc_loop_in(root: str, data: str) -> Loop needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { session.Error } {
     let settings = config.Settings.defaults()
     let cache = provider.LimitCache.new("")
     let (prov, model) = agent_only_model(settings.clone(), cache.clone())
@@ -86,7 +95,7 @@ priv fn hc_drop_slot(move slot: Option<Loop>) needs { std.sys.Fs, std.sys.Clock,
 priv fn hc_turn(mut agent: AgentChat, mut lp: Loop, text: str) -> (TurnResult, Vec<str>) needs { Approver, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, tools.VirtualFiles } {
     let ch = std.sync.Channel.new<LoopEvent>(256u64)
     let sink = ch.sink()
-    let result = agent.run_turn(mut lp, text, sink, config.Mode.Ask)
+    let result = run_agent_turn(mut agent, mut lp, text, sink, config.Mode.Ask)
     let notices: Vec<str> = []
     while ch.try_recv() is .Ok(ev) {
         if ev is LoopEvent.Notice { text: n } { notices.push(n.clone()) }
@@ -317,7 +326,7 @@ test "an agent turn can be cancelled and asks before writing" {
     }
 }
 
-test "undo makes the agent start over and says files stay changed" {
+test "undo makes the agent start over" {
     provide { std.sys.Host, Approver.Headless, tools.VirtualFiles.Empty } {
         let tmp = std.r#test.TempDir.with_prefix("br-hc-undo-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -334,7 +343,7 @@ test "undo makes the agent start over and says files stay changed" {
         let outcome = undo_run(mut lp, "undo", UndoChoice.Auto, "", "")
         assert outcome is .Done { .. }
         let note = agent_undo_note(lp.store_session) ?? ""
-        assert note.starts_with("Undo does not restore files that fix changed.")
+        assert note.contains("starts a new session on its next message.")
         let (second, _) = hc_turn(mut agent, mut lp, "other")
         assert second.outcome == .Done
         assert hc_got(root)[1] == "GUIDE\n\nother"
@@ -342,6 +351,58 @@ test "undo makes the agent start over and says files stay changed" {
         assert starts.len() == 2u64 && starts[1].trim() == "start"
         agent.stop()
         assert hc_no_process(root)
+    }
+}
+
+test "agent snapshots undo and redo shell edits and protect later user changes" {
+    provide { std.sys.Host, std.os.Libc, Approver.Headless, tools.VirtualFiles.Empty } {
+        let tmp = std.r#test.TempDir.with_prefix("br-hc-snapshot-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(tmp.path(), "project")
+        let data = std.path.join(tmp.path(), "data")
+        hc_connector(root, "fix")?
+        std.sys.write_text(std.path.join(root, ".gitignore"), "starts\npids\ngot\n")?
+        let edit = std.path.join(root, "edit")
+        let gone = std.path.join(root, "gone")
+        let fresh = std.path.join(root, "new")
+        let shell = std.path.join(root, "shell")
+        std.sys.write_text(edit, "before\n")?
+        std.sys.write_text(gone, "gone\n")?
+        let lp = hc_loop_in(root, data)?
+        defer close_loop_session(move lp)
+        let agent = AgentChat.new(hc_sources(root))
+        defer AgentChat.close(move agent)
+        let ch = std.sync.Channel.new<LoopEvent>(256u64)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        assert agent.choose(mut lp, "agent:fix", "default").is_ok()
+        let first = agent.run_turn(mut lp, "CHANGE", sink, config.Mode.Ask)
+        assert first.outcome == .Done
+        let target = lp.store_session.entry(1u64)?.id
+        assert agent.run_turn(mut lp, "CHANGE again", sink, config.Mode.Ask).outcome == .Done
+        assert undo_with_snapshots(mut lp, "undo", UndoChoice.Auto, target, "") is .Done { .. }
+        assert std.sys.Fs.read_text(edit)? == "before\n"
+        assert std.sys.Fs.read_text(gone)? == "gone\n"
+        assert !std.sys.Fs.exists(fresh)? && !std.sys.Fs.exists(shell)?
+        assert undo_with_snapshots(mut lp, "redo", UndoChoice.Auto, "", "") is .Done { .. }
+        assert std.sys.Fs.read_text(edit)? == "before\nchanged\nchanged\n"
+        assert std.sys.Fs.read_text(shell)? == "shell\nshell\n"
+        assert !std.sys.Fs.exists(gone)? && std.sys.Fs.exists(fresh)?
+        std.sys.write_text(edit, "human\n")?
+        let outcome = undo_with_snapshots(mut lp, "undo", UndoChoice.Auto, target, "")
+        assert outcome is .Conflict { files, .. } && files == ["edit"]
+        let conflict = pending_of(outcome) ?? assert false
+        assert undo_with_snapshots(mut lp, "undo", UndoChoice.Keep, conflict.target, conflict.undo_id) is .Done { .. }
+        assert undo_with_snapshots(mut lp, "redo", UndoChoice.Auto, "", "") is .Done { .. }
+        assert std.sys.Fs.read_text(edit)? == "human\n"
+        let saved = lp.store_session.load_agent_turn_snapshots()?
+        let pair = saved.get(target)?
+        std.sys.Fs.remove_tree(std.path.join(agent_snapshot_store(lp.store_session).root, pair.before))?
+        let expired = undo_with_snapshots(mut lp, "undo", UndoChoice.Auto, target, "")
+        // The second turn still conflicts with the user edit; neither file was overwritten.
+        assert expired is .Conflict { files, .. } && files == ["edit"]
+        assert std.sys.Fs.read_text(edit)? == "human\n"
     }
 }
 
