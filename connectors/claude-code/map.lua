@@ -122,27 +122,49 @@ function map(raw, ctx)
             local sid = non_empty_str(raw.session_id)
             if sid then return { type = "Session", id = sid } end
         end
-        return nil
+        return {}
     end
 
     if kind == "stream_event" then
         local out = {}
         emit_stream_event(raw, out)
-        if #out == 0 then return nil end
         return out
     end
 
     if kind == "assistant" then
         local msg = raw.message
-        if type(msg) ~= "table" then return nil end
+        if type(msg) ~= "table" then return {} end
         local mid = non_empty_str(msg.id)
         if mid and streamed_messages[mid] then
             -- Already emitted token/tool deltas from stream_event for this message.
-            return nil
+            return {}
         end
         local out = {}
         emit_assistant_blocks(msg, out)
-        if #out == 0 then return nil end
+        return out
+    end
+
+    if kind == "user" then
+        local out = {}
+        local content = type(raw.message) == "table" and raw.message.content
+        if type(content) == "table" then
+            for _, block in ipairs(content) do
+                if type(block) == "table" and block.type == "tool_result" then
+                    local id = non_empty_str(block.tool_use_id)
+                    local text = block.content
+                    if type(text) == "table" then
+                        local parts = {}
+                        for _, part in ipairs(text) do
+                            if type(part) == "table" and part.type == "text" and type(part.text) == "string" then
+                                parts[#parts + 1] = part.text
+                            end
+                        end
+                        text = table.concat(parts, "\n")
+                    end
+                    if id then out[#out + 1] = { type = "ToolOutput", id = id, text = str_or_empty(text), error = block.is_error == true } end
+                end
+            end
+        end
         return out
     end
 
@@ -157,20 +179,20 @@ function map(raw, ctx)
                 end
             end
         end
-        return nil
+        return {}
     end
 
     if kind == "control_cancel_request" then
         local rid = non_empty_str(raw.request_id)
         if rid then return { type = "ApprovalCancelled", id = rid } end
-        return nil
+        return {}
     end
 
     if kind == "control_request" then
         local req = raw.request
         if type(req) == "table" and req.subtype == "can_use_tool" then
             local rid = non_empty_str(raw.request_id)
-            if not rid then return nil end
+            if not rid then return {} end
             return {
                 type = "Approval",
                 id = rid,
@@ -180,7 +202,7 @@ function map(raw, ctx)
                 tool_use_id = str_or_empty(req.tool_use_id),
             }
         end
-        return nil
+        return {}
     end
 
     if kind == "result" then
@@ -232,6 +254,8 @@ function map(raw, ctx)
         out[#out + 1] = { type = "Done", reason = str_or_empty(raw.stop_reason) }
         return out
     end
+
+    if kind == "rate_limit_event" or kind == "keep_alive" then return {} end
 
     return nil
 end

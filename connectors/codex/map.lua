@@ -306,6 +306,36 @@ local function emit_item_started(item, out)
     out[#out + 1] = { type = "ToolArgs", id = id, input = item }
 end
 
+local function emit_item_output(item, out)
+    local text = item.aggregatedOutput
+    local failed = item.status == "failed" or item.status == "declined" or item.status == "cancelled"
+        or (type(item.exitCode) == "number" and item.exitCode ~= 0) or item.success == false
+        or type(item.error) == "table"
+    if item.type == "fileChange" and type(item.changes) == "table" then
+        local parts = {}
+        for _, change in ipairs(item.changes) do
+            if type(change) == "table" and type(change.diff) == "string" then
+                parts[#parts + 1] = str_or_empty(change.path) .. "\n" .. change.diff
+            end
+        end
+        text = table.concat(parts, "\n")
+    end
+    if type(item.error) == "table" then text = item.error.message or text end
+    local result = item.result
+    local content = type(result) == "table" and result.content or item.contentItems
+    if type(content) == "table" then
+        local parts = {}
+        for _, part in ipairs(content) do
+            if type(part) == "table" and type(part.text) == "string" then parts[#parts + 1] = part.text end
+        end
+        text = table.concat(parts, "\n")
+    end
+    if type(text) ~= "string" and type(item.exitCode) == "number" then text = "Exit code " .. item.exitCode end
+    if type(text) == "string" or failed then
+        out[#out + 1] = { type = "ToolOutput", id = item.id, text = str_or_empty(text), error = failed }
+    end
+end
+
 local function emit_item_completed(item, out)
     if type(item) ~= "table" then return end
     local id = non_empty_str(item.id)
@@ -313,14 +343,10 @@ local function emit_item_completed(item, out)
     if not id or not ty then return end
     local tool = tool_name_for(ty)
     if tool then
-        if open_tools[id] then
-            open_tools[id] = nil
-            out[#out + 1] = { type = "ToolEnd", id = id }
-        else
-            out[#out + 1] = { type = "ToolStart", id = id, name = tool }
-            out[#out + 1] = { type = "ToolArgs", id = id, input = item }
-            out[#out + 1] = { type = "ToolEnd", id = id }
-        end
+        if not open_tools[id] then emit_item_started(item, out) end
+        emit_item_output(item, out)
+        open_tools[id] = nil
+        out[#out + 1] = { type = "ToolEnd", id = id }
         return
     end
     if ty == "agentMessage" then
@@ -499,13 +525,11 @@ function map(raw, ctx)
         else
             map_notification(raw, method, out, ctx)
         end
-        if #out == 0 then return nil end
         return out
     end
     if raw.result ~= nil or raw.error ~= nil then
         local out = {}
         map_response(raw, out)
-        if #out == 0 then return nil end
         return out
     end
     return nil

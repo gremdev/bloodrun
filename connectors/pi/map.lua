@@ -182,7 +182,6 @@ function map(raw, ctx)
     if kind == "response" then
         local out = {}
         map_response(raw, out)
-        if #out == 0 then return nil end
         return out
     end
 
@@ -204,15 +203,15 @@ function map(raw, ctx)
             local text = non_empty_str(ev.delta)
             if text then return { type = "ThinkDelta", text = text } end
         end
-        return nil
+        return {}
     end
 
     if kind == "message_end" then
         local msg = raw.message
         if type(msg) == "table" and msg.role == "assistant" then
-            return read_usage(msg.usage)
+            return read_usage(msg.usage) or {}
         end
-        return nil
+        return {}
     end
 
     if kind == "tool_execution_start" then
@@ -228,13 +227,34 @@ function map(raw, ctx)
 
     if kind == "tool_execution_end" then
         local id = non_empty_str(raw.toolCallId)
-        if id then return { type = "ToolEnd", id = id } end
+        if id then
+            local out = {}
+            local result = raw.result
+            if type(result) == "table" or raw.isError == true then
+                local parts = {}
+                if type(result) == "table" and type(result.content) == "table" then
+                    for _, part in ipairs(result.content) do
+                        if type(part) == "table" and part.type == "text" and type(part.text) == "string" then
+                            parts[#parts + 1] = part.text
+                        end
+                    end
+                end
+                out[#out + 1] = { type = "ToolOutput", id = id, text = table.concat(parts, "\n"), error = raw.isError == true }
+            end
+            out[#out + 1] = { type = "ToolEnd", id = id }
+            return out
+        end
         return nil
     end
 
     if kind == "extension_ui_request" then
-        return map_extension_ui(raw)
+        return map_extension_ui(raw) or {}
     end
+
+    if kind == "agent_start" or kind == "agent_end" or kind == "turn_start" or kind == "turn_end"
+        or kind == "message_start" or kind == "tool_execution_update" or kind == "thinking_level_changed"
+        or kind == "bash_execution_update" or kind == "auto_compaction_start" or kind == "auto_compaction_end"
+        or kind == "auto_retry_start" or kind == "auto_retry_end" then return {} end
 
     return nil
 end

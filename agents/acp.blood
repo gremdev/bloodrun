@@ -72,6 +72,10 @@ pub struct AcpTool {
     pub title: str = ""
     pub path: str = ""
     pub diff_content: Option<str> = .None
+    pub name: str = ""
+    pub running: bool = false
+    pub output: Option<str> = .None
+    pub reported: bool = false
 }
 
 pub struct AcpToolDetail {
@@ -263,20 +267,53 @@ priv fn acp_id_u64(v: plugin.Value) -> Option<u64> {
     }
 }
 
-priv fn acp_error_message(line: plugin.Value) -> str {
-    let e = field(line, "error")
-    if e is .Table {
-        let msg = val_str(e, "message")
-        if !msg.is_empty() {
-            return msg
+priv fn acp_error_message(s: AcpMapper, line: plugin.Value, fallback: str) -> str {
+    let err = field(line, "error")
+    let raw = val_str(err, "message")
+    let values = Vec.new<str>()
+    for server in s.mcp_servers {
+        for arg in server.args {
+            if !arg.is_empty() && raw.contains(arg) { values.push(arg.clone()) }
+        }
+        for (_, value) in server.env {
+            if !value.is_empty() && raw.contains(value) { values.push(value.clone()) }
         }
     }
-    let raw = json_of_value(e)
-    if raw == "null" || raw.is_empty() {
-        "agent returned an error"
-    } else {
-        "agent returned an error: ${raw}"
+    // Find all matches in the original text so overlapping values stay hidden.
+    let hidden = Vec.filled(raw.len(), false)
+    for value in values {
+        let from = 0u64
+        while from < raw.len() {
+            let hit = raw.find_from(value, from) ?? raw.len()
+            if hit == raw.len() { break }
+            for i in hit..(hit + value.len()) { hidden[i] = true }
+            from = hit + 1u64
+            while !raw.is_char_boundary(from) { from += 1u64 }
+        }
     }
+    let message = ""
+    let at = 0u64
+    while at < raw.len() && message.len() < 160u64 {
+        if hidden[at] {
+            message.push("[redacted]")
+            while at < raw.len() && hidden[at] { at += 1u64 }
+        } else {
+            let next = at + 1u64
+            while !raw.is_char_boundary(next) { next += 1u64 }
+            let b = raw.byte(at)
+            if b < 32u8 || b == 127u8 { message.push(" ") } else { message.push(raw[at..next]) }
+            at = next
+        }
+    }
+    if at < raw.len() { message.push("...") }
+    let cleaned = short_text(message.trim(), 160u64)
+    let lower = std.text.ascii_lower_str(cleaned)
+    let code = plugin.Value.as_num(field(err, "code")) ?? 0.0
+    let sign_in = lower.contains("authentication required") || lower.contains("not logged in") || lower.contains("sign in required") || lower.contains("login required") || lower.contains("unauthorized")
+    if sign_in || (code == -32000.0 && (lower.contains("auth") || lower.contains("log in") || lower.contains("sign in"))) {
+        return "${cleaned}. Sign in with the agent program, then send again."
+    }
+    if cleaned.is_empty() { fallback.clone() } else { cleaned }
 }
 
 priv fn acp_bounded_id(value: str) -> bool {
@@ -605,7 +642,7 @@ priv fn acp_map_response(mut s: AcpMapper, line: plugin.Value, mut out: Vec<Driv
     if s.init_request != 0u64 && rid == s.init_request {
         s.init_request = 0u64
         if has_error {
-            s.handshake_error = .Some("the agent refused ACP initialization")
+            s.handshake_error = .Some(acp_error_message(s, line, "the agent refused ACP initialization"))
             return
         }
         acp_on_initialized(mut s, field(line, "result"))
@@ -622,7 +659,7 @@ priv fn acp_map_response(mut s: AcpMapper, line: plugin.Value, mut out: Vec<Driv
                 return
             }
             s.session_request = 0u64
-            s.handshake_error = .Some(acp_session_error(s, "the agent refused session/${kind}"))
+            s.handshake_error = .Some(acp_session_error(s, acp_error_message(s, line, "the agent refused session/${kind}")))
             return
         }
         s.session_request = 0u64
@@ -634,7 +671,7 @@ priv fn acp_map_response(mut s: AcpMapper, line: plugin.Value, mut out: Vec<Driv
         s.model_request = 0u64
         if has_error || !(field(line, "result") is .Table) {
             s.selection = .None
-            let message = "the agent refused the ACP selection"
+            let message = acp_error_message(s, line, "the agent refused the ACP selection")
             if s.handshake_done {
                 s.selection_error = .Some(message)
             } else {
@@ -650,7 +687,7 @@ priv fn acp_map_response(mut s: AcpMapper, line: plugin.Value, mut out: Vec<Driv
     if s.prompt_id != 0u64 && rid == s.prompt_id {
         acp_clear_prompt_id(mut s)
         if has_error {
-            let message = if s.mcp_servers.is_empty() { acp_error_message(line) } else { "the agent refused the ACP prompt" }
+            let message = acp_error_message(s, line, "the agent refused the ACP prompt")
             out.push(DriverEvent.Event(core.Event.Failed { message: message }))
             return
         }
@@ -712,11 +749,11 @@ priv fn acp_tool_name(u: plugin.Value) -> str {
     if !n.is_empty() {
         return n
     }
-    let t = val_str(u, "title")
-    if !t.is_empty() {
-        return t
+    let kind = val_str(u, "kind")
+    match kind {
+        "execute" | "read" | "edit" | "delete" | "move" | "search" | "fetch" | "think" | "switch_mode" => kind,
+        _ => acp_metadata_text(u, "title"),
     }
-    val_str(u, "kind")
 }
 
 priv fn acp_tool_path(u: plugin.Value) -> str {
@@ -771,87 +808,67 @@ priv fn acp_store_tool(mut s: AcpMapper, tool: AcpTool) {
     s.tools = kept
 }
 
-priv fn acp_on_tool_call(mut s: AcpMapper, u: plugin.Value, mut out: Vec<DriverEvent>) {
-    let id = val_str(u, "toolCallId")
-    if id.is_empty() {
-        return
+priv fn acp_result_text(u: plugin.Value, diff: Option<str>) -> Option<str> {
+    let content = field(u, "content")
+    let parts = Vec.new<str>()
+    for i in 1u64..=plugin.Value.len(content) {
+        if plugin.Value.at(content, i) is .Some(v) {
+            let block = v.to_owned()
+            let nested = field(block, "content")
+            let text = acp_content_text(if nested is .Table { nested } else { block })
+            if !text.is_empty() { parts.push(text) }
+        }
     }
-    if acp_find_tool(s, id) is .Some(_) {
-        acp_on_tool_update(mut s, u, mut out)
-        return
+    if diff is .Some(d) { parts.push(d.clone()) }
+    if !parts.is_empty() { return .Some(std.text.join(parts, "\n")) }
+    let raw = field(u, "rawOutput")
+    if raw is .Nil { return .None }
+    if raw is .Str(text) { return .Some(text.clone()) }
+    for key in ["output", "error", "text"] {
+        if field(raw, key) is .Str(text) { return .Some(text.clone()) }
     }
-    let title = acp_metadata_text(u, "title")
-    let name = if title.is_empty() || s.loose { acp_tool_name(u) } else { title.clone() }
-    out.push(DriverEvent.Event(core.Event.ToolStart { id: id.clone(), name: name }))
-    let args = acp_tool_args(u)
-    let last_args = ""
-    let has_args = false
-    match args {
-        .Some(a) => {
-            out.push(DriverEvent.Event(core.Event.ToolArgs { id: id.clone(), args: a.clone() }))
-            last_args = a
-            has_args = true
-        },
-        .None => {},
-    }
-    let status = val_str(u, "status")
-    let closed = acp_terminal_status(status)
-    if closed {
-        out.push(DriverEvent.Event(core.Event.ToolEnd { id: id.clone() }))
-    }
-    acp_store_tool(mut s, AcpTool { id: id, last_args: last_args, has_args: has_args, closed: closed, title: title, path: acp_tool_path(u), diff_content: acp_tool_diff(u) })
+    .Some(json_of_value(raw))
 }
 
-priv fn acp_on_tool_update(mut s: AcpMapper, u: plugin.Value, mut out: Vec<DriverEvent>) {
+priv fn acp_on_tool_call(mut s: AcpMapper, u: plugin.Value, mut out: Vec<DriverEvent>) {
     let id = val_str(u, "toolCallId")
-    if id.is_empty() {
-        return
+    if id.is_empty() { return }
+    let previous = acp_find_tool(s, id)
+    let name = if previous.is_none() { acp_tool_name(u) } else { "" }
+    if previous.is_none() {
+        out.push(DriverEvent.Event(core.Event.ToolStart { id: id.clone(), name: name.clone() }))
     }
-    let prev = acp_find_tool(s, id)
-    if prev is .None && !s.loose {
-        acp_on_tool_call(mut s, u, mut out)
-        return
-    }
+    let tool = previous ?? AcpTool { id, name, last_args: "", has_args: false, closed: false }
     let title = acp_metadata_text(u, "title")
     let path = acp_tool_path(u)
-    let old_title = match prev { .Some(t) => t.title.clone(), .None => "" }
-    let old_path = match prev { .Some(t) => t.path.clone(), .None => "" }
-    let old_diff: Option<str> = match prev { .Some(t) => t.diff_content.clone(), .None => .None }
-    let last_args = match prev {
-        .Some(t) => t.last_args.clone(),
-        .None => "",
-    }
-    let had_args = match prev {
-        .Some(t) => t.has_args,
-        .None => false,
-    }
-    let was_closed = match prev {
-        .Some(t) => t.closed,
-        .None => false,
-    }
-    let mut_last = last_args
-    let mut_has = had_args
-    match acp_tool_args(u) {
-        .Some(a) => {
-            if !had_args || a != mut_last {
-                out.push(DriverEvent.Event(core.Event.ToolArgs { id: id.clone(), args: a.clone() }))
-                mut_last = a
-                mut_has = true
-            }
-        },
-        .None => {},
-    }
+    let diff = acp_tool_diff(u)
+    if !title.is_empty() { tool.title = title }
+    if !path.is_empty() { tool.path = path }
     let status = val_str(u, "status")
-    let now_closed = was_closed || acp_terminal_status(status)
-    if now_closed && !was_closed {
-        out.push(DriverEvent.Event(core.Event.ToolEnd { id: id.clone() }))
+    let terminal = acp_terminal_status(status)
+    let ready = status == "in_progress" || terminal
+    let args = acp_tool_args(u)
+    let changed = args is .Some(a) && (!tool.has_args || a != tool.last_args)
+    if args is .Some(a) {
+        tool.last_args = a.clone()
+        tool.has_args = true
     }
-    acp_store_tool(mut s, AcpTool {
-        id: id, last_args: mut_last, has_args: mut_has, closed: now_closed,
-        title: if title.is_empty() { old_title } else { title },
-        path: if path.is_empty() { old_path } else { path },
-        diff_content: match acp_tool_diff(u) { .Some(v) => .Some(v), .None => old_diff },
-    })
+    if tool.has_args && (changed || (ready && !tool.running)) {
+        out.push(DriverEvent.ToolInput { id: tool.id.clone(), args: tool.last_args.clone(), ready: ready || tool.running })
+    }
+    tool.running = ready || tool.running
+    if acp_result_text(u, diff) is .Some(text) { tool.output = .Some(short_text(text, EXTERNAL_TOOL_OUTPUT_LIMIT)) }
+    if diff.is_some() { tool.diff_content = diff }
+    if terminal || tool.closed {
+        if !tool.reported && (tool.output.is_some() || status == "failed") {
+            tool.reported = true
+            let output = tool.output ?? ""
+            out.push(DriverEvent.ToolOutput { id: tool.id.clone(), text: output.clone(), error: status == "failed" })
+        }
+        if !tool.closed { out.push(DriverEvent.Event(core.Event.ToolEnd { id: tool.id.clone() })) }
+        tool.closed = true
+    }
+    acp_store_tool(mut s, tool)
 }
 
 priv fn acp_handle_update(mut s: AcpMapper, u: plugin.Value, mut out: Vec<DriverEvent>) {
@@ -880,12 +897,8 @@ priv fn acp_handle_update(mut s: AcpMapper, u: plugin.Value, mut out: Vec<Driver
         }
         return
     }
-    if kind == "tool_call" {
+    if kind == "tool_call" || kind == "tool_call_update" {
         acp_on_tool_call(mut s, u, mut out)
-        return
-    }
-    if kind == "tool_call_update" {
-        acp_on_tool_update(mut s, u, mut out)
         return
     }
 }
@@ -978,17 +991,24 @@ priv fn acp_handle_permission(mut s: AcpMapper, line: plugin.Value, mut out: Vec
     let tuid = val_str(tool, "toolCallId")
     let previous = acp_find_tool(s, tuid)
     let title = acp_metadata_text(tool, "title")
-    let path = acp_tool_path(tool)
     let old_title = match previous { .Some(t) => t.title.clone(), .None => "" }
-    let old_path = match previous { .Some(t) => t.path.clone(), .None => "" }
     let label = if title.is_empty() { old_title } else { title }
-    let location = if path.is_empty() { old_path } else { path }
-    let detail = if location.is_empty() { label } else if label.is_empty() || label == location { location } else { "${label}\n${location}" }
+    let old_name = match previous { .Some(t) => t.name.clone(), .None => "" }
+    let name = if !old_name.is_empty() { old_name } else { acp_tool_name(tool) }
+    let input = acp_tool_args(tool)
+    let args = match input { .Some(v) => v.clone(), .None => match previous { .Some(t) if t.has_args => t.last_args.clone(), _ => "{}" } }
+    if previous is .Some(t) && input.is_some() {
+        let updated = t.clone()
+        updated.last_args = args.clone()
+        updated.has_args = true
+        acp_store_tool(mut s, updated)
+        out.push(DriverEvent.ToolInput { id: tuid.clone(), args: args.clone(), ready: true })
+    }
     out.push(DriverEvent.Approval(ApprovalRequest {
         id: id_text,
-        tool: acp_tool_name(tool),
-        args: acp_tool_args(tool) ?? "{}",
-        detail: detail,
+        tool: name,
+        args,
+        detail: label,
         tool_use_id: tuid,
     }))
 }
@@ -1007,7 +1027,7 @@ priv fn acp_handle_request(mut s: AcpMapper, line: plugin.Value, method: str, mu
 pub fn acp_map_value(mut s: AcpMapper, line: plugin.Value, _cancel_requested: bool) -> Vec<DriverEvent> {
     let out = Vec.new<DriverEvent>()
     if !(line is .Table) {
-        return out
+        return [DriverEvent.LineError { line: "", message: "expected an ACP message" }]
     }
     let method = val_str(line, "method")
     let has_id = has_field(line, "id")
@@ -1021,6 +1041,8 @@ pub fn acp_map_value(mut s: AcpMapper, line: plugin.Value, _cancel_requested: bo
     }
     if has_field(line, "result") || has_field(line, "error") {
         acp_map_response(mut s, line, mut out)
+    } else {
+        out.push(DriverEvent.LineError { line: "", message: "expected an ACP message" })
     }
     out
 }
