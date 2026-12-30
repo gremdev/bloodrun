@@ -1,0 +1,274 @@
+namespace session
+
+// Per-chat sidecar that remembers each external agent program's own session.
+// A chat can be driven by several harnesses over time; each one keeps its own
+// backend session id, the last chat entry it saw and the last model it used.
+// One versioned JSON file per chat beside the session metadata:
+//   sessions/<id>.harness.json
+// Never holds secrets. A damaged file or an unknown newer version reads as an
+// empty map and is not overwritten so the chat still opens.
+
+/// One remembered harness session for a chat.
+@derive(Eq, Show, std.Json)
+pub struct HarnessCursor {
+    pub backend_session_id: str
+    pub last_entry_id: str
+    pub model: str,
+}
+
+/// Version of the harness cursor file format.
+pub const HARNESS_CURSOR_VERSION: u64 = 1u64
+
+/// Limits for the harness cursor sidecar.
+pub const HARNESS_MAX_ENTRIES: u64 = 64u64
+pub const HARNESS_MAX_ID_LEN: u64 = 128u64
+pub const HARNESS_MAX_FILE_BYTES: u64 = 1024u64 * 1024u64
+
+/// Agent programs choose their own session ids and model names, and some use
+/// long ones or whole file paths.
+pub const HARNESS_MAX_SESSION_ID_LEN: u64 = 4096u64
+pub const HARNESS_MAX_MODEL_LEN: u64 = 512u64
+
+/// The map key for one connector program, with or without an account name:
+/// "opencode" or "opencode:work".
+pub fn harness_key(connector_id: str, account: Option<str>) -> str {
+    match account {
+        .Some(a) => "${connector_id}:${a}",
+        .None => "${connector_id}",
+    }
+}
+
+/// On-disk shape of the sidecar: the cursor map plus the active harness.
+@derive(Eq, Show, std.Json)
+struct HarnessFile {
+    version: u64,
+    cursors: Map<str, HarnessCursor>,
+    active_key: str = "",
+    active_model: str = "",
+}
+
+/// True when a key or id has no control characters and fits the length limit.
+priv fn harness_ok_text(s: str, allow_empty: bool, max_len: u64) -> bool {
+    if s.len() > max_len {
+        return false
+    }
+    if s.is_empty() && !allow_empty {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32u8 || c == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_harness_key(key: str) -> bool {
+    if !harness_ok_text(key.clone(), false, HARNESS_MAX_ID_LEN) {
+        return false
+    }
+    // A key is connector_id or connector_id:account; both halves are non-empty.
+    if key.contains(":") {
+        let colon = key.find(":") ?? 0u64
+        if colon == 0u64 || colon + 1u64 >= key.len() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_cursor(c: HarnessCursor) -> bool {
+    harness_ok_text(c.backend_session_id.clone(), true, HARNESS_MAX_SESSION_ID_LEN) && harness_ok_text(c.last_entry_id.clone(), true, HARNESS_MAX_ID_LEN) && harness_ok_text(c.model.clone(), true, HARNESS_MAX_MODEL_LEN)
+}
+
+/// Writes the sidecar atomically with private permissions.
+priv fn write_harness_file(root: str, id: str, file: HarnessFile) -> () needs { std.sys.Fs } fails { Error } {
+    make_dir_private(sessions_dir(root))?
+    let path = harness_path(root, id)
+    let text = std.json.encode(file)
+    match try std.sys.AtomicFile.create(path.clone(), 0o600u32) {
+        .Ok(f) => {
+            let wrote = try std.sys.AtomicFile.write_all(f, std.bytes.of_str(text).view_of())
+            match move wrote {
+                .Ok(_) => {
+                    match try std.sys.AtomicFile.commit_durable(f, std.os.SyncMode.Ordered) {
+                        .Ok(_) => {},
+                        .Err(e) => fail io_fail(e),
+                    }
+                },
+                .Err(e) => {
+                    std.sys.AtomicFile.abort(f)
+                    fail io_fail(e)
+                },
+            }
+        },
+        .Err(e) => fail io_fail(e),
+    }
+}
+
+/// A parsed sidecar, or an empty state when missing or damaged. `newer` is
+/// true when the file was written by an unknown newer version and must not be
+/// overwritten.
+priv struct HarnessState {
+    cursors: Map<str, HarnessCursor>,
+    active_key: str,
+    active_model: str,
+    newer: bool,
+}
+
+priv fn empty_harness_state() -> HarnessState {
+    HarnessState {
+        cursors: Map.new<str, HarnessCursor>(),
+        active_key: "",
+        active_model: "",
+        newer: false,
+    }
+}
+
+/// Reads the sidecar for one session. A missing file is an empty state. A
+/// damaged file or bad entry also reads as an empty state.
+priv fn read_harness_file(root: str, id: str) -> HarnessState needs { std.sys.Fs } fails { Error } {
+    check_id(id)?
+    let path = harness_path(root, id)
+    if !fs_exists(path)? {
+        return empty_harness_state()
+    }
+    let bytes = match try read_file_nofollow(path, HARNESS_MAX_FILE_BYTES) {
+        .Ok(b) => b,
+        .Err(_) => return empty_harness_state(),
+    }
+    let text = match try decode_text(bytes.view_of()) {
+        .Ok(t) => t,
+        .Err(_) => return empty_harness_state(),
+    }
+    // Read the version first so an unknown newer file is left alone.
+    let doc = match try std.json.Doc.parse(text.clone()) {
+        .Ok(d) => d,
+        .Err(_) => return empty_harness_state(),
+    }
+    let root_node = doc.root()
+    let version = match root_node.get("version") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => return empty_harness_state(),
+        },
+        .None => return empty_harness_state(),
+    }
+    if version > HARNESS_CURSOR_VERSION {
+        let s = empty_harness_state()
+        s.newer = true
+        return s
+    }
+    if version != HARNESS_CURSOR_VERSION {
+        return empty_harness_state()
+    }
+    let file = match try std.json.decode<HarnessFile>(text) {
+        .Ok(f) => f,
+        .Err(_) => return empty_harness_state(),
+    }
+    if file.cursors.len() > HARNESS_MAX_ENTRIES {
+        return empty_harness_state()
+    }
+    if !harness_ok_text(file.active_key.clone(), true, HARNESS_MAX_ID_LEN) || !harness_ok_text(file.active_model.clone(), true, HARNESS_MAX_MODEL_LEN) {
+        return empty_harness_state()
+    }
+    let out: Map<str, HarnessCursor> = Map.new<str, HarnessCursor>()
+    for k in file.cursors.keys_view() {
+        if !valid_harness_key(k.clone()) {
+            return empty_harness_state()
+        }
+        let c = file.cursors.get(k.clone()) ?? HarnessCursor { backend_session_id: "", last_entry_id: "", model: "" }
+        if !valid_cursor(c.clone()) {
+            return empty_harness_state()
+        }
+        out.insert(k.clone(), c)
+    }
+    HarnessState {
+        cursors: out,
+        active_key: file.active_key,
+        active_model: file.active_model,
+        newer: false,
+    }
+}
+
+/// Loads every saved harness cursor for this chat, keyed by `harness_key`.
+/// A missing or damaged file gives an empty map; an unknown newer version
+/// file also gives an empty map and is left untouched.
+pub fn Session.load_harness_cursors(s: Session) -> Map<str, HarnessCursor> needs { std.sys.Fs } fails { Error } {
+    let st = read_harness_file(s.root.clone(), s.meta.id.clone())?
+    st.cursors
+}
+
+/// Saves or overwrites the cursor for one harness key.
+pub fn Session.save_harness_cursor(s: Session, key: str, cursor: HarnessCursor) -> () needs { std.sys.Fs } fails { Error } {
+    if !valid_harness_key(key.clone()) {
+        fail Error.BadId
+    }
+    if !valid_cursor(cursor.clone()) {
+        fail Error.BadId
+    }
+    let st = read_harness_file(s.root.clone(), s.meta.id.clone())?
+    if st.newer {
+        fail Error.Corrupt { what: "the harness cursor file was written by a newer version" }
+    }
+    if !st.cursors.contains(key.clone()) && st.cursors.len() >= HARNESS_MAX_ENTRIES {
+        fail Error.Corrupt { what: "too many harness cursors in one chat" }
+    }
+    st.cursors.insert(key.clone(), cursor.clone())
+    write_harness_file(s.root.clone(), s.meta.id.clone(), HarnessFile {
+        version: HARNESS_CURSOR_VERSION,
+        cursors: st.cursors,
+        active_key: st.active_key,
+        active_model: st.active_model,
+    })?
+}
+
+/// Removes the cursor for one harness key. Missing key is not an error.
+pub fn Session.remove_harness_cursor(s: Session, key: str) -> () needs { std.sys.Fs } fails { Error } {
+    if !valid_harness_key(key.clone()) {
+        fail Error.BadId
+    }
+    let st = read_harness_file(s.root.clone(), s.meta.id.clone())?
+    if st.newer {
+        fail Error.Corrupt { what: "the harness cursor file was written by a newer version" }
+    }
+    if !st.cursors.contains(key.clone()) {
+        return
+    }
+    let _ = st.cursors.remove(key)
+    write_harness_file(s.root.clone(), s.meta.id.clone(), HarnessFile {
+        version: HARNESS_CURSOR_VERSION,
+        cursors: st.cursors,
+        active_key: st.active_key,
+        active_model: st.active_model,
+    })?
+}
+
+/// Remembers the active harness key and model for this chat. An empty key
+/// means our own API model is active.
+pub fn Session.set_active_harness(s: Session, key: str, model: str) -> () needs { std.sys.Fs } fails { Error } {
+    if !key.is_empty() && !valid_harness_key(key.clone()) {
+        fail Error.BadId
+    }
+    if !harness_ok_text(model.clone(), true, HARNESS_MAX_MODEL_LEN) {
+        fail Error.BadId
+    }
+    let st = read_harness_file(s.root.clone(), s.meta.id.clone())?
+    if st.newer {
+        fail Error.Corrupt { what: "the harness cursor file was written by a newer version" }
+    }
+    write_harness_file(s.root.clone(), s.meta.id.clone(), HarnessFile {
+        version: HARNESS_CURSOR_VERSION,
+        cursors: st.cursors,
+        active_key: key.clone(),
+        active_model: model.clone(),
+    })?
+}
+
+/// Returns the active harness key and model for this chat. Both are empty
+/// when our own API model is active or nothing was ever set.
+pub fn Session.active_harness(s: Session) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    let st = read_harness_file(s.root.clone(), s.meta.id.clone())?
+    (st.active_key.clone(), st.active_model.clone())
+}
