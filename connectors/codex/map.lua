@@ -20,6 +20,8 @@ local streamed_agent = {}
 local streamed_think = {}
 local open_tools = {}
 local pending_approvals = {}
+-- Threads of the helpers this agent started.
+local helper_threads = {}
 
 local function str_or_empty(v)
     if type(v) == "string" then return v end
@@ -336,6 +338,28 @@ local function emit_item_output(item, out)
     end
 end
 
+-- A helper is another Codex thread; these calls start it and report on it.
+local function emit_helpers(item, out)
+    if item.type ~= "collabAgentToolCall" then return end
+    if item.tool == "spawnAgent" and type(item.receiverThreadIds) == "table" then
+        for _, id in ipairs(item.receiverThreadIds) do
+            if non_empty_str(id) and not helper_threads[id] then
+                helper_threads[id] = true
+                out[#out + 1] = {
+                    type = "Helper", id = id, state = "working",
+                    task = str_or_empty(item.prompt), model = str_or_empty(item.model),
+                }
+            end
+        end
+    end
+    if type(item.agentsStates) ~= "table" then return end
+    for id, state in pairs(item.agentsStates) do
+        if helper_threads[id] and type(state) == "table" then
+            out[#out + 1] = { type = "Helper", id = id, state = str_or_empty(state.status), text = str_or_empty(state.message) }
+        end
+    end
+end
+
 local function emit_item_completed(item, out)
     if type(item) ~= "table" then return end
     local id = non_empty_str(item.id)
@@ -345,6 +369,7 @@ local function emit_item_completed(item, out)
     if tool then
         if not open_tools[id] then emit_item_started(item, out) end
         emit_item_output(item, out)
+        emit_helpers(item, out)
         open_tools[id] = nil
         out[#out + 1] = { type = "ToolEnd", id = id }
         return
@@ -424,6 +449,7 @@ local function map_notification(raw, method, out, ctx)
             end
         end
         if turn_id and completed_tid and turn_id ~= completed_tid then return end
+        if status == "inProgress" then return end
         local cancelled = status == "interrupted"
         turn_id = nil
         clear_turn_state()
@@ -447,7 +473,6 @@ local function map_notification(raw, method, out, ctx)
             if id then streamed_agent[id] = true end
             out[#out + 1] = { type = "TextDelta", text = text }
         end
-        if status == "inProgress" then return end
         return
     end
 
@@ -479,6 +504,25 @@ local function map_notification(raw, method, out, ctx)
         if not turn_in_scope(params) then return end
         local usage = read_usage(raw)
         if usage then out[#out + 1] = usage end
+        local tu = params.tokenUsage
+        local last = type(tu) == "table" and tu.last
+        if type(last) == "table" and nonneg_num(last.totalTokens) > 0 then
+            out[#out + 1] = { type = "Context", used = last.totalTokens, size = nonneg_num(tu.modelContextWindow) }
+        end
+        return
+    end
+
+    if method == "turn/plan/updated" then
+        if not turn_in_scope(params) then return end
+        local items = {}
+        if type(params.plan) == "table" then
+            for _, step in ipairs(params.plan) do
+                if type(step) == "table" then
+                    items[#items + 1] = { type = "item", text = str_or_empty(step.step), status = str_or_empty(step.status) }
+                end
+            end
+        end
+        out[#out + 1] = { type = "Todos", items = items }
         return
     end
 

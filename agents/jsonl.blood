@@ -33,6 +33,8 @@ pub enum DriverEvent {
     Context { used: u64, size: u64 }
     /// The agent's own to-do list.
     Todos { items: Vec<core.TodoItem> }
+    /// News about a helper the agent started by itself.
+    Helper(AgentHelper)
     Approval(ApprovalRequest)
     ApprovalCancelled { id: str }
     ApprovalDenied { id: str, why: str }
@@ -41,6 +43,53 @@ pub enum DriverEvent {
     ReadyFailed { message: str }
     ProtocolReply { line: str }
     LineError { line: str, message: str }
+}
+
+/// What is known about one helper that another agent started by itself.
+/// Empty fields mean "no news".
+@derive(Eq, Show)
+pub struct AgentHelper {
+    /// The agent's own id for this helper.
+    pub id: str
+    pub name: str = ""
+    pub kind: str = ""
+    pub model: str = ""
+    pub task: str = ""
+    pub state: Option<core.AgentState> = .None
+    /// What it is doing now.
+    pub step: str = ""
+    /// Its last answer, or why it failed.
+    pub text: str = ""
+}
+
+/// The word another agent uses for a helper's state. None when it is empty.
+pub fn helper_state(word: str) -> Option<core.AgentState> {
+    let low: str = word.lower()
+    match low {
+        "" => .None,
+        "completed" | "complete" | "done" | "success" | "succeeded" | "shutdown" => .Some(.Done),
+        "failed" | "error" | "errored" | "timeout" | "notfound" => .Some(.Failed),
+        "stopped" | "killed" | "cancelled" | "canceled" | "interrupted" | "aborted" => .Some(.Stopped),
+        _ => .Some(.Working),
+    }
+}
+
+/// The helper described by a call to another agent's own helper tool:
+/// Antigravity's `invoke_subagent` or OpenCode's `subagent`.
+pub fn helper_in_call(id: str, name: str, args: str) -> Option<AgentHelper> {
+    let low: str = name.lower()
+    let (name_key, kind_key, task_key) = match low {
+        "invoke_subagent" => ("Role", "TypeName", "Prompt"),
+        "subagent" => ("description", "agent", "prompt"),
+        _ => return .None,
+    }
+    let value = json_value_of_str(args) catch { _ => return .None }
+    let model = val_str(value, "Model")
+    let helper = AgentHelper {
+        id: id.clone(), name: val_str(value, name_key), kind: val_str(value, kind_key), task: val_str(value, task_key),
+        model: if model == "inherit" { "" } else { model },
+    }
+    if helper.name.is_empty() && helper.task.is_empty() { .None } else { .Some(helper) }
 }
 
 /// The to-do list in a call to another agent's own to-do tool: Antigravity's
@@ -644,6 +693,19 @@ pub fn Mapper.acp_start_process(mut m: Mapper, session: Option<str>, model: Opti
     }
 }
 
+/// A field of a decoded JSON object, or nil.
+pub fn json_field(v: plugin.Value, key: str) -> plugin.Value { field(v, key) }
+
+/// A text field of a decoded JSON object, or "".
+pub fn json_text(v: plugin.Value, key: str) -> str { val_str(v, key) }
+
+/// The items of a decoded JSON array.
+pub fn json_items(v: plugin.Value) -> Vec<plugin.Value> {
+    let out: Vec<plugin.Value> = []
+    if v is .Table(entries) { for e in entries { out.push(e.value.clone()) } }
+    out
+}
+
 priv fn mapper_items(v: plugin.Value) -> Vec<plugin.Value> {
     match v {
         .Nil => [],
@@ -693,6 +755,24 @@ fn output_from_lua(t: plugin.Value) -> Vec<DriverEvent> fails { Error } {
         "ToolEnd" => out.push(DriverEvent.Event(core.Event.ToolEnd { id: val_str(t, "id") })),
         "ToolOutput" => out.push(DriverEvent.ToolOutput { id: val_str(t, "id"), text: short_text(val_str(t, "text"), EXTERNAL_TOOL_OUTPUT_LIMIT), error: val_bool(t, "error") }),
         "Usage" => out.push(DriverEvent.Event(core.Event.Usage { usage: usage_from_lua(t) })),
+        "Context" => out.push(DriverEvent.Context { used: field_u64(t, "used"), size: field_u64(t, "size") }),
+        "Todos" => {
+            let items = Vec.new<core.TodoItem>()
+            for item in mapper_items(field(t, "items")) {
+                let text = val_str(item, "text")
+                if !text.is_empty() && items.len() < 100u64 { items.push(core.todo_from_agent(text, val_str(item, "status"))) }
+            }
+            out.push(DriverEvent.Todos { items })
+        },
+        "Helper" => {
+            let id = val_str(t, "id")
+            if !id.is_empty() {
+                out.push(DriverEvent.Helper(AgentHelper {
+                    id, name: val_str(t, "name"), kind: val_str(t, "helper_kind"), model: val_str(t, "model"), task: val_str(t, "task"),
+                    state: helper_state(val_str(t, "state")), step: val_str(t, "step"), text: val_str(t, "text"),
+                }))
+            }
+        },
         "Done" => {
             if val_bool(t, "cancelled") {
                 out.push(DriverEvent.Cancelled)
@@ -1050,6 +1130,12 @@ fn compare_strings_list(actual: Vec<str>, expected_json: plugin.Value, label: st
     .None
 }
 
+/// One line per helper event, as samples write them.
+priv fn helper_line(h: AgentHelper) -> str {
+    let state = match h.state { .Some(.Working) => "Working", .Some(.Done) => "Done", .Some(.Failed) => "Failed", .Some(.Stopped) => "Stopped", _ => "" }
+    std.text.join([h.id.clone(), state, h.name.clone(), h.kind.clone(), h.model.clone(), h.task.clone(), h.step.clone(), h.text.clone()], "|")
+}
+
 fn run_sample_row(mut m: Mapper, row: plugin.Value) -> Option<str> fails { Error } {
     // Action samples for outbound protocol lines.
     if has_field(row, "prompt") {
@@ -1085,6 +1171,9 @@ fn run_sample_row(mut m: Mapper, row: plugin.Value) -> Option<str> fails { Error
     let ready_failed_message = ""
     let approval_cancelled_ids: Vec<str> = Vec.new<str>()
     let actual_replies: Vec<str> = Vec.new<str>()
+    let contexts: Vec<str> = []
+    let todos: Vec<str> = []
+    let helpers: Vec<str> = []
     for ev in move out {
         match ev {
             DriverEvent.Event(e) => actual_events.push(e),
@@ -1099,7 +1188,9 @@ fn run_sample_row(mut m: Mapper, row: plugin.Value) -> Option<str> fails { Error
             DriverEvent.ReadyFailed { message } => ready_failed_message = message,
             DriverEvent.ProtocolReply { line } => actual_replies.push(line),
             DriverEvent.LineError { .. } => {},
-            DriverEvent.Context { .. } | DriverEvent.Todos { .. } => {},
+            DriverEvent.Context { used, size } => contexts.push("${used}/${size}"),
+            DriverEvent.Todos { items } => for item in items { todos.push("${item.text}: ${item.status}") },
+            DriverEvent.Helper(h) => helpers.push(helper_line(h)),
         }
     }
     for (key, payload, flag, actual) in [("tool_inputs", "args", "ready", tool_inputs), ("tool_outputs", "text", "error", tool_outputs)] {
@@ -1112,6 +1203,11 @@ fn run_sample_row(mut m: Mapper, row: plugin.Value) -> Option<str> fails { Error
                     return .Some("${key} entry ${i} mismatch")
                 }
             }
+        }
+    }
+    for (key, actual) in [("context", contexts), ("todos", todos), ("helpers", helpers)] {
+        if has_field(row, key) {
+            if compare_strings_list(actual, field(row, key), key)? is .Some(why) { return .Some(why) }
         }
     }
     if has_field(row, "approval_cancelled") {
@@ -2186,6 +2282,7 @@ pub fn JsonlDriver.apply_event(mut d: JsonlDriver, move item: DriverEvent, mut o
     match move item {
         DriverEvent.Context { used, size } => out.push(DriverEvent.Context { used, size }),
         DriverEvent.Todos { items } => out.push(DriverEvent.Todos { items }),
+        DriverEvent.Helper(h) => out.push(DriverEvent.Helper(h)),
         DriverEvent.Session { id } => {
             if valid_session_id(id) {
                 d.session_id = .Some(id.clone())

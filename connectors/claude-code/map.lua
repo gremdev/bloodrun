@@ -2,7 +2,8 @@
 -- Pure Lua 5.1: no files, network, processes or host modules.
 -- map(line, ctx) returns a table (or list of tables) of event tables with a `type` tag:
 --   section 4: TextDelta, ThinkDelta, ToolStart, ToolArgs, ToolEnd, Usage, Done, Failed
---   driver:    Session { id }, Approval { id, ... }, ApprovalCancelled { id }
+--   driver:    Session { id }, Approval { id, ... }, ApprovalCancelled { id },
+--              Context { used, size }, Helper { id, ... }
 -- ctx is optional ({ cancel_requested = bool }); this script also tracks its own
 -- interrupt request ids so real errors are never mistaken for cancels.
 -- Optional globals used by the generic jsonl driver:
@@ -15,6 +16,13 @@ local streamed_messages = {}
 local interrupt_seq = 0
 local pending_interrupts = {}
 local interrupt_acked = false
+-- Helpers this agent started: tool call id by task id.
+local helper_calls = {}
+-- Size of the running reply's prompt, and the model that is answering.
+local context_prompt = 0
+local context_used = 0
+local context_window = 0
+local main_model = nil
 
 local function str_or_empty(v)
     if type(v) == "string" then return v end
@@ -39,7 +47,23 @@ local function emit_stream_event(raw, out)
     local api_id = non_empty_str(raw.api_message_id)
     if api_id then streamed_messages[api_id] = true end
 
-    if et == "content_block_start" then
+    if et == "message_start" and type(ev.message) == "table" then
+        main_model = non_empty_str(ev.message.model) or main_model
+        local u = ev.message.usage
+        if type(u) == "table" then
+            context_prompt = num_or_zero(u.input_tokens) + num_or_zero(u.cache_read_input_tokens)
+                + num_or_zero(u.cache_creation_input_tokens)
+            context_used = context_prompt + num_or_zero(u.output_tokens)
+            if context_prompt > 0 then
+                out[#out + 1] = { type = "Context", used = context_used, size = context_window }
+            end
+        end
+    elseif et == "message_delta" then
+        if context_prompt > 0 and type(ev.usage) == "table" then
+            context_used = context_prompt + num_or_zero(ev.usage.output_tokens)
+            out[#out + 1] = { type = "Context", used = context_used, size = context_window }
+        end
+    elseif et == "content_block_start" then
         local cb = ev.content_block
         if type(cb) == "table" and cb.type == "tool_use" then
             local tid = str_or_empty(cb.id)
@@ -113,11 +137,61 @@ local function read_usage(u)
     }
 end
 
+-- The window of the model that answered. The result lists every model used,
+-- also the ones only helpers used.
+local function read_window(models)
+    if type(models) ~= "table" then return end
+    local exact, by_prefix, only, count = nil, nil, nil, 0
+    for name, info in pairs(models) do
+        if type(name) == "string" and type(info) == "table" and num_or_zero(info.contextWindow) > 0 then
+            count = count + 1
+            only = info.contextWindow
+            if name == main_model then exact = info.contextWindow end
+            if main_model and string.sub(name, 1, #main_model) == main_model then by_prefix = info.contextWindow end
+        end
+    end
+    context_window = exact or by_prefix or (count == 1 and only) or context_window
+end
+
+local function map_task(raw)
+    local call = non_empty_str(raw.tool_use_id)
+    local task = non_empty_str(raw.task_id)
+    if raw.subtype == "task_started" then
+        -- Background shell commands are tasks too, but not helpers.
+        if raw.task_type ~= "local_agent" or not call then return {} end
+        if task then helper_calls[task] = call end
+        return {
+            type = "Helper", id = call, state = "working",
+            name = str_or_empty(raw.description), helper_kind = str_or_empty(raw.subagent_type),
+            task = str_or_empty(raw.prompt),
+        }
+    end
+    local known = task and helper_calls[task]
+    if not known then return {} end
+    if raw.subtype == "task_progress" then
+        return { type = "Helper", id = known, state = "working", step = str_or_empty(raw.description) }
+    end
+    if raw.subtype == "task_updated" and type(raw.patch) == "table" then
+        return { type = "Helper", id = known, state = str_or_empty(raw.patch.status) }
+    end
+    if raw.subtype == "task_notification" then
+        return { type = "Helper", id = known, state = str_or_empty(raw.status), text = str_or_empty(raw.summary) }
+    end
+    return {}
+end
+
 function map(raw, ctx)
     if type(raw) ~= "table" then return nil end
     local kind = raw.type
 
+    -- A helper's own messages are not part of this chat.
+    if non_empty_str(raw.parent_tool_use_id)
+        and (kind == "assistant" or kind == "user" or kind == "stream_event") then
+        return {}
+    end
+
     if kind == "system" then
+        if string.sub(str_or_empty(raw.subtype), 1, 5) == "task_" then return map_task(raw) end
         if raw.subtype == "init" then
             local sid = non_empty_str(raw.session_id)
             if sid then return { type = "Session", id = sid } end
@@ -162,6 +236,16 @@ function map(raw, ctx)
                         text = table.concat(parts, "\n")
                     end
                     if id then out[#out + 1] = { type = "ToolOutput", id = id, text = str_or_empty(text), error = block.is_error == true } end
+                    -- The full answer of a helper, without the notes around it.
+                    local res = raw.tool_use_result
+                    local known = type(res) == "table" and helper_calls[str_or_empty(res.agentId)]
+                    if known and known == id and res.status == "completed" and type(res.content) == "table" then
+                        local parts = {}
+                        for _, part in ipairs(res.content) do
+                            if type(part) == "table" and type(part.text) == "string" then parts[#parts + 1] = part.text end
+                        end
+                        out[#out + 1] = { type = "Helper", id = known, state = "completed", text = table.concat(parts, "\n") }
+                    end
                 end
             end
         end
@@ -232,6 +316,8 @@ function map(raw, ctx)
         if aborted_terminal and was_cancel_requested then
             local usage = read_usage(raw.usage)
             if usage then out[#out + 1] = usage end
+            read_window(raw.modelUsage)
+            if context_used > 0 then out[#out + 1] = { type = "Context", used = context_used, size = context_window } end
             out[#out + 1] = { type = "Done", reason = "other", cancelled = true }
             return out
         end
@@ -251,6 +337,9 @@ function map(raw, ctx)
         -- keeps its normal Done and Usage (not rewritten as a cancellation).
         local usage = read_usage(raw.usage)
         if usage then out[#out + 1] = usage end
+        -- Usage adds up every request of the turn, so say again how full the window is.
+        read_window(raw.modelUsage)
+        if context_used > 0 then out[#out + 1] = { type = "Context", used = context_used, size = context_window } end
         out[#out + 1] = { type = "Done", reason = str_or_empty(raw.stop_reason) }
         return out
     end

@@ -22,6 +22,7 @@ local preflight_gate = false
 local preflight_done = false
 local pending_error = nil
 local turn_failed = false
+local context_window = 0
 
 local function reset_turn_state()
     pending_error = nil
@@ -63,6 +64,7 @@ local function response_state(raw, out)
     if type(data) == "table" then
         local sf = non_empty_str(data.sessionFile)
         if sf then out[#out + 1] = { type = "Session", id = sf } end
+        if type(data.model) == "table" then context_window = num_or_zero(data.model.contextWindow) end
     end
 end
 
@@ -250,7 +252,12 @@ function map(raw, ctx)
         if type(msg) == "table" and msg.role == "assistant" then
             local out = {}
             local usage = read_usage(msg.usage)
-            if usage then out[#out + 1] = usage end
+            if usage then
+                out[#out + 1] = usage
+                local u = usage.usage
+                local used = u.fresh + u.cache_read + u.cache_write + u.output
+                if used > 0 then out[#out + 1] = { type = "Context", used = used, size = context_window } end
+            end
             if msg.stopReason == "error" then
                 pending_error = non_empty_str(msg.errorMessage) or "Unknown error"
             elseif msg.stopReason ~= "aborted" then

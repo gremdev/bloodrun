@@ -1,0 +1,273 @@
+namespace app
+
+/// Helpers that another agent started by itself, shown like our own subagents.
+priv struct HarnessHelpers {
+    /// Row id by the agent's own id.
+    rows: Map<str, str> = Map.new()
+    /// Described by a tool call, but not matched to a running helper yet.
+    calls: Vec<agents.AgentHelper> = []
+    /// Folder of the conversation whose helpers are read from files.
+    folder: str = ""
+    started: bool = false
+    /// Helpers from before this session, or already matched.
+    known: Map<str, bool> = Map.new()
+    files: Vec<HelperFile> = []
+    next_look_ms: u64 = 0u64
+}
+
+/// The transcript one helper writes, and how much of it was read.
+priv struct HelperFile {
+    id: str
+    path: str
+    read: u64 = 0u64
+    report: str = ""
+}
+
+priv const HELPER_READ_LIMIT: u64 = 262_144u64
+priv const HELPER_LOOK_MS: u64 = 1_000u64
+
+priv fn helper_clean(text: str, max_bytes: u64) -> str {
+    agents.lead_cap_text(agents.lead_sanitize_worker_text(text.trim()), max_bytes)
+}
+
+/// Add news about a helper to its row, or start a row for it.
+priv fn helper_apply(mut hh: HarnessHelpers, mut lp: Loop, agent: str, news: agents.AgentHelper) needs { std.sys.Fs } {
+    let h = news.clone()
+    let row_id = hh.rows.get(h.id) ?? ""
+    if row_id.is_empty() {
+        let index: Option<u64> = for i in 0u64..hh.calls.len() {
+            if hh.calls[i].name == h.name { break .Some(i) }
+        } else { .None }
+        if index is .Some(i) {
+            let call = hh.calls[i].clone()
+            let _ = hh.calls.try_remove(i)
+            if h.kind.is_empty() { h.kind = call.kind.clone() }
+            if h.model.is_empty() { h.model = call.model.clone() }
+            if h.task.is_empty() { h.task = call.task.clone() }
+        }
+    }
+    let now = subagent_now_ms()
+    let sh = lp.subagent_shared
+    let (id, changed) = std.sync.Shared.with_mutex<SubagentShared, (str, bool)>(sh, { mut s =>
+        let at: Option<u64> = for i in 0u64..s.entries.len() {
+            if !row_id.is_empty() && s.entries[i].id == row_id { break .Some(i) }
+        } else { .None }
+        let row = match at {
+            .Some(i) => s.entries[i].clone(),
+            .None => {
+                let n = s.next_id
+                s.next_id += 1u64
+                SubagentEntry { id: "sa-${n}", name: "helper-${n}", outside: agent.clone(), state: .Working, activity: "working", queued_ms: now, started_ms: now }
+            },
+        }
+        let before = row.clone()
+        if !h.task.is_empty() { row.task = helper_clean(h.task, SUBAGENT_FINAL_CHARS) }
+        if !h.name.is_empty() {
+            row.name = trim_step_line(helper_clean(h.name, 80u64))
+        } else if at.is_none() && !row.task.is_empty() {
+            row.name = trim_step_line(agents.lead_cap_text(row.task.split("\n")[0u64], 48u64))
+        }
+        if !h.kind.is_empty() { row.kind = trim_step_line(helper_clean(h.kind, 60u64)) }
+        if !h.model.is_empty() { row.model = trim_step_line(helper_clean(h.model, 80u64)) }
+        if !h.step.is_empty() {
+            let line = trim_step_line(helper_clean(h.step, SUBAGENT_STEP_CHARS))
+            row.activity = line.clone()
+            if row.steps.is_empty() || row.steps[row.steps.len() - 1u64] != line { row.steps.push(line) }
+            while row.steps.len() > SUBAGENT_STEPS_KEEP { let _ = row.steps.try_remove(0u64) }
+        }
+        let text = helper_clean(h.text, SUBAGENT_FINAL_CHARS)
+        if h.state is .Some(state) {
+            row.state = state
+            let over = state != .Working
+            row.thread_done = over
+            if over {
+                row.activity = match state { .Done => "done", .Failed => "failed", _ => "stopped" }
+                if row.finished_ms == 0u64 { row.finished_ms = now }
+                row.error = if state == .Failed { if text.is_empty() { "The agent did not say why it failed." } else { text.clone() } } else { "" }
+            } else {
+                row.finished_ms = 0u64
+            }
+        }
+        // A short summary can come after the full answer.
+        if text.len() > row.final_text.len() && row.error.is_empty() { row.final_text = text }
+        let id = row.id.clone()
+        if row == before && at.is_some() { return (id, false) }
+        match at {
+            .Some(i) => s.entries[i] = row,
+            .None => {
+                s.entries.push(row)
+                subagent_prune(mut s)
+            },
+        }
+        persist_locked(s)
+        (id, true)
+    })
+    hh.rows.insert(h.id.clone(), id)
+    if changed { subagent_emit(lp.sink.share(), sh) }
+}
+
+/// A tool call that starts a helper.
+priv fn helper_called(mut hh: HarnessHelpers, mut lp: Loop, agent: str, id: str, name: str, args: str) needs { std.sys.Fs } {
+    let .Some(call) = agents.helper_in_call(id, name, args) else { return }
+    if agent == "antigravity" {
+        // It says nothing more about its helpers, so the call starts the row.
+        if hh.rows.contains(id) { return }
+        let first = call.clone()
+        first.state = .Some(.Working)
+        helper_apply(mut hh, mut lp, agent, first)
+        hh.calls.push(call)
+        return
+    }
+    for known in hh.calls { if known.id == id { return } }
+    if hh.calls.len() < 100u64 { hh.calls.push(call) }
+}
+
+/// The call that starts a helper failed, so there is no helper.
+priv fn helper_call_failed(mut hh: HarnessHelpers, mut lp: Loop, agent: str, id: str, text: str) needs { std.sys.Fs } {
+    hh.calls = hh.calls.filter({ c => c.id != id })
+    if hh.rows.contains(id) {
+        helper_apply(mut hh, mut lp, agent, agents.AgentHelper { id: id.clone(), state: .Some(.Failed), text: text.clone() })
+    }
+}
+
+priv fn helper_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 { return false }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || b == 45u8) { return false }
+    }
+    true
+}
+
+/// Antigravity reports nothing about its helpers, but it keeps their records
+/// in its own folder. Remember that folder and what is already there.
+priv fn helpers_watch(mut hh: HarnessHelpers, account_dir: Option<str>, conversation: Option<str>) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(id) = conversation else { return }
+    if !helper_id_ok(id) { return }
+    let home = account_dir ?? (std.sys.Env.var("HOME") ?? "")
+    if home.is_empty() { return }
+    let folder = std.path.join(home, ".gemini/antigravity-cli/brain/${id}")
+    if hh.started && hh.folder == folder { return }
+    hh.folder = folder
+    hh.started = true
+    hh.files = []
+    for name in helper_records(hh.folder) { hh.known.insert(name.clone(), true) }
+}
+
+priv fn helper_records(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(std.path.join(folder, ".system_generated/subagents")) ?? [] {
+        if out.len() >= 1_000u64 { break }
+        if !e.name.ends_with(".json") { continue }
+        let id = e.name[0u64..e.name.len() - 5u64].clone()
+        if helper_id_ok(id) { out.push(id) }
+    }
+    out
+}
+
+/// Up to `limit` bytes of a regular file from `at`, without following links.
+priv fn helper_read(path: str, at: u64, limit: u64) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return "" }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let data = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, at, limit, mut data) catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+/// Read what Antigravity wrote about its helpers since the last look.
+priv fn helpers_look(mut hh: HarnessHelpers, mut lp: Loop, agent: str, now: bool = false) needs { std.sys.Fs } {
+    if hh.folder.is_empty() || (hh.calls.is_empty() && hh.files.is_empty()) { return }
+    let at = subagent_now_ms()
+    if !now && at < hh.next_look_ms { return }
+    hh.next_look_ms = at + HELPER_LOOK_MS
+    if !hh.calls.is_empty() {
+        for id in helper_records(hh.folder) {
+            if hh.known.contains(id) { continue }
+            let record = agents.json_value_of_str(helper_read(std.path.join(hh.folder, ".system_generated/subagents/${id}.json"), 0u64, 65_536u64)) catch { _ => continue }
+            hh.known.insert(id.clone(), true)
+            let role = agents.json_text(agents.json_field(record, "subagentDescriptor"), "role")
+            let index: Option<u64> = for i in 0u64..hh.calls.len() {
+                if hh.calls[i].name == role { break .Some(i) }
+            } else { .None }
+            let .Some(i) = index else { continue }
+            let row = hh.rows.get(hh.calls[i].id) ?? ""
+            let _ = hh.calls.try_remove(i)
+            hh.rows.insert(id.clone(), row)
+            let parent = std.path.parent(hh.folder) ?? ""
+            hh.files.push(HelperFile { id: id.clone(), path: std.path.join(parent, "${id}/.system_generated/logs/transcript.jsonl") })
+        }
+    }
+    for i in 0u64..hh.files.len() {
+        let size = match try std.sys.Fs.stat(hh.files[i].path) { .Ok(st) => st.len, .Err(_) => 0u64 }
+        if size <= hh.files[i].read { continue }
+        let from = if size - hh.files[i].read > HELPER_READ_LIMIT { size - HELPER_READ_LIMIT } else { hh.files[i].read }
+        let text = helper_read(hh.files[i].path, from, HELPER_READ_LIMIT)
+        let end = text.rfind("\n") catch { std.NotFound { .. } => continue }
+        hh.files[i].read = from + end + 1u64
+        let news = agents.AgentHelper { id: hh.files[i].id.clone(), state: .Some(.Working) }
+        let report = hh.files[i].report.clone()
+        let whole = text[0u64..end].clone()
+        for line in whole.split("\n") {
+            let entry = agents.json_value_of_str(line) catch { _ => continue }
+            if agents.json_text(entry, "source") != "MODEL" { continue }
+            let step = ""
+            for call in agents.json_items(agents.json_field(entry, "tool_calls")) {
+                let args = agents.json_field(call, "args")
+                let name = agents.json_text(call, "name")
+                if name == "send_message" { report = helper_arg(args, "Message") }
+                step = helper_step(name, args)
+            }
+            if !step.is_empty() {
+                news.step = step
+                news.state = .Some(.Working)
+                news.text = ""
+            } else if agents.json_text(entry, "type") == "PLANNER_RESPONSE" && agents.json_text(entry, "status") == "DONE" {
+                let answer = agents.json_text(entry, "content")
+                if !answer.is_empty() {
+                    news.state = .Some(.Done)
+                    // The full report is what it sent to the agent that started it.
+                    news.text = if report.len() > answer.len() { report.clone() } else { answer }
+                }
+            }
+        }
+        hh.files[i].report = report
+        helper_apply(mut hh, mut lp, agent, news)
+    }
+}
+
+/// Antigravity writes each argument as JSON text inside JSON.
+priv fn helper_arg(args: plugin.Value, key: str) -> str {
+    let raw = agents.json_text(args, key)
+    if !raw.starts_with("\"") { return raw }
+    match try std.json.decode<str>(raw) { .Ok(text) => text, .Err(_) => raw }
+}
+
+/// One line for a helper's tool call, such as "read_file src/main.c".
+priv fn helper_step(name: str, args: plugin.Value) -> str {
+    for key in ["CommandLine", "Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchDirectory", "SearchPath", "Query", "Url"] {
+        let value = helper_arg(args, key)
+        if !value.is_empty() { return "${name} ${value}" }
+    }
+    name.clone()
+}
+
+/// The reply is over: nothing will report on helpers that still run.
+priv fn helpers_end_turn(mut hh: HarnessHelpers, mut lp: Loop, agent: str) needs { std.sys.Fs } {
+    helpers_look(mut hh, mut lp, agent, true)
+    hh.calls = []
+    let sh = lp.subagent_shared
+    let changed = std.sync.Shared.with_mutex<SubagentShared, bool>(sh, { mut s =>
+        let changed = false
+        for row in mut s.entries {
+            if row.outside.is_empty() || row.thread_done { continue }
+            row.state = .Stopped
+            row.activity = "not finished when the reply ended"
+            row.finished_ms = subagent_now_ms()
+            row.thread_done = true
+            changed = true
+        }
+        if changed { persist_locked(s) }
+        changed
+    })
+    if changed { subagent_emit(lp.sink.share(), sh) }
+}
