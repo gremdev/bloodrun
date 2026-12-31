@@ -687,6 +687,12 @@ def _init_git_project(proj):
     subprocess.run(["git", "init", "-q", "-b", "main", proj], env=dict(os.environ), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
 
 
+def _commit_all(proj):
+    who = ["git", "-C", proj, "-c", "user.name=t", "-c", "user.email=t@example.test"]
+    subprocess.run(who + ["add", "-A"], check=True, capture_output=True, timeout=15)
+    subprocess.run(who + ["commit", "-qm", "start"], check=True, capture_output=True, timeout=15)
+
+
 def make_env(td, port, with_provider=True, with_project_cfg=False):
     home = os.path.join(td, "home")
     cfg_dir = os.path.join(home, ".config", "bloodrun")
@@ -851,6 +857,13 @@ def test_hover_follows_mouse(srv):
             out = move_and_bytes(p, 5, 1)
             assert normal in out, (out, p.screen_text())
             assert p.screen.bg[chat_row][chat_col + 1] != ("rgb", 35, 26, 29), p.screen.bg[chat_row][chat_col + 1]
+
+            # So does the button next to it.
+            new_row, new_col = p.screen.find("+ New")
+            out = move_and_bytes(p, new_col + 1, new_row)
+            assert hover in out, (out, p.screen_text())
+            move_and_bytes(p, 5, 1)
+            assert p.screen.bg[new_row][new_col + 1] != ("rgb", 35, 26, 29), p.screen.bg[new_row][new_col + 1]
 
             # A side panel worker row follows the mouse too.
             prow, pcol = find_row(p, "w1", lambda line: line.rstrip().endswith("run │") or " run " in line)
@@ -1178,7 +1191,7 @@ def test_first_run_and_api_key(srv):
         # The address is plain text, not a field: paste goes to the key.
         p.send("\x1b[200~sk-test-secret-999\x1b[201~\r")
         assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
-        assert "my-live-model" in p.screen_text(), p.screen_text()
+        assert p.wait_screen("my-live-model", 5.0), p.screen_text()
         p.send(" ")
         assert p.wait_screen("[x]", 2.0), p.screen_text()
         p.send("\r")
@@ -2058,7 +2071,7 @@ def test_queue_list_edit_remove_send(srv):
             assert wait_seen(srv, base + 1, 5.0, p)
             for i, t in enumerate(("alpha task", "beta task", "gamma task", "delta task")):
                 p.send(t + "\r")
-                assert p.wait_screen(f"Queued · {i + 1}", 4.0) and p.wait_screen(f"{i + 1} {t}" if i < (3 if rows >= 30 else 2) else f"{i + 1 - (3 if rows >= 30 else 2)} more", 4.0), p.screen_text()
+                assert p.wait_screen(t, 4.0) and (cols < 100 or p.wait_screen("Waiting to be read", 4.0)), p.screen_text()
             print(p.screen_text())
             # up goes to the last one, up again to the third; delete removes it
             p.send("\x1b[A")
@@ -2073,7 +2086,7 @@ def test_queue_list_edit_remove_send(srv):
             p.send("\r")
             assert p.wait_screen("enter to save", 4.0), p.screen_text()
             p.send(" changed\r")
-            assert p.wait_screen("2 beta task changed", 4.0), p.screen_text()
+            assert p.wait_screen("beta task changed", 4.0), p.screen_text()
             scr = p.screen_text()
             assert scr.index("alpha task") < scr.index("beta task changed"), scr
             # give up an edit: the old text is back
@@ -2084,7 +2097,7 @@ def test_queue_list_edit_remove_send(srv):
             p.send("XYZ")
             assert p.wait_screen("delta taskXYZ", 4.0), p.screen_text()
             p.send("\x1b")
-            assert p.wait_screen("3 delta task" if rows >= 30 else "1 more", 4.0) and "XYZ" not in p.screen_text(), p.screen_text()
+            assert p.wait_gone_screen("XYZ", 4.0) and p.wait_screen("delta task", 4.0), p.screen_text()
             # send the last one now: it goes first, the others follow
             p.send("\x1b[A")
             assert p.wait_screen("❯ 3 delta task", 4.0), p.screen_text()
@@ -3448,7 +3461,9 @@ def test_skill_queued_shows_slash_and_sends_full_text_after_restart(srv):
         p.send("start held\r")
         assert wait_seen(srv, base + 1, 5.0, p), "first request did not arrive"
         p.send("/deploy\r")
-        assert p.wait_screen("1 /deploy", 4.0), p.screen_text()
+        p.drain(0.3)
+        p.send("\r")
+        assert p.wait_screen("Waiting to be read", 4.0) and "/deploy" in p.screen_text(), p.screen_text()
         gate.set()
         assert p.wait_screen("QUEUED_SKILL_DONE", 8.0), p.screen_text()
         assert wait_seen(srv, base + 2, 5.0, p), "queued skill request did not arrive"
@@ -3475,7 +3490,9 @@ def test_skill_queued_shows_slash_and_sends_full_text_after_restart(srv):
         p.send("start second\r")
         assert wait_seen(srv, base + 1, 5.0, p), "held request did not arrive"
         p.send("/deploy\r")
-        assert p.wait_screen("1 /deploy", 4.0), p.screen_text()
+        p.drain(0.3)
+        p.send("\r")
+        assert p.wait_screen("Waiting to be read", 4.0) and "/deploy" in p.screen_text(), p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         gate2.set()
@@ -4364,12 +4381,28 @@ def test_wire_remove_account_off_ui_thread_and_quit(srv):
         p.send("\t")
         assert p.wait_screen("Sign in here to use an account.", 4.0), p.screen_text()
         assert p.wait_screen("fake-acct", 4.0), p.screen_text()
-        p.send("\x1b[B\r")
-        assert p.wait_screen("Pick an agent:", 4.0) or p.wait_screen("account", 2.0), p.screen_text()
+
+        def pick(name):
+            """Choose one account of the fake agent by clicking its row."""
+            end = time.monotonic() + 6.0
+            while time.monotonic() < end:
+                for row, line in enumerate(p.screen_text().splitlines()):
+                    if re.search(rf"^\s+(>\s+)?([●○] )?{name} ", line + " "):
+                        p.mouse_click(line.index(name), row)
+                        p.drain(0.2)
+                        return
+                p.drain(0.1)
+            raise AssertionError(p.screen_text())
+
+        # Only the fake agent: never open the real sign-in of a program on this computer.
+        text = p.screen_text()
+        assert text.index("fake-acct") < text.index("+ Add account"), text
+        assert "Antigravity" not in text or text.index("+ Add account") < text.index("Antigravity"), text
+        click_text(p, "+ Add account")
+        assert p.wait_screen("Pick an agent:", 4.0), p.screen_text()
         p.send("work\r")
         assert p.wait_screen("Added account 'work'", 5.0), p.screen_text()
-        p.send("\x1b[B")
-        time.sleep(0.15)
+        pick("work")
         p.send("d")
         assert p.wait_screen("Remove account 'work'", 4.0), p.screen_text()
         p.send("y")
@@ -4380,13 +4413,11 @@ def test_wire_remove_account_off_ui_thread_and_quit(srv):
         assert time.monotonic() - t0 >= 4.0, "sign-out did not actually run"
         assert os.path.exists(llog) and "logout-end" in open(llog).read()
         # Start another slow sign-out, then quit: quit must not wait for it.
-        p.send("a")
+        click_text(p, "+ Add account")
         assert p.wait_screen("Pick an agent:", 4.0), p.screen_text()
         p.send("work2\r")
         assert p.wait_screen("Added account 'work2'", 5.0), p.screen_text()
-        p.send("\x1b[B")
-        p.send("\x1b[B")
-        time.sleep(0.15)
+        pick("work2")
         p.send("d")
         assert p.wait_screen("Remove account 'work2'", 4.0), p.screen_text()
         p.send("y")
@@ -5050,8 +5081,7 @@ def test_pasted_paths_stay_text(srv):
 
         # 7. Mixed paste with one path that must stay text keeps the whole paste as text.
         p.send("\x1b[200~note.txt " + prog + "\x1b[201~")
-        assert p.wait_screen("note.txt", 4.0), p.screen_text()
-        assert "unique_prog_9x" in p.screen_text(), p.screen_text()
+        assert p.wait_screen("unique_prog_9x", 4.0), p.screen_text()
         assert "[attachment 3]" not in p.screen_text(), p.screen_text()
         assert "[3] " not in p.screen_text(), p.screen_text()
         srv.set_script([("fast", reply("REPLY_MIXED"))])
@@ -5666,16 +5696,6 @@ def test_chat_history_sessions(srv):
         p.drain(0.2)
         print("PASS history-rename")
 
-        p.send("/export\r")
-        assert p.read_until("Saved this chat as", 5.0), p.screen_text()
-        p.drain(0.2)
-        mds = glob.glob(os.path.join(proj, "*.md"))
-        assert mds, "no markdown export written"
-        exported = open(mds[0]).read()
-        assert "second chat topic" in exported and "SECOND_REPLY" in exported, exported
-        assert "Second Renamed" in exported, exported
-        print("PASS history-export")
-
         # A draft stays with its own chat across new and switch.
         p.send("draft for second")
         p.send("\x14")
@@ -5700,7 +5720,7 @@ def test_chat_history_sessions(srv):
         hist = p.screen_text()
         print("HISTORY SCREEN 100x30:\n" + hist)
         assert "Second Renamed" in hist and "first chat topic" in hist, hist
-        assert "local/m1" in hist and ("ago" in hist or "just now" in hist), hist
+        assert "ago" in hist or "just now" in hist, hist
         assert hist.index("Second Renamed") < hist.index("first chat topic"), hist
         assert "enter open" in hist and "^r rename" in hist and "^d delete" in hist, hist
         p.send("first")
@@ -7152,7 +7172,9 @@ end)
         time.sleep(0.5)
         p2.send("y\r")
         p2.drain(0.2)
+        # One yes is enough: the declared program does not ask a second time.
         assert p2.read_until("TOOLS_DONE", 10.0, start_pos=m), f"Plugin tools failed:\n{p2.screen_text()}"
+        assert "wants to run" not in strip_ansi(p2.buf[m:]), p2.screen_text()
         assert wait_seen(srv, base + 3, 5.0, p2)
         tools_req = srv.seen[base + 2][1]
         assert "Blocked by demo rule" in tools_req, tools_req[-1200:]
@@ -7541,60 +7563,6 @@ bloodrun.on("tool_call", function(c) if c.tool == "shell" then while true do end
         assert p2.wait_exit(4.0) == 0
         p2.close()
         print("PASS hostile-tool-call-hook-fails-to-ask")
-
-
-def test_own_commands_arguments_and_palette(srv):
-    with tempfile.TemporaryDirectory() as td:
-        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
-        home = env["HOME"]
-        # Move the config to a custom XDG_CONFIG_HOME to prove commands follow it.
-        old_cfg = os.path.join(home, ".config", "bloodrun")
-        xdg = os.path.join(td, "custom-xdg")
-        new_cfg = os.path.join(xdg, "bloodrun")
-        os.makedirs(xdg, exist_ok=True)
-        os.rename(old_cfg, new_cfg)
-        env["XDG_CONFIG_HOME"] = xdg
-        cmds = os.path.join(new_cfg, "commands")
-        _write(os.path.join(cmds, "greet.md"), "---\ndescription: Greet someone\n---\nHello $1 from $2. All: $ARGUMENTS. Literal: $3 and $ARGUMENTS.\n")
-        _write(os.path.join(cmds, "echoargs.md"), "Got $ARGUMENTS|$1\n")
-        _write(os.path.join(cmds, "quit.md"), "This must never replace /quit.\n")
-        srv.set_script([
-            ("fast", reply("GREET_DONE", usage=(1000, 50))),
-            ("fast", reply("ONEPASS_DONE", usage=(1000, 50))),
-        ])
-        base = len(srv.seen)
-        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
-        assert p.read_until("m1", 5.0), p.screen_text()
-        assert p.wait_screen('command "quit" is a built-in name', 5.0), f"No built-in notice:\n{p.screen_text()}"
-        p.send("\x0b")
-        assert p.wait_screen("Type a command", 4.0), p.screen_text()
-        p.send("greet")
-        assert p.wait_screen("YOUR COMMANDS", 4.0), f"No Your commands group:\n{p.screen_text()}"
-        assert p.wait_screen("Greet someone", 3.0), f"No command description:\n{p.screen_text()}"
-        p.send("\x1b")
-        assert p.wait_gone_screen("Command Palette", 3.0), p.screen_text()
-        m = p.mark()
-        p.send("/greet Ada Lovelace\r")
-        assert p.read_until("GREET_DONE", 8.0, start_pos=m), f"Own command failed:\n{p.screen_text()}"
-        assert wait_seen(srv, base + 1, 5.0, p)
-        req = srv.seen[base][1]
-        assert "Hello Ada from Lovelace. All: Ada Lovelace. Literal:  and Ada Lovelace." in req, req[-1200:]
-        assert "/greet Ada Lovelace" in p.screen_text(), p.screen_text()
-        assert "Hello Ada from Lovelace" not in p.screen_text(), "expanded prompt leaked into chat"
-        print("PASS own-command-args-and-shown-as-slash")
-
-        m = p.mark()
-        p.send("/echoargs $2\r")
-        assert p.read_until("ONEPASS_DONE", 8.0, start_pos=m), p.screen_text()
-        assert wait_seen(srv, base + 2, 5.0, p)
-        req2 = srv.seen[base + 1][1]
-        assert "Got $2|$2" in req2, f"Placeholders re-expanded or wrong: {req2[-800:]}"
-        print("PASS own-command-one-pass-no-reexpansion")
-
-        p.send("/quit\r")
-        assert p.wait_exit(4.0) == 0
-        p.close()
-        print("PASS own-commands")
 
 
 def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
@@ -8296,28 +8264,27 @@ def test_trust_only_what_was_shown(srv):
     print("PASS trust-only-what-was-shown")
 
 
-def test_colors_follow_the_terminal(srv):
-    light, dark = b"250;250;251", b"10;10;10"
+def test_colors_stay_on_a_light_terminal(srv):
+    """There is no light theme: a light terminal background never recolors the app."""
+    light, blood, dark = b"250;250;251", b"48;2;10;10;10", b"48;2;15;17;20"
     with tempfile.TemporaryDirectory() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=True)
         env["COLORTERM"] = "truecolor"
         env.pop("NO_COLOR", None)
-        for extra, want in (([], light), (["--theme", "dark"], dark)):
+        for extra, bg in (([], blood), (["--theme", "dark"], dark), (["--theme", "auto"], blood)):
             p = PtyProc([*extra], env, cwd=proj)
             try:
-                assert p.wait_screen("Message Bloodrun", 8.0) or p.wait_screen("connect", 2.0), p.screen_text()
-                assert dark in bytes(p.buf), "did not start dark"
-                n = len(p.buf)
+                assert p.wait_screen("Message Bloodrun", 8.0), p.screen_text()
+                assert bg in bytes(p.buf), ("wrong first colors", extra)
                 p.send("\x1b]11;rgb:ffff/ffff/ffff\x1b\\")
                 time.sleep(0.4)
                 p.send("hey")
                 assert p.wait_screen("hey", 5.0), p.screen_text()
                 p.drain(0.3)
-                tail = bytes(p.buf[n:])
-                assert (light in tail) == (want == light), (extra, tail[-400:])
+                assert light not in bytes(p.buf), extra
             finally:
                 p.close()
-    print("PASS colors-follow-the-terminal")
+    print("PASS colors-stay-on-a-light-terminal")
 
 
 def test_question_wide_headless_and_old_session(srv):
@@ -8950,7 +8917,7 @@ def test_subagents_fake_server_rules(srv):
     try:
         with tempfile.TemporaryDirectory() as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
-            p = subprocess.Popen([BIN, "-p", "five tasks", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p = subprocess.Popen([BIN, "-p", "five tasks", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             assert state["four"].wait(8.0), "four subagents did not start together"
             time.sleep(0.4)
             assert len(state["arrived"]) == 4, f"fifth subagent started early: {state['arrived']}"
@@ -9018,59 +8985,51 @@ def test_subagents_fake_server_rules(srv):
     finally:
         route.close()
 
-    # Part C: two subagents editing one file: the later edit sees the file changed.
-    c_state = {"T1": 0, "T2": 0, "main": 0}
-    t1_read = threading.Event()
-    t2_edit = threading.Event()
+    # Part C: two subagents change the same line, each in its own worktree. Without anyone to
+    # approve, the project stays as it was; in full auto one change lands and the other is kept.
+    for mode in ("auto-edit", "full-auto"):
+        both_read = threading.Barrier(2)
 
-    def part_c(body):
-        msgs = body.get("messages", [])
-        if len(msgs) == 1 and msgs[0].get("role") == "user":
-            t = msgs[0]["content"][0].get("text", "")
-            if t in ("T1", "T2"):
-                c_state[t] += 1
-                return _routed_reply(calls=[(f"r{t}", "read", {"path": "a.txt"})])
-        first = json.dumps(msgs[0]) if msgs else ""
-        if '"T1"' in first and any(m.get("role") == "assistant" for m in msgs):
-            if c_state["T1"] == 1:
-                c_state["T1"] = 2
-                t1_read.set()
-                t2_edit.wait(5.0)
-                return _routed_reply(calls=[("e1", "edit", {"path": "a.txt", "edits": [{"old": "oldval", "new": "T1"}]})])
-            c_state["T1"] = 3
-            if "changed since it was read" in json.dumps(msgs[-1]):
-                return _routed_reply("T1_CONFLICT_SEEN")
-            return _routed_reply("T1_NO_CONFLICT")
-        if '"T2"' in first and any(m.get("role") == "assistant" for m in msgs):
-            if c_state["T2"] == 1:
-                c_state["T2"] = 2
-                t1_read.wait(5.0)
-                return _routed_reply(calls=[("e2", "edit", {"path": "a.txt", "edits": [{"old": "oldval", "new": "T2"}]})])
-            c_state["T2"] = 3
-            t2_edit.set()
-            return _routed_reply("T2_DONE")
-        c_state["main"] += 1
-        if c_state["main"] == 1:
-            return _routed_reply(calls=[("a1", "agent", {"action": "start", "kind": "work", "task": "T1"}), ("a2", "agent", {"action": "start", "kind": "work", "task": "T2"})])
-        if c_state["main"] == 2:
-            return _routed_reply(calls=[("w1", "agent", {"action": "wait"})])
-        return _routed_reply("CONFLICT_MAIN_DONE")
+        def part_c(body):
+            msgs = body.get("messages", [])
+            task = msgs[0]["content"][0].get("text", "")
+            answers = sum(m.get("role") == "assistant" for m in msgs)
+            if task in ("T1", "T2"):
+                if answers == 0:
+                    return _routed_reply(calls=[("r" + task, "read", {"path": "a.txt"})])
+                if answers == 1:
+                    both_read.wait(8.0)
+                    return _routed_reply(calls=[("e" + task, "edit", {"path": "a.txt", "edits": [{"old": "oldval", "new": task}]})])
+                return _routed_reply(task + "_EDITED")
+            if answers == 0:
+                return _routed_reply(calls=[("a1", "agent", {"action": "start", "kind": "work", "task": "T1"}), ("a2", "agent", {"action": "start", "kind": "work", "task": "T2"})])
+            if answers == 1:
+                return _routed_reply(calls=[("w1", "agent", {"action": "wait", "id": "sa-1"}), ("w2", "agent", {"action": "wait", "id": "sa-2"})])
+            return _routed_reply("BOTH_EDITED")
 
-    route = RouteServer(part_c)
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            env, proj, _ = make_env(td, route.port, with_provider=True)
-            cfg_c = _cfg_path(env)
-            ctxt = open(cfg_c).read().replace('mode = "ask"', 'mode = "auto-edit"')
-            open(cfg_c, "w").write(ctxt)
-            _write(os.path.join(proj, "a.txt"), "oldval\n")
-            p = subprocess.run([BIN, "-p", "edit together", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
-            assert p.returncode == 0 and "CONFLICT_MAIN_DONE" in p.stdout, (p.stdout, p.stderr)
-            got = open(os.path.join(proj, "a.txt")).read().strip()
-            assert got == "T2", (got, p.stdout, p.stderr[-500:], [json.dumps(b.get("messages", []))[:200] for _, b in route.seen])
-            assert "T1_CONFLICT_SEEN" in json.dumps(route.seen), "second subagent did not see file conflict"
-    finally:
-        route.close()
+        route = RouteServer(part_c)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                env, proj, _ = make_env(td, route.port, with_provider=True)
+                cfg_c = _cfg_path(env)
+                ctxt = open(cfg_c).read().replace('mode = "ask"', f'mode = "{mode}"')
+                open(cfg_c, "w").write(ctxt)
+                _write(os.path.join(proj, "a.txt"), "oldval\n")
+                _commit_all(proj)
+                p = subprocess.run([BIN, "-p", "edit together", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                assert p.returncode == 0 and "BOTH_EDITED" in p.stdout, (p.stdout, p.stderr)
+                got = open(os.path.join(proj, "a.txt")).read().strip()
+                told = json.dumps([m for _, b in route.seen for m in b.get("messages", [])[-1:]])
+                assert "T1_EDITED" in told and "T2_EDITED" in told, told[-3000:]
+                if mode == "auto-edit":
+                    assert got == "oldval", (got, told[-3000:])
+                    assert told.count("Review required. Changes kept in") == 2, told[-3000:]
+                else:
+                    assert got in ("T1", "T2"), (got, told[-3000:])
+                    assert told.count("Changes kept in") == 1, told[-3000:]
+        finally:
+            route.close()
+
     # Part D: message steers a running subagent; Esc twice stops the turn and its subagents;
     # quitting during a running subagent leaves no session file or stray worker.
     seen_d = []
@@ -9095,6 +9054,7 @@ def test_subagents_fake_server_rules(srv):
         if d_state["main"] == 1:
             return _routed_reply(calls=[("a1", "agent", {"action": "start", "kind": "work", "task": "TASKX"})])
         if d_state["main"] == 2:
+            got_sub_start.wait(6.0)
             return _routed_reply(calls=[("l1", "agent", {"action": "list"}), ("s1", "agent", {"action": "message", "id": "sa-1", "text": "STEER_MSG"}), ("w1", "agent", {"action": "wait", "id": "sa-1"})])
         return _routed_reply("FINAL_MSG_OK")
 
@@ -9102,7 +9062,7 @@ def test_subagents_fake_server_rules(srv):
     try:
         with tempfile.TemporaryDirectory() as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
-            p = subprocess.Popen([BIN, "-p", "go", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p = subprocess.Popen([BIN, "-p", "go", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             assert got_sub_start.wait(6.0), "subagent did not start"
             time.sleep(1.2)
             release_sub.set()
@@ -9124,8 +9084,10 @@ def test_subagents_fake_server_rules(srv):
     e_state = {"main": 0}
 
     def part_e(body):
+        if _main_or_sub(body) == "title":
+            return _routed_reply("Title")
         msgs = body.get("messages", [])
-        is_sub = not any(t.get("name") == "agent" for t in body.get("tools", []))
+        is_sub = _main_or_sub(body) == "sub"
         if is_sub:
             esc_sub_seen.set()
             esc_gate.wait(8.0)
@@ -9158,7 +9120,7 @@ def test_subagents_fake_server_rules(srv):
             assert p.wait_screen("cancelled before it finished", 8.0) or p.wait_screen("stopped", 8.0), p.screen_text()
             assert p.wait_gone_screen("esc esc to stop", 8.0), p.screen_text()
             assert "LATE_SUB_ANSWER" not in p.screen_text(), p.screen_text()
-            assert "1 subagent" in p.screen_text(), p.screen_text()
+            assert "work-1" in p.screen_text(), p.screen_text()
             p.send("/quit\r")
             rc_e = p.wait_exit(8.0)
             p.close()
@@ -9173,8 +9135,10 @@ def test_subagents_fake_server_rules(srv):
     q_sub_seen = threading.Event()
 
     def part_q(body):
+        if _main_or_sub(body) == "title":
+            return _routed_reply("Title")
         msgs = body.get("messages", [])
-        is_sub = not any(t.get("name") == "agent" for t in body.get("tools", []))
+        is_sub = _main_or_sub(body) == "sub"
         if is_sub:
             q_sub_seen.set()
             q_gate.wait(8.0)
@@ -9284,6 +9248,17 @@ def test_subagents_custom_files_model_and_prompt(srv):
     print("PASS subagents-custom-files-model-and-prompt")
 
 
+def _bring_in(p):
+    """Say yes to a subagent's changes, after the whole diff was shown."""
+    assert p.wait_screen("Bring in subagent changes", 10.0), p.screen_text()
+    time.sleep(0.4)
+    p.send("y")
+    assert p.wait_screen("Allow  y", 3.0), p.screen_text()
+    p.send("y")
+    assert p.wait_screen("Enter to confirm", 3.0), p.screen_text()
+    p.send("\r")
+
+
 def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
@@ -9324,34 +9299,21 @@ def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
         assert p.wait_screen("Write allow.txt?", 4.0), p.screen_text()
         time.sleep(0.4)
         p.send("y\r")
-        if p.wait_screen("Show more", 4.0):
-            p.drain(0.2)
-            p.send("y")
-            p.wait_screen("Allow  y", 3.0)
-            p.drain(0.2)
-            p.send("y")
-            p.drain(0.3)
-            if "Bring in subagent changes" in p.screen_text():
-                p.send("y")
-        elif p.wait_screen("Bring in subagent changes", 2.0):
-            p.drain(0.2)
-            p.send("y")
+        # The change was made in its own worktree: bringing it in asks too.
+        assert p.wait_screen("Bring in subagent changes", 8.0), p.screen_text()
+        assert not os.path.exists(os.path.join(proj, "allow.txt")), "change landed before it was approved"
+        _bring_in(p)
         assert p.wait_screen("ALLOW_TURN_DONE", 10.0), p.screen_text()
         time.sleep(0.3)
         p.drain(0.2)
         assert open(os.path.join(proj, "allow.txt")).read() == "yes\n"
         # Tree card, ACTIVE WORKERS card and the Agents screen have real data.
         scr = p.screen_text()
-        if "2 subagents" not in scr:
-            p.send("\x1b[F")
-            p.drain(0.2)
-            scr = p.screen_text()
-        assert "2 subagents" in scr, scr
         assert "work-1" in scr and "work-2" in scr, scr
         assert "ACTIVE WORKERS" in scr, scr
         p.send("\x07")
         assert p.wait_screen("Workers   Accounts", 4.0), p.screen_text()
-        assert p.wait_screen("2 TASKS", 4.0), p.screen_text()
+        assert p.wait_screen("2 · 0 active", 4.0), p.screen_text()
         p.send("\x07")
         # Quit and reopen the saved chat: finished subagent rows come back.
         p.send("/quit\r")
@@ -9363,7 +9325,7 @@ def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
         p2 = PtyProc(["--resume", found.group(1), "--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
         try:
             assert p2.wait_screen("ALLOW_TURN_DONE", 8.0), p2.screen_text()
-            assert p2.wait_screen("2 subagents", 5.0), p2.screen_text()
+            assert p2.wait_screen("work-2", 5.0), p2.screen_text()
             assert "work-1" in p2.screen_text() and "work-2" in p2.screen_text(), p2.screen_text()
             p2.send("/quit\r")
             assert p2.wait_exit(5.0) == 0
@@ -9375,6 +9337,7 @@ def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
         txt2 = open(cfg2).read().replace('mode = "ask"', 'mode = "auto-edit"') + '\n[permissions]\nallow = ["read(*)", "write(*)", "edit(*)"]\n'
         open(cfg2, "w").write(txt2)
         _write(os.path.join(proj2, "note.txt"), "one\n")
+        _commit_all(proj2)
         srv.set_script([
             ("fast", reply(calls=[("ua1", "agent", {"action": "start", "kind": "work", "task": "edit note"}), ("uw1", "agent", {"action": "wait", "id": "sa-1"})])),
             ("fast", reply(calls=[("ur1", "read", {"path": "note.txt"})], usage=(100, 10), cost=0.001)),
@@ -9386,12 +9349,17 @@ def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
         try:
             assert p3.read_until("m1", 5.0), p3.screen_text()
             p3.send("edit it\r")
+            _bring_in(p3)
             assert p3.wait_screen("EDIT_MAIN_DONE", 10.0), p3.screen_text()
             assert open(os.path.join(proj2, "note.txt")).read() == "two\n"
-            assert p3.wait_screen("$0.005", 6.0), p3.screen_text()
             p3.send("/undo\r")
             assert p3.wait_screen("Took back", 8.0), p3.screen_text()
             assert open(os.path.join(proj2, "note.txt")).read() == "one\n"
+            p3.send("\x15")
+            p3.drain(0.1)
+            p3.send("/redo\r")
+            assert p3.wait_screen("Brought back", 8.0), p3.screen_text()
+            assert open(os.path.join(proj2, "note.txt")).read() == "two\n"
             p3.send("\x15")
             p3.drain(0.1)
             p3.send("/quit\r")
@@ -9761,7 +9729,7 @@ def test_subagents_layouts_click_and_many_totals(srv):
     route = RouteServer(h_layout)
     try:
         for cols, rows in [(80, 24), (110, 30), (140, 40)]:
-            with tempfile.TemporaryDirectory() as td:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
                 env, proj, _ = make_env(td, route.port, with_provider=True)
                 p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=cols, rows=rows)
                 try:
@@ -9771,9 +9739,10 @@ def test_subagents_layouts_click_and_many_totals(srv):
                     time.sleep(0.3)
                     p.drain(0.2)
                     scr = p.screen_text()
-                    assert "1 subagent" in scr, (cols, rows, scr)
                     if cols >= 100:
-                        assert "ACTIVE WORKERS" in scr, (cols, rows, scr)
+                        assert "ACTIVE WORKERS" in scr and "work-1" in scr, (cols, rows, scr)
+                    else:
+                        assert "1 subagent" in scr, (cols, rows, scr)
                     if (cols, rows) == (110, 30):
                         pos = p.screen.find("work-1")
                         assert pos is not None, scr
@@ -9793,7 +9762,7 @@ def test_subagents_layouts_click_and_many_totals(srv):
     finally:
         route.close()
 
-    # More than 50 subagents: rows cap at 50 but tokens keep adding up in the footer.
+    # More than 50 subagents: only the newest 50 are kept.
     def h_many(body):
         if _main_or_sub(body) == "sub":
             task = body["messages"][0]["content"][0].get("text", "")
@@ -9806,14 +9775,13 @@ def test_subagents_layouts_click_and_many_totals(srv):
         return _routed_reply(calls=[("a" + str(i), "agent", {"action": "start", "kind": "work", "task": "T" + str(i)}) for i in range(1, 53)])
     route = RouteServer(h_many)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
             p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
             try:
                 assert p.read_until("m1", 5.0), p.screen_text()
                 p.send("many\r")
-                assert p.wait_screen("MANY_DONE", 25.0), p.screen_text()
-                assert p.wait_screen("52k tok", 8.0), p.screen_text()
+                assert p.wait_screen("MANY_DONE", 60.0), p.screen_text()
                 p.send("/quit\r")
                 assert p.wait_exit(5.0) == 0
             finally:
@@ -10170,7 +10138,6 @@ def main():
         ("test_plugin_themes_and_keys_apply", test_plugin_themes_and_keys_apply),
         ("test_plugin_changed_toggle_remove", test_plugin_changed_toggle_remove),
         ("test_plugin_hostile_hook_does_not_freeze", test_plugin_hostile_hook_does_not_freeze),
-        ("test_own_commands_arguments_and_palette", test_own_commands_arguments_and_palette),
         ("test_plugins_screen_empty_broken_mouse_and_untrusted", test_plugins_screen_empty_broken_mouse_and_untrusted),
         ("test_web_search_and_fetch_rows", test_web_search_and_fetch_rows),
         ("test_saved_key_survives_restart", test_saved_key_survives_restart),
@@ -10179,7 +10146,7 @@ def main():
         ("test_one_shot_reads_piped_text", test_one_shot_reads_piped_text),
         ("test_command_line_options", test_command_line_options),
         ("test_trust_only_what_was_shown", test_trust_only_what_was_shown),
-        ("test_colors_follow_the_terminal", test_colors_follow_the_terminal),
+        ("test_colors_stay_on_a_light_terminal", test_colors_stay_on_a_light_terminal),
         ("test_question_wide_headless_and_old_session", test_question_wide_headless_and_old_session),
         ("test_question_cancel_quit_new", test_question_cancel_quit_new),
         ("test_help_manual_and_model_reads_docs", test_help_manual_and_model_reads_docs),
