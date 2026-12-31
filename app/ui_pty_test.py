@@ -2751,6 +2751,7 @@ def test_first_run_pick_all_and_some(srv):
         srv.set_script([("fast", reply("SOME_OK"))])
         p = _start_listed_setup(srv, env, proj, "1", "sk-some-secret-2")
         assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
+        assert p.wait_screen("64k", 5.0), p.screen_text()
         scr = p.screen_text()
         assert "m-one" in scr and "128k" in scr and "64k" in scr, scr
         p.send(" ")  # tick m-one
