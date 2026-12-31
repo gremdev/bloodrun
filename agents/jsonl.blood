@@ -60,6 +60,8 @@ pub struct AgentHelper {
     pub step: str = ""
     /// Its last answer, or why it failed.
     pub text: str = ""
+    /// The agent always says when this helper ends, then goes on by itself.
+    pub tracked: bool = false
 }
 
 /// The word another agent uses for a helper's state. None when it is empty.
@@ -770,6 +772,7 @@ fn output_from_lua(t: plugin.Value) -> Vec<DriverEvent> fails { Error } {
                 out.push(DriverEvent.Helper(AgentHelper {
                     id, name: val_str(t, "name"), kind: val_str(t, "helper_kind"), model: val_str(t, "model"), task: val_str(t, "task"),
                     state: helper_state(val_str(t, "state")), step: val_str(t, "step"), text: val_str(t, "text"),
+                    tracked: val_bool(t, "tracked"),
                 }))
             }
         },
@@ -1465,6 +1468,39 @@ pub linear struct JsonlDriver {
     priv bundle_path: str
     priv bundle_approved_hash: str
     priv snapshot_dir: Option<str>
+    priv follow: FollowUp = FollowUp {}
+}
+
+/// An agent can end its reply while a helper still works in the background,
+/// then speak again once the helper is done. That is one turn to the user.
+priv struct FollowUp {
+    /// Helpers at work whose end the agent will report.
+    working: Vec<str> = []
+    /// The end of the reply, held back until the agent has said the rest.
+    held: Option<core.Event> = .None
+    /// The agent spoke again after the reply was held back.
+    spoke: bool = false
+    open_tools: u64 = 0u64
+    quiet_since_ms: u64 = 0u64
+}
+
+/// How long to wait for an agent to speak after its last helper finished, and
+/// for more once it did. ACP does not say when such a reply ends.
+priv const FOLLOW_START_MS: u64 = 20_000u64
+priv const FOLLOW_QUIET_MS: u64 = 5_000u64
+
+/// End a held-back turn once the agent has nothing more to say.
+fn JsonlDriver.finish_follow_up(mut d: JsonlDriver, got_lines: bool, now_ms: u64, mut out: Vec<DriverEvent>) needs { std.sys.Process, std.sys.Clock } {
+    let .Some(end) = d.follow.held.clone() else { return }
+    if !d.turn_active || d.cancel_sent { return }
+    if got_lines || !d.follow.working.is_empty() || d.follow.open_tools > 0u64 || !d.pending.is_empty() || d.follow.quiet_since_ms == 0u64 {
+        d.follow.quiet_since_ms = now_ms
+        return
+    }
+    let limit = if d.follow.spoke { FOLLOW_QUIET_MS } else { FOLLOW_START_MS }
+    if now_ms < d.follow.quiet_since_ms + limit { return }
+    for ev in d.end_turn() { out.push(ev.clone()) }
+    out.push(DriverEvent.Event(end))
 }
 
 priv fn jl_stderr_suffix(mut d: JsonlDriver) -> str needs { std.sys.Process, std.sys.Clock } {
@@ -2123,6 +2159,7 @@ priv fn JsonlDriver.end_turn(mut d: JsonlDriver) -> Vec<DriverEvent> needs { std
     d.turn_active = false
     d.cancel_sent = false
     d.cancel_deadline_ms = 0u64
+    d.follow = FollowUp {}
     d.notify_pending_cancelled()
     let cancelled = Vec.new<DriverEvent>()
     d.close_pending_cancelled(mut cancelled)
@@ -2136,6 +2173,7 @@ pub fn JsonlDriver.reset_process_state(mut d: JsonlDriver) {
     d.cancel_sent = false
     d.cancel_deadline_ms = 0u64
     d.last_turn_cancelled = false
+    d.follow = FollowUp {}
     d.pending = []
     d.pending_events = []
     d.answered_ids = []
@@ -2282,7 +2320,17 @@ pub fn JsonlDriver.apply_event(mut d: JsonlDriver, move item: DriverEvent, mut o
     match move item {
         DriverEvent.Context { used, size } => out.push(DriverEvent.Context { used, size }),
         DriverEvent.Todos { items } => out.push(DriverEvent.Todos { items }),
-        DriverEvent.Helper(h) => out.push(DriverEvent.Helper(h)),
+        DriverEvent.Helper(h) => {
+            if h.tracked && d.turn_active && h.state is .Some(state) {
+                let known = d.follow.working.contains(h.id)
+                if state == .Working && !known {
+                    d.follow.working.push(h.id.clone())
+                } else if state != .Working && known {
+                    d.follow.working = d.follow.working.filter({ id => id != h.id })
+                }
+            }
+            out.push(DriverEvent.Helper(h))
+        },
         DriverEvent.Session { id } => {
             if valid_session_id(id) {
                 d.session_id = .Some(id.clone())
@@ -2382,7 +2430,11 @@ pub fn JsonlDriver.apply_event(mut d: JsonlDriver, move item: DriverEvent, mut o
         DriverEvent.ToolInput { id, args, ready } => out.push(DriverEvent.ToolInput { id, args, ready }),
         DriverEvent.ToolOutput { id, text, error } => out.push(DriverEvent.ToolOutput { id, text, error }),
         DriverEvent.Event(ev) => {
-            if ev is core.Event.Done || ev is core.Event.Failed {
+            if ev is core.Event.Done && d.turn_active && !d.cancel_sent && !d.follow.working.is_empty() {
+                d.follow.held = .Some(ev)
+                d.follow.spoke = false
+                d.follow.open_tools = 0u64
+            } else if ev is core.Event.Done || ev is core.Event.Failed {
                 if d.turn_active {
                     let cancelled = d.end_turn()
                     for cev in move cancelled {
@@ -2394,6 +2446,21 @@ pub fn JsonlDriver.apply_event(mut d: JsonlDriver, move item: DriverEvent, mut o
                     out.push(DriverEvent.Event(ev))
                 }
             } else {
+                if d.follow.held.is_some() {
+                    match ev {
+                        .TextDelta { text } => {
+                            // Not part of the sentence the reply ended with.
+                            if !d.follow.spoke { ev = core.Event.TextDelta { text: "\n\n${text}" } }
+                            d.follow.spoke = true
+                        },
+                        .ToolStart { .. } => {
+                            d.follow.spoke = true
+                            d.follow.open_tools += 1u64
+                        },
+                        .ToolEnd { .. } => d.follow.open_tools = std.u64.saturating_sub(d.follow.open_tools, 1u64),
+                        _ => {},
+                    }
+                }
                 out.push(DriverEvent.Event(ev))
             }
         },
@@ -2439,6 +2506,7 @@ pub fn JsonlDriver.poll_at(mut d: JsonlDriver, wait_ms: u64, now_ms: u64) -> Vec
         }
         d.flush_outbound(mut out)
     }
+    d.finish_follow_up(!lines.is_empty(), now_ms, mut out)
     if d.cancel_sent && now_ms >= d.cancel_deadline_ms {
         d.mgr.stop(k, "cancel deadline")
         let cancelled = d.end_turn()

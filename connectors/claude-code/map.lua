@@ -161,7 +161,7 @@ local function map_task(raw)
         if raw.task_type ~= "local_agent" or not call then return {} end
         if task then helper_calls[task] = call end
         return {
-            type = "Helper", id = call, state = "working",
+            type = "Helper", id = call, tracked = true, state = "working",
             name = str_or_empty(raw.description), helper_kind = str_or_empty(raw.subagent_type),
             task = str_or_empty(raw.prompt),
         }
@@ -169,13 +169,13 @@ local function map_task(raw)
     local known = task and helper_calls[task]
     if not known then return {} end
     if raw.subtype == "task_progress" then
-        return { type = "Helper", id = known, state = "working", step = str_or_empty(raw.description) }
+        return { type = "Helper", id = known, tracked = true, state = "working", step = str_or_empty(raw.description) }
     end
     if raw.subtype == "task_updated" and type(raw.patch) == "table" then
-        return { type = "Helper", id = known, state = str_or_empty(raw.patch.status) }
+        return { type = "Helper", id = known, tracked = true, state = str_or_empty(raw.patch.status) }
     end
     if raw.subtype == "task_notification" then
-        return { type = "Helper", id = known, state = str_or_empty(raw.status), text = str_or_empty(raw.summary) }
+        return { type = "Helper", id = known, tracked = true, state = str_or_empty(raw.status), text = str_or_empty(raw.summary) }
     end
     return {}
 end
@@ -244,7 +244,7 @@ function map(raw, ctx)
                         for _, part in ipairs(res.content) do
                             if type(part) == "table" and type(part.text) == "string" then parts[#parts + 1] = part.text end
                         end
-                        out[#out + 1] = { type = "Helper", id = known, state = "completed", text = table.concat(parts, "\n") }
+                        out[#out + 1] = { type = "Helper", id = known, tracked = true, state = "completed", text = table.concat(parts, "\n") }
                     end
                 end
             end
