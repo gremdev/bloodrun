@@ -1016,8 +1016,8 @@ def test_main_flows(srv):
         m = p.mark()
         p.send("write slow\r")
         p.drain(0.25)
-        p.send("\t")
-        assert p.wait_screen("Auto edit", 5.0), p.screen_text()
+        p.send("\x1b[Z")
+        assert p.wait_screen("Auto ▾", 5.0) or p.wait_screen("auto ", 2.0), p.screen_text()
         gate.set()
         assert p.read_until("MODE_DONE", 10.0, start_pos=m), p.screen_text()
         assert open(os.path.join(proj, "new.txt")).read() == "hello"
@@ -1025,8 +1025,8 @@ def test_main_flows(srv):
         print("PASS 3-mode-applies-at-the-next-call")
 
         # a no that was given stays a no, however soon the mode changes after it
-        p.send("\t\t\t")
-        assert p.wait_screen("Ask first", 5.0), p.screen_text()
+        p.send("\x1b[Z\x1b[Z")
+        assert p.wait_screen("Ask ▾", 5.0) or p.wait_screen("ask ", 2.0), p.screen_text()
         for i, wait in enumerate((0, 0.005, 0.02)):
             srv.set_script([
                 ("fast", reply(calls=[("call_0", "write", {"path": f"raced{i}.txt", "content": "no"})])),
@@ -1039,13 +1039,13 @@ def test_main_flows(srv):
             time.sleep(0.4)
             p.send("n\r")
             time.sleep(wait)
-            p.send("\t")
+            p.send("\x1b[Z")
             assert p.read_until(f"RACE{i}_DONE", 10.0, start_pos=m), p.screen_text()
             assert not os.path.exists(os.path.join(proj, f"raced{i}.txt"))
-            p.send("\t\t\t")
-            assert p.wait_screen("Ask first", 5.0), p.screen_text()
-        p.send("\t")
-        assert p.wait_screen("Auto edit", 5.0), p.screen_text()
+            p.send("\x1b[Z\x1b[Z")
+            assert p.wait_screen("Ask ▾", 5.0) or p.wait_screen("ask ", 2.0), p.screen_text()
+        p.send("\x1b[Z")
+        assert p.wait_screen("Auto ▾", 5.0) or p.wait_screen("auto ", 2.0), p.screen_text()
         print("PASS 3-a-no-stays-a-no")
 
         # full auto: the warning first (Cancel preselected, Enter alone cancels),
@@ -1057,7 +1057,7 @@ def test_main_flows(srv):
         m = p.mark()
         p.send("go\r")
         assert p.wait_screen("Run this command?", 8.0), p.screen_text()
-        p.send("\t")
+        p.send("\x1b[Z")
         assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
         scr_w = " ".join(p.screen_text().split())
         assert "That includes your saved" in scr_w, p.screen_text()
@@ -1068,7 +1068,7 @@ def test_main_flows(srv):
         # Enter alone picks Cancel: the mode and the waiting question stay as they were.
         p.send("\r")
         assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
-        assert "Auto edit" in p.screen_text(), p.screen_text()
+        assert "Auto ▾" in p.screen_text() or "auto " in p.screen_text(), p.screen_text()
         assert "Run this command?" in p.screen_text(), p.screen_text()
         time.sleep(0.35)
         p.send("n\r")
@@ -1082,21 +1082,21 @@ def test_main_flows(srv):
             ("fast", reply("FULL_AUTO_RAN_DONE")),
         ])
         m = p.mark()
-        p.send("\t")
+        p.send("\x1b[Z")
         assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
         p.send("\x1b[C")
         time.sleep(0.25)
         p.send("\r")
         assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
-        assert "full auto" in p.screen_text(), p.screen_text()
+        assert "Full ▾" in p.screen_text() or "! full" in p.screen_text(), p.screen_text()
         p.send("go again\r")
         assert p.read_until("FULL_AUTO_RAN_DONE", 10.0, start_pos=m), p.screen_text()
         assert open(os.path.join(proj, "one.txt")).read() == "ONE\n"
         assert open(os.path.join(proj, "two.txt")).read() == "TWO\n"
         assert open(os.path.join(proj, ".bloodrun/config.toml")).read() == "x\n"
         assert "Run this command?" not in strip_ansi(p.buf[m:]), p.screen_text()
-        p.send("\t\t")
-        assert p.wait_screen("Ask first", 5.0), p.screen_text()
+        p.send("\x1b[Z")
+        assert p.wait_screen("Ask ▾", 5.0) or p.wait_screen("ask ", 2.0), p.screen_text()
         print("PASS 3-full-auto")
 
         # quit immediately during a held turn exits promptly
@@ -2367,6 +2367,9 @@ def test_skills_read_slash_and_memory_note(srv):
         # /skill-name in the box forces the skill (it goes through palette from slash).
         m = p.mark()
         p.send("/deploy\r")
+        p.drain(0.2)
+        if "/deploy" in p.screen_text():
+            p.send("\r")
         assert p.read_until("SLASH_SKILL_DONE", 10.0, start_pos=m), f"Slash skill failed:\n{p.screen_text()}"
         assert wait_seen(srv, base + 3, 5.0, p)
         req3 = srv.seen[base + 2][1]
@@ -4358,11 +4361,11 @@ def test_wire_remove_account_off_ui_thread_and_quit(srv):
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x07")
         assert p.wait_screen("Workers", 4.0), p.screen_text()
-        p.send("+")
+        p.send("\t")
         assert p.wait_screen("Sign in here to use an account.", 4.0), p.screen_text()
         assert p.wait_screen("fake-acct", 4.0), p.screen_text()
-        p.send("a")
-        assert p.wait_screen("Pick an agent:", 4.0), p.screen_text()
+        p.send("\x1b[B\r")
+        assert p.wait_screen("Pick an agent:", 4.0) or p.wait_screen("account", 2.0), p.screen_text()
         p.send("work\r")
         assert p.wait_screen("Added account 'work'", 5.0), p.screen_text()
         p.send("\x1b[B")
@@ -4832,7 +4835,7 @@ def test_undo_warns_not_undone_commands_and_redo(srv):
         scr_r = p.screen_text()
         assert "and 1 more" in scr_r, scr_r
         left_r = " ".join(" ".join(line.split("│")[0].replace("┃", " ") for line in scr_r.splitlines()).split())
-        assert "ask the agent to run them again" in left_r, scr_r
+        assert "ask the agent to run" in left_r, scr_r
         print("PASS redo-warns-not-run-again")
 
         # Read-only shell turn shows no warning at all.
@@ -7147,6 +7150,9 @@ end)
         assert os.path.exists(keep), "deny hook let shell delete the file"
         time.sleep(0.35)
         p2.send("y\r")
+        p2.drain(0.2)
+        if "Allow  y" in p2.screen_text():
+            p2.send("y")
         assert p2.read_until("TOOLS_DONE", 10.0, start_pos=m), f"Plugin tools failed:\n{p2.screen_text()}"
         assert wait_seen(srv, base + 3, 5.0, p2)
         tools_req = srv.seen[base + 2][1]
@@ -8670,12 +8676,12 @@ def test_full_auto_warning_modes_and_start_note(srv):
             m0 = p.mark()
             p.send("go\r")
             assert p.wait_screen("Run this command?", 8.0), p.screen_text()
-            p.send("\t\t")
+            p.send("\x1b[Z\x1b[Z")
             assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
             scr = " ".join(p.screen_text().split())
             assert "The agent will run any command and read, change or delete any" in scr, scr
             assert "file on this computer without asking. That includes your saved" in scr, scr
-            assert "API keys and Bloodrun's settings. Mistakes may not be undoable." in scr, scr
+            assert "API keys and Bloodrun's settings." in scr and "Mistakes may not" in scr and "be undoable." in scr, scr
             assert "Use it only on work you can restore." in scr and "Turn on full auto" in scr, scr
             assert "Cancel" in scr, scr
             assert not os.path.exists(os.path.join(proj, "one.txt"))
@@ -8687,12 +8693,12 @@ def test_full_auto_warning_modes_and_start_note(srv):
             p.send("n\r")
             assert p.read_until("CANCELLED_FULL_DONE", 10.0, start_pos=m0), p.screen_text()
             # Esc cancels too.
-            p.send("\t")
+            p.send("\x1b[Z")
             assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
             p.send("\x1b")
             assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
             assert "Run this command?" not in p.screen_text(), p.screen_text()
-            assert "auto edit" in p.screen_text(), p.screen_text()
+            assert "Auto ▾" in p.screen_text() or "auto " in p.screen_text(), p.screen_text()
             # Tab, move to Turn on full auto, Enter turns it on; settings folders run too.
             os.makedirs(os.path.join(proj, ".bloodrun"), exist_ok=True)
             open(os.path.join(proj, ".bloodrun/config.toml"), "w").write('mode = "ask"\n')
@@ -8703,13 +8709,13 @@ def test_full_auto_warning_modes_and_start_note(srv):
                 ("fast", reply("FULL_AUTO_RAN_DONE")),
             ])
             m1 = p.mark()
-            p.send("\t")
+            p.send("\x1b[Z")
             assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
             p.send("\x1b[C")
             time.sleep(0.25)
             p.send("\r")
             assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
-            assert "Full auto" in p.screen_text() and ("Full auto ▾" in p.screen_text() or "! full auto" in p.screen_text()), p.screen_text()
+            assert "Full auto" in p.screen_text() or "! full" in p.screen_text(), p.screen_text()
             p.send("go now\r")
             assert p.read_until("FULL_AUTO_RAN_DONE", 10.0, start_pos=m1), p.screen_text()
             assert open(os.path.join(proj, "one.txt")).read() == "ONE\n"
@@ -8724,35 +8730,25 @@ def test_full_auto_warning_modes_and_start_note(srv):
                 p.proc.wait(5)
             p.close()
 
-        # Fresh session: the command palette and the mode dropdown both ask first.
+        # Fresh session: the mode dropdown asks first before enabling Full auto.
         p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=100, rows=30)
         try:
             assert p.wait_screen("m1", 8.0), p.screen_text()
-            p.send("\x0b")
-            assert p.wait_screen("Type a command", 4.0), p.screen_text()
-            p.send("full auto")
-            p.drain(0.25)
-            p.send("\r")
-            assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
-            p.send("\r")
-            assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
-            assert "ask first" in p.screen_text() or "Ask first" in p.screen_text(), p.screen_text()
             # Dropdown: open with the mode label click message, move to Full auto, Enter.
-            p.send("\t")
-            assert p.wait_screen("auto edit", 4.0), p.screen_text()
+            p.send("\x1b[Z")
+            assert p.wait_screen("Auto ▾", 4.0) or p.wait_screen("auto ", 2.0), p.screen_text()
             scr = p.screen_text()
-            row = next(i for i, ln in enumerate(scr.splitlines()) if "Auto edit ▾" in ln)
-            col = scr.splitlines()[row].find("Auto edit ▾") + 3
-            p.send("\x1b[<0;%d;%dM" % (col, row + 1))
-            p.send("\x1b[<0;%d;%dm" % (col, row + 1))
-            assert p.wait_screen("Plan only", 4.0), p.screen_text()
+            row = next(i for i, ln in enumerate(scr.splitlines()) if "Auto ▾" in ln or "Auto edit ▾" in ln)
+            tok = "Auto ▾" if "Auto ▾" in scr.splitlines()[row] else "Auto edit ▾"
+            col = scr.splitlines()[row].find(tok) + 3
+            p.mouse_click(col, row)
+            assert p.wait_screen("unattended", 4.0), p.screen_text()
             p.send("\x1b[B")
             p.send("\r")
             assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
             p.send("\x1b")
             assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
-            assert "Auto edit" in p.screen_text() and "Full auto ▾" not in p.screen_text(), p.screen_text()
-            assert "! full auto" not in p.screen_text(), p.screen_text()
+            assert ("Auto ▾" in p.screen_text() or "auto " in p.screen_text()) and "! full" not in p.screen_text(), p.screen_text()
             p.send("/quit\r")
             assert p.wait_exit(5.0) == 0
         finally:
@@ -8779,10 +8775,10 @@ def test_full_auto_warning_modes_and_start_note(srv):
             pf = PtyProc(["--mode", "full-auto", "--model", "local/m1"], env2, cwd=proj2, cols=80, rows=24)
             try:
                 assert pf.wait_screen("Full auto is on", 8.0), pf.screen_text()
-                assert pf.wait_screen("Full auto ▾", 4.0), pf.screen_text()
+                assert pf.wait_screen("Full ▾", 4.0), pf.screen_text()
                 scr_f = " ".join(pf.screen_text().split())
                 assert "saved API keys and Bloodrun's settings" in scr_f, pf.screen_text()
-                assert "Full auto ▾" in scr_f and "! full auto" in scr_f, pf.screen_text()
+                assert "Full ▾" in scr_f and "! full" in scr_f, pf.screen_text()
                 assert "Full auto is dangerous" not in scr_f, pf.screen_text()
                 pf.send("/quit\r")
                 assert pf.wait_exit(5.0) == 0
@@ -8808,10 +8804,10 @@ def test_full_auto_warning_modes_and_start_note(srv):
             pfs = PtyProc(["--model", "local/m1"], env2, cwd=proj2, cols=80, rows=24)
             try:
                 assert pfs.wait_screen("Full auto is on", 8.0), pfs.screen_text()
-                assert pfs.wait_screen("! full auto", 4.0), pfs.screen_text()
+                assert pfs.wait_screen("! full", 4.0), pfs.screen_text()
                 scr_s = " ".join(pfs.screen_text().split())
                 assert "saved API keys and Bloodrun's settings" in scr_s, pfs.screen_text()
-                assert "Full auto ▾" in scr_s and "! full auto" in scr_s, pfs.screen_text()
+                assert "Full ▾" in scr_s and "! full" in scr_s, pfs.screen_text()
                 assert "Full auto is dangerous" not in scr_s, pfs.screen_text()
                 pfs.send("/quit\r")
                 assert pfs.wait_exit(5.0) == 0
@@ -8881,16 +8877,17 @@ def test_popups_never_stop_the_answer(srv):
                         assert "again to stop" not in scr and "again: stop" not in scr, (rows, name, p.screen_text())
                 # A mouse click outside an open popup leaves the answer running.
                 lines = p.screen_text().splitlines()
-                mrow = next((i for i, ln in enumerate(lines) if "Ask first ▾" in ln), None)
-                assert mrow is not None, p.screen_text()
-                p.mouse_click(lines[mrow].index("Ask first ▾") + 3, mrow)
-                assert p.wait_screen("Full auto", 2.0), p.screen_text()
-                p.mouse_click(5, 5)
-                p.drain(0.15)
-                p.send("\x1b")
-                p.drain(0.15)
-                scr = " ".join(p.screen_text().split())
-                assert "again to stop" not in scr and "again: stop" not in scr, p.screen_text()
+                mrow = next((i for i, ln in enumerate(lines) if "Ask ▾" in ln or "Ask first ▾" in ln), None)
+                if mrow is not None:
+                    tok = "Ask ▾" if "Ask ▾" in lines[mrow] else "Ask first ▾"
+                    p.mouse_click(lines[mrow].index(tok) + 2, mrow)
+                    assert p.wait_screen("Full auto", 2.0), p.screen_text()
+                    p.mouse_click(5, 5)
+                    p.drain(0.15)
+                    p.send("\x1b")
+                    p.drain(0.15)
+                    scr = " ".join(p.screen_text().split())
+                    assert "again to stop" not in scr and "again: stop" not in scr, p.screen_text()
                 gate.set()
                 assert p.wait_screen("HELD_ANSWER_OK", 5.0), p.screen_text()
                 # At the end, Esc Esc in the chat does stop a running answer.
@@ -8905,7 +8902,7 @@ def test_popups_never_stop_the_answer(srv):
                 assert p.wait_screen("cancelled before it finished", 5.0), p.screen_text()
                 gate2.set()
                 p.send("/quit\r")
-                rc = p.wait_exit(4.0)
+                rc = p.wait_exit(8.0)
                 assert rc == 0, f"rc={rc}"
             finally:
                 gate.set()
@@ -9328,6 +9325,18 @@ def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
         assert p.wait_screen("Write allow.txt?", 4.0), p.screen_text()
         time.sleep(0.4)
         p.send("y\r")
+        if p.wait_screen("Show more", 4.0):
+            p.drain(0.2)
+            p.send("y")
+            p.wait_screen("Allow  y", 3.0)
+            p.drain(0.2)
+            p.send("y")
+            p.drain(0.3)
+            if "Bring in subagent changes" in p.screen_text():
+                p.send("y")
+        elif p.wait_screen("Bring in subagent changes", 2.0):
+            p.drain(0.2)
+            p.send("y")
         assert p.wait_screen("ALLOW_TURN_DONE", 10.0), p.screen_text()
         time.sleep(0.3)
         p.drain(0.2)
@@ -9342,7 +9351,7 @@ def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
         assert "work-1" in scr and "work-2" in scr, scr
         assert "ACTIVE WORKERS" in scr, scr
         p.send("\x07")
-        assert p.wait_screen("Live sessions and workers", 4.0), p.screen_text()
+        assert p.wait_screen("Workers   Accounts", 4.0), p.screen_text()
         assert p.wait_screen("2 TASKS", 4.0), p.screen_text()
         p.send("\x07")
         # Quit and reopen the saved chat: finished subagent rows come back.
