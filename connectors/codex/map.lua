@@ -429,8 +429,6 @@ local function map_notification(raw, method, out, ctx)
         clear_turn_state()
         if status == "failed" then
             out[#out + 1] = { type = "Failed", message = msg or "codex turn failed" }
-        elseif status == "inProgress" then
-            return
         else
             out[#out + 1] = {
                 type = "Done",
@@ -449,6 +447,7 @@ local function map_notification(raw, method, out, ctx)
             if id then streamed_agent[id] = true end
             out[#out + 1] = { type = "TextDelta", text = text }
         end
+        if status == "inProgress" then return end
         return
     end
 
