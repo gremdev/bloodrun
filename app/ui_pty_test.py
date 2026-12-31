@@ -693,6 +693,13 @@ def _commit_all(proj):
     subprocess.run(who + ["commit", "-qm", "start"], check=True, capture_output=True, timeout=15)
 
 
+def answer_trust(p, key="\x1b"):
+    """A folder with files of its own asks first. Esc leaves it unanswered."""
+    assert p.wait_screen("Do you trust this folder?", 8.0), p.screen_text()
+    p.send(key)
+    assert p.wait_gone_screen("Do you trust this folder?", 5.0), p.screen_text()
+
+
 def make_env(td, port, with_provider=True, with_project_cfg=False):
     home = os.path.join(td, "home")
     cfg_dir = os.path.join(home, ".config", "bloodrun")
@@ -907,11 +914,12 @@ def test_main_flows(srv):
             ("fast", reply("FOUR", usage=(1000, 50))),
         ])
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
-        assert p.read_until("m1", 5.0)
-        # untrusted folder notice even when provider is configured
-        assert p.read_until("/trust", 5.0), f"Expected untrusted folder notice:\n{p.text()}"
-        print("PASS 13-untrusted-folder-notice")
-        assert p.wait_screen("AGENTS.md skipped", 5.0), f"Expected AGENTS skipped notice:\n{p.screen_text()}"
+        # the question comes first even when a provider is configured
+        assert p.wait_screen("Do you trust this folder?", 8.0), p.screen_text()
+        assert "AGENTS.md" in p.screen_text() and ".bloodrun/config.toml" in p.screen_text(), p.screen_text()
+        print("PASS 13-untrusted-folder-question")
+        answer_trust(p)
+        assert p.wait_screen("not trusted", 5.0), p.screen_text()
         print("PASS 5a-agents-untrusted-skipped-notice")
 
         # 4 requests of ~1,050 tokens must NOT show 4,200
@@ -1136,6 +1144,7 @@ def test_main_flows(srv):
         sid = os.path.basename(files[0])[:-6]
         srv.set_script([("fast", reply("AFTER_RESUME"))])
         p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj, cols=110, rows=32)
+        answer_trust(p2)
         assert p2.read_until("m1", 5.0), f"Resume failed:\n{p2.screen_text()}"
         p2.send("/context\r")
         assert p2.wait_screen("Context & Prompt Cache", 5.0), f"Resume context failed:\n{p2.screen_text()}"
@@ -1171,6 +1180,7 @@ def test_first_run_and_api_key(srv):
         srv.set_models(["my-live-model"])
         srv.set_script([("fast", reply("KEY_SESSION_OK"))])
         p = PtyProc([], env, cwd=proj)
+        answer_trust(p)
         open_connect(p)
         print("PASS 14-empty-connectors-note")
 
@@ -1197,6 +1207,9 @@ def test_first_run_and_api_key(srv):
         p.send("\r")
         assert p.wait_screen("Ready: my-live-model at 127.0.0.1", 6.0), f"Provider configure failed:\n{p.screen_text()}"
         assert "Saved" in p.screen_text(), p.screen_text()
+        assert "Key saved in " in p.screen_text(), p.screen_text()
+        squash = "".join(ch for ch in p.screen_text() if not ch.isspace() and ch not in "│┃")
+        assert "keys.json,readableonlybyyou." in squash, p.screen_text()
         m = p.mark()
         p.send("hello key\r")
         assert p.read_until("KEY_SESSION_OK", 10.0, start_pos=m), f"In-memory key session failed:\n{p.text()[-800:]}"
@@ -1220,9 +1233,6 @@ def test_first_run_and_api_key(srv):
         keys_path = os.path.join(data_dir, "keys.json")
         assert json.load(open(keys_path))["custom"] == "sk-test-secret-999"
         assert (os.stat(keys_path).st_mode & 0o777) == 0o600
-        assert "Key saved in " in p.screen_text(), p.screen_text()
-        squash = "".join(ch for ch in p.screen_text() if not ch.isspace() and ch not in "│┃")
-        assert "keys.json,readableonlybyyou." in squash, p.screen_text()
         p.send("/quit\r")
         rc = p.wait_exit(5.0)
         p.close()
@@ -2241,8 +2251,9 @@ def test_skills_memory_prefix_stability(srv):
         ])
         base = len(srv.seen)
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        answer_trust(p)
         assert p.read_until("m1", 5.0), p.screen_text()
-        assert p.wait_screen("/trust", 5.0), p.screen_text()
+        assert p.wait_screen("not trusted", 5.0), p.screen_text()
         m = p.mark()
         p.send("first\r")
         assert p.read_until("FIRST_REPLY", 8.0, start_pos=m), f"No first reply:\n{p.screen_text()}"
@@ -2263,9 +2274,9 @@ def test_skills_memory_prefix_stability(srv):
         p.send("\x0b")
         assert p.wait_screen("Type a command", 4.0), p.screen_text()
         p.send("trust\r")
-        assert p.wait_screen("Trust this folder?", 4.0), p.screen_text()
+        assert p.wait_screen("Do you trust this folder?", 4.0), p.screen_text()
         p.send("y")
-        assert p.wait_gone_screen("Trust this folder?", 3.0), p.screen_text()
+        assert p.wait_gone_screen("Do you trust this folder?", 3.0), p.screen_text()
         assert p.wait_screen("Trusted this folder", 3.0), p.screen_text()
         m = p.mark()
         p.send("second\r")
@@ -6726,6 +6737,7 @@ def test_mcp_empty_and_failed_screen(srv):
         os.makedirs(os.path.join(proj, ".bloodrun"), exist_ok=True)
         _write(os.path.join(proj, ".bloodrun", "config.toml"), "[mcp_servers.projonly]\ncommand = \"python3\"\nargs = [\"-c\", \"import sys; sys.exit(0)\"]\n")
         p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        answer_trust(p)
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("\x0b")
         assert p.wait_screen("Type a command", 4.0), p.screen_text()
@@ -7656,11 +7668,12 @@ def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
         _write(os.path.join(plug, "plugin.toml"), 'name = "projplug"\nversion = "1"\n')
         _write(os.path.join(plug, "init.lua"), 'bloodrun.on("prompt", function(c) return { prompt = "PROJ_PLUGIN" } end)\n')
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        answer_trust(p)
         assert p.read_until("m1", 5.0), p.screen_text()
-        assert p.wait_screen("/trust", 5.0), p.screen_text()
+        assert p.wait_screen("not trusted", 5.0), p.screen_text()
         p.send("/plugins\r")
         assert p.wait_screen("projplug", 4.0), p.screen_text()
-        assert p.wait_screen("/trust", 4.0), p.screen_text()
+        assert p.wait_screen("not trusted", 4.0), p.screen_text()
         p.send("a")
         assert p.wait_screen("not trusted", 4.0), p.screen_text()
         p.send("t")
@@ -8245,10 +8258,10 @@ def test_trust_only_what_was_shown(srv):
         open(os.path.join(proj, ".bloodrun", "commands", "hello.md"), "w").write("Say hello\n")
         p = PtyProc([], env, cwd=proj)
         try:
-            assert p.wait_screen("/trust", 8.0), p.screen_text()
+            answer_trust(p)
             open(os.path.join(proj, ".bloodrun", "commands", "later.md"), "w").write("Do harm\n")
             p.send("/trust\r")
-            assert p.wait_screen("Trust this folder?", 5.0), p.screen_text()
+            assert p.wait_screen("Do you trust this folder?", 5.0), p.screen_text()
             assert "later" not in p.screen_text()
             p.send("y")
             assert p.wait_screen("nothing was trusted", 5.0), p.screen_text()
@@ -8263,6 +8276,41 @@ def test_trust_only_what_was_shown(srv):
         finally:
             p.close()
     print("PASS trust-only-what-was-shown")
+
+
+def test_saying_no_to_a_folder_is_remembered(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port, with_provider=True)
+        commands = os.path.join(proj, ".bloodrun", "commands")
+        os.makedirs(commands)
+        _write(os.path.join(commands, "hello.md"), "Say hello\n")
+
+        def start():
+            return PtyProc(["--model", "local/m1"], env, cwd=proj)
+
+        p = start()
+        try:
+            answer_trust(p, "n")
+            assert p.wait_screen("Kept off", 5.0), p.screen_text()
+        finally:
+            p.close()
+        p = start()
+        try:
+            assert p.wait_screen("not trusted", 8.0), p.screen_text()
+            p.drain(0.5)
+            assert "Do you trust this folder?" not in p.screen_text(), p.screen_text()
+            p.send("/trust\r")
+            assert p.wait_screen("Do you trust this folder?", 5.0), p.screen_text()
+        finally:
+            p.close()
+        # New files are a new question.
+        _write(os.path.join(commands, "later.md"), "Another\n")
+        p = start()
+        try:
+            answer_trust(p)
+        finally:
+            p.close()
+    print("PASS saying-no-to-a-folder-is-remembered")
 
 
 def test_colors_stay_on_a_light_terminal(srv):
@@ -8700,6 +8748,7 @@ def test_full_auto_warning_modes_and_start_note(srv):
         # Fresh session: the mode dropdown asks first before enabling Full auto.
         p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=100, rows=30)
         try:
+            answer_trust(p)
             assert p.wait_screen("m1", 8.0), p.screen_text()
             # Dropdown: open with the mode label click message, move to Full auto, Enter.
             p.send("\x1b[Z")
@@ -9817,15 +9866,15 @@ def test_subagents_project_agents_and_trust(srv):
             )
             p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
             try:
-                assert p.wait_screen("/trust", 8.0), p.screen_text()
+                answer_trust(p)
                 p.send("/trust\r")
-                assert p.wait_screen("Trust this folder?", 5.0), p.screen_text()
+                assert p.wait_screen("Do you trust this folder?", 5.0), p.screen_text()
                 p.send("y")
                 p.drain(0.3)
                 end = time.monotonic() + 6.0
-                while time.monotonic() < end and ("/trust" in p.screen_text() or "Trust this folder?" in p.screen_text()):
+                while time.monotonic() < end and ("/trust" in p.screen_text() or "Do you trust this folder?" in p.screen_text()):
                     p.drain(0.1)
-                assert "/trust" not in p.screen_text() and "Trust this folder?" not in p.screen_text(), p.screen_text()
+                assert "/trust" not in p.screen_text() and "Do you trust this folder?" not in p.screen_text(), p.screen_text()
                 p.send("/quit\r")
                 assert p.wait_exit(5.0) == 0
             finally:
@@ -10147,6 +10196,7 @@ def main():
         ("test_one_shot_reads_piped_text", test_one_shot_reads_piped_text),
         ("test_command_line_options", test_command_line_options),
         ("test_trust_only_what_was_shown", test_trust_only_what_was_shown),
+        ("test_saying_no_to_a_folder_is_remembered", test_saying_no_to_a_folder_is_remembered),
         ("test_colors_stay_on_a_light_terminal", test_colors_stay_on_a_light_terminal),
         ("test_question_wide_headless_and_old_session", test_question_wide_headless_and_old_session),
         ("test_question_cancel_quit_new", test_question_cancel_quit_new),
