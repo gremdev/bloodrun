@@ -664,6 +664,8 @@ def _is_agent_request(body):
 
 
 def _main_or_sub(body):
+    if TITLE_REQUEST in (body.get("system") or ""):
+        return "title"
     return "main" if _is_agent_request(body) else "sub"
 
 
