@@ -5206,6 +5206,57 @@ def pick_model(p, text):
     p.send("\r")
 
 
+def test_new_chat_starts_on_the_last_agent(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port)
+        log, pids = make_chat_agent(env, td)
+        cfg = _cfg_path(env)
+        text = open(cfg).read()
+        _write(cfg, 'default_model = "local/m1"\n' + text)
+
+        def session(*checks):
+            p = PtyProc([], env, cwd=proj)
+            try:
+                for check in checks:
+                    check(p)
+                p.send("/quit\r")
+                p.wait_exit(6.0)
+            finally:
+                p.close()
+
+        def shows(text):
+            return lambda p: (p.wait_screen(text, 8.0) or (_ for _ in ()).throw(AssertionError(p.screen_text())))
+
+        def pick(name):
+            return lambda p: pick_model(p, name)
+
+        session(shows("m1"), pick("fixbot"), shows("model: [fixbot]"))
+        srv.set_script([])
+
+        def answers(p):
+            p.send("hello again\r")
+            assert p.wait_screen("FIXTURE_REPLY", 8.0), p.screen_text()
+
+        session(shows("[fixbot]"), answers)
+
+        # The agent goes away: say why and use our own model.
+        program = os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "connectors", "fixbot", "fixture")
+        os.rename(program, program + ".gone")
+        session(shows("is not installed."), shows("Using m1 instead."))
+
+        # Back again, it is still the remembered one. Picking our model forgets it.
+        os.rename(program + ".gone", program)
+        session(shows("[fixbot]"), pick("m2"), shows("switched model to local/m2"))
+
+        def no_agent(p):
+            assert p.wait_screen("m2", 8.0), p.screen_text()
+            p.drain(0.5)
+            assert "[fixbot]" not in p.screen_text(), p.screen_text()
+
+        session(no_agent)
+    print("PASS new-chat-starts-on-the-last-agent")
+
+
 def test_old_chat_with_tools_own_sign_in_asks_for_account(srv):
     """A chat saved with a tool's own sign-in never uses it again: it asks for an account and keeps the message."""
     with tempfile.TemporaryDirectory() as td:
@@ -10213,6 +10264,7 @@ def main():
         ("test_full_auto_warning_modes_and_start_note", test_full_auto_warning_modes_and_start_note),
         ("test_agent_program_guard", test_agent_program_guard),
         ("test_agent_program_in_chat", test_agent_program_in_chat),
+        ("test_new_chat_starts_on_the_last_agent", test_new_chat_starts_on_the_last_agent),
         ("test_old_chat_with_tools_own_sign_in_asks_for_account", test_old_chat_with_tools_own_sign_in_asks_for_account),
         ("test_worker_opens_as_chat_tab", test_worker_opens_as_chat_tab),
         ("test_balance_error_message", test_balance_error_message),
