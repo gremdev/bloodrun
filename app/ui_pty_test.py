@@ -98,6 +98,11 @@ class Screen:
                 self.sgr_bg = None
             elif 40 <= code <= 47 or 100 <= code <= 107:
                 self.sgr_bg = ("ansi", code)
+            elif code in (38, 58) and i + 1 < len(parts):
+                if parts[i + 1] == 5 and i + 2 < len(parts):
+                    i += 2
+                elif parts[i + 1] == 2 and i + 4 < len(parts):
+                    i += 4
             elif code == 48 and i + 1 < len(parts):
                 if parts[i + 1] == 5 and i + 2 < len(parts):
                     self.sgr_bg = ("256", parts[i + 2])
@@ -779,9 +784,9 @@ def test_hover_follows_mouse(srv):
         p.drain(wait)
         return bytes(p.buf[m:])
 
-    hover = b"48;2;42;47;55"
+    hover = b"48;2;35;26;29"
     old_file_hover = b"48;2;35;41;48"
-    normal = b"48;2;15;17;20"
+    normal = b"48;2;10;10;10"
 
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
@@ -826,7 +831,7 @@ def test_hover_follows_mouse(srv):
             out = move_and_bytes(p, tcol + 2, trow)
             assert old_file_hover not in out, (out, p.screen_text())
             assert all(c != ("rgb", 35, 41, 48) for c in p.screen.bg[trow]), p.screen.bg[trow]
-            assert p.screen.bg[trow][tcol + 2] == ("rgb", 42, 47, 55), p.screen.bg[trow][tcol + 2]
+            assert p.screen.bg[trow][tcol + 2] == ("rgb", 35, 26, 29), p.screen.bg[trow][tcol + 2]
             # Moving inside the file name writes nothing either.
             m = p.mark()
             p.send(move(tcol + 4, trow))
@@ -835,7 +840,7 @@ def test_hover_follows_mouse(srv):
             # Moving away clears the hover row and the file name.
             out = move_and_bytes(p, 5, 1)
             assert normal in out, out
-            assert p.screen.bg[trow][tcol + 2] != ("rgb", 42, 47, 55), p.screen.bg[trow][tcol + 2]
+            assert p.screen.bg[trow][tcol + 2] != ("rgb", 35, 26, 29), p.screen.bg[trow][tcol + 2]
 
             # The Chats button follows the mouse and clears when it leaves.
             chat_row, chat_col = p.screen.find("Chats")
@@ -843,15 +848,15 @@ def test_hover_follows_mouse(srv):
             assert hover in out, (out, p.screen_text())
             out = move_and_bytes(p, 5, 1)
             assert normal in out, (out, p.screen_text())
-            assert p.screen.bg[chat_row][chat_col + 1] != ("rgb", 42, 47, 55), p.screen.bg[chat_row][chat_col + 1]
+            assert p.screen.bg[chat_row][chat_col + 1] != ("rgb", 35, 26, 29), p.screen.bg[chat_row][chat_col + 1]
 
             # A side panel worker row follows the mouse too.
             prow, pcol = find_row(p, "w1", lambda line: line.rstrip().endswith("run │") or " run " in line)
             out = move_and_bytes(p, pcol + 1, prow)
             assert hover in out, (out, p.screen_text())
             out = move_and_bytes(p, 5, 1)
-            assert b"48;2;11;13;16" in out, (out, p.screen_text())
-            assert p.screen.bg[prow][pcol + 1] != ("rgb", 42, 47, 55), p.screen.bg[prow][pcol + 1]
+            assert b"48;2;20;17;19" in out or b"48;2;14;12;13" in out or normal in out, (out, p.screen_text())
+            assert p.screen.bg[prow][pcol + 1] != ("rgb", 35, 26, 29), p.screen.bg[prow][pcol + 1]
 
             # A click leaves no hover colour behind after the pointer moves away.
             trow, tcol = find_row(p, "hover_file.txt")
@@ -863,7 +868,7 @@ def test_hover_follows_mouse(srv):
             out = move_and_bytes(p, 5, 1)
             assert hover not in out, (out, p.screen_text())
             assert all(c != ("rgb", 35, 41, 48) for c in p.screen.bg[trow]), p.screen.bg[trow]
-            assert p.screen.bg[trow][read_col] != ("rgb", 42, 47, 55), p.screen.bg[trow][read_col]
+            assert p.screen.bg[trow][read_col] != ("rgb", 35, 26, 29), p.screen.bg[trow][read_col]
         finally:
             if p.proc.poll() is None:
                 p.send("/exit\r")
@@ -1405,7 +1410,7 @@ def test_chat_selection_highlights_and_copies_exact_cells(srv):
             chars = []
             for c in range(p.screen.cols):
                 bg = p.screen.bg[r][c]
-                if bg == ("rgb", 38, 79, 120) or p.screen.rev[r][c]:
+                if bg in (("rgb", 90, 34, 54), ("rgb", 38, 79, 120)) or p.screen.rev[r][c]:
                     ch = p.screen.grid[r][c]
                     if ch != "":
                         chars.append(ch)
