@@ -165,20 +165,30 @@ export function createGate() {
     return { ask, confirmToolCall, confirmUserBash };
 }
 
-// In a Bloodrun chat, offer Bloodrun's own tools to Pi. Returns the prefix of
+// In a Bloodrun chat or worker, offer Bloodrun's own tools to Pi. Returns the prefix of
 // their names, or "" when there are none. The name is random so no entry in a
 // Pi settings file can take its place.
 export function addBloodrunTools(pi, env) {
     const sock = env.BLOODRUN_SOCK;
     const token = env.BLOODRUN_TOKEN;
     const command = env.BLOODRUN_MCP_COMMAND;
-    // Programs Pi starts later have no use for these.
-    delete env.BLOODRUN_TOKEN;
+    let args = ["mcp", "chat"];
+    let worker = false;
+    try {
+        const given = JSON.parse(env.BLOODRUN_MCP_ARGS || "null");
+        if (Array.isArray(given) && given.every((a) => typeof a === "string")) {
+            args = given;
+            worker = true;
+        }
+    } catch {}
+    // Programs Pi starts later have no use for this, except in a worker, which
+    // reports with `bloodrun task done`.
+    if (!worker) delete env.BLOODRUN_TOKEN;
     if (!sock || !token || !command || typeof pi.registerMcpServer !== "function") return "";
     const name = "bloodrun_" + Math.random().toString(36).slice(2, 10);
     pi.registerMcpServer(name, {
         command,
-        args: ["mcp", "chat"],
+        args,
         env: { BLOODRUN_SOCK: sock, BLOODRUN_TOKEN: token },
         exposure: "direct",
         // Waiting for a subagent can take far longer than the usual minute.

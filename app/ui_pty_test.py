@@ -3696,6 +3696,231 @@ def test_agents_end_to_end_lead_two_workers_approval_and_quits(srv):
         print("PASS 34-agents-e2e-two-workers-approval-wake-and-three-quits")
 
 
+def _install_fake_acp_worker(cfg_dir, bin_path, log_file):
+    """An agent program that starts the tool server Bloodrun hands it and saves a memory through it."""
+    cdir = os.path.join(cfg_dir, "bloodrun", "connectors", "fake-acp")
+    os.makedirs(cdir, exist_ok=True)
+    prog = os.path.join(cdir, "fake_acp.py")
+    with open(prog, "w") as f:
+        f.write(f"""#!{sys.executable}
+import json, os, subprocess, sys
+
+servers = []
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+def may(tool):
+    out({{"jsonrpc": "2.0", "id": "own-" + tool, "method": "session/request_permission", "params": {{"sessionId": "s1", "options": [{{"optionId": "yes", "kind": "allow_once"}}, {{"optionId": "no", "kind": "reject_once"}}], "toolCall": {{"toolCallId": tool, "name": tool, "title": tool}}}}}})
+    while True:
+        m = json.loads(sys.stdin.readline())
+        if m.get("id") == "own-" + tool:
+            return m["result"]["outcome"].get("optionId", "")
+
+def use_tools(own):
+    seen = {{}}
+    if own:
+        seen["own"] = [may("shell"), may("edit")]
+    s = servers[0]
+    seen["name"] = s["name"]
+    seen["args"] = s["args"]
+    env = dict(os.environ)
+    env.update({{e["name"]: e["value"] for e in s["env"]}})
+    p = subprocess.Popen([s["command"]] + s["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+    def call(i, method, params):
+        p.stdin.write(json.dumps({{"jsonrpc": "2.0", "id": i, "method": method, "params": params}}) + "\\n")
+        p.stdin.flush()
+        return json.loads(p.stdout.readline())["result"]
+    call(1, "initialize", {{}})
+    seen["tools"] = [t["name"] for t in call(2, "tools/list", {{}})["tools"]]
+    seen["saved"] = [call(i, "tools/call", {{"name": "memory_add", "arguments": {{"text": "note number %d" % i}}}}) for i in (3, 4)]
+    if own:
+        card = {{"action": "type", "app": "Safari", "text": "4111 1111 1111 1111"}}
+        seen["card"] = call(5, "tools/call", {{"name": "computer", "arguments": card}})
+    p.stdin.close()
+    p.wait(10)
+    with open({log_file!r}, "w") as f:
+        json.dump(seen, f)
+    subprocess.run([{bin_path!r}, "task", "done", "--text", "tools used"], env=env)
+
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "initialize":
+        out({{"jsonrpc": "2.0", "id": m["id"], "result": {{"protocolVersion": 1, "agentCapabilities": {{}}}}}})
+    elif m.get("method") == "session/new":
+        servers = m["params"]["mcpServers"]
+        out({{"jsonrpc": "2.0", "id": m["id"], "result": {{"sessionId": "s1"}}}})
+    elif m.get("method") == "session/prompt":
+        use_tools("OWN" in line)
+        out({{"jsonrpc": "2.0", "id": m["id"], "result": {{"stopReason": "end_turn"}}}})
+""")
+    os.chmod(prog, 0o755)
+    with open(os.path.join(cdir, "connector.toml"), "w") as f:
+        f.write(f"""[connector]
+id = "fake-acp"
+program = "{prog}"
+speaks = "acp"
+start = ["--acp"]
+tested = "1.0.0"
+enabled = true
+""")
+
+
+def test_worker_uses_bloodrun_tools_and_waits_for_a_yes(srv):
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        log_file = os.path.join(td, "tools.json")
+        _install_fake_acp_worker(env["XDG_CONFIG_HOME"], BIN, log_file)
+        subprocess.run(["git", "init", "-q", proj], check=True)
+        subprocess.run(["git", "-C", proj, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "--allow-empty", "-m", "start"], check=True)
+        srv.set_script([
+            ("fast", reply(calls=[("ag1", "agents", {"command": "task start --agent fake-acp --id w1", "text": "use the tools"})])),
+            ("fast", reply("STARTED_ONE")),
+            ("fast", reply("WORKER_IS_DONE")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("start a worker\r")
+        assert p.wait_screen("command: task start --agent fake-acp", 6.0), p.screen_text()
+        time.sleep(0.5)
+        p.send("y\r")
+        assert p.wait_screen("STARTED_ONE", 8.0), p.screen_text()
+        p.send("\x07")
+        # The question names the worker and what it wants to save; first yes, then no.
+        assert p.wait_screen("note number 3", 12.0), p.screen_text()
+        assert "w1" in p.screen_text(), p.screen_text()
+        time.sleep(0.5)
+        p.send("y\r")
+        assert p.wait_screen("note number 4", 8.0), p.screen_text()
+        time.sleep(0.5)
+        p.send("n\r")
+        # The lead is told about each question too, so its reply is no sign of the end.
+        seen = None
+        end = time.time() + 15.0
+        while seen is None and time.time() < end:
+            p.drain(0.2)
+            try:
+                with open(log_file) as f:
+                    seen = json.load(f)
+            except (OSError, ValueError):
+                pass
+        assert seen, p.screen_text()
+        p.send("\x07")
+        assert seen["name"].startswith("bloodrun_w") and seen["args"][:2] == ["mcp", "worker"], seen
+        assert "memory_add" in seen["tools"] and "agent" not in seen["tools"], seen
+        assert [r["isError"] for r in seen["saved"]] == [False, True], seen
+        # Into the memory of the folder this Bloodrun uses, not the usual one.
+        with open(os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "memory.md")) as f:
+            saved = f.read()
+        assert "note number 3" in saved and "note number 4" not in saved, saved
+        p.send("/exit\r")
+        assert p.wait_exit(10.0) == 0
+        p.close()
+        assert _no_agent_leftovers(data_dir)
+        print("PASS 34b-worker-uses-bloodrun-tools-and-waits-for-a-yes")
+
+
+def _turn_on_full_auto(p):
+    p.send("\x1b[Z")
+    assert p.wait_screen("Auto ▾", 3.0), p.screen_text()
+    p.send("\x1b[Z")
+    assert p.wait_screen("Full auto is dangerous", 5.0), p.screen_text()
+    p.send("\x1b[C")
+    time.sleep(0.25)
+    p.send("\r")
+    assert p.wait_gone_screen("Full auto is dangerous", 5.0), p.screen_text()
+
+
+def test_worker_in_full_auto_asks_only_for_payment(srv):
+    """Nothing waits for a yes in full auto but a card number; a read-only worker is refused its edit tool."""
+    for read_only in (False, True):
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+            log_file = os.path.join(td, "tools.json")
+            _install_fake_acp_worker(env["XDG_CONFIG_HOME"], BIN, log_file)
+            subprocess.run(["git", "init", "-q", proj], check=True)
+            subprocess.run(["git", "-C", proj, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "--allow-empty", "-m", "start"], check=True)
+            cmd = "task start --agent fake-acp --id w1" + (" --read-only" if read_only else "")
+            srv.set_script([
+                ("fast", reply(calls=[("ag1", "agents", {"command": cmd, "text": "OWN tools"})])),
+                ("fast", reply("STARTED_ONE")),
+                ("fast", reply("WORKER_IS_DONE")),
+            ])
+            p = PtyProc(["--model", "local/m1", "--mode", "full-auto"], env, cwd=proj)
+            assert p.read_until("m1", 5.0), p.screen_text()
+            p.send("start a worker\r")
+            assert p.wait_screen("STARTED_ONE", 8.0), p.screen_text()
+            p.send("\x07")
+            if not read_only:
+                assert p.wait_screen("4111", 12.0), p.screen_text()
+                assert "note number" not in p.screen_text(), p.screen_text()
+                p.drain(1.0)
+                assert not os.path.exists(log_file), "full auto answered for a card number"
+                p.send("n\r")
+            seen = None
+            end = time.time() + 15.0
+            while seen is None and time.time() < end:
+                p.drain(0.2)
+                try:
+                    with open(log_file) as f:
+                        seen = json.load(f)
+                except (OSError, ValueError):
+                    pass
+            assert seen, p.screen_text()
+            assert seen["own"] == ["yes", "no" if read_only else "yes"], seen
+            assert [r["isError"] for r in seen["saved"]] == [read_only, read_only], seen
+            assert seen["card"]["isError"], seen
+            p.send("\x07")
+            p.send("/exit\r")
+            assert p.wait_exit(10.0) == 0
+            p.close()
+            assert _no_agent_leftovers(data_dir)
+    print("PASS worker-in-full-auto-asks-only-for-payment")
+
+
+def test_full_auto_answers_a_waiting_worker(srv):
+    """Turning full auto on also answers the question a worker already waits with."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port, with_provider=True)
+        log_file = os.path.join(td, "tools.json")
+        _install_fake_acp_worker(env["XDG_CONFIG_HOME"], BIN, log_file)
+        subprocess.run(["git", "init", "-q", proj], check=True)
+        subprocess.run(["git", "-C", proj, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "--allow-empty", "-m", "start"], check=True)
+        srv.set_script([
+            ("fast", reply(calls=[("ag1", "agents", {"command": "task start --agent fake-acp --id w1", "text": "use the tools"})])),
+            ("fast", reply("STARTED_ONE")),
+            ("fast", reply("WORKER_IS_DONE")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.send("start a worker\r")
+        assert p.wait_screen("command: task start --agent fake-acp", 6.0), p.screen_text()
+        time.sleep(0.5)
+        p.send("y\r")
+        assert p.wait_screen("STARTED_ONE", 8.0), p.screen_text()
+        p.send("\x07")
+        assert p.wait_screen("note number 3", 12.0), p.screen_text()
+        p.send("\x07")
+        p.drain(1.5)
+        assert not os.path.exists(log_file)
+        _turn_on_full_auto(p)
+        end = time.time() + 15.0
+        seen = None
+        while seen is None and time.time() < end:
+            p.drain(0.2)
+            try:
+                with open(log_file) as f:
+                    seen = json.load(f)
+            except (OSError, ValueError):
+                pass
+        assert seen and [r["isError"] for r in seen["saved"]] == [False, False], (seen, p.screen_text())
+        p.send("/exit\r")
+        assert p.wait_exit(10.0) == 0
+        p.close()
+        print("PASS full-auto-answers-a-waiting-worker")
+
+
 def test_worker_opens_as_chat_tab(srv):
     """Open on a finished worker gives a chat with that worker; New tab gives a chat and the model picker."""
     with tempfile.TemporaryDirectory() as td:
@@ -9893,6 +10118,9 @@ def main():
         ("test_all_models_switcher_survives_restart_and_refresh", test_all_models_switcher_survives_restart_and_refresh),
         ("test_skill_queued_shows_slash_and_sends_full_text_after_restart", test_skill_queued_shows_slash_and_sends_full_text_after_restart),
         ("test_agents_end_to_end_lead_two_workers_approval_and_quits", test_agents_end_to_end_lead_two_workers_approval_and_quits),
+        ("test_worker_uses_bloodrun_tools_and_waits_for_a_yes", test_worker_uses_bloodrun_tools_and_waits_for_a_yes),
+        ("test_worker_in_full_auto_asks_only_for_payment", test_worker_in_full_auto_asks_only_for_payment),
+        ("test_full_auto_answers_a_waiting_worker", test_full_auto_answers_a_waiting_worker),
         ("test_ctrl_g_during_stream_and_approval_isolation", test_ctrl_g_during_stream_and_approval_isolation),
         ("test_account_signin_in_term_pane", test_account_signin_in_term_pane),
         ("test_accounts_tab_sign_in_cancel_retry_twice_and_sign_out", test_accounts_tab_sign_in_cancel_retry_twice_and_sign_out),

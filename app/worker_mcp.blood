@@ -1,0 +1,305 @@
+namespace app
+
+// `bloodrun mcp worker`: Bloodrun's skills, MCP servers, memory, plugin tools
+// and computer use for a background worker. It runs in its own process, started
+// by the worker's agent program, so a slow tool never holds up the app. There
+// is no tool for starting more agents. A call that needs a yes is put to the
+// user in the app through the worker's own socket token, which can ask but can
+// never answer. In full auto only a sign-in, a payment and the user's own ask
+// rules are still put to the user.
+
+const WORKER_PERMIT_POLL_MS: i64 = 300i64
+const WORKER_PERMIT_LOST_MAX: u64 = 20u64
+/// Marks a question that full auto does not answer.
+const WORKER_MUST_ASK: str = "must-"
+const WORKER_MUST_ASK_ID: str = "bloodrun-must-"
+
+/// Ask the user in the app and wait for the answer. No answer means no.
+priv fn worker_permit(sock: str, token: str, req: ApprovalRequest) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let asked = agents.lead_socket_roundtrip(sock, agents.LeadRequest {
+        token: token.clone(),
+        op: "permit",
+        request_id: "${if req.free_modes.contains(config.Mode.FullAuto) { "" } else { WORKER_MUST_ASK }}${agents.lead_new_request_id()}",
+        text: "${req.name}: ${agents.lead_cap_text(req.args, 900u64)}",
+        title: req.why.clone(),
+    }, agents.lead_client_timeout_ms(), false)
+    if !asked.transport_ok || !asked.resp.ok || asked.resp.text.is_empty() { return false }
+    let perm_id = asked.resp.text.clone()
+    let lost = 0u64
+    loop {
+        std.sys.Clock.sleep(std.time.millis(WORKER_PERMIT_POLL_MS))
+        let r = agents.lead_socket_roundtrip(sock, agents.LeadRequest { token: token.clone(), op: "permit-state", perm_id: perm_id.clone() }, agents.lead_client_timeout_ms(), false)
+        if !r.transport_ok {
+            lost += 1u64
+            if r.server_gone || lost >= WORKER_PERMIT_LOST_MAX { return false }
+            continue
+        }
+        lost = 0u64
+        if !r.resp.ok { return false }
+        match r.resp.text {
+            "pending" => {},
+            "allowed" => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// The mode of the chat now, as far as a worker needs to know it. Without an
+/// answer from the app the worker keeps asking.
+priv fn worker_mode(sock: str, token: str) -> Option<config.Mode> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let r = agents.lead_socket_roundtrip(sock, agents.LeadRequest { token: token.clone(), op: "mode" }, agents.lead_client_timeout_ms(), false)
+    if r.transport_ok && r.resp.ok && r.resp.text == "full" { .Some(config.Mode.FullAuto) } else { .None }
+}
+
+/// Questions of one worker's tools, answered by the user in the app.
+pub layer Approver.Worker(sock: str, token: str): Approver needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn decide(req: ApprovalRequest) -> bool { worker_permit(sock, token, req) }
+    fn has_user() -> bool { true }
+    fn mode() -> Option<config.Mode> { worker_mode(sock, token) }
+}
+
+/// What one worker's tool server holds for as long as it runs.
+pub linear struct WorkerTools {
+    toolbox: tools.Toolbox
+    plugins: PluginHost
+    mcp: Option<McpHost>
+    catalog: context.Catalog
+    memory: context.Memory
+    memory_opts: context.MemoryOptions
+    read_only: bool
+    root: str
+    call_seq: u64
+    computer: Option<std.sys.Fs.Lock>
+}
+
+/// The setup of the user and of the project at `project`; files and programs
+/// are used from `cwd`, the worker's own folder.
+pub fn WorkerTools.load(project: str, cwd: str, read_only: bool) -> Result<WorkerTools, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let setup = match load_app_setup_in([], true, project) {
+        .Ok(s) => s,
+        .Err(why) => return .Err(why),
+    }
+    let host = load_plugin_host(setup.cwd.clone(), setup.project_trusted)
+    let _ = host.start_session(cwd.clone())
+    let settings = settings_with_plugin_rules(setup.settings.clone(), host)
+    // Full auto counts only while the chat on the screen has it on, which the
+    // app is asked about at each call (`Approver.mode`).
+    if settings.mode == config.Mode.FullAuto { settings.mode = config.Mode.AutoEdit }
+    if read_only { settings.mode = config.Mode.Ask }
+    let ctx = perm.Context { mode: settings.mode, project: cwd.clone(), read_only: read_only }
+    let spill = std.path.join(setup.root.clone(), "spill")
+    let mcp = McpHost.new(setup.mcp_servers.clone(), spill.clone())
+    mcp.log_enabled = settings.log_enabled
+    .Ok(WorkerTools {
+        toolbox: tools.Toolbox.new(settings, ctx, spill),
+        plugins: host,
+        mcp: .Some(move mcp),
+        catalog: setup.resources.catalog.clone(),
+        memory: setup.resources.memory.clone(),
+        memory_opts: setup.resources.memory_opts.clone(),
+        read_only,
+        root: setup.root.clone(),
+        call_seq: 0u64,
+        computer: .None,
+    })
+}
+
+pub fn WorkerTools.close(move w: WorkerTools) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let WorkerTools { toolbox, plugins: _, mcp, catalog: _, memory: _, memory_opts: _, read_only: _, root: _, call_seq: _, computer } = move w
+    toolbox.shutdown()
+    match move mcp {
+        .Some(h) => McpHost.close(move h),
+        .None => {},
+    }
+    match move computer {
+        .Some(l) => std.sys.Fs.Lock.release(move l),
+        .None => {},
+    }
+}
+
+pub fn WorkerTools.defs(w: WorkerTools) -> Vec<agents.LeadMcpToolDef> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let has_mcp = match w.mcp {
+        .Some(h) => !h.servers.is_empty(),
+        .None => false,
+    }
+    shared_tool_defs(w.catalog, has_mcp, .Some(w.memory.clone()), !w.plugins.tools().is_empty(), w.toolbox.settings, w.read_only)
+}
+
+/// Two workers must not move the mouse at once: the first one to use the
+/// computer keeps it until it ends.
+priv fn worker_take_computer(mut w: WorkerTools) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if w.computer.is_some() { return true }
+    let _ = try std.sys.Fs.make_dir_all(w.root.clone())
+    match move (try std.sys.Fs.try_lock_path(std.path.join(w.root.clone(), "computer-worker"), .Exclusive)) {
+        .Ok(.Some(l)) => {
+            match move std.mem.replace(mut w.computer, .Some(move l)) {
+                .Some(old) => std.sys.Fs.Lock.release(move old),
+                .None => {},
+            }
+            true
+        },
+        .Ok(.None) => false,
+        .Err(_) => false,
+    }
+}
+
+pub fn WorkerTools.call(mut w: WorkerTools, name: str, args_json: str) -> agents.ChatMcpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, desktop.Backend, Approver } {
+    w.call_seq += 1u64
+    let id = "mcp-${name}-${w.call_seq}"
+    let mode = w.toolbox.settings.mode
+    match name {
+        "skill_list" => chat_run_skill_list(w.catalog),
+        "skill_read" => chat_run_skill_read(mut w.toolbox, mut w.plugins, w.catalog, id, args_json, mode),
+        "mcp" => {
+            let r = chat_run_mcp(mut w.mcp, mut w.toolbox, mut w.plugins, id, args_json, mode)
+            r
+        },
+        "memory_read" => chat_res(true, if w.memory.frozen.is_empty() { "No saved memory." } else { w.memory.frozen.clone() }),
+        "memory_add" => {
+            if w.read_only { return chat_res(false, "refused: this worker may only read") }
+            chat_run_memory_add(mut w.toolbox, mut w.plugins, .Some(w.memory_opts.clone()), id, args_json, mode)
+        },
+        "plugin_tool_list" => chat_run_plugin_tool_list(w.plugins),
+        "plugin_tool_call" => chat_run_plugin_tool_call(mut w.toolbox, mut w.plugins, id, args_json, mode),
+        "computer" => {
+            if w.read_only { return chat_res(false, "refused: this worker may only read") }
+            if !worker_take_computer(mut w) {
+                return chat_res(false, "another worker is using the computer. Carry on without it, or try again later.")
+            }
+            chat_run_computer(mut w.toolbox, mut w.plugins, id, args_json, mode)
+        },
+        _ => chat_res(false, "unknown tool '${name}'"),
+    }
+}
+
+/// Handle one JSON-RPC line. `.None` when there is nothing to answer.
+pub fn WorkerTools.handle_json(mut w: WorkerTools, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, desktop.Backend, Approver } {
+    if line.trim().is_empty() { return .None }
+    let root = match try std.json.Value.parse(line.trim()) {
+        .Ok(v) => v,
+        .Err(_) => return .Some(cmcp_err(std.json.Value.Null, -32700, "Parse error")),
+    }
+    let (id, has_id) = cmcp_id(root.clone())
+    let method = cmcp_str(root.clone(), "method")
+    if !has_id { return .None }
+    let params = cmcp_field(root, "params")
+    match method {
+        "initialize" => {
+            let pv = cmcp_str(params, "protocolVersion")
+            if pv.is_empty() { pv = "2025-06-18" }
+            .Some(cmcp_ok(id, "{\"protocolVersion\":${std.json.encode(pv)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodrun-worker\",\"version\":${std.json.encode(APP_VERSION)}}}"))
+        },
+        "ping" => .Some(cmcp_ok(id, "{}")),
+        "tools/list" => .Some(cmcp_ok(id, "{\"tools\":${std.json.encode(w.defs())}}")),
+        "tools/call" => {
+            let name = cmcp_str(params.clone(), "name")
+            let args = cmcp_field(params, "arguments")
+            let args_json = if args is std.json.Value.Object { .. } { std.json.encode(args) } else { "{}" }
+            let r = w.call(name, args_json)
+            .Some(cmcp_ok(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(r.text)}}],\"isError\":${!r.ok}}"))
+        },
+        _ => .Some(cmcp_err(id, -32601, "Method not found: ${method}")),
+    }
+}
+
+/// What decides where the user's Bloodrun folders are. An added account of some
+/// programs runs with a home folder of its own, so `HOME` counts too.
+priv fn worker_folder_vars() -> Vec<str> {
+    ["HOME", "BLOODRUN_HOME", "BLOODRUN_DATA_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
+}
+
+/// The arguments that start this server for one worker. The folders
+/// are named here because an agent program may not get those variables.
+pub fn worker_mcp_args(project: str, cwd: str, read_only: bool) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["mcp", "worker", "--project", project.clone(), "--cwd", cwd.clone()]
+    if read_only { out.push("--read-only") }
+    for name in worker_folder_vars() {
+        let v = env_or(name)
+        if !v.is_empty() {
+            out.push("--folder")
+            out.push("${name}=${v}")
+        }
+    }
+    out
+}
+
+/// One line in the brief, so a worker knows these tools are there.
+pub fn worker_tools_note(server: str) -> str {
+    "- Bloodrun also gives you the user's skills, MCP servers, saved memory, plugin tools and computer use as MCP tools (`skill_list`, `skill_read`, `mcp`, `memory_read` and so on), next to your own. ${CODE_TOOL_NOTE.replace("tools.bloodrun", "tools.${server}")} A call that needs a yes waits for the user; do not work around a no."
+}
+
+/// Stdio loop for `bloodrun mcp worker`. Writes only JSON-RPC lines to stdout.
+pub fn worker_mcp_serve_main(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Random, desktop.Backend } {
+    let project = ""
+    let cwd = ""
+    let read_only = false
+    let folders: Vec<(str, str)> = []
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--read-only" {
+            read_only = true
+        } else if i + 1u64 < args.len() && args[i] == "--project" {
+            i += 1u64
+            project = args[i].clone()
+        } else if i + 1u64 < args.len() && args[i] == "--cwd" {
+            i += 1u64
+            cwd = args[i].clone()
+        } else if i + 1u64 < args.len() && args[i] == "--folder" {
+            i += 1u64
+            let eq = args[i].find("=") ?? 0u64
+            let name: str = args[i][0u64..eq].clone()
+            if worker_folder_vars().contains(name) { folders.push((name, args[i][eq + 1u64..args[i].len()].clone())) }
+        }
+        i += 1u64
+    }
+    let vars: Vec<(str, str)> = []
+    for kv in std.sys.Env.vars() {
+        if !worker_folder_vars().contains(kv.0) { vars.push(kv.clone()) }
+    }
+    for kv in folders { vars.push(kv.clone()) }
+    let env = std.sys.EnvMap.from(vars) catch { _ => std.sys.Env.snapshot() }
+    provide { std.sys.Env.Fixed(move env) } { worker_mcp_serve(project, cwd, read_only) }
+}
+
+priv fn worker_mcp_serve(project_in: str, cwd_in: str, read_only: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Random, desktop.Backend } {
+    let project = project_in.clone()
+    let cwd = cwd_in.clone()
+    if cwd.is_empty() { cwd = resolve_cwd() }
+    if project.is_empty() { project = cwd.clone() }
+    let sock = env_or(agents.lead_env_sock_key())
+    let token = env_or(agents.lead_env_token_key())
+    let w = match move WorkerTools.load(project, cwd, read_only) {
+        .Ok(t) => t,
+        .Err(why) => {
+            err_line("bloodrun: could not load the settings: ${why}")
+            return 1u8
+        },
+    }
+    let buf = std.bytes.Bytes.new()
+    let discarding = false
+    provide { Approver.Worker(sock, token) } {
+        loop {
+            let tmp = std.bytes.Bytes.with_capacity(65536u64)
+            let n = std.sys.Stdio.read_in_max(mut tmp, 65_536u64) catch { std.sys.IoError { .. } => 0u64 }
+            if n == 0u64 { break }
+            buf.push_bytes(tmp.view_of())
+            while ccli_find_nl(buf.view_of()) is .Some(idx) {
+                let line = std.text.from_utf8_lossy(buf.view_of()[0..idx])
+                let rest = std.bytes.Bytes.new()
+                rest.push_bytes(buf.view_of()[idx + 1u64..])
+                buf = rest
+                if discarding {
+                    discarding = false
+                } else if w.handle_json(line) is .Some(resp) {
+                    std.sys.Stdio.write_out(std.bytes.of_str("${resp}\n").view_of()) ?? ()
+                }
+            }
+            if buf.len() > COMPUTER_CLI_MAX_LINE {
+                discarding = true
+                buf.clear()
+            }
+        }
+    }
+    WorkerTools.close(move w)
+    0u8
+}
