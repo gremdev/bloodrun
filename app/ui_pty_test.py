@@ -1264,7 +1264,7 @@ def test_provider_list(srv):
         assert "Type the model ID" not in scr and "Enter URL" not in scr, scr
         p.send("sk-list-secret-1\r")
         assert p.wait_screen("Pick models at 127.0.0.1", 5.0), p.screen_text()
-        assert "some-model" in p.screen_text(), p.screen_text()
+        assert p.wait_screen("some-model", 3.0), p.screen_text()
         p.send(" \r")
         assert p.wait_screen("Ready: some-model at 127.0.0.1", 6.0), p.screen_text()
         assert "Saved deepseek" in p.screen_text(), p.screen_text()
