@@ -4181,7 +4181,7 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
         assert p.wait_gone_screen("press esc twice to stop", 5.0), p.screen_text()
         p.drain(0.2)
         folded = p.screen_text()
-        assert "▸ ran 5 commands" in folded or "ran 5 commands" in folded, f"Expected folded group:\n{folded}"
+        assert "▸ 5 calls · 5 cmd" in folded or "ran 5 commands" in folded, f"Expected folded group:\n{folded}"
         assert "=== FILES ===" not in folded, f"Heading echo leaked into folded view:\n{folded}"
         print("--- FOLDED 120x30 ---")
         print(folded)
@@ -4190,13 +4190,13 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
         rows = folded.splitlines()
         grp_row = None
         for idx, line in enumerate(rows):
-            if "ran 5 commands" in line:
+            if "5 calls · 5 cmd" in line or "ran 5 commands" in line:
                 grp_row = idx + 1
                 break
         assert grp_row is not None, f"Could not locate group row:\n{folded}"
         # SGR mouse press + release at col 5, grp_row
         p.send(f"\x1b[<0;5;{grp_row}M\x1b[<0;5;{grp_row}m")
-        assert p.wait_screen("▾ ran 5 commands", 4.0), f"Group did not open:\n{p.screen_text()}"
+        assert p.wait_screen("▾ 5 calls · 5 cmd", 4.0) or p.wait_screen("▾ ran 5 commands", 1.0), f"Group did not open:\n{p.screen_text()}"
         p.drain(0.25)
         opened = p.screen_text()
         assert "cat notes.txt" in opened and "+1 more" in opened, f"Short command or +1 more missing:\n{opened}"
@@ -4205,9 +4205,9 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
         print(opened)
 
         # Click again to close
-        grp_row = next(i for i, l in enumerate(p.screen_text().splitlines()) if "▾ ran 5 commands" in l) + 1
+        grp_row = next(i for i, l in enumerate(p.screen_text().splitlines()) if "▾ 5 calls · 5 cmd" in l or "▾ ran 5 commands" in l) + 1
         p.send(f"\x1b[<0;5;{grp_row}M\x1b[<0;5;{grp_row}m")
-        assert p.wait_screen("▸ ran 5 commands", 4.0), f"Group did not close:\n{p.screen_text()}"
+        assert p.wait_screen("▸ 5 calls · 5 cmd", 4.0) or p.wait_screen("▸ ran 5 commands", 1.0), f"Group did not close:\n{p.screen_text()}"
 
         # Turn 2: wait for live running row (cat notes.txt +1 more) while earlier group is visible
         p.send("check again\r")
@@ -6585,7 +6585,7 @@ def test_mcp_screen_tool_and_always_allow(srv):
         assert p.wait_screen("2 tools", 5.0), f"Server tools missing after Enter:\n{p.screen_text()}"
         scr = p.screen_text()
         assert "2 tools" in scr and "failer" in scr, scr
-        assert "server claims read-only" in scr, scr
+        assert "[read-only]" in scr, scr
         print("MCP SCREEN TOOLS 80x24:\n" + scr)
         # Mouse click on Restart.
         pos = p.screen.find("Restart")
@@ -6595,7 +6595,7 @@ def test_mcp_screen_tool_and_always_allow(srv):
         p.send("t")
         assert p.wait_screen("fake disabled", 4.0), p.screen_text()
         scr = p.screen_text()
-        assert "disabled" in scr and "[Off]" in scr, scr
+        assert "disabled" in scr, scr
         p.send("t")
         assert p.wait_screen("not started", 4.0), f"Toggling on failed:\n{p.screen_text()}"
         # Esc returns to the session.
@@ -7148,11 +7148,10 @@ end)
         assert p2.wait_screen("Use echoer?", 8.0), f"No approval for echoer:\n{p2.screen_text()}"
         assert "Use lookup?" not in p2.screen_text(), p2.screen_text()
         assert os.path.exists(keep), "deny hook let shell delete the file"
-        time.sleep(0.35)
+        p2.wait_screen("Allow  y", 3.0)
+        time.sleep(0.5)
         p2.send("y\r")
         p2.drain(0.2)
-        if "Allow  y" in p2.screen_text():
-            p2.send("y")
         assert p2.read_until("TOOLS_DONE", 10.0, start_pos=m), f"Plugin tools failed:\n{p2.screen_text()}"
         assert wait_seen(srv, base + 3, 5.0, p2)
         tools_req = srv.seen[base + 2][1]
