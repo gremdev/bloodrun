@@ -101,7 +101,7 @@ ${index ? `<link rel="canonical" href="${SITE}${url}"><meta property="og:url" co
       const row = r => { const m = r.match(/^~(\d+)~/); return m ? `<div class="b${m[1]}">${r.slice(m[0].length)}</div>` : `<div>${r}</div>`; };
       return `<div class="scr" data-t="blood" style="--n:${n}"${a}data-s="${key}"${b}><div class="g" aria-hidden="true">${rows.map(i => row(screens.r[i])).join('')}</div></div>`;
     });
-  put('index.html', head({ title: 'Bloodrun: a coding agent, and a home for your others', desc: 'Bloodrun is a coding agent for your terminal. It also runs Claude Code, Antigravity, OpenCode and Pi, in the same window.', url: '/', style: css.home, js: homeJs }) + `<body>\n${home}\n</body></html>\n`);
+  put('index.html', head({ title: 'Bloodrun, a coding agent that can also run your other agents', desc: 'Bloodrun is a coding agent for your terminal. It also runs Claude Code, Antigravity, OpenCode and Pi, in the same window.', url: '/', style: css.home, js: homeJs }) + `<body>\n${home}\n</body></html>\n`);
 
   // Docs
   const has = n => all.has(n), index = [], body = new Map();
