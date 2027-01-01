@@ -7,6 +7,16 @@ pub enum CatalogCommand {
     Stop
 }
 
+/// Shown when a refresh the user caused could not get the model list.
+const CATALOG_FAILED_LINE: str = "Could not update the model list. The saved one is still used."
+
+/// How one refresh ended. A stopped fetch is not a failure.
+@derive(Copy) priv enum CatalogOutcome {
+    Updated
+    Failed
+    Stopped
+}
+
 /// Run one catalog refresh inside a cancellable scope, like a model-list fetch.
 priv fn fetch_catalog_cancelled(
     move cancel_src: std.tasks.CancelSource,
@@ -17,8 +27,8 @@ priv fn fetch_catalog_cancelled(
     url: str,
     now_ms: u64,
     force: bool,
-) -> bool needs { transport.Transport, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let outcome = false
+) -> CatalogOutcome needs { transport.Transport, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let outcome = CatalogOutcome.Stopped
     scope {
         let tok = std.tasks.scope_token()
         let cwatch = fork {
@@ -28,7 +38,15 @@ priv fn fetch_catalog_cancelled(
             std.tasks.CancelToken.cancel(tok)
             std.tasks.CancelSource.close(move csrc_w)
         }
-        outcome = provider.refresh_catalog(mut cache, settings, providers, root, url, now_ms, force)
+        let ok = provider.refresh_catalog(mut cache, settings, providers, root, url, now_ms, force)
+        // Read this before the cancel below, which only frees the watcher.
+        outcome = if ok {
+            CatalogOutcome.Updated
+        } else if std.tasks.scope_cancelled() {
+            CatalogOutcome.Stopped
+        } else {
+            CatalogOutcome.Failed
+        }
         cancel_src.cancel()
         match std.tasks.Task.join(move cwatch) {
             .Ok(_) => {},
@@ -41,7 +59,8 @@ priv fn fetch_catalog_cancelled(
 
 /// Background task: fetch the shared catalog into the on-disk limit cache,
 /// then tell the screen so it can reload prices. One request at a time; a
-/// stop request or cancellation ends a fetch promptly.
+/// stop request or cancellation ends a fetch promptly. A failure is logged;
+/// the screen hears of it only for a forced refresh.
 pub fn catalog_fetch_worker(
     requests: std.sync.Channel<CatalogCommand>,
     move ui_sink: std.sync.Sink<UiEvent>,
@@ -67,17 +86,30 @@ pub fn catalog_fetch_worker(
             CatalogCommand.Fetch { settings, force } => {
                 if settings.catalog {
                     let providers = provider.configured_providers(settings.clone())
-                    if providers.len() > 0u64 {
+                    let now = session.now_ms()
+                    // A saved list that is still fresh is not fetched at all.
+                    if providers.len() > 0u64 && (force || provider.catalog_due(root, now)) {
                         let cache_path = std.path.join(std.path.join(root, "cache"), "limits.json")
                         let cache = provider.LimitCache.open(cache_path)
                         let csrc = std.tasks.CancelSource.new()
                         let slot_handle = csrc.share()
                         set_csrc_slot(cancel_slot, .Some(move slot_handle))
-                        let ok = fetch_catalog_cancelled(move csrc, mut cache, settings.clone(), providers, root, url, session.now_ms(), force)
+                        let outcome = fetch_catalog_cancelled(move csrc, mut cache, settings.clone(), providers, root, url, now, force)
                         set_csrc_slot(cancel_slot, .None)
-                        if ok {
-                            let _ = std.sync.Sink.send(ui_sink, UiEvent.CatalogFetched { ok: true })
-                            let _ = waker.wake()
+                        match outcome {
+                            CatalogOutcome.Updated => {
+                                let _ = std.sync.Sink.send(ui_sink, UiEvent.CatalogFetched { ok: true })
+                                let _ = waker.wake()
+                            },
+                            CatalogOutcome.Failed => {
+                                // No address or error text: either could hold a key.
+                                core.log_event("WARN", APP_VERSION, "CATALOG", "model list update failed; the saved list is still used", settings.log_enabled)
+                                if force {
+                                    let _ = std.sync.Sink.send(ui_sink, UiEvent.CatalogFetched { ok: false })
+                                    let _ = waker.wake()
+                                }
+                            },
+                            CatalogOutcome.Stopped => {},
                         }
                     }
                 }
