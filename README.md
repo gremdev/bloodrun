@@ -1,8 +1,16 @@
+<img src=".github/logo.svg" alt="" width="72">
+
 # Bloodrun
 
-Bloodrun is a terminal app, written in Blood, for working with coding agents. It
-has a coding agent of its own, and it can hand work to agents you already have:
-Claude Code, Codex, Antigravity, OpenCode and Pi.
+Bloodrun is a coding agent for your terminal. It reads, edits, runs and tests
+your code with the model you choose. It also runs the agents you already have,
+Claude Code, Antigravity, OpenCode and Pi, in the same terminal.
+
+> [!WARNING]
+> **Bloodrun is at an early stage.** It is built with
+> [Blood](https://github.com/anomalyco/blood), a language that is still in
+> pre-alpha. An update can change or break settings, commands and saved chats.
+> Use it on projects you keep in git.
 
 ## What you need
 
@@ -43,12 +51,16 @@ model (such as Ollama), or any other address in OpenAI or Anthropic format.
 
 **Connect another agent.** Install the agent's own program first.
 
-- Claude Code, Codex and Antigravity: press `Ctrl+G`, then `Tab` for Accounts,
+- Claude Code and Antigravity: press `Ctrl+G`, then `Tab` for Accounts,
   and sign in there. Bloodrun uses only the accounts you sign in to inside it.
 - OpenCode and Pi: Bloodrun uses whatever you already connected in them.
-- Another agent that speaks ACP: run `bloodrun connect PROGRAM`.
+- Another agent that speaks ACP: run `bloodrun connect PROGRAM`. Only the first
+  connection has been tested.
 
-Then ask in the chat, for example "have codex review this".
+Codex support is built but has never been run with the real program, so it is
+switched off.
+
+Then ask in the chat, for example "have Claude Code review this".
 
 **Settings.** Yours are in `~/.bloodrun/config.toml`, next to your keys, chats,
 accounts and logs. A project can have `.bloodrun/config.toml`, which applies
@@ -79,6 +91,14 @@ files and command output the agent reads, go to the model provider you chose, or
 to the outside agent you run. Web search and page reads go to the sites and
 search services involved, and MCP servers get what the agent sends them. Chats,
 keys, accounts and logs stay in `~/.bloodrun/`, readable only by you.
+
+## Other brands
+
+Bloodrun is an independent project. It is not affiliated with, sponsored by or
+endorsed by Anthropic or by the makers of Antigravity, OpenCode, Pi, Codex,
+Ollama, Blood or any other product named here. Their names and trademarks belong
+to their owners, and are used only to say what Bloodrun works with. You run your
+own copy of each agent, with your own account, under its own terms.
 
 ## License
 
