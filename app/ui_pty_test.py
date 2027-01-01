@@ -8478,7 +8478,12 @@ def test_trust_only_what_was_shown(srv):
             assert "/trust" in p.screen_text(), p.screen_text()
             p.send("/trust\r")
             assert p.wait_screen("later", 5.0), p.screen_text()
-            p.send("y")
+            # Tab to No and back, then Enter on Yes.
+            p.send("\t")
+            p.drain(0.2)
+            p.send("\t")
+            p.drain(0.2)
+            p.send("\r")
             end = time.monotonic() + 6.0
             while time.monotonic() < end and ("/trust" in p.screen_text() or "Ask, or type" not in p.screen_text()):
                 p.drain(0.1)
@@ -8500,7 +8505,10 @@ def test_saying_no_to_a_folder_is_remembered(srv):
 
         p = start()
         try:
-            answer_trust(p, "n")
+            assert p.wait_screen("Do you trust this folder?", 8.0), p.screen_text()
+            p.send("\x1b[C")
+            p.drain(0.2)
+            answer_trust(p, "\r")
             assert p.wait_screen("Kept off", 5.0), p.screen_text()
         finally:
             p.close()
