@@ -119,10 +119,31 @@ test "agent starts fixture workers and waits with a built-in result" {
                 assert ou_wait_until(10_000u64, { => ou_file_exists(std.path.join(fixture.logdir, "listening-${shared_id}.txt")) })
                 std.sync.Shared.with_mutex<SubagentShared, ()>(lp.subagent_shared, { mut state => state.max_concurrent = 1u64 })
                 let limited = run_agent_tool(mut lp, "limited", shared)
-                assert !limited.ok && limited.text.contains("subagent limit reached")
+                assert limited.ok && limited.text.contains("queued sa-4")
+                let dropped = run_agent_tool(mut lp, "dropped", shared)
+                assert dropped.ok && dropped.text.contains("queued sa-5")
+                let in_line = subagent_snapshot(lp.subagent_shared)
+                assert in_line[3].waiting && in_line[3].state == .Queued && in_line[4].waiting
+                assert ou_graph_task(rt.saved_graph(), in_line[3].external_task) is .None
+                // A waiting one takes messages and can be stopped before it starts.
+                assert run_agent_tool(mut lp, "note", r#"{"action":"message","id":"sa-4","text":"read the notes too"}"#).ok
+                assert run_agent_tool(mut lp, "drop", r#"{"action":"stop","id":"sa-5"}"#).text == "stopped sa-5"
+                assert subagent_snapshot(lp.subagent_shared)[3].waiting
                 let sent = run_agent_tool(mut lp, "send", r#"{"action":"message","id":"sa-3","text":"fixture message"}"#)
                 assert sent.ok
+                assert run_agent_tool(mut lp, "first", r#"{"action":"wait","id":"sa-3","timeout_ms":15000}"#).ok
+                // Its turn comes once the others are done.
+                assert ou_wait_until(10_000u64, { =>
+                    subagent_move_line(mut lp)
+                    ou_file_exists(std.path.join(fixture.logdir, "listening-${in_line[3].external_task}.txt"))
+                })
+                match ou_graph_task(rt.saved_graph(), in_line[3].external_task) {
+                    .Some(task) => { assert task.brief.contains("read the notes too") },
+                    .None => { assert false },
+                }
+                assert run_agent_tool(mut lp, "send", r#"{"action":"message","id":"sa-4","text":"second message"}"#).ok
                 let waited = run_agent_tool(mut lp, "wait", r#"{"action":"wait","timeout_ms":15000}"#)
+                assert ou_graph_task(rt.saved_graph(), in_line[4].external_task) is .None
                 assert waited.ok && waited.text.contains("built-in result") && waited.text.contains("Build done") && waited.text.contains("fixture message")
                 let listed = run_agent_tool(mut lp, "list", r#"{"action":"list"}"#)
                 assert listed.ok && listed.text.contains("sa-1") && listed.text.contains("sa-2") && listed.text.contains("sa-3")
@@ -141,11 +162,21 @@ test "agent starts fixture workers and waits with a built-in result" {
                 let old = run_agent_tool(mut lp, "old", r#"{"action":"wait","id":"sa-old","timeout_ms":15000}"#)
                 assert old.ok && old.text.contains("stopped")
                 let more = run_agent_tool(mut lp, "another", shared)
-                assert more.ok && more.text.contains("sa-4")
-                let stopped = run_agent_tool(mut lp, "stop", r#"{"action":"stop","id":"sa-4"}"#)
+                assert more.ok && more.text.contains("started sa-6")
+                let stopped = run_agent_tool(mut lp, "stop", r#"{"action":"stop","id":"sa-6"}"#)
                 assert stopped.ok
-                let settled = run_agent_tool(mut lp, "settle", r#"{"action":"wait","id":"sa-4","timeout_ms":15000}"#)
+                let settled = run_agent_tool(mut lp, "settle", r#"{"action":"wait","id":"sa-6","timeout_ms":15000}"#)
                 assert settled.ok && settled.text.contains("stopped")
+                // The turn ends while one still waits: it never starts.
+                std.sync.Shared.with_mutex<SubagentShared, ()>(lp.subagent_shared, { mut state =>
+                    state.entries.push(SubagentEntry { id: "sa-late", kind: "fake-a", external_task: "sa-worker-late", waiting: true })
+                })
+                subagents_stop_unfinished(mut lp)
+                subagent_move_line(mut lp)
+                match agent_find_own(lp.subagent_shared, "sa-late") {
+                    .Some(row) => { assert row.state == .Stopped && row.thread_done },
+                    .None => { assert false },
+                }
                 close_loop_session(move lp)
                 rt.close()
                 rt
@@ -460,4 +491,47 @@ test "a reopened chat describes its own tools as they work now" {
     let out = with_current_tools([old_agent, mcp], [new_agent, wire.Tool.new("harness", "h", "{}")])
     assert out.len() == 2u64
     assert out[0u64].description.contains("antigravity (agy)") && out[1u64].description == "servers: a"
+}
+
+test "outside agents keep their place in line and count once they start" {
+    let s = SubagentShared { entries: [
+        SubagentEntry { id: "sa-1", state: .Working, external_task: "w1" },
+        SubagentEntry { id: "sa-2", external_task: "w2", waiting: true },
+        SubagentEntry { id: "sa-3", external_task: "w3", waiting: true },
+    ], max_concurrent: 1u64 }
+    assert subagent_live_external(s.entries) == 1u64
+    assert subagent_next_waiting(mut s) is .None
+    s.max_concurrent = 2u64
+    match subagent_next_waiting(mut s) {
+        .Some(row) => { assert row.id == "sa-2" && !row.waiting },
+        .None => { assert false },
+    }
+    // sa-2 has its place now, so sa-3 stays in line.
+    assert subagent_next_waiting(mut s) is .None
+    // One of our own that came first goes first.
+    s.max_concurrent = 4u64
+    s.entries.insert(0u64, SubagentEntry { id: "sa-0" })?
+    assert subagent_next_waiting(mut s) is .None
+    s.entries[0].state = .Done
+    assert subagent_next_waiting(mut s) is .Some(_)
+    s.entries[3].waiting = true
+    s.shutting_down = true
+    assert subagent_next_waiting(mut s) is .None
+}
+
+test "an outside agent still in line comes back stopped with the chat" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot } {
+            let root = ou_new_root("agentline")?
+            defer ou_rm_tree(root)
+            persist_locked(SubagentShared { root: root.clone(), parent_sid: "chat", entries: [
+                SubagentEntry { id: "sa-1", external_task: "w1", state: .Working },
+                SubagentEntry { id: "sa-2", external_task: "w2", waiting: true },
+            ] })
+            let rows = load_subagent_entries(root, "chat")
+            assert rows.len() == 2u64
+            assert rows[0].state == .Working && !rows[0].thread_done
+            assert rows[1].state == .Stopped && rows[1].thread_done
+        }
+    }
 }

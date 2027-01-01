@@ -340,7 +340,7 @@ pub fn run_agent_tool(mut lp: Loop, call_id: str, args_json: str) -> tools.ToolR
         if found.state == .Done || found.state == .Failed || found.state == .Stopped {
             return agent_error("subagent ${id} is ${subagent_list_state(found.state)}; it cannot take a message")
         }
-        if !found.external_task.is_empty() {
+        if !found.external_task.is_empty() && !found.waiting {
             return agent_external_action(lp, found, "send", text, "message queued for ${id}")
         }
         let _ = subagent_send_message(sh, id.clone(), text)
@@ -358,7 +358,7 @@ pub fn run_agent_tool(mut lp: Loop, call_id: str, args_json: str) -> tools.ToolR
         if found.state == .Done || found.state == .Failed || found.state == .Stopped {
             return agent_ok("subagent ${id} is already ${subagent_list_state(found.state)}")
         }
-        if !found.external_task.is_empty() {
+        if !found.external_task.is_empty() && !found.waiting {
             return agent_external_action(lp, found, "stop", "", "stopped ${id}")
         }
         let was_queued = false
@@ -429,8 +429,10 @@ priv fn agent_start_external(mut lp: Loop, call_id: str, args_json: str, args: A
     let sh = lp.subagent_shared
     let model = wanted_model
     let reserved = std.sync.Shared.with_mutex<SubagentShared, Option<SubagentEntry>>(sh, { mut s =>
-        if s.shutting_down || s.active + subagent_live_external(s.entries) >= s.max_concurrent {
-            return .None
+        if s.shutting_down { return .None }
+        let in_line = s.active + subagent_live_external(s.entries) >= s.max_concurrent
+        for other in s.entries {
+            if other.waiting && !other.thread_done { in_line = true }
         }
         let n = s.next_id
         // The row knows the worker's id before the engine hears of it.
@@ -438,14 +440,23 @@ priv fn agent_start_external(mut lp: Loop, call_id: str, args_json: str, args: A
             id: "sa-${n}", name: "${harness}-${n}", kind: harness.clone(),
             model: if model.is_empty() { "default" } else { model.clone() }, task: task.clone(),
             external_task: "sa-worker-${std.sys.Clock.now()}-${n}", queued_ms: subagent_now_ms(), worktree: args.worktree,
+            waiting: in_line, activity: if in_line { "queued" } else { "" },
         }
         s.next_id += 1u64
         s.entries.push(row.clone())
         .Some(row)
     })
-    let .Some(row) = reserved else { return agent_error("subagent limit reached; wait for a worker to finish") }
-    let req = agents.LeadRequest { op: "start", task_id: row.external_task.clone(), agent: harness.clone(), model, text: task.clone(), read_only: !args.worktree }
-    let (ok, text) = orch_call_worker(bridge, req)
+    let .Some(row) = reserved else { return agent_error("the turn is ending; no more subagents can start") }
+    let folder = if args.worktree { "own worktree" } else { "shared folder, read-only" }
+    if row.waiting {
+        std.sync.Shared.with_mutex<SubagentShared, ()>(sh, { mut s =>
+            subagent_prune(mut s)
+            persist_locked(s)
+        })
+        subagent_emit(lp.sink.share(), sh)
+        return agent_ok("queued ${row.id} (${harness}, model ${row.model}, ${folder}). All places are taken; it starts by itself when one is free. Wait for it before you end your turn, or it is stopped.")
+    }
+    let (ok, text) = orch_call_worker(bridge, subagent_external_start(row, task))
     // A call given up on may still have reached the engine; keep that row.
     let taken = ok || orch_worker_taken(bridge, row.external_task.clone())
     std.sync.Shared.with_mutex<SubagentShared, ()>(sh, { mut s =>
@@ -461,7 +472,6 @@ priv fn agent_start_external(mut lp: Loop, call_id: str, args_json: str, args: A
     if !ok {
         return agent_error(if taken { "${text}; ${row.id} may still start, see agent list" } else { text })
     }
-    let folder = if args.worktree { "own worktree" } else { "shared folder, read-only" }
     agent_ok("started ${row.id} (${harness}, model ${row.model}, ${folder})")
 }
 
