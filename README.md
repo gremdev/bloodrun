@@ -75,13 +75,12 @@ without the screen.
 The manual is built into the program: type `/help`. Its source is in
 [`docs/`](docs/).
 
-## Working on the code
+## Contributing
 
-```sh
-blood check
-blood lint
-blood test
-```
+Bug reports and requests are welcome as
+[issues](https://github.com/gremdev/bloodrun/issues). Pull requests are not
+accepted for now. See [CONTRIBUTING.md](CONTRIBUTING.md). To report a security
+problem, follow [SECURITY.md](SECURITY.md) instead of opening an issue.
 
 ## What leaves your computer
 
