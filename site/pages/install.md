@@ -2,7 +2,7 @@
 
 **Bloodrun is at an early stage.** It is built with Blood, a language that is still in pre-alpha, so an update can change or break things. See the `tested` page for what has been tried.
 
-Bloodrun runs on macOS and Linux. It is one program with nothing else to install, apart from `curl` and `git`, which it uses for web requests and for worktrees.
+Bloodrun runs on macOS and Linux. There is nothing else to install, apart from `curl` and `git`, which it uses for web requests and for worktrees.
 
 ## With the install script
 
@@ -11,7 +11,7 @@ curl -fsSL https://bloodrun.dev/install.sh | sh
 bloodrun
 ```
 
-It downloads the program for your computer from GitHub, checks it against the published checksum and puts it in `~/.local/bin`. It asks for no password and changes nothing else. If your shell does not look in that folder, it tells you which line to add. You can [read the script](/install.sh) first.
+It downloads Bloodrun for your computer from GitHub and checks it against the published checksum. The program goes in `~/.local/bin`, and the files it needs to run your other agents in `~/.local/share/bloodrun`. It asks for no password and changes nothing else. If your shell does not look in that folder, it tells you which line to add. You can [read the script](/install.sh) first.
 
 There are downloads for macOS 14.4 or newer on Apple silicon, and for Linux on x86_64 processors with AVX2 (most made since 2013). You do not need Blood for these. To change what it does, set one of these in front of `sh`:
 

@@ -10593,6 +10593,33 @@ def test_folder_lock_released_after_exit(srv):
     print("PASS folder-lock-release")
 
 
+def test_other_agents_are_found(srv):
+    """A fresh start outside the project lists the agents that come with Bloodrun.
+    They are files next to the program, so this also checks the install."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, _ = make_env(td, srv.port, with_provider=True)
+        tools = os.path.join(td, "tools")
+        os.makedirs(tools)
+        for name in ("claude", "agy", "opencode", "pi"):
+            with open(os.path.join(tools, name), "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(tools, name), 0o755)
+        env["PATH"] = tools + os.pathsep + env["PATH"]
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, rows=40)
+        try:
+            assert p.wait_screen("m1", 5.0), p.screen_text()
+            p.send("/model\r")
+            for name in ("Claude Code", "Antigravity", "OpenCode", "Pi"):
+                assert p.wait_screen(name, 5.0), (name, p.screen_text())
+            p.send("\x1b")
+            assert p.wait_gone_screen("Antigravity", 3.0), p.screen_text()
+            p.send("/quit\r")
+            assert p.wait_exit(5.0) == 0
+        finally:
+            p.close()
+    print("PASS other-agents-are-found")
+
+
 def main():
     srv = LoopbackServer()
     only = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -10711,6 +10738,7 @@ def main():
         ("test_balance_error_message", test_balance_error_message),
         ("test_popups_never_stop_the_answer", test_popups_never_stop_the_answer),
         ("test_update_popup_and_command", test_update_popup_and_command),
+        ("test_other_agents_are_found", test_other_agents_are_found),
     ]
     if only == "--list":
         srv.close()

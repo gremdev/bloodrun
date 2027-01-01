@@ -33,7 +33,7 @@ Finish or stop running work first, then start the new version. A running Bloodru
 ## Uninstall
 
 1. Quit Bloodrun.
-2. Delete the program: `~/.local/bin/bloodrun`, or wherever you put it.
+2. Delete the program, `~/.local/bin/bloodrun`, and the folder `~/.local/share/bloodrun`. If you chose another folder, delete `bloodrun` and `connectors` in it.
 3. To remove your data too, delete `~/.bloodrun/`. This removes your settings, saved keys, agent sign-ins and every chat, and cannot be undone.
 
 On macOS, also remove Bloodrun Helper from Accessibility and Screen Recording in System Settings if you set up computer use.

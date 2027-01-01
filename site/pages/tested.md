@@ -13,8 +13,8 @@ Bloodrun is at an early stage. This page says what has been tried with the real 
 
 | What | How |
 |---|---|
-| The terminal app on macOS, Apple silicon | 2,066 automated tests and 114 tests that drive the real screen, last run on 2 January 2027 |
-| Linux x86_64 | The automated tests, on every change. The same 114 screen tests, in a Linux container on an Apple silicon Mac, last run on 2 January 2027 |
+| The terminal app on macOS, Apple silicon | 2,066 automated tests and 115 tests that drive the real screen, last run on 2 January 2027 |
+| Linux x86_64 | The automated tests, on every change. The same 115 screen tests, in a Linux container on an Apple silicon Mac, last run on 2 January 2027 |
 | Claude Code | With version 2.1.358 |
 | Antigravity | With version 1.6.4 |
 | OpenCode | With version 2.6.7 |

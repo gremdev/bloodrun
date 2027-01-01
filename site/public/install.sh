@@ -2,9 +2,10 @@
 # Installs Bloodrun, or updates it:
 #   curl -fsSL https://bloodrun.dev/install.sh | sh
 #
-# It downloads one program from GitHub, checks it against the published checksum
-# and puts it in ~/.local/bin. It never asks for a password and changes nothing
-# else. Optional settings:
+# It downloads Bloodrun from GitHub and checks it against the published checksum.
+# The program goes in ~/.local/bin, and the files it needs to run your other
+# agents in ~/.local/share/bloodrun/connectors. It never asks for a password and
+# changes nothing else. Optional settings:
 #   BLOODRUN_VERSION=v0.1.0      a certain version, instead of the newest
 #   BLOODRUN_BIN=/some/folder    another folder for the program
 
@@ -14,6 +15,7 @@ main() {
   repo=https://github.com/gremdev/bloodrun
   version=${BLOODRUN_VERSION:-latest}
   bin=${BLOODRUN_BIN:-$HOME/.local/bin}
+  bin=${bin%/}
 
   case "$(uname -s) $(uname -m)" in
     "Darwin arm64") name=bloodrun-macos-arm64 ;;
@@ -43,9 +45,22 @@ main() {
   got=${got%% *}
   if [ -z "$want" ] || [ "$want" != "$got" ]; then fail "The download does not match its checksum, so nothing was installed."; fi
 
-  tar -xzf "$tmp/$name.tar.gz" -C "$tmp" bloodrun
+  tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
   chmod 755 "$tmp/bloodrun"
   "$tmp/bloodrun" --version >/dev/null 2>&1 || fail "The program does not start on this computer, so nothing was installed. Please report it: $repo/issues"
+
+  # How to run each of the other agents. Bloodrun looks in both of these places.
+  case "$bin" in
+    */bin) agents=${bin%/bin}/share/bloodrun/connectors ;;
+    *) agents=$bin/connectors ;;
+  esac
+  for agent in "$tmp"/connectors/*/; do
+    [ -d "$agent" ] || continue # versions before 0.1.1 have none
+    to=$agents/$(basename "$agent")
+    mkdir -p "$agents"
+    rm -rf "$to.new" && cp -R "${agent%/}" "$to.new"
+    rm -rf "$to" && mv "$to.new" "$to"
+  done
 
   mkdir -p "$bin"
   # Copy next to the old program, then swap, so a running one is not disturbed.

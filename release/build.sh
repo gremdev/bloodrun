@@ -46,6 +46,8 @@ esac
 # The program contains parts of Blood, so its notices go along.
 blood_home=$(dirname "$(command -v blood)")/../default
 cp LICENSE "$tmp/LICENSE"
+# How to run each of the other agents; only files that are in git.
+git archive HEAD connectors | tar -xf - -C "$tmp"
 {
   echo "Bloodrun is built with Blood and contains parts of it. Blood's license and"
   echo "notices follow."
@@ -58,5 +60,5 @@ cp LICENSE "$tmp/LICENSE"
 # Without this, unpacking on Linux prints warnings about a Mac's file details.
 if [ "${host%% *}" = Darwin ]; then export COPYFILE_DISABLE=1; plain="--no-xattrs --no-mac-metadata"; else plain=; fi
 # shellcheck disable=SC2086
-tar $plain -czf "$out/$name.tar.gz" -C "$tmp" bloodrun LICENSE THIRD-PARTY-NOTICES.txt
+tar $plain -czf "$out/$name.tar.gz" -C "$tmp" bloodrun connectors LICENSE THIRD-PARTY-NOTICES.txt
 echo "Built $out/$name.tar.gz"
