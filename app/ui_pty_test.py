@@ -6083,7 +6083,7 @@ def test_chat_opens_in_its_own_folder(srv):
             if p.wait_screen("Run this command?", 3.0):
                 assert "ownfolder" in p.screen_text(), p.screen_text()
                 time.sleep(0.4)
-                p.send("y")
+                p.send("y\r")
             assert p.wait_screen("FOLDER_REPLY", 10.0), p.screen_text()
             sent = json.dumps([b for _, b in route_srv.seen][-3:])
             assert os.path.realpath(own) in sent, sent[-1500:]
@@ -9818,7 +9818,9 @@ def test_subagents_extra_headless_rules(srv):
             assert not os.path.exists(os.path.join(proj, "hacked.txt"))
             subs = [b for _, b in route.seen if _main_or_sub(b) == "sub"]
             assert len(subs) >= 2 and "denied" in json.dumps(subs[-1].get("messages", [])), json.dumps(subs[-1])[-800:]
-            assert "hello.txt" in json.dumps(subs[-1].get("messages", []))
+            # Without the read-only sandbox, which only macOS has, even ls is refused.
+            listed = "hello.txt" in json.dumps(subs[-1].get("messages", []))
+            assert listed == (sys.platform == "darwin"), json.dumps(subs[-1])[-800:]
     finally:
         route.close()
 
