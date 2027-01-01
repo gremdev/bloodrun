@@ -13,8 +13,8 @@ Bloodrun is at an early stage. This page says what has been tried with the real 
 
 | What | How |
 |---|---|
-| The terminal app on macOS, Apple silicon | 2,057 automated tests and 113 tests that drive the real screen, last run on 1 January 2027 |
-| Linux x86_64 | The automated tests, on every change |
+| The terminal app on macOS, Apple silicon | 2,066 automated tests and 114 tests that drive the real screen, last run on 2 January 2027 |
+| Linux x86_64 | The automated tests, on every change. The same 114 screen tests, in a Linux container on an Apple silicon Mac, last run on 2 January 2027 |
 | Claude Code | With version 2.1.358 |
 | Antigravity | With version 1.6.4 |
 | OpenCode | With version 2.6.7 |
@@ -27,7 +27,7 @@ Bloodrun is at an early stage. This page says what has been tried with the real 
 |---|---|
 | Codex | Never run with the real program. Switched off until it is. |
 | Other ACP agents you connect yourself | Only the first handshake is checked. They show as "Custom (not tested by us)". |
-| The full screen on Linux | The screen tests have not been run there. |
+| The full screen on a PC with an Intel or AMD processor | The Linux screen tests have only been run in a container on a Mac, which translates the program. |
 | macOS 14 | Bloodrun is built for 14.4 and newer, but has only been run on newer versions. |
 | Macs with an Intel processor | Never built or run. |
 
