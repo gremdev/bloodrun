@@ -6067,12 +6067,18 @@ def test_chat_history_edges(srv):
         p.send("\r")
         assert p.wait_screen("belongs to another folder", 5.0), p.screen_text()
         other_screen = p.screen_text()
-        assert "proj2" in other_screen and "Open here" in other_screen, other_screen
+        assert "Open in proj2" in other_screen and "Open here" in other_screen, other_screen
         p.send("n")
         p.drain(0.15)
         assert "belongs to another folder" not in p.screen_text(), p.screen_text()
         p.send("\r")
         assert p.wait_screen("belongs to another folder", 5.0), p.screen_text()
+        # Enter picks the chat's folder; when it is gone the question stays.
+        os.rename(proj2, proj2 + "-away")
+        p.send("\r")
+        assert p.wait_screen("no longer exists", 5.0), p.screen_text()
+        assert "Open here" in p.screen_text(), p.screen_text()
+        os.rename(proj2 + "-away", proj2)
         p.send("y")
         assert p.wait_screen("OTHER_REPLY", 5.0), p.screen_text()
         p.drain(0.2)
