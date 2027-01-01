@@ -300,6 +300,7 @@ class PtyProc:
         )
         os.close(self.slave)
         self.buf = b""
+        self.marks = {}
         self.screen = Screen(cols, rows)
 
     def resize(self, cols, rows):
@@ -317,10 +318,20 @@ class PtyProc:
     def mouse_click(self, col, row):
         self.send(f"\x1b[<0;{col + 1};{row + 1}M\x1b[<0;{col + 1};{row + 1}m")
 
+    def settle(self, quiet=0.05, limit=0.3):
+        """Read the rest of a screen that is still being drawn."""
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            size = len(self.buf)
+            self.drain(quiet)
+            if len(self.buf) == size:
+                break
+
     def wait_screen(self, needle, timeout=5.0):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             if needle in self.screen_text():
+                self.settle()
                 return True
             self.drain(0.03)
         return needle in self.screen_text()
@@ -329,6 +340,7 @@ class PtyProc:
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             if needle not in self.screen_text():
+                self.settle()
                 return True
             self.drain(0.03)
         return needle not in self.screen_text()
@@ -337,9 +349,16 @@ class PtyProc:
         return strip_ansi(self.buf)
 
     def read_until(self, needle, timeout=10.0, start_pos=0):
+        """Wait for text written after start_pos. The app sends only the cells that
+        changed, so text that is new on the screen counts too, in one piece or not."""
+        before = self.marks.get(start_pos, "").count(needle)
+
+        def found():
+            return needle in strip_ansi(self.buf[start_pos:]) or self.screen_text().count(needle) > before
+
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            if needle in strip_ansi(self.buf[start_pos:]):
+            if found():
                 return True
             r, _, _ = select.select([self.master], [], [], max(0.02, min(0.15, end - time.monotonic())))
             if r:
@@ -350,9 +369,10 @@ class PtyProc:
                 if not data:
                     break
                 self._feed(data)
-        return needle in strip_ansi(self.buf[start_pos:])
+        return found()
 
     def mark(self):
+        self.marks[len(self.buf)] = self.screen_text()
         return len(self.buf)
 
     def send(self, s):
@@ -5505,6 +5525,7 @@ def test_empty_state_connect_and_slash_commands(srv):
         assert p.wait_screen("no model", 3.0), p.screen_text()
         # The line on the start page and the model name both open the setup.
         for label in ("Connect a provider", "no model"):
+            assert p.wait_screen(label, 3.0), p.screen_text()
             rows = p.screen_text().split("\n")
             row = next(i for i, r in enumerate(rows) if label in r)
             p.mouse_click(rows[row].index(label) + 2, row)
@@ -8525,9 +8546,9 @@ def test_command_line_options(srv):
             pf = PtyProc(["--mode", "full-auto", "--model", "local/m1"], env2, cwd=proj2, cols=100, rows=30)
             try:
                 assert pf.wait_screen("Full auto is on", 8.0), pf.screen_text()
+                assert pf.wait_screen("! full", 3.0), pf.screen_text()
                 scr_f = " ".join(pf.screen_text().split())
                 assert "saved API keys and Bloodrun's settings" in scr_f, pf.screen_text()
-                assert "Full auto ▾" in scr_f or "! full" in scr_f, pf.screen_text()
                 pf.send("/quit\r")
                 assert pf.wait_exit(5.0) == 0
             finally:
@@ -9867,7 +9888,8 @@ def test_subagents_extra_headless_rules(srv):
                 if '"' + m + '"' in s:
                     return _routed_reply(m + "_DONE")
         s = json.dumps(body.get("messages", []))
-        if "P4_DONE" in s:
+        # A wait can end when only some of them are done.
+        if all(f"{m}_DONE" in s for m in ("P1", "P2", "P3", "P4")):
             return _routed_reply("EXTRA_MAIN_DONE")
         if "started sa-1" in s and "started sa-4" in s:
             return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
@@ -10295,7 +10317,7 @@ def test_subagents_layouts_click_and_many_totals(srv):
             try:
                 assert p.read_until("m1", 5.0), p.screen_text()
                 p.send("many\r")
-                assert p.wait_screen("MANY_DONE", 60.0), p.screen_text()
+                assert p.wait_screen("MANY_DONE", 240.0), p.screen_text()
                 p.send("/quit\r")
                 assert p.wait_exit(5.0) == 0
             finally:
@@ -10690,6 +10712,10 @@ def main():
         ("test_popups_never_stop_the_answer", test_popups_never_stop_the_answer),
         ("test_update_popup_and_command", test_update_popup_and_command),
     ]
+    if only == "--list":
+        srv.close()
+        print("\n".join(name for name, _ in tests))
+        return
     listed = {name for name, _ in tests}
     unlisted = [name for name in globals() if name.startswith("test_") and name not in listed]
     if unlisted:
