@@ -2561,6 +2561,8 @@ def test_approval_click_guard(srv):
         p.send("go\r")
         assert p.wait_screen("Run this command?", 8.0), p.screen_text()
         assert wait_seen(srv, base + 1, 5.0, p), "tool request did not arrive"
+        # The box can arrive in two parts, so wait for its last row too.
+        assert p.wait_screen("Allow  y", 2.0), p.screen_text()
         # The box says where the command starts; the last folder name always shows.
         assert any("Run this command?" in l or l.lstrip("│ ").startswith("in ") for l in p.screen_text().splitlines()
                    if "/" + os.path.basename(proj) in l), f"No folder in the question:\n{p.screen_text()}"
