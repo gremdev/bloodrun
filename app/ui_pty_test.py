@@ -2886,6 +2886,13 @@ def test_models_change_later_and_switcher(srv):
         scr = p.screen_text()
         assert "m-one" in scr and "m-two" in scr and "Add or edit providers" in scr, scr
         assert "__add_provider__" not in scr, scr
+        p.send("\x01")  # ctrl+a, always shown at the bottom
+        assert p.wait_screen("Choose the models shown by /model", 4.0), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Choose the models shown by /model", 3.0), p.screen_text()
+        p.drain(1.5)  # an Esc right after a closed popup does not count
+        p.send("\x0c")
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
         p.send("add")
         p.drain(0.2)
         p.send("\r")
