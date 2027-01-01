@@ -9640,6 +9640,43 @@ def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
     print("PASS subagents-screen-tree-workers-agents-approval-undo-reopen")
 
 
+def test_reload_keeps_subagents_at_once(srv):
+    """The number of subagents at once set in a chat survives /reload."""
+    def h(body):
+        if _main_or_sub(body) != "main":
+            return _routed_reply("TITLE")
+        s = json.dumps(body.get("messages", []))
+        if "max_concurrent set to 6" not in s:
+            return _routed_reply(calls=[("c1", "agent", {"action": "config", "max_concurrent": 6})])
+        if "second" not in s:
+            return _routed_reply("FIRST_DONE")
+        if "max_concurrent is " not in s:
+            return _routed_reply(calls=[("c2", "agent", {"action": "config"})])
+        return _routed_reply("SECOND_DONE")
+    route = RouteServer(h)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, _ = make_env(td, route.port, with_provider=True)
+            p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
+            try:
+                assert p.read_until("m1", 5.0), p.screen_text()
+                p.send("first\r")
+                assert p.wait_screen("FIRST_DONE", 10.0), p.screen_text()
+                assert p.wait_screen("● ready", 5.0), p.screen_text()
+                p.send("/reload\r")
+                assert p.wait_screen("Reloaded", 8.0), p.screen_text()
+                p.send("second\r")
+                assert p.wait_screen("SECOND_DONE", 10.0), p.screen_text()
+                last = json.dumps(route.seen[-1][1])
+                assert "max_concurrent is 6" in json.dumps([b for _, b in route.seen]), last[-800:]
+                p.send("/quit\r")
+                assert p.wait_exit(5.0) == 0
+            finally:
+                p.close()
+    finally:
+        route.close()
+
+
 def test_subagents_extra_headless_rules(srv):
     # Part 1: default chat model, per-call model override, tools: [] and work tool set.
     def h1(body):
@@ -10453,6 +10490,7 @@ def main():
         ("test_subagents_fake_server_rules", test_subagents_fake_server_rules),
         ("test_subagents_custom_files_model_and_prompt", test_subagents_custom_files_model_and_prompt),
         ("test_subagents_screen_tree_workers_agents_approval_undo_reopen", test_subagents_screen_tree_workers_agents_approval_undo_reopen),
+        ("test_reload_keeps_subagents_at_once", test_reload_keeps_subagents_at_once),
         ("test_subagents_extra_headless_rules", test_subagents_extra_headless_rules),
         ("test_subagents_concurrent_approvals_and_mode_change", test_subagents_concurrent_approvals_and_mode_change),
         ("test_subagents_layouts_click_and_many_totals", test_subagents_layouts_click_and_many_totals),
