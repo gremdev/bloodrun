@@ -64,10 +64,11 @@ pub fn lt_open_server(d: LtDir, tasks: Vec<TaskSpec>) -> LeadServer needs { std.
     LeadServer.start(lt_server_cfg(d, tasks))?
 }
 
-// --- Plain-fd test client handles ---------------------------------------------
+// --- Test client handles ---------------------------------------------
 
-pub struct LtClient {
-    pub raw_fd: i32
+/// A client connection. Destroy it when done, usually with `defer`.
+pub linear struct LtClient {
+    pub fd: Option<std.os.Fd>
     pub out: std.bytes.Bytes
     pub out_sent: u64
     pub input: std.bytes.Bytes
@@ -77,37 +78,39 @@ pub struct LtClient {
     pub reply: LeadResponse
 }
 
-fn lt_close_raw_slot(mut c: LtClient) needs { std.sys.Fs } {
-    if c.raw_fd >= 0 {
-        let fd = std.os.from_raw(c.raw_fd)
-        std.sys.Fs.close_quiet(move fd)
-        c.raw_fd = -1
+fn lt_close_slot(move slot: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move slot {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {},
     }
-    c.closed = true
 }
 
 pub fn lt_client_close_one(mut c: LtClient) needs { std.sys.Fs } {
-    lt_close_raw_slot(mut c)
+    let slot: Option<std.os.Fd> = std.Option.take(mut c.fd)
+    lt_close_slot(move slot)
+    c.closed = true
 }
 
 pub fn lt_destroy_client(move c: LtClient) needs { std.sys.Fs } {
-    let mut_c = c
-    lt_close_raw_slot(mut mut_c)
-    let LtClient { raw_fd: _, out: _, out_sent: _, input: _, closed: _, done: _, parse_ok: _, reply: _ } = move mut_c
+    let LtClient { fd, .. } = move c
+    lt_close_slot(move fd)
+}
+
+pub fn lt_destroy_clients(move clients: Vec<LtClient>) needs { std.sys.Fs } {
+    Vec.drain_with(move clients) { move c => lt_destroy_client(move c) }
 }
 
 pub fn lt_open_client(sock_path: str, bytes_to_send: std.bytes.Bytes) -> LtClient needs { std.sys.Unix, std.sys.Net } {
     let dummy_r = LeadResponse { ok: false, code: 1, text: "" }
     let fd = std.sys.Unix.connect(sock_path) catch {
-        std.sys.IoError { .. } => return LtClient { raw_fd: -1, out: std.bytes.Bytes.new(), out_sent: 0, input: std.bytes.Bytes.new(), closed: true, done: false, parse_ok: false, reply: dummy_r },
+        std.sys.IoError { .. } => return LtClient { fd: .None, out: std.bytes.Bytes.new(), out_sent: 0, input: std.bytes.Bytes.new(), closed: true, done: false, parse_ok: false, reply: dummy_r },
     }
     let sb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
     match move sb {
         .Ok(_) => {},
         .Err(_) => {},
     }
-    let raw = std.os.into_raw(move fd)
-    LtClient { raw_fd: raw, out: bytes_to_send.clone(), out_sent: 0, input: std.bytes.Bytes.new(), closed: false, done: false, parse_ok: false, reply: dummy_r }
+    LtClient { fd: .Some(fd), out: bytes_to_send.clone(), out_sent: 0, input: std.bytes.Bytes.new(), closed: false, done: false, parse_ok: false, reply: dummy_r }
 }
 
 pub fn lt_client_for_req(sock_path: str, req: LeadRequest) -> LtClient needs { std.sys.Unix, std.sys.Net } {
@@ -141,14 +144,15 @@ fn lt_try_finish_reply(mut c: LtClient) {
 
 /// Sends without reading, for clients that deliberately abandon their reply.
 pub fn lt_client_send_only(mut c: LtClient) needs { std.sys.Net, std.sys.Fs } {
-    if c.raw_fd < 0 || c.out_sent >= c.out.len() { return }
-    let fd = std.os.from_raw(c.raw_fd)
-    let sr: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, c.out, c.out_sent)
-    let _ = std.os.into_raw(move fd)
+    if c.out_sent >= c.out.len() { return }
+    let sr: Result<u64, std.sys.IoError> = match c.fd {
+        .Some(fd) => try std.sys.Net.send_from(fd, c.out, c.out_sent),
+        .None => return,
+    }
     match move sr {
         .Ok(n) => { c.out_sent += n }
         .Err(e) => {
-            if e.kind != std.sys.IoKind.WouldBlock { lt_close_raw_slot(mut c) }
+            if e.kind != std.sys.IoKind.WouldBlock { lt_client_close_one(mut c) }
         },
     }
 }
@@ -156,20 +160,21 @@ pub fn lt_client_send_only(mut c: LtClient) needs { std.sys.Net, std.sys.Fs } {
 /// One non-blocking pump step on a test client handle.
 pub fn lt_client_pump(mut c: LtClient) needs { std.sys.Net, std.sys.Fs } {
     if c.done { lt_try_finish_reply(mut c); return }
-    if c.raw_fd < 0 {
+    if c.fd.is_none() {
         c.closed = true
         lt_try_finish_reply(mut c)
         return
     }
     if c.out_sent < c.out.len() {
-        let fd1 = std.os.from_raw(c.raw_fd)
-        let sr: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd1, c.out, c.out_sent)
-        let _ = std.os.into_raw(move fd1)
+        let sr: Result<u64, std.sys.IoError> = match c.fd {
+            .Some(fd) => try std.sys.Net.send_from(fd, c.out, c.out_sent),
+            .None => return,
+        }
         match move sr {
             .Ok(n) => { c.out_sent += n }
             .Err(e) => {
                 if e.kind != std.sys.IoKind.WouldBlock {
-                    lt_close_raw_slot(mut c)
+                    lt_client_close_one(mut c)
                     c.done = true
                     lt_try_finish_reply(mut c)
                     return
@@ -177,21 +182,21 @@ pub fn lt_client_pump(mut c: LtClient) needs { std.sys.Net, std.sys.Fs } {
             },
         }
     }
-    if c.raw_fd < 0 { c.done = true; return }
-    let fd2 = std.os.from_raw(c.raw_fd)
-    let rr: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd2, mut c.input, 65_536u64)
-    let _ = std.os.into_raw(move fd2)
+    let rr: Result<u64, std.sys.IoError> = match c.fd {
+        .Some(fd) => try std.sys.Net.recv_upto(fd, mut c.input, 65_536u64),
+        .None => { c.done = true; return },
+    }
     match move rr {
         .Ok(n) => {
             lt_try_finish_reply(mut c)
             if n == 0u64 {
-                lt_close_raw_slot(mut c)
+                lt_client_close_one(mut c)
                 c.done = true
             }
         }
         .Err(e) => {
             if e.kind != std.sys.IoKind.WouldBlock {
-                lt_close_raw_slot(mut c)
+                lt_client_close_one(mut c)
                 c.done = true
             }
         },
@@ -277,15 +282,15 @@ pub fn lt_bytes_contain(hay: [u8], needle: [u8]) -> bool {
 
 pub fn lt_raw_roundtrip(mut srv: LeadServer, mut clk: LtClock, mut world: LtWorld, bytes_to_send: std.bytes.Bytes, max_rounds: u64) -> LtClient needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Clock } fails { TaskFail } {
     let sock = srv.socket_path()
-    let c0 = lt_open_client(sock, bytes_to_send)
-    let c = c0
+    let c = lt_open_client(sock, bytes_to_send)
+    errdefer lt_destroy_client(move c)
     for _r in 0..max_rounds {
         lt_pump_all(mut srv, mut clk, mut world)?
         lt_client_pump(mut c)
         if c.done { break }
         std.time.sleep(std.time.millis(1))
     }
-    lt_close_raw_slot(mut c)
+    lt_client_close_one(mut c)
     return c
 }
 
