@@ -8220,6 +8220,23 @@ def test_one_shot_reads_piped_text(srv):
     print("PASS one-shot-reads-piped-text")
 
 
+def test_long_user_message_is_not_cut(srv):
+    # Text without spaces fills each line to its last column.
+    long = "".join(f"{i:03d}" for i in range(100, 250))
+    for extra in ([], ["--zen"]):
+        for cols in (80, 97, 140):
+            with tempfile.TemporaryDirectory() as td:
+                env, proj, _ = make_env(td, srv.port, with_provider=True)
+                srv.set_script([("fast", reply("CUT_OK"))])
+                p = PtyProc(["-m", "local/m1", *extra, long], env, cwd=proj, cols=cols, rows=60)
+                try:
+                    assert p.wait_screen("CUT_OK", 8.0), p.screen_text()
+                    shown = "".join(re.findall(r"\d{40,}…?", p.screen_text()))
+                    assert len(shown) > 300 and long.startswith(shown), (extra, cols, shown)
+                finally:
+                    p.close()
+
+
 def test_command_line_options(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=True)
@@ -10245,6 +10262,7 @@ def main():
         ("test_env_key_fallback_typed_ref_and_damaged_keys", test_env_key_fallback_typed_ref_and_damaged_keys),
         ("test_question_tool_flow_and_copy", test_question_tool_flow_and_copy),
         ("test_one_shot_reads_piped_text", test_one_shot_reads_piped_text),
+        ("test_long_user_message_is_not_cut", test_long_user_message_is_not_cut),
         ("test_command_line_options", test_command_line_options),
         ("test_trust_only_what_was_shown", test_trust_only_what_was_shown),
         ("test_saying_no_to_a_folder_is_remembered", test_saying_no_to_a_folder_is_remembered),
@@ -10270,6 +10288,9 @@ def main():
         ("test_balance_error_message", test_balance_error_message),
         ("test_popups_never_stop_the_answer", test_popups_never_stop_the_answer),
     ]
+    if only and not any(only in name for name, _ in tests):
+        srv.close()
+        sys.exit(f"no test named {only}")
     try:
         failed = []
         for name, fn in tests:
