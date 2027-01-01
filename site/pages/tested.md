@@ -1,0 +1,39 @@
+# What is tested
+
+Bloodrun is at an early stage. This page says what has been tried with the real thing, and what is built but has not.
+
+## What early stage means
+
+- Settings, commands and saved chats can still change between versions.
+- Bloodrun is built with Blood, which is in pre-alpha. Blood says it "will change a lot, with no backward compatibility before 1.0". Each Bloodrun version is built with one exact Blood version, currently 0.0.30.
+- Blood's own cryptography has not been audited. The `privacy` page says what Bloodrun uses for web requests.
+- Use it on projects you keep in git, so you can undo a change you don't want.
+
+## Tested
+
+| What | How |
+|---|---|
+| The terminal app on macOS, Apple silicon | 2,057 automated tests and 113 tests that drive the real screen, last run on 1 January 2027 |
+| Linux x86_64 | The automated tests, on every change |
+| Claude Code | With version 2.1.358 |
+| Antigravity | With version 1.6.4 |
+| OpenCode | With version 2.6.7 |
+| Pi | With version 1.12.0 |
+| Computer use | On macOS, Apple silicon |
+
+## Built, not tested yet
+
+| What | State |
+|---|---|
+| Codex | Never run with the real program. Switched off until it is. |
+| Other ACP agents you connect yourself | Only the first handshake is checked. They show as "Custom (not tested by us)". |
+| The full screen on Linux | The screen tests have not been run there. |
+| Macs with an Intel processor | Never built or run. |
+
+If you try one of these, `bloodrun report` prints the details worth adding to an issue.
+
+## Not available
+
+- Windows.
+- Computer use on Linux.
+- A read-only sandbox on Linux, so commands that only read ask first there.
