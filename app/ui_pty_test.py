@@ -300,6 +300,11 @@ class PtyProc:
         self.buf = b""
         self.screen = Screen(cols, rows)
 
+    def resize(self, cols, rows):
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.screen = Screen(cols, rows)
+        os.killpg(self.proc.pid, signal.SIGWINCH)
+
     def _feed(self, data):
         self.buf += data
         self.screen.feed(data)
@@ -782,6 +787,18 @@ def rewrite_m2_context(env, value=5):
     open(path, "w").write(txt)
 
 
+def open_finished_agents(p):
+    """Open the details above the message box and unfold the finished agents."""
+    p.send("\x12")
+    assert p.wait_screen(" finished", 3.0) and p.wait_screen("close ^r", 3.0), p.screen_text()
+    fold = None
+    for i, line in enumerate(p.screen.lines()):
+        if "▸" in line and line.rstrip().endswith("finished"):
+            fold = (i, line.index("finished"))
+    assert fold is not None, p.screen_text()
+    p.mouse_click(fold[1], fold[0])
+
+
 def test_hover_follows_mouse(srv):
     """Mouse moves change the hovered row without a click, and moves inside one row write nothing."""
     def move(col, row):
@@ -872,13 +889,18 @@ def test_hover_follows_mouse(srv):
             move_and_bytes(p, 5, 1)
             assert p.screen.bg[new_row][new_col + 1] != ("rgb", 35, 26, 29), p.screen.bg[new_row][new_col + 1]
 
-            # A side panel worker row follows the mouse too.
-            prow, pcol = find_row(p, "w1", lambda line: line.rstrip().endswith("run │") or " run " in line)
+            # An agent's row in the details above the message box follows the mouse too.
+            p.send("\x12")
+            assert p.wait_screen("close ^r", 3.0), p.screen_text()
+            p.drain(0.2)
+            prow, pcol = find_row(p, "● w1")
             out = move_and_bytes(p, pcol + 1, prow)
             assert hover in out, (out, p.screen_text())
             out = move_and_bytes(p, 5, 1)
             assert b"48;2;20;17;19" in out or b"48;2;14;12;13" in out or normal in out, (out, p.screen_text())
             assert p.screen.bg[prow][pcol + 1] != ("rgb", 35, 26, 29), p.screen.bg[prow][pcol + 1]
+            p.send("\x12")
+            assert p.wait_screen("open ^r", 3.0), p.screen_text()
 
             # A click leaves no hover colour behind after the pointer moves away.
             trow, tcol = find_row(p, "hover_file.txt")
@@ -4285,8 +4307,8 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
                 grp_row = idx + 1
                 break
         assert grp_row is not None, f"Could not locate group row:\n{folded}"
-        # SGR mouse press + release at col 5, grp_row
-        p.send(f"\x1b[<0;5;{grp_row}M\x1b[<0;5;{grp_row}m")
+        # The chat is centered in the whole width, so click on the row itself.
+        p.mouse_click(rows[grp_row - 1].index("5 c"), grp_row - 1)
         assert p.wait_screen("▾ 5 calls · 5 cmd", 4.0) or p.wait_screen("▾ ran 5 commands", 1.0), f"Group did not open:\n{p.screen_text()}"
         p.drain(0.25)
         opened = p.screen_text()
@@ -4296,8 +4318,8 @@ def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
         print(opened)
 
         # Click again to close
-        grp_row = next(i for i, l in enumerate(p.screen_text().splitlines()) if "▾ 5 calls · 5 cmd" in l or "▾ ran 5 commands" in l) + 1
-        p.send(f"\x1b[<0;5;{grp_row}M\x1b[<0;5;{grp_row}m")
+        grp_row = next(i for i, l in enumerate(p.screen_text().splitlines()) if "▾ 5 calls · 5 cmd" in l or "▾ ran 5 commands" in l)
+        p.mouse_click(rows[grp_row].index("5 c"), grp_row)
         assert p.wait_screen("▸ 5 calls · 5 cmd", 4.0) or p.wait_screen("▸ ran 5 commands", 1.0), f"Group did not close:\n{p.screen_text()}"
 
         # Turn 2: wait for live running row (cat notes.txt +1 more) while earlier group is visible
@@ -4676,22 +4698,21 @@ def test_todo_strip_and_env_prefix(srv):
         assert wait_seen(srv, base + 2, 5.0, p), "missing plan requests"
         assert p.wait_screen("1/3", 4.0), f"Todo missing:\n{p.screen_text()}"
         scr = p.screen_text()
-        # At 80x24 the compact to-do strip shows above the message box.
-        assert "^b list" in scr and "Write the fix" in scr, f"Todo strip missing:\n{scr}"
-        assert "Run the tests" not in scr, f"Todo strip not compact:\n{scr}"
+        # One line above the message box tells the current step.
+        assert "open ^r" in scr and "Write the fix" in scr, f"Work line missing:\n{scr}"
+        assert "Run the tests" not in scr, f"Work line not compact:\n{scr}"
         pos = p.screen.find("1/3")
         assert pos is not None, p.screen_text()
         p.mouse_click(pos[1] + 2, pos[0])
-        assert p.wait_screen("^b hide", 4.0), f"Click did not open todo list:\n{p.screen_text()}"
+        assert p.wait_screen("close ^r", 4.0), f"Click did not open the to-do list:\n{p.screen_text()}"
         scr2 = p.screen_text()
         for text in ("Read the code", "Write the fix", "Run the tests"):
             assert text in scr2, f"Item missing from open todo list:\n{scr2}"
-        # Clicking the header folds it again.
+        # Clicking the line closes it again.
         pos2 = p.screen.find("1/3")
         assert pos2 is not None, p.screen_text()
         p.mouse_click(pos2[1] + 2, pos2[0])
-        assert p.wait_gone_screen("^b hide", 4.0), f"Click did not fold todo list:\n{p.screen_text()}"
-        assert p.wait_screen("^b list", 3.0), p.screen_text()
+        assert p.wait_gone_screen("close ^r", 4.0), f"Click did not close the to-do list:\n{p.screen_text()}"
         p.drain(0.2)
         # The frozen system prefix carries the environment block and project checks.
         first_raw = srv.seen[base][1]
@@ -4720,17 +4741,16 @@ def test_todo_strip_and_env_prefix(srv):
         p2.send("continue\r")
         assert p2.read_until("REOPENED_OK", 10.0, start_pos=m2), p2.screen_text()
         assert wait_seen(srv, base + 3, 5.0, p2), "missing reopened request"
-        assert p2.wait_screen("TODO", 4.0), f"Todo card not restored:\n{p2.screen_text()}"
+        assert p2.wait_screen("1/3", 4.0), f"To-do list not restored:\n{p2.screen_text()}"
         assert "Write the fix" in p2.screen_text(), p2.screen_text()
-        assert "^b list" not in p2.screen_text(), f"To-do strip shown beside the rail:\n{p2.screen_text()}"
         prefix2 = _prefix_bytes(srv.seen[base + 2][1])
         assert prefix2 == prefix1, "Reopen changed the frozen system/tools prefix"
         assert _tool_names(srv.seen[base + 2][1]) == tools_first
-        # Finishing every item folds the strip away.
+        # Finishing every item leaves only the total.
         m3 = p2.mark()
         p2.send("finish\r")
         assert p2.read_until("ALL_DONE", 10.0, start_pos=m3), p2.screen_text()
-        assert p2.wait_gone_screen("◐ Write the fix", 4.0), f"Todo card stayed when all done:\n{p2.screen_text()}"
+        assert p2.wait_screen("3 tasks done", 4.0) and "◐ Write the fix" not in p2.screen_text(), f"The step stayed when all done:\n{p2.screen_text()}"
         p2.send("/quit\r")
         rc2 = p2.wait_exit(5.0)
         p2.close()
@@ -5910,6 +5930,64 @@ def test_chat_history_sessions(srv):
         print("PASS history-cli-resume")
 
 
+def test_work_line_details_and_pinned_panel(srv):
+    """One line tells the work, ctrl+r opens it, and a pinned panel is remembered and steps aside when narrow."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port)
+        items = [{"text": "Read the code", "status": "done"}, {"text": "Fix the bug", "status": "active"}, {"text": "Run the tests", "status": "pending"}]
+        srv.set_script([
+            ("fast", reply(calls=[("c1", "todo", {"items": items})])),
+            ("fast", reply("PLANNED_OK")),
+        ])
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=36)
+        assert p.read_until("m1", 5.0), p.screen_text()
+        p.drain(0.3)
+        assert "open ^r" not in p.screen_text(), p.screen_text()
+        p.send("plan\r")
+        assert p.wait_screen("PLANNED_OK", 8.0), p.screen_text()
+        assert p.wait_screen("open ^r", 3.0), p.screen_text()
+        scr = p.screen_text()
+        assert "◐ Fix the bug" in scr and "1/3" in scr and "TASKS" not in scr, scr
+        p.send("\x12")
+        assert p.wait_screen("pin to side", 3.0), p.screen_text()
+        assert "Run the tests" in p.screen_text(), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("pin to side", 3.0), p.screen_text()
+        p.send("\x12")
+        assert p.wait_screen("pin to side", 3.0), p.screen_text()
+        pos = p.screen.find("pin to side")
+        p.mouse_click(pos[1] + 2, pos[0])
+        assert p.wait_screen("unpin ^r", 3.0), p.screen_text()
+        scr = p.screen_text()
+        assert "TASKS" in scr and "Run the tests" in scr and "open ^r" not in scr, scr
+        assert "pin_panel = true" in open(_cfg_path(env)).read()
+        # Narrow: back to the line. Wide again: the panel returns.
+        p.resize(90, 36)
+        assert p.wait_screen("open ^r", 4.0), p.screen_text()
+        assert "unpin ^r" not in p.screen_text(), p.screen_text()
+        p.resize(120, 36)
+        assert p.wait_screen("unpin ^r", 4.0), p.screen_text()
+        sid = os.path.basename(glob.glob(os.path.join(data_dir, "sessions", "*.jsonl"))[0])[:-6]
+        p.send("/quit\r")
+        assert p.wait_exit(5.0) == 0
+        p.close()
+        # The next start remembers it, and unpinning is remembered too.
+        p2 = PtyProc(["--session", sid, "--model", "local/m1"], env, cwd=proj, cols=120, rows=36)
+        assert p2.wait_screen("unpin ^r", 6.0), p2.screen_text()
+        p2.send("\x12")
+        assert p2.wait_screen("open ^r", 3.0), p2.screen_text()
+        assert "pin_panel = false" in open(_cfg_path(env)).read()
+        p2.send("/rail\r")
+        assert p2.wait_screen("unpin ^r", 3.0), p2.screen_text()
+        # The message box grows with its text.
+        top = p2.screen.find("❯")[0]
+        p2.send("\x1b[200~one\ntwo\nthree\x1b[201~")
+        assert p2.wait_screen("three", 3.0), p2.screen_text()
+        assert p2.screen.find("❯ one")[0] == top - 2, p2.screen_text()
+        p2.close()
+    print("PASS work-line-details-and-pinned-panel")
+
+
 def test_chat_history_keeps_undo_and_todo(srv):
     """A reopened chat shows what the user left: undone answers stay undone, its to-do list is its own."""
     with tempfile.TemporaryDirectory() as td:
@@ -5924,7 +6002,7 @@ def test_chat_history_keeps_undo_and_todo(srv):
         assert p.read_until("m1", 5.0), p.screen_text()
         p.send("plan the work\r")
         assert p.wait_screen("KEPT_ANSWER", 8.0), p.screen_text()
-        assert p.wait_screen("TODO", 3.0), p.screen_text()
+        assert p.wait_screen("◐ Fix the bug", 3.0), p.screen_text()
         p.send("one more thing\r")
         assert p.wait_screen("TAKEN_BACK_ANSWER", 8.0), p.screen_text()
         p.drain(0.2)
@@ -5936,7 +6014,7 @@ def test_chat_history_keeps_undo_and_todo(srv):
         p.send("/new\r")
         assert p.wait_screen("new session", 5.0), p.screen_text()
         p.drain(0.3)
-        assert "TODO" not in p.screen_text(), f"The new chat shows the old to-do list:\n{p.screen_text()}"
+        assert "Fix the bug" not in p.screen_text(), f"The new chat shows the old to-do list:\n{p.screen_text()}"
         p.send("/sessions\r")
         assert p.wait_screen("Chat history", 5.0), p.screen_text()
         p.drain(0.2)
@@ -5945,7 +6023,7 @@ def test_chat_history_keeps_undo_and_todo(srv):
         p.drain(0.3)
         now = p.screen_text()
         assert "TAKEN_BACK_ANSWER" not in now, f"An undone answer came back:\n{now}"
-        assert "TODO" in now and "Fix the bug" in now, f"The to-do list did not come back:\n{now}"
+        assert "◐ Fix the bug" in now and "1/2" in now, f"The to-do list did not come back:\n{now}"
         p.send("/quit\r")
         rc = p.wait_exit(4.0)
         p.close()
@@ -9302,7 +9380,9 @@ def test_subagents_fake_server_rules(srv):
             assert p.wait_screen("cancelled before it finished", 8.0) or p.wait_screen("stopped", 8.0), p.screen_text()
             assert p.wait_gone_screen("esc esc to stop", 8.0), p.screen_text()
             assert "LATE_SUB_ANSWER" not in p.screen_text(), p.screen_text()
-            assert "work-1" in p.screen_text(), p.screen_text()
+            assert "1 agent stopped" in p.screen_text(), p.screen_text()
+            open_finished_agents(p)
+            assert p.wait_screen("work-1", 3.0), p.screen_text()
             p.send("/quit\r")
             rc_e = p.wait_exit(8.0)
             p.close()
@@ -9489,10 +9569,9 @@ def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
         time.sleep(0.3)
         p.drain(0.2)
         assert open(os.path.join(proj, "allow.txt")).read() == "yes\n"
-        # Tree card, ACTIVE WORKERS card and the Agents screen have real data.
+        # The line above the message box and the Agents screen have real data.
         scr = p.screen_text()
-        assert "work-1" in scr and "work-2" in scr, scr
-        assert "ACTIVE WORKERS" in scr, scr
+        assert "2 agents done" in scr, scr
         p.send("\x07")
         assert p.wait_screen("Workers   Accounts", 4.0), p.screen_text()
         assert p.wait_screen("2 · 0 active", 4.0), p.screen_text()
@@ -9507,6 +9586,7 @@ def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
         p2 = PtyProc(["--resume", found.group(1), "--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
         try:
             assert p2.wait_screen("ALLOW_TURN_DONE", 8.0), p2.screen_text()
+            open_finished_agents(p2)
             assert p2.wait_screen("work-2", 5.0), p2.screen_text()
             assert "work-1" in p2.screen_text() and "work-2" in p2.screen_text(), p2.screen_text()
             p2.send("/quit\r")
@@ -9921,11 +10001,10 @@ def test_subagents_layouts_click_and_many_totals(srv):
                     time.sleep(0.3)
                     p.drain(0.2)
                     scr = p.screen_text()
-                    if cols >= 100:
-                        assert "ACTIVE WORKERS" in scr and "work-1" in scr, (cols, rows, scr)
-                    else:
-                        assert "1 subagent" in scr, (cols, rows, scr)
+                    assert "1 agent done" in scr, (cols, rows, scr)
                     if (cols, rows) == (110, 30):
+                        open_finished_agents(p)
+                        assert p.wait_screen("work-1", 3.0), p.screen_text()
                         pos = p.screen.find("work-1")
                         assert pos is not None, scr
                         p.mouse_click(pos[1] + 2, pos[0])
@@ -10304,6 +10383,7 @@ def main():
         ("test_prices_model_list_catalog_cost_and_omitted_unknown", test_prices_model_list_catalog_cost_and_omitted_unknown),
         ("test_chat_history_sessions", test_chat_history_sessions),
         ("test_chat_history_keeps_undo_and_todo", test_chat_history_keeps_undo_and_todo),
+        ("test_work_line_details_and_pinned_panel", test_work_line_details_and_pinned_panel),
         ("test_chat_history_edges", test_chat_history_edges),
         ("test_at_bang_paste_and_attachments", test_at_bang_paste_and_attachments),
         ("test_drag_files_into_composer", test_drag_files_into_composer),
