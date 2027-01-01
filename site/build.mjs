@@ -90,7 +90,7 @@ function build() {
   const early = asset('early.js', read('src/early.js'));
   const homeJs = asset('home.js', read('src/home.js').replace('/*SCREENS*/null', () => JSON.stringify(screens)));
 
-  const csp = ["default-src 'none'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "font-src 'self'", "img-src 'self' data:", "connect-src 'self'", "base-uri 'none'", "form-action 'none'"].join('; ');
+  const csp = ["default-src 'none'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "font-src 'self'", "img-src 'self' data:", "media-src 'self'", "connect-src 'self'", "base-uri 'none'", "form-action 'none'"].join('; ');
   // For search engines. It is data, not a script, so the policy above allows it.
   const data = (...items) => `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@graph': items }).replaceAll('<', '\\u003c')}</script>`;
   const head = ({ title, desc, url, style, js, index = true, ld = '' }) => `<!doctype html>
@@ -114,7 +114,8 @@ ${index ? `<link rel="canonical" href="${SITE}${url}"><meta property="og:url" co
     });
   put('index.html', head({ title: 'Bloodrun, a coding agent that can also run your other agents', desc: 'Bloodrun is a coding agent for your terminal. It also runs Claude Code, Antigravity, OpenCode and Pi, in the same window.', url: '/', style: css.home, js: homeJs, ld: data(
     { '@type': 'WebSite', name: 'Bloodrun', url: SITE + '/' },
-    { '@type': 'SoftwareApplication', name: 'Bloodrun', url: SITE + '/', description: 'A coding agent for the terminal that also runs your other coding agents.', applicationCategory: 'DeveloperApplication', operatingSystem: 'macOS, Linux', image: SITE + '/og.png', sameAs: REPO, license: 'https://opensource.org/license/mit', offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' } }) }) + `<body>\n${home}\n</body></html>\n`);
+    { '@type': 'SoftwareApplication', name: 'Bloodrun', url: SITE + '/', description: 'A coding agent for the terminal that also runs your other coding agents.', applicationCategory: 'DeveloperApplication', operatingSystem: 'macOS, Linux', image: SITE + '/og.png', sameAs: REPO, license: 'https://opensource.org/license/mit', offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' } },
+    { '@type': 'VideoObject', name: 'Bloodrun in 42 seconds', description: 'Bloodrun fixes a failing test, runs Claude Code inside it and hands work to other agents.', thumbnailUrl: SITE + '/video/bloodrun.jpg', contentUrl: SITE + '/video/bloodrun.mp4', uploadDate: '2027-01-02T00:00:00+08:00', duration: 'PT42S' }) }) + `<body>\n${home}\n</body></html>\n`);
 
   // Docs
   const has = n => all.has(n), index = [], body = new Map();
@@ -155,7 +156,7 @@ function checkLinks() {
   const files = fs.readdirSync(DIST, { recursive: true }).filter(f => f.endsWith('.html')), bad = [];
   const ids = new Map(), text = f => fs.readFileSync(path.join(DIST, f), 'utf8');
   const idsOf = f => ids.get(f) ?? ids.set(f, new Set([...text(f).matchAll(/ id="([^"]+)"/g)].map(m => m[1]))).get(f);
-  for (const f of files) for (const [, link] of text(f).matchAll(/ (?:href|src|data-md)="([/#][^"]*)"/g)) {
+  for (const f of files) for (const [, link] of text(f).matchAll(/ (?:href|src|poster|data-md)="([/#][^"]*)"/g)) {
     const [p, part] = link.split('#'), file = p ? (p.endsWith('/') ? p + 'index.html' : p).slice(1) : f;
     if (!fs.existsSync(path.join(DIST, file)) || (part && !idsOf(file).has(part))) bad.push(`${f}: ${link}`);
   }
@@ -164,7 +165,7 @@ function checkLinks() {
 }
 
 function serve() {
-  const TYPE = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.xml': 'application/xml' };
+  const TYPE = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.mp4': 'video/mp4', '.woff2': 'font/woff2', '.xml': 'application/xml' };
   http.createServer((q, r) => {
     let p; try { p = decodeURIComponent(new URL(q.url, 'http://x').pathname); } catch { p = '/404.html'; }
     let f = path.join(DIST, p), code = 200;
@@ -175,7 +176,11 @@ function serve() {
     if (!f.startsWith(DIST + path.sep) || !fs.existsSync(f)) { f = path.join(DIST, '404.html'); code = 404; }
     // A rebuild may have just removed the file.
     let body; try { body = fs.readFileSync(f); } catch { r.writeHead(503, { 'retry-after': '1' }); return r.end('Rebuilding'); }
-    r.writeHead(code, { 'content-type': (TYPE[path.extname(f)] ?? 'text/plain') + '; charset=utf-8', 'cache-control': 'no-store' }); r.end(body);
+    const type = TYPE[path.extname(f)] ?? 'text/plain', head = { 'content-type': /^(image|video)/.test(type) ? type : type + '; charset=utf-8', 'cache-control': 'no-store', 'accept-ranges': 'bytes' };
+    // Safari plays a video only from a server that can send parts of it.
+    const part = code === 200 && q.headers.range?.match(/^bytes=(\d+)-(\d*)$/), from = +part?.[1], to = Math.min(+part?.[2] || Infinity, body.length - 1);
+    if (part && from <= to) { r.writeHead(206, { ...head, 'content-range': `bytes ${from}-${to}/${body.length}` }); return r.end(body.subarray(from, to + 1)); }
+    r.writeHead(code, head); r.end(body);
   }).listen(4321, '127.0.0.1', () => console.log('http://localhost:4321'));
   // In a new process, so changes to this file and markdown.mjs count too.
   let t; const again = (_, f) => { if (f?.startsWith('dist')) return; clearTimeout(t); t = setTimeout(() => spawn(process.execPath, [path.join(HERE, 'build.mjs')], { stdio: 'inherit' }), 150); };
