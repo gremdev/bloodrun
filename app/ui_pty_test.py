@@ -6034,6 +6034,63 @@ def test_chat_history_keeps_undo_and_todo(srv):
         print("PASS history-keeps-undo-and-todo")
 
 
+def test_chat_opens_in_its_own_folder(srv):
+    def route(body):
+        text = json.dumps(body.get("messages", []))
+        if _main_or_sub(body) != "main":
+            return _routed_reply("title")
+        if "where are you" in text and '"own1"' not in text:
+            return _routed_reply(calls=[("own1", "shell", {"command": "pwd"})])
+        return _routed_reply("FOLDER_REPLY" if "where are you" in text else "PLAIN_REPLY")
+
+    route_srv = RouteServer(route)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, _ = make_env(td, route_srv.port, with_provider=True)
+            own = os.path.join(td, "ownfolder")
+            os.makedirs(own)
+            _init_git_project(own)
+            a = PtyProc(["--model", "local/m1"], env, cwd=own, cols=100, rows=30)
+            assert a.wait_screen("● ready", 5.0), a.screen_text()
+            a.send("chat of the other folder\r")
+            assert a.wait_screen("PLAIN_REPLY", 10.0), a.screen_text()
+            assert a.wait_screen("● ready", 5.0), a.screen_text()
+            a.send("/quit\r")
+            assert a.wait_exit(5.0) == 0
+            a.close()
+
+            # Started with a message, which must not be sent again over there.
+            p = PtyProc(["--model", "local/m1", "first message here"], env, cwd=proj, cols=100, rows=30)
+            assert p.wait_screen("PLAIN_REPLY", 10.0), p.screen_text()
+            assert p.wait_screen("● ready", 5.0), p.screen_text()
+            p.send("/sessions\r")
+            assert p.wait_screen("Chat history", 5.0), p.screen_text()
+            p.send("\t")
+            assert p.wait_screen("2 · all folders", 5.0), p.screen_text()
+            p.send("\x1b[B")
+            p.drain(0.2)
+            p.send("\r")
+            assert p.wait_screen("Open in ownfolder", 5.0), p.screen_text()
+            p.send("\r")
+            assert p.wait_screen("chat of the other folder", 8.0), p.screen_text()
+            assert p.wait_screen("● ready", 5.0), p.screen_text()
+            p.drain(0.5)
+            assert "Chat history" not in p.screen_text(), p.screen_text()
+            assert "first message here" not in p.screen_text(), p.screen_text()
+            p.send("where are you\r")
+            if p.wait_screen("Run this command?", 3.0):
+                assert "ownfolder" in p.screen_text(), p.screen_text()
+                time.sleep(0.4)
+                p.send("y")
+            assert p.wait_screen("FOLDER_REPLY", 10.0), p.screen_text()
+            sent = json.dumps([b for _, b in route_srv.seen][-3:])
+            assert os.path.realpath(own) in sent, sent[-1500:]
+            p.close()
+            print("PASS chat-opens-in-its-own-folder")
+    finally:
+        route_srv.close()
+
+
 def test_chat_history_edges(srv):
     with tempfile.TemporaryDirectory() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
@@ -10469,6 +10526,7 @@ def main():
         ("test_chat_history_sessions", test_chat_history_sessions),
         ("test_chat_history_keeps_undo_and_todo", test_chat_history_keeps_undo_and_todo),
         ("test_work_line_details_and_pinned_panel", test_work_line_details_and_pinned_panel),
+        ("test_chat_opens_in_its_own_folder", test_chat_opens_in_its_own_folder),
         ("test_chat_history_edges", test_chat_history_edges),
         ("test_at_bang_paste_and_attachments", test_at_bang_paste_and_attachments),
         ("test_drag_files_into_composer", test_drag_files_into_composer),
