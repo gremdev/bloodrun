@@ -8,6 +8,8 @@ On a Mac, Bloodrun can look at and use the apps on your Mac. It does this only w
 2. Turn on **Accessibility** for it in System Settings, so it can list and press controls.
 3. Turn on **Screen Recording**, so it can take pictures of a window.
 
+> **You may have to do this again after an update.** Some updates build the helper again, and macOS can then ask you to turn both permissions on once more.
+
 The same screen shows which permissions are on. The helper starts when needed and stops after five idle minutes.
 
 ## What it can do

@@ -42,9 +42,14 @@ export function markdown(text, { title, page }) {
       const tag = /\d/.test(m[1]) ? 'ol' : 'ul', items = [];
       while (i < L.length && (m = L[i].match(ITEM))) { let t = m[2]; i++; while (i < L.length && /^  /.test(L[i]) && !ITEM.test(L[i])) t += ' ' + L[i++].trim(); items.push(t); note(t); }
       out.push(`<${tag}>${items.map(t => `<li>${inline(t)}</li>`).join('')}</${tag}>`);
+    } else if (l.startsWith('>')) {
+      // A warning card. A bold start works as its title.
+      const p = ['']; while (i < L.length && L[i].startsWith('>')) { const t = L[i++].slice(1).trim(); if (t) p[p.length - 1] += (p.at(-1) && ' ') + t; else p.push(''); }
+      p.forEach(note);
+      out.push(`<aside class="note"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.500 22 20.500H2ZM12 10v4.500M12 17.500v.01"/></svg><div>${p.map(t => `<p>${inline(t)}</p>`).join('')}</div></aside>`);
     } else if (!l.trim()) i++;
     else {
-      const p = [L[i++].trim()]; while (i < L.length && L[i].trim() && !/^(```|#|\||\s*[-*] |\d+\. )/.test(L[i])) p.push(L[i++].trim());
+      const p = [L[i++].trim()]; while (i < L.length && L[i].trim() && !/^(```|#|>|\||\s*[-*] |\d+\. )/.test(L[i])) p.push(L[i++].trim());
       const t = p.join(' '); note(t); out.push(`<p>${inline(t)}</p>`);
     }
   }

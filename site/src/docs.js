@@ -1,16 +1,10 @@
-const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)], root = document.documentElement;
+const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 
 // Menu on narrow windows
 const menu = $('#menu');
 menu.onclick = () => menu.setAttribute('aria-expanded', $('#nav').classList.toggle('open'));
 const cur = $('.side [aria-current]'), side = $('.side');
 if (cur && side.scrollHeight > side.clientHeight) side.scrollTop = cur.offsetTop - side.clientHeight / 2;
-
-// Theme
-const dark = () => root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme:dark)').matches;
-const label = () => $('#th').textContent = dark() ? 'Light' : 'Dark';
-$('#th').onclick = () => { root.dataset.theme = dark() ? 'light' : 'dark'; try { localStorage.setItem('theme', root.dataset.theme); } catch {} label(); };
-label();
 
 // Copy buttons
 async function copy(b, text) {
