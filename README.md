@@ -67,6 +67,9 @@ accounts and logs. A project can have `.bloodrun/config.toml`, which applies
 only after you trust the folder. `bloodrun config check` looks for mistakes, and
 `bloodrun paths` lists every folder.
 
+**Updating.** `bloodrun update` gets the newest release. A copy built from source
+is updated by building newer source.
+
 `bloodrun --help` shows the command line, including `-p "task"` for one answer
 without the screen.
 

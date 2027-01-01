@@ -2,11 +2,13 @@
 
 ## Update
 
-There is no built-in updater yet. Run the install command again to get the newest version:
-
 ```sh
-curl -fsSL https://bloodrun.dev/install.sh | sh
+bloodrun update
 ```
+
+It looks up the newest version, checks the download against its published checksum and puts it in place of the one you have. If anything goes wrong, you keep the version you had. To get a certain version, newer or older, name it: `bloodrun update 0.2.0`.
+
+Bloodrun never looks for updates by itself. Running the install command again does the same as `bloodrun update`.
 
 To update a copy you built from source, get the newest source and build it again. See the `install` page.
 
