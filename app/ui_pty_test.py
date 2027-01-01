@@ -7897,9 +7897,11 @@ def test_move_old_folders_reopen_chat_and_saved_key(srv):
         assert os.path.exists(os.path.join(new_dir, "keys.json"))
         assert os.path.isdir(os.path.join(new_dir, "sessions"))
         assert os.path.isdir(os.path.join(new_dir, "logs"))
-        log_path = os.path.join(new_dir, "logs", "bloodrun.log")
-        assert os.path.exists(log_path)
-        log_text = open(log_path, errors="ignore").read()
+        # One log per day, so a run around midnight can have two.
+        logs = os.path.join(new_dir, "logs")
+        days = [n for n in os.listdir(logs) if re.fullmatch(r"\d{4}-\d{2}-\d{2}\.log", n)]
+        assert days, os.listdir(logs)
+        log_text = "".join(open(os.path.join(logs, n), errors="ignore").read() for n in days)
         assert " START " in log_text and fake not in log_text
         m2 = p2.mark()
         p2.send("hello after move\r")
@@ -10258,6 +10260,7 @@ def main():
         ("test_plugin_hostile_hook_does_not_freeze", test_plugin_hostile_hook_does_not_freeze),
         ("test_plugins_screen_empty_broken_mouse_and_untrusted", test_plugins_screen_empty_broken_mouse_and_untrusted),
         ("test_web_search_and_fetch_rows", test_web_search_and_fetch_rows),
+        ("test_move_old_folders_reopen_chat_and_saved_key", test_move_old_folders_reopen_chat_and_saved_key),
         ("test_saved_key_survives_restart", test_saved_key_survives_restart),
         ("test_env_key_fallback_typed_ref_and_damaged_keys", test_env_key_fallback_typed_ref_and_damaged_keys),
         ("test_question_tool_flow_and_copy", test_question_tool_flow_and_copy),
@@ -10288,6 +10291,11 @@ def main():
         ("test_balance_error_message", test_balance_error_message),
         ("test_popups_never_stop_the_answer", test_popups_never_stop_the_answer),
     ]
+    listed = {name for name, _ in tests}
+    unlisted = [name for name in globals() if name.startswith("test_") and name not in listed]
+    if unlisted:
+        srv.close()
+        sys.exit("tests missing from the list in main: " + ", ".join(unlisted))
     if only and not any(only in name for name, _ in tests):
         srv.close()
         sys.exit(f"no test named {only}")
