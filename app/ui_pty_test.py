@@ -34,6 +34,8 @@ if len(sys.argv) < 2:
     sys.exit(2)
 
 BIN = os.path.abspath(sys.argv[1])
+# No test may ask the real server for updates; the update test turns it on again.
+os.environ["BLOODRUN_UPDATE_CHECK"] = "off"
 
 
 def strip_ansi(b):
@@ -283,11 +285,11 @@ class Screen:
 
 
 class PtyProc:
-    def __init__(self, args, env, cwd=None, cols=110, rows=32):
+    def __init__(self, args, env, cwd=None, cols=110, rows=32, program=BIN):
         self.master, self.slave = pty.openpty()
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         self.proc = subprocess.Popen(
-            [BIN] + args,
+            [program] + args,
             stdin=self.slave,
             stdout=self.slave,
             stderr=self.slave,
@@ -9221,6 +9223,111 @@ def test_popups_never_stop_the_answer(srv):
     print("PASS popups-never-stop-the-answer")
 
 
+FAKE_UPDATE_CURL = """#!/bin/sh
+# Stands in for curl: the newest version is in $FAKE_UPDATE/newest.
+echo "$*" >> "$FAKE_UPDATE/calls"
+case "$*" in
+  *releases/latest*) printf 'https://example.com/releases/tag/v%s' "$(cat "$FAKE_UPDATE/newest")" ;;
+  *install.sh*)
+    while [ "$1" != -o ]; do shift; done
+    cp "$FAKE_UPDATE/install.sh" "$2" ;;
+  *) exit 7 ;;
+esac
+"""
+
+
+def test_update_popup_and_command(srv):
+    """A new version is offered by a popup and by /update; yes installs it, no is remembered."""
+    with tempfile.TemporaryDirectory() as td:
+        td = os.path.realpath(td)
+        env, proj, data_dir = make_env(td, srv.port)
+        fake = os.path.join(td, "fake")
+        tools, bin_dir = os.path.join(td, "tools"), os.path.join(td, "installed")
+        for d in (fake, tools, bin_dir):
+            os.makedirs(d)
+        program = os.path.join(bin_dir, "bloodrun")
+        shutil.copy(BIN, program)
+
+        def put(name, text):
+            with open(os.path.join(fake, name), "w") as f:
+                f.write(text)
+
+        def lookups():
+            path = os.path.join(fake, "calls")
+            return open(path).read().count("releases/latest") if os.path.exists(path) else 0
+
+        def start(cols=100, rows=30):
+            p = PtyProc(["-m", "local/m1"], env, cwd=proj, cols=cols, rows=rows, program=program)
+            assert p.wait_screen("m1", 5.0), p.screen_text()
+            return p
+
+        def leave(p):
+            p.send("/quit\r")
+            rc = p.wait_exit(8.0)
+            assert rc == 0, f"rc={rc}"
+            p.close()
+
+        with open(os.path.join(tools, "curl"), "w") as f:
+            f.write(FAKE_UPDATE_CURL)
+        os.chmod(os.path.join(tools, "curl"), 0o755)
+        put("newest", "9.8.0")
+        put("install.sh", 'echo "no room on the disk" >&2; exit 1\n')
+        env["FAKE_UPDATE"] = fake
+        env["PATH"] = tools + os.pathsep + env["PATH"]
+
+        # Turned off: nothing is looked up, but /update still works.
+        p = start()
+        p.drain(1.0)
+        assert lookups() == 0
+        p.send("/update\r")
+        assert p.wait_screen("Bloodrun 9.8.0 is out", 5.0), p.screen_text()
+        print("UPDATE POPUP 100x30:\n" + p.screen_text())
+        p.drain(0.6)
+        # An update that fails says why and leaves the program alone.
+        p.send("y")
+        assert p.wait_screen("no room on the disk", 8.0), p.screen_text()
+        assert p.wait_gone_screen("is out", 1.0), p.screen_text()
+        leave(p)
+
+        # Turned on: the popup comes by itself. Typing goes to the message box.
+        env.pop("BLOODRUN_UPDATE_CHECK")
+        os.remove(os.path.join(data_dir, "cache", "update"))
+        p = start()
+        assert p.wait_screen("Bloodrun 9.8.0 is out", 5.0), p.screen_text()
+        p.drain(0.6)
+        p.send("hi")
+        assert p.wait_gone_screen("is out", 2.0), p.screen_text()
+        assert "hi" in p.screen_text(), p.screen_text()
+        p.send("\x15")
+        assert p.wait_screen("is out", 3.0), p.screen_text()
+        p.drain(0.6)
+        # No is remembered by the next start, without another lookup.
+        p.send("n")
+        assert p.wait_gone_screen("is out", 2.0), p.screen_text()
+        leave(p)
+        seen = lookups()
+        p = start()
+        p.drain(1.0)
+        assert "is out" not in p.screen_text(), p.screen_text()
+        assert lookups() == seen
+        # A later version is offered again, and the mouse can say yes.
+        put("newest", "9.9.0")
+        put("install.sh", 'printf %s "$BLOODRUN_VERSION" > "$BLOODRUN_BIN/new" && mv -f "$BLOODRUN_BIN/new" "$BLOODRUN_BIN/bloodrun"\n')
+        p.send("/update\r")
+        assert p.wait_screen("Bloodrun 9.9.0 is out", 5.0), p.screen_text()
+        row, col = p.screen.find("Yes, update")
+        p.mouse_click(col + 2, row)
+        assert p.wait_screen("Bloodrun 9.9.0 is installed", 8.0), p.screen_text()
+        assert open(program).read() == "v9.9.0"
+        # The old program still runs, and says what to do.
+        p.send("/update\r")
+        p.drain(1.0)
+        assert "is out" not in p.screen_text(), p.screen_text()
+        print("AFTER UPDATE:\n" + p.screen_text())
+        leave(p)
+    print("PASS update-popup-and-command")
+
+
 def test_subagents_fake_server_rules(srv):
     """Built-in subagents with the fake server: 4 at once and a fifth waiting,
     identical cache prefix, stop, one failing, file conflict and cost totals."""
@@ -10581,6 +10688,7 @@ def main():
         ("test_worker_opens_as_chat_tab", test_worker_opens_as_chat_tab),
         ("test_balance_error_message", test_balance_error_message),
         ("test_popups_never_stop_the_answer", test_popups_never_stop_the_answer),
+        ("test_update_popup_and_command", test_update_popup_and_command),
     ]
     listed = {name for name, _ in tests}
     unlisted = [name for name in globals() if name.startswith("test_") and name not in listed]

@@ -50,6 +50,9 @@ pub enum UiEvent {
     ThinkingSaveFailed { message: str }
     CatalogUpdated { provider: str, model: str, limits: core.Limits, price: Option<core.Price>, thinking: core.ThinkingSupport }
     CatalogFetched { ok: bool }
+    /// A newer version is out. `asked` is true after /update.
+    UpdateFound { version: str, asked: bool }
+    UpdateNotice { text: str, error: bool }
     SessionOpened { id: str, title: str, cwd: str, provider: str, model_id: str, limits: core.Limits, price: Option<core.Price>, thinking: core.ThinkingSupport, todos: Vec<core.TodoItem>, transcript: TranscriptTail, note: str, accepts_images: bool, accepts_pdf: bool }
     SessionOpenFailed { message: str }
     EarlierLoaded { session_id: str, expected_before: u64, entries: Vec<core.Entry>, earlier_entries: u64, earlier_turns: u32 }
@@ -566,7 +569,7 @@ pub fn build_palette_commands() -> Vec<bloodrun_tui.PaletteCommand> {
                 key_hint: "/redo",
                 slash: "/redo",
             })
-        } else if c.id == "model" || c.id == "models" || c.id == "context" || c.id == "compact" || c.id == "reload" || c.id == "agents" || c.id == "mcp" || c.id == "plugins" || c.id == "quit" || c.id == "connect" || c.id == "trust" || c.id == "thinking" || c.id == "websearch" || c.id == "help" || c.id == "notifications" || c.id == "computer" || c.id == "theme-blood" || c.id == "theme-dark" || c.id == "lite" || c.id == "rail" || c.id == "find" || c.id == "next-alert" || c.id == "mode-ask" || c.id == "mode-auto-edit" || c.id == "mode-full-auto" || c.id == "extensions" || c.id == "skills" {
+        } else if c.id == "model" || c.id == "models" || c.id == "context" || c.id == "compact" || c.id == "reload" || c.id == "agents" || c.id == "mcp" || c.id == "plugins" || c.id == "quit" || c.id == "connect" || c.id == "trust" || c.id == "thinking" || c.id == "websearch" || c.id == "help" || c.id == "notifications" || c.id == "update" || c.id == "computer" || c.id == "theme-blood" || c.id == "theme-dark" || c.id == "lite" || c.id == "rail" || c.id == "find" || c.id == "next-alert" || c.id == "mode-ask" || c.id == "mode-auto-edit" || c.id == "mode-full-auto" || c.id == "extensions" || c.id == "skills" {
             out.push(c.clone())
         }
     }
@@ -3651,6 +3654,8 @@ priv fn render_ui_focused(
     let refocused = if state.active_screen == .Session {
         if state.full_auto_offer {
             bloodrun_tui.focus_full_auto_in_runtime(mut rt, state.full_auto_on_sel)
+        } else if state.update_open {
+            bloodrun_tui.focus_button_in_runtime(mut rt, if state.update_no_sel { bloodrun_tui.UPDATE_NO_LABEL } else { bloodrun_tui.UPDATE_YES_LABEL })
         } else {
             bloodrun_tui.focus_composer_in_runtime(mut rt)
         }
@@ -4511,6 +4516,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     let job_sink = job_ch.sink()
     let cat_ch = std.sync.Channel.new<CatalogCommand>(4u64)
     let cat_sink = cat_ch.sink()
+    let update_ch = std.sync.Channel.new<UpdateCommand>(4u64)
+    let update_sink = update_ch.sink()
+    let update_csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
     let title_ch = std.sync.Channel.new<TitleCommand>(4u64)
     let title_sink = title_ch.sink()
     let title_csrc_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>> = std.sync.Shared.new_mutex<Option<std.tasks.CancelSource>>(.None)
@@ -4690,6 +4698,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         }
         let catalog_worker = fork {
             catalog_fetch_worker(cat_ch, ui_sink.share(), waker, root.clone(), catalog_url.clone(), move cat_csrc_slot.share())
+        }
+        let update_task = fork {
+            update_worker(update_ch, ui_sink.share(), waker, root.clone(), move update_csrc_slot.share(), signin_quit.share())
         }
         let title_worker = fork {
             title_worker_loop(title_ch, ui_sink.share(), waker, move title_csrc_slot.share())
@@ -5534,6 +5545,13 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     state.input_dirty = true
                                 }
                             },
+                            UiEvent.UpdateFound { version, asked } => {
+                                bloodrun_tui.offer_update(mut state, version, APP_VERSION, asked)
+                            },
+                            UiEvent.UpdateNotice { text, error } => {
+                                let _ = bloodrun_tui.push_inline_row(mut state, plain_text(text), if error { bloodrun_tui.KIND_ERROR } else { bloodrun_tui.KIND_NOTE })
+                                state.input_dirty = true
+                            },
                             UiEvent.SessionOpened { id, title, cwd: tcwd, provider, model_id, limits, price, thinking, todos, transcript, note, accepts_images, accepts_pdf } => {
                                 model_switch_running = false
                                 turn_folder = if tcwd.is_empty() { cwd.clone() } else { tcwd.clone() }
@@ -5713,6 +5731,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                     state.input_dirty = true
                 }
             }
+            bloodrun_tui.step_update_offer(mut state, agents_open || signin_pane.is_some(), now)
             let do_key_paint = state.input_dirty
             let do_stream_paint = bloodrun_tui.should_stream_paint(state.stream_dirty, state.paints, now, state.next_stream_paint_ns)
 
@@ -5769,6 +5788,9 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                 if !catalog_job_sent {
                     catalog_job_sent = true
                     let _ = cat_sink.try_send(CatalogCommand.Fetch { settings: settings.clone(), force: false })
+                    if settings.update_check && env_or("BLOODRUN_UPDATE_CHECK") != "off" {
+                        let _ = update_sink.try_send(UpdateCommand.Watch)
+                    }
                 }
             }
 
@@ -6722,6 +6744,11 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     bloodrun_tui.set_notifications_data(mut state, nrows, nnotes, npath)
                                     changed = true
                                 }
+                                if id == "update" {
+                                    let note = if update_sink.try_send(UpdateCommand.Check).is_err() { "Still busy with the last update." } else { "Looking for a new version…" }
+                                    let _ = bloodrun_tui.push_inline_row(mut state, note, bloodrun_tui.KIND_NOTE)
+                                    changed = true
+                                }
                                 if id == "computer" {
                                     let _ = queue_computer_refresh(mut state, computer_sink, settings.computer.enabled)
                                     changed = true
@@ -6775,6 +6802,15 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
                                     }
                                     changed = true
                                 }
+                            },
+                            .UpdateInstall { version } => {
+                                let _ = bloodrun_tui.push_inline_row(mut state, "Updating to Bloodrun ${version}. You can keep working.", bloodrun_tui.KIND_NOTE)
+                                let _ = update_sink.try_send(UpdateCommand.Install { version: version.clone() })
+                                changed = true
+                            },
+                            .UpdateSkip { version } => {
+                                let _ = update_sink.try_send(UpdateCommand.Skip { version: version.clone() })
+                                changed = true
                             },
                             .UndoLastMessage => {
                                 if active_turn_running || model_switch_running {
@@ -8001,10 +8037,12 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
         }
         flag_set(signin_quit, true)
         let _ = cat_sink.try_send(CatalogCommand.Stop)
+        let _ = update_sink.try_send(UpdateCommand.Stop)
         let _ = title_sink.try_send(TitleCommand.Stop)
         let _ = computer_sink.try_send(ComputerCommand.Stop)
         let _ = files_req_sink.try_send(FileListCommand.Stop)
         cancel_csrc_slot(cat_csrc_slot)
+        cancel_csrc_slot(update_csrc_slot)
         cancel_csrc_slot(title_csrc_slot)
         cancel_csrc_slot(computer_csrc_slot)
         cancel_csrc_slot(signin_csrc_slot)
@@ -8015,6 +8053,10 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
             .Err(_) => {},
         }
         match std.tasks.Task.join(move catalog_worker) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        match std.tasks.Task.join(move update_task) {
             .Ok(_) => {},
             .Err(_) => {},
         }
@@ -8076,6 +8118,7 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     release_reply_slot(move rep_sink_slot)
     release_csrc_slot(move csrc_slot)
     release_csrc_slot(move cat_csrc_slot)
+    release_csrc_slot(move update_csrc_slot)
     release_csrc_slot(move title_csrc_slot)
     release_csrc_slot(move computer_csrc_slot)
     release_csrc_slot(move signin_csrc_slot)
@@ -8094,6 +8137,8 @@ priv fn run_ui_once(args: Vec<str>, message: str, migration_note: str, cwd_overr
     std.sync.Channel.release(move job_ch)
     std.sync.Sink.release(move cat_sink)
     std.sync.Channel.release(move cat_ch)
+    std.sync.Sink.release(move update_sink)
+    std.sync.Channel.release(move update_ch)
     std.sync.Sink.release(move title_sink)
     std.sync.Channel.release(move title_ch)
     std.sync.Sink.release(move signin_sink)

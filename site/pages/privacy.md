@@ -8,7 +8,7 @@ Bloodrun has no telemetry, no accounts and no server of its own.
 - **To search services and websites:** web searches and the pages it opens.
 - **To your MCP servers:** what the agent sends them.
 - **To public lists:** Bloodrun downloads lists of models and prices, and sends nothing about you with those requests.
-- **To GitHub and bloodrun.dev:** only when you run `bloodrun update`, to look up and download the new version.
+- **To GitHub and bloodrun.dev:** to look up the newest version, at most every four hours while Bloodrun is open, and to download it when you say yes. Nothing about you or your projects is sent. To stop the automatic look, see the `updating` page.
 
 ## What stays
 

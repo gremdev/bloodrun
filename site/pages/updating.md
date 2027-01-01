@@ -2,13 +2,27 @@
 
 ## Update
 
+Bloodrun looks for a new version while it is open, at most every four hours. When one is out, a popup asks whether to update:
+
+- **Yes** downloads it in the background while you keep working. Close and reopen Bloodrun to use it.
+- **No** keeps the version you have and does not offer that one again.
+
+Type `/update` to look at any time, or run this outside the app:
+
 ```sh
 bloodrun update
 ```
 
 It looks up the newest version, checks the download against its published checksum and puts it in place of the one you have. If anything goes wrong, you keep the version you had. To get a certain version, newer or older, name it: `bloodrun update 0.2.0`.
 
-Bloodrun never looks for updates by itself. Running the install command again does the same as `bloodrun update`.
+Running the install command again does the same as `bloodrun update`.
+
+To stop Bloodrun from looking by itself, add this to your settings file (`bloodrun paths` shows where it is). `/update` and `bloodrun update` still work.
+
+```toml
+[update]
+check = false
+```
 
 To update a copy you built from source, get the newest source and build it again. See the `install` page.
 

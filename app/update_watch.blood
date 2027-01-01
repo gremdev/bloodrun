@@ -1,0 +1,224 @@
+namespace app
+
+// Looking for a new version while the app is open. It runs beside the chat, so
+// a slow network never delays anything, and a check the user did not ask for
+// fails silently. Copies the install script did not put in place are left alone.
+
+pub enum UpdateCommand {
+    /// Look now and then again from time to time.
+    Watch
+    /// The user typed /update.
+    Check
+    Install { version: str }
+    /// Do not offer this version again.
+    Skip { version: str }
+    Stop
+}
+
+/// GitHub is asked at most this often, over all windows.
+const UPDATE_EVERY_MS: u64 = 14_400_000u64
+/// How often an open window looks whether that time has passed.
+const UPDATE_LOOK_NS: u64 = 1_800_000_000_000u64
+
+/// What earlier checks found, in `cache/update`, shared by all windows.
+@derive(Eq, Show)
+pub struct UpdateSeen {
+    pub checked_ms: u64 = 0u64
+    pub newest: str = ""
+    pub skipped: str = ""
+}
+
+priv fn update_seen_path(root: str) -> str {
+    std.path.join(std.path.join(root, "cache"), "update")
+}
+
+priv fn update_seen_version(text: str) -> str {
+    if version_numbers(text) is .Some(_) { text.clone() } else { "" }
+}
+
+/// Three lines: the time, the newest version, the version the user said no to.
+pub fn read_update_seen(root: str) -> UpdateSeen needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(update_seen_path(root)) ?? ""
+    let lines = text.split("\n")
+    if lines.len() < 3u64 { return UpdateSeen {} }
+    let at = std.num.parse_u64(lines[0].trim()) ?? 0u64
+    UpdateSeen { checked_ms: at, newest: update_seen_version(lines[1].trim()), skipped: update_seen_version(lines[2].trim()) }
+}
+
+priv fn write_update_seen(root: str, seen: UpdateSeen) needs { std.sys.Fs } {
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(std.path.join(root, "cache"))
+    let _ = made
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write(update_seen_path(root), std.bytes.of_str("${seen.checked_ms}\n${seen.newest}\n${seen.skipped}\n"))
+    let _ = wrote
+}
+
+/// Remember not to offer this version again.
+pub fn skip_update(root: str, version: str) needs { std.sys.Fs } {
+    let seen = read_update_seen(root)
+    seen.skipped = version.clone()
+    write_update_seen(root, seen)
+}
+
+/// The version to offer without being asked, or "". Asks the network only when
+/// the last answer is too old.
+pub fn update_to_offer(root: str, from_: UpdateFrom, current: str, now_ms: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    if update_folder(from_.program).is_err() { return "" }
+    let seen = read_update_seen(root)
+    if now_ms < seen.checked_ms || now_ms - seen.checked_ms >= UPDATE_EVERY_MS {
+        let newest = match update_newest(from_.latest_url) {
+            .Ok(n) => n,
+            .Err(_) => return "",
+        }
+        // Another window may have saved an answer meanwhile.
+        seen = read_update_seen(root)
+        seen.checked_ms = now_ms
+        seen.newest = newest
+        write_update_seen(root, seen)
+    }
+    if seen.newest == seen.skipped || !update_is_newer(seen.newest, current) { return "" }
+    seen.newest
+}
+
+/// What /update answers: a version to offer, or a line to show.
+pub fn update_check_now(root: str, from_: UpdateFrom, current: str, installed: str, now_ms: u64) -> UiEvent needs { std.sys.Fs, std.sys.Process } {
+    if update_folder(from_.program) is .Err(why) { return UiEvent.UpdateNotice { text: why, error: true } }
+    let newest = match update_newest(from_.latest_url) {
+        .Ok(n) => n,
+        .Err(why) => return UiEvent.UpdateNotice { text: why, error: true },
+    }
+    let seen = read_update_seen(root)
+    seen.checked_ms = now_ms
+    seen.newest = newest.clone()
+    write_update_seen(root, seen)
+    if newest == installed { return UiEvent.UpdateNotice { text: update_done_line(newest), error: false } }
+    if !update_is_newer(newest, current) {
+        return UiEvent.UpdateNotice { text: "Bloodrun ${current} is the newest version.", error: false }
+    }
+    UiEvent.UpdateFound { version: newest, asked: true }
+}
+
+priv fn update_done_line(version: str) -> str {
+    "Bloodrun ${version} is installed. Close and reopen Bloodrun to use it."
+}
+
+priv fn update_install_now(root: str, from_: UpdateFrom, version: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let folder = match update_folder(from_.program) {
+        .Ok(f) => f,
+        .Err(why) => return .Err(why),
+    }
+    if update_apply(from_.script_url, version, folder, false) is .Err(why) { return .Err(why) }
+    // Other open windows are still the old version; they need not ask as well.
+    skip_update(root, version)
+    .Ok(())
+}
+
+/// One job's answer for the screen, and the version it installed or tried to.
+struct UpdateOutcome {
+    pub event: Option<UiEvent> = .None
+    pub installed: str = ""
+    pub tried: str = ""
+}
+
+priv fn run_update_job(cmd: UpdateCommand, root: str, from_: UpdateFrom, installed: str, tried: str) -> UpdateOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match cmd {
+        .Watch => {
+            let v = update_to_offer(root, from_, APP_VERSION, session.now_ms())
+            if v.is_empty() || v == tried { return UpdateOutcome {} }
+            UpdateOutcome { event: .Some(UiEvent.UpdateFound { version: v, asked: false }) }
+        },
+        .Check => UpdateOutcome { event: .Some(update_check_now(root, from_, APP_VERSION, installed, session.now_ms())) },
+        .Install { version } => {
+            match update_install_now(root, from_, version) {
+                .Ok(_) => UpdateOutcome { event: .Some(UiEvent.UpdateNotice { text: update_done_line(version), error: false }), installed: version.clone(), tried: version.clone() },
+                .Err(why) => UpdateOutcome { event: .Some(UiEvent.UpdateNotice { text: why, error: true }), tried: version.clone() },
+            }
+        },
+        .Skip { version } => {
+            skip_update(root, version)
+            UpdateOutcome { tried: version.clone() }
+        },
+        .Stop => UpdateOutcome {},
+    }
+}
+
+/// Run one job so that quitting stops a download at once.
+priv fn run_update_cancelled(move cancel_src: std.tasks.CancelSource, cmd: UpdateCommand, root: str, from_: UpdateFrom, installed: str, tried: str) -> UpdateOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let out = UpdateOutcome {}
+    scope {
+        let tok = std.tasks.scope_token()
+        let cwatch = fork {
+            let csrc_w = cancel_src.share()
+            let ctok = csrc_w.token()
+            let _ = std.tasks.CancelToken.wait(ctok)
+            std.tasks.CancelToken.cancel(tok)
+            std.tasks.CancelSource.close(move csrc_w)
+        }
+        let got = run_update_job(cmd, root, from_, installed, tried)
+        // Read this before the cancel below, which only frees the watcher.
+        if !std.tasks.scope_cancelled() { out = got }
+        cancel_src.cancel()
+        match std.tasks.Task.join(move cwatch) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+    std.tasks.CancelSource.close(move cancel_src)
+    out
+}
+
+pub fn update_worker(
+    requests: std.sync.Channel<UpdateCommand>,
+    move ui_sink: std.sync.Sink<UiEvent>,
+    waker: terminal.Waker,
+    root: str,
+    move cancel_slot: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
+    move quit: std.sync.Shared<std.sync.Mutex<bool>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    let program = match try std.sys.Process.self_path() {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    let from_ = UpdateFrom { latest_url: UPDATE_LATEST_URL.clone(), script_url: UPDATE_SCRIPT_URL.clone(), program }
+    let watching = false
+    let installed = ""
+    let tried = ""
+    loop {
+        let cmd = match std.sync.Channel.recv_timeout(requests, UPDATE_LOOK_NS) {
+            .Ok(c) => c,
+            .Err(std.sync.RecvTimeoutError.Timeout) => {
+                if !watching { continue }
+                UpdateCommand.Watch
+            },
+            .Err(std.sync.RecvTimeoutError.Closed) => break,
+        }
+        if cmd is .Stop { break }
+        if cmd is .Watch { watching = true }
+        let csrc = std.tasks.CancelSource.new()
+        let slot_handle = csrc.share()
+        set_csrc_slot(cancel_slot, .Some(move slot_handle))
+        // Checked after the slot is set, so quitting cannot fall in between.
+        if flag_get(quit) {
+            set_csrc_slot(cancel_slot, .None)
+            std.tasks.CancelSource.close(move csrc)
+            break
+        }
+        let out = run_update_cancelled(move csrc, cmd, root, from_, installed, tried)
+        set_csrc_slot(cancel_slot, .None)
+        if !out.installed.is_empty() { installed = out.installed.clone() }
+        if !out.tried.is_empty() { tried = out.tried.clone() }
+        if out.event is .Some(ev) {
+            let _ = std.sync.Sink.send(ui_sink, ev)
+            let _ = waker.wake()
+        }
+    }
+    std.sync.Sink.release(move ui_sink)
+    std.sync.Shared.release_mutex(move quit)
+    release_csrc_slot(move cancel_slot)
+}
