@@ -727,6 +727,19 @@ def answer_trust(p, key="\x1b"):
     assert p.wait_gone_screen("Do you trust this folder?", 5.0), p.screen_text()
 
 
+class TempDir(tempfile.TemporaryDirectory):
+    """A temporary folder that waits for another agent's helper to stop writing in it."""
+    def __exit__(self, *exc):
+        end = time.monotonic() + 5.0
+        while True:
+            try:
+                return self.cleanup()
+            except OSError:
+                if time.monotonic() > end:
+                    raise
+                time.sleep(0.2)
+
+
 def make_env(td, port, with_provider=True, with_project_cfg=False):
     home = os.path.join(td, "home")
     cfg_dir = os.path.join(home, ".config", "bloodrun")
@@ -842,7 +855,7 @@ def test_hover_follows_mouse(srv):
     old_file_hover = b"48;2;35;41;48"
     normal = b"48;2;10;10;10"
 
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         env["COLORTERM"] = "truecolor"
         env.pop("NO_COLOR", None)
@@ -948,7 +961,7 @@ def test_hover_follows_mouse(srv):
 
 
 def test_main_flows(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True, with_project_cfg=True)
         open(os.path.join(proj, "AGENTS.md"), "w").write("UNTRUSTED_AGENTS_MARKER_777")
         srv.set_script([
@@ -1217,7 +1230,7 @@ def test_main_flows(srv):
 
 
 def test_first_run_and_api_key(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False, with_project_cfg=True)
         project_cfg = os.path.join(proj, ".bloodrun", "config.toml")
         project_before = open(project_cfg).read()
@@ -1287,7 +1300,7 @@ def test_first_run_and_api_key(srv):
 
 def test_provider_list(srv):
     """A listed provider shows its address; only the key and the pick step need input."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_models(["some-model"])
@@ -1332,7 +1345,7 @@ def test_provider_list(srv):
 
 
 def test_cancel_during_tool_and_approval(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         marker = os.path.join(proj, "late_cancel.txt")
         marker2 = os.path.join(proj, "ran_after_esc.txt")
@@ -1409,7 +1422,7 @@ def test_copy_selected_text(srv):
         if release:
             p.send(f"\x1b[<0;{c + len(needle) + 1};{r + 1}m")
 
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
             ("fast", reply("COPYME_ONE")),
@@ -1535,7 +1548,7 @@ def test_chat_selection_highlights_and_copies_exact_cells(srv):
         "pad11\npad12\npad13\npad14\npad15\npad16\npad17\npad18\npad19\npad20\n"
         "TAIL_END"
     )
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         env["COLORTERM"] = "truecolor"
         srv.set_script([("fast", reply(md_answer))])
@@ -1586,7 +1599,7 @@ def test_chat_selection_highlights_and_copies_exact_cells(srv):
 
 def test_summary_switch_failures(srv):
     # 1. Cancelled summary does not switch the model.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         rewrite_m2_context(env)
         gate = threading.Event()
@@ -1617,7 +1630,7 @@ def test_summary_switch_failures(srv):
         print("PASS 3-cancelled-summary-does-not-switch")
 
     # 2. Failed (empty) summary does not switch the model.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         rewrite_m2_context(env)
         srv.set_script([
@@ -1643,7 +1656,7 @@ def test_summary_switch_failures(srv):
         print("PASS 3-failed-summary-does-not-switch")
 
     # 3. Quit during a summarizing model switch exits promptly and restores terminal.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         rewrite_m2_context(env)
         gate = threading.Event()
@@ -1675,7 +1688,7 @@ def test_summary_switch_failures(srv):
 
 
 def test_api_key_cleanup(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}"
         p = PtyProc([], env, cwd=proj)
@@ -1744,7 +1757,7 @@ def test_reading_needs_no_question(srv):
     if sys.platform != "darwin":
         print("SKIP reading-without-a-question: needs the macOS sandbox")
         return
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port)
         proj = os.path.realpath(proj)
         _write(os.path.join(proj, "src", "a.ts"), "export const LOOK_AROUND = 1\n")
@@ -1774,7 +1787,7 @@ def test_reading_needs_no_question(srv):
 
 def test_clear_chat_and_small_first_message(srv):
     """/clear empties this tab and the context; a first message stays small."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
             ("fast", reply("FIRST_REPLY", usage=(1000, 50))),
@@ -1814,7 +1827,7 @@ def click_text(p, label):
 
 def test_chat_header(srv):
     """New replaces the visible chat, and Chats switches through history."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=True)
         srv.set_script([
             ("fast", reply("FIRST_REPLY")),
@@ -1856,7 +1869,7 @@ def test_chat_header(srv):
 
 def test_resize_leaves_nothing_behind(srv):
     """Old lines the terminal moves about after a new size are wiped, and the screen is whole again."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port)
         srv.set_script([("fast", reply("STILL_HERE"))])
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
@@ -1882,7 +1895,7 @@ def test_resize_leaves_nothing_behind(srv):
 
 def test_cancelled_shown_after_reopening(srv):
     """A stopped answer still says so when the chat is opened again, and the model is told."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port)
         srv.set_script([("fast", reply(calls=[("c1", "shell", {"command": "touch never.txt"})]))])
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
@@ -1910,7 +1923,7 @@ def test_cancelled_shown_after_reopening(srv):
 
 def test_question_always_edit_and_precheck(srv):
     """"Always" covers the same command later, a changed command is what runs, and an edit that cannot work never asks."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         _write(os.path.join(proj, "a.txt"), "one\n")
         srv.set_script([
@@ -1966,7 +1979,7 @@ def test_question_always_edit_and_precheck(srv):
 
 def test_hidden_banner_compact(srv):
     # 1. Hidden characters are escaped visibly in the approval card.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cmd = "echo BEFORE\x1b[31mMID\x1b]0;HIDDEN\x07AFTER\rTAIL\necho NEXT"
         srv.set_script([
@@ -1990,7 +2003,7 @@ def test_hidden_banner_compact(srv):
         print("PASS 7a-hidden-chars-escaped-in-card")
 
     # 2. Reason visible at 80x24 compact size.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cmd = "echo hi > /tmp/br_ui_compact_reason_out"
         srv.set_script([
@@ -2012,7 +2025,7 @@ def test_hidden_banner_compact(srv):
         print("PASS 7b-reason-visible-at-80x24")
 
     # 3. Overlay banner: short question shows tool, reason, full text and Allow.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         gate = threading.Event()
         short_cmd = "echo BANNEROUT > /tmp/br_ui_banner_short_out"
@@ -2072,7 +2085,7 @@ def test_hidden_banner_compact(srv):
 
 
 def test_queued_saved_and_restored(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         gate = threading.Event()
         srv.set_script([
@@ -2114,7 +2127,7 @@ def test_queued_saved_and_restored(srv):
 
 def test_queue_list_edit_remove_send(srv):
     for cols, rows in ((110, 32), (80, 24)):
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, srv.port, with_provider=True)
             gate = threading.Event()
             srv.set_script([("hold", (gate, reply("HELD"))), ("fast", reply("QUEUE_DONE"))])
@@ -2170,7 +2183,7 @@ def test_queue_list_edit_remove_send(srv):
 
 
 def test_denied_shown_once_in_order(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
             ("fast", reply(calls=[("call_0", "shell", {"command": "touch DUP_MARK_777; echo ok"})])),
@@ -2203,7 +2216,7 @@ def test_denied_shown_once_in_order(srv):
 
 
 def test_cli_compat(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         cfg_path = os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")
         open(cfg_path, "w").write('mode = "ask"\nthis is not toml\n')
@@ -2213,7 +2226,7 @@ def test_cli_compat(srv):
         assert "usage: bloodrun" in res.stderr, f"no usage: {res.stderr!r}"
         assert "expected" not in res.stderr, f"loaded settings before usage: {res.stderr!r}"
         print("PASS 6a-nontty-usage-before-settings")
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         for args in (["-p", ""], ["-p"]):
             p = PtyProc(args, env, cwd=proj)
@@ -2272,7 +2285,7 @@ def click_until_gone(proc, label, timeout=3.0):
 
 
 def test_skills_memory_prefix_stability(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True, with_project_cfg=True)
         home = env["HOME"]
         # User skill + user memory are always loaded.
@@ -2392,7 +2405,7 @@ def test_skills_memory_prefix_stability(srv):
 
 
 def test_skills_read_slash_and_memory_note(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         home = env["HOME"]
         user_mem = os.path.join(home, ".config", "bloodrun", "memory.md")
@@ -2498,7 +2511,7 @@ def test_skills_read_slash_and_memory_note(srv):
 
 
 def test_memory_skip_warning_and_notify_config(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         home = env["HOME"]
         outside = os.path.join(td, "linked_memory.txt")
@@ -2528,7 +2541,7 @@ def test_memory_skip_warning_and_notify_config(srv):
 
 
 def test_first_run_custom_url_validation(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         srv.set_models(["local-m"])
         srv.set_script([("fast", reply("LOCAL_NO_KEY_OK"))])
@@ -2570,7 +2583,7 @@ def test_first_run_custom_url_validation(srv):
 
 
 def test_approval_click_guard(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
             ("fast", reply(calls=[("call_0", "shell", {"command": "touch made.txt; echo CLICK_ALLOWED"})])),
@@ -2624,7 +2637,7 @@ def test_markdown_composer_scrollbar_motion(srv):
         "| alice | build |\n"
     )
     for (cols, rows, tag) in ((80, 24, "80x24"), (120, 40, "120x40")):
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, srv.port, with_provider=True)
             srv.set_script([("fast", reply(md_full, usage=(100, 80)))])
             p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=cols, rows=rows)
@@ -2674,7 +2687,7 @@ def test_markdown_composer_scrollbar_motion(srv):
             print(f"PASS 22-markdown-and-idle-zero-{tag}")
 
     # Stream cut in odd places + approval open with growing composer.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         chunks = ["Cut **bo", "ld** and `co", "de` and [li", "nk](https://ex", "ample.com/x) done."]
         odd_body = sse(
@@ -2776,7 +2789,7 @@ def _start_listed_setup(srv, env, proj, provider_key="1", key="sk-e2e-secret-1")
 
 def test_first_run_pick_all_and_some(srv):
     # All models, including future ones.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_models(["m-one", "m-two"])
@@ -2804,7 +2817,7 @@ def test_first_run_pick_all_and_some(srv):
         print("PASS 24-setup-all-models")
 
     # Some models, choose which to start with.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_models([{"id": "m-one", "context": 128000}, {"id": "m-two", "context": 64000}, {"id": "m-three"}])
@@ -2837,7 +2850,7 @@ def test_first_run_pick_all_and_some(srv):
 
 def test_first_run_wrong_key_and_no_list(srv):
     # Wrong key: plain line and three offers; never ends in a session.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_get_script([
@@ -2890,7 +2903,7 @@ def test_first_run_wrong_key_and_no_list(srv):
         print("PASS 26-setup-wrong-key")
 
     # Provider has no list: type a model ID only.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_get_script([(404, "no models here")])
@@ -2918,7 +2931,7 @@ def test_first_run_wrong_key_and_no_list(srv):
 
 
 def test_models_change_later_and_switcher(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_models(["m-one", "m-two"])
@@ -2995,7 +3008,7 @@ def test_models_change_later_and_switcher(srv):
 
 def test_two_providers_by_address(srv):
     """Providers added by address are told apart in the model list, and both are kept."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         srv.set_models(["same-model"])
         srv.set_script([("fast", reply("SECOND_OK"))])
@@ -3037,7 +3050,7 @@ def test_two_providers_by_address(srv):
 
 def test_provider_name_setup_and_rename_old_chat(srv):
     """A typed name is shown everywhere; rename keeps the key, models and old chat."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         srv.set_models(["m-one"])
         srv.set_script([("fast", reply("NAMED_OK")), ("fast", reply("OLD_CHAT_OK"))])
@@ -3124,7 +3137,7 @@ def test_provider_name_setup_and_rename_old_chat(srv):
 
 def test_provider_rename_old_settings_file(srv):
     """A provider from an old settings file (no name) can be renamed and its old chat opens."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([("fast", reply("OLD_SETTINGS_OK")), ("fast", reply("AFTER_RENAME_OK"))])
         cfg_path = _cfg_path(env)
@@ -3167,7 +3180,7 @@ def test_provider_rename_old_settings_file(srv):
 
 def test_provider_delete(srv):
     """Deleting asks first, removes the provider with its saved key, and refuses the one in use."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port)
         srv.set_models(["m1"])
         srv.set_script([("fast", reply("STILL_OK"))])
@@ -3222,7 +3235,7 @@ def test_provider_delete(srv):
 
 def test_provider_name_80x24_edges(srv):
     """At 80x24: local Name step, 40/41 chars, duplicate, control, and rename save failure."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         srv.set_models(["local-m"])
         srv.set_script([("fast", reply("EDGE_OK"))])
@@ -3306,7 +3319,7 @@ def test_provider_name_80x24_edges(srv):
 
 def test_new_key_for_saved_provider(srv):
     """A rolled key is replaced from the providers screen and used by the open chat."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_models(["m-one", "m-two"])
@@ -3351,7 +3364,7 @@ def test_new_key_for_saved_provider(srv):
 
 
 def test_next_start_uses_saved_provider(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_models(["m-next"])
@@ -3438,7 +3451,7 @@ def test_next_start_uses_saved_provider(srv):
 
 
 def test_context_size_from_model_list_reaches_session_switcher_context_and_next_start(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_models([{"id": "m-big", "context": 1000000}, {"id": "m-small", "context": 1500000}])
@@ -3500,7 +3513,7 @@ def test_context_size_from_model_list_reaches_session_switcher_context_and_next_
 
 
 def test_all_models_switcher_survives_restart_and_refresh(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_models(["m-one", "m-two"])
@@ -3569,7 +3582,7 @@ def test_all_models_switcher_survives_restart_and_refresh(srv):
 def test_skill_queued_shows_slash_and_sends_full_text_after_restart(srv):
     marker = "QUEUED_SKILL_BODY_777"
     # 1. Queue a skill during a running turn: live row is /deploy, model gets full text.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         skill_dir = os.path.join(env["HOME"], ".config", "bloodrun", "skills", "deploy")
         _write(os.path.join(skill_dir, "SKILL.md"), _skill_md("deploy", "Deploy things.", f"# Deploy\n{marker}\nsecond line\n"))
@@ -3601,7 +3614,7 @@ def test_skill_queued_shows_slash_and_sends_full_text_after_restart(srv):
         print("PASS 33a-queued-skill-shows-slash-sends-full-text")
 
     # 2. Quit with a skill still queued; the saved note keeps /deploy and resume sends the full skill.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         skill_dir = os.path.join(env["HOME"], ".config", "bloodrun", "skills", "deploy")
         _write(os.path.join(skill_dir, "SKILL.md"), _skill_md("deploy", "Deploy things.", f"# Deploy\n{marker}\nsecond line\n"))
@@ -3776,7 +3789,7 @@ def _no_agent_leftovers(data_dir):
 
 
 def test_agents_end_to_end_lead_two_workers_approval_and_quits(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg_dir = env["XDG_CONFIG_HOME"]
         log_file = os.path.join(td, "workers.log")
@@ -3923,7 +3936,7 @@ enabled = true
 
 
 def test_worker_uses_bloodrun_tools_and_waits_for_a_yes(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         log_file = os.path.join(td, "tools.json")
         _install_fake_acp_worker(env["XDG_CONFIG_HOME"], BIN, log_file)
@@ -3990,7 +4003,7 @@ def _turn_on_full_auto(p):
 def test_worker_in_full_auto_asks_only_for_payment(srv):
     """Nothing waits for a yes in full auto but a card number; a read-only worker is refused its edit tool."""
     for read_only in (False, True):
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, srv.port, with_provider=True)
             log_file = os.path.join(td, "tools.json")
             _install_fake_acp_worker(env["XDG_CONFIG_HOME"], BIN, log_file)
@@ -4036,7 +4049,7 @@ def test_worker_in_full_auto_asks_only_for_payment(srv):
 
 def test_full_auto_answers_a_waiting_worker(srv):
     """Turning full auto on also answers the question a worker already waits with."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         log_file = os.path.join(td, "tools.json")
         _install_fake_acp_worker(env["XDG_CONFIG_HOME"], BIN, log_file)
@@ -4078,7 +4091,7 @@ def test_full_auto_answers_a_waiting_worker(srv):
 
 def test_worker_opens_as_chat_tab(srv):
     """Open on a finished worker gives a chat with that worker; New tab gives a chat and the model picker."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port)
         log_file = os.path.join(td, "workers.log")
         _install_fake_orch_connector(env["XDG_CONFIG_HOME"], BIN, cid="fake-w", log_file=log_file)
@@ -4112,7 +4125,7 @@ def test_worker_opens_as_chat_tab(srv):
 
 
 def test_ctrl_g_during_stream_and_approval_isolation(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         gate = threading.Event()
         srv.set_script([
@@ -4153,7 +4166,7 @@ def test_ctrl_g_during_stream_and_approval_isolation(srv):
 
 
 def test_account_signin_in_term_pane(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg_dir = env["XDG_CONFIG_HOME"]
         _install_fake_orch_connector(cfg_dir, BIN, cid="fake-acct", account_folder="FAKE_ACCT_HOME")
@@ -4216,7 +4229,7 @@ elif "--login" in sys.argv:
 
 
 def test_accounts_tab_sign_in_cancel_retry_twice_and_sign_out(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         _install_sign_in_here(env["XDG_CONFIG_HOME"])
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
@@ -4290,7 +4303,7 @@ def test_accounts_tab_sign_in_cancel_retry_twice_and_sign_out(srv):
 
 
 def test_folded_tools_short_cmds_and_blood_scrollbar(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         allow_commands(env, "ls*", "echo *", "cat *", "pwd", "head *", "sleep *")
         with open(os.path.join(proj, "notes.txt"), "w") as f:
@@ -4446,7 +4459,7 @@ def _tool_names(raw):
 
 
 def test_wire_startup_status_demo_and_quit_during_status(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg_dir = env["XDG_CONFIG_HOME"]
         slog = os.path.join(td, "status.log")
@@ -4492,7 +4505,7 @@ def wait_seen_file(path, timeout=2.0):
 
 
 def test_wire_remove_account_off_ui_thread_and_quit(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg_dir = env["XDG_CONFIG_HOME"]
         llog = os.path.join(td, "logout.log")
@@ -4557,7 +4570,7 @@ def test_wire_remove_account_off_ui_thread_and_quit(srv):
 
 
 def test_wire_second_window_no_agents_tool_and_reopen_notice(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         _install_wire_connector(env["XDG_CONFIG_HOME"], cid="fake-wire")
         srv.set_script([
@@ -4609,7 +4622,7 @@ def test_wire_second_window_no_agents_tool_and_reopen_notice(srv):
 
 def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
     # /quit on the agents overview
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
@@ -4620,7 +4633,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p.close()
         assert rc == 0, f"/quit on agents screen returned {rc}"
     # /exit on the accounts screen
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
@@ -4633,7 +4646,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p.close()
         assert rc == 0, f"/exit on accounts screen returned {rc}"
     # Ctrl+C twice on the agents overview
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
@@ -4647,7 +4660,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         p.close()
         assert rc == 0, f"Ctrl+C twice quit on agents overview returned {rc}"
     # Ctrl+C twice on accounts, and Ctrl+C never inserts c into an account name.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
         assert p.read_until("m1", 5.0), p.screen_text()
@@ -4663,7 +4676,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
         rc = p.wait_exit(4.0)
         p.close()
         assert rc == 0, f"Ctrl+C twice quit on accounts returned {rc}"
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         make_chat_agent(env, td)
         # Only an agent with a separate account folder can take a second account.
@@ -4693,7 +4706,7 @@ def test_wire_quit_keys_on_agents_and_accounts_screens(srv):
 
 
 def test_todo_strip_and_env_prefix(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         # A detected project check appears in the environment block.
         with open(os.path.join(proj, "package.json"), "w") as f:
@@ -4787,7 +4800,7 @@ def test_todo_strip_and_env_prefix(srv):
 
 def test_undo_redo(srv):
     """Undo and redo restore the conversation, files and message box, ask before overwriting a user edit, and reopen in the undone state."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg = _cfg_path(env)
         txt = open(cfg).read().replace('mode = "ask"', 'mode = "auto-edit"')
@@ -4936,7 +4949,7 @@ def test_undo_redo(srv):
 
 def test_undo_warns_not_undone_commands_and_redo(srv):
     """Undo warns on non-read-only commands (skipping read-only) and /redo warns commands are not rerun."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         os.makedirs(os.path.join(proj, ".git"), exist_ok=True)
         note = os.path.join(proj, "note.txt")
@@ -5018,7 +5031,7 @@ def test_undo_warns_not_undone_commands_and_redo(srv):
 
 def test_drag_files_into_composer(srv):
     """Dragged paths (escaped, quoted, file://, unbracketed burst, special chars, outside project) become attachments."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         outside = os.path.join(td, "outside")
         sub = os.path.join(outside, "my folder")
@@ -5102,7 +5115,7 @@ def test_drag_files_into_composer(srv):
 
 def test_pasted_paths_stay_text(srv):
     """Only pasted paths whose content is sent become attachments; others stay plain text."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         outside = os.path.join(td, "made")
         os.makedirs(outside, exist_ok=True)
@@ -5222,7 +5235,7 @@ def test_pasted_paths_stay_text(srv):
 
 
 def test_undo_during_running_turn(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg = _cfg_path(env)
         txt = open(cfg).read().replace('mode = "ask"', 'mode = "auto-edit"')
@@ -5316,7 +5329,7 @@ def pick_model(p, text):
 
 
 def test_new_chat_starts_on_the_last_agent(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port)
         log, pids = make_chat_agent(env, td)
         cfg = _cfg_path(env)
@@ -5368,7 +5381,7 @@ def test_new_chat_starts_on_the_last_agent(srv):
 
 def test_old_chat_with_tools_own_sign_in_asks_for_account(srv):
     """A chat saved with a tool's own sign-in never uses it again: it asks for an account and keeps the message."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=False)
         log, pids = make_chat_agent(env, td)
         p = PtyProc([], env, cwd=proj)
@@ -5403,7 +5416,7 @@ def test_old_chat_with_tools_own_sign_in_asks_for_account(srv):
 
 def test_agent_program_in_chat(srv):
     """An agent program answers in the chat, with and without an API model, and survives a restart."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=False)
         log, pids = make_chat_agent(env, td)
         p = PtyProc([], env, cwd=proj)
@@ -5449,7 +5462,7 @@ def test_agent_program_in_chat(srv):
         assert agents_alive(pids) == []
         print("PASS agent-chat-without-api-model")
 
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port)
         log, pids = make_chat_agent(env, td)
         srv.set_script([("fast", reply("API_ONE"))])
@@ -5513,7 +5526,7 @@ def wait_catalog_seen(srv, count, proc, timeout=6.0):
 
 
 def test_empty_state_connect_and_slash_commands(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_models(["m1"])
@@ -5582,7 +5595,7 @@ def test_empty_state_connect_and_slash_commands(srv):
 
 
 def test_thinking_picker_cycle_saved_refusal_and_headless(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg_path = _cfg_path(env)
         srv.set_script([
@@ -5679,7 +5692,7 @@ def test_thinking_picker_cycle_saved_refusal_and_headless(srv):
 
 def test_prices_model_list_catalog_cost_and_omitted_unknown(srv):
     # Part A: prices from the provider's own model list, unknown price/context left out.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         srv.set_models([
@@ -5744,7 +5757,7 @@ def test_prices_model_list_catalog_cost_and_omitted_unknown(srv):
         print("PASS 36a-model-list-prices-and-session-cost")
 
     # Part B: shared catalog is fetched in the background, cached on disk, and updates prices.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg_path = _cfg_path(env)
         head = open(cfg_path).read().split("[model.")[0]
@@ -5818,7 +5831,7 @@ def test_prices_model_list_catalog_cost_and_omitted_unknown(srv):
         print("PASS 36b-catalog-background-cache-price-and-cost")
 
     # Part C: a reply's own usage.cost in dollars drives the running cost when present.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([("fast", reply("PROVIDER_COST_OK", usage=(1000, 50), cost=0.00456))])
         p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
@@ -5840,7 +5853,7 @@ def test_prices_model_list_catalog_cost_and_omitted_unknown(srv):
 
 
 def test_chat_history_sessions(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
             ("fast", reply("FIRST_REPLY")),
@@ -5960,7 +5973,7 @@ def test_chat_history_sessions(srv):
 
 def test_work_line_details_and_pinned_panel(srv):
     """One line tells the work, ctrl+r opens it, and a pinned panel is remembered and steps aside when narrow."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port)
         items = [{"text": "Read the code", "status": "done"}, {"text": "Fix the bug", "status": "active"}, {"text": "Run the tests", "status": "pending"}]
         srv.set_script([
@@ -6018,7 +6031,7 @@ def test_work_line_details_and_pinned_panel(srv):
 
 def test_chat_history_keeps_undo_and_todo(srv):
     """A reopened chat shows what the user left: undone answers stay undone, its to-do list is its own."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         items = [{"text": "Read the code", "status": "done"}, {"text": "Fix the bug", "status": "active"}]
         srv.set_script([
@@ -6070,7 +6083,7 @@ def test_chat_opens_in_its_own_folder(srv):
 
     route_srv = RouteServer(route)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, _ = make_env(td, route_srv.port, with_provider=True)
             own = os.path.join(td, "ownfolder")
             os.makedirs(own)
@@ -6117,7 +6130,7 @@ def test_chat_opens_in_its_own_folder(srv):
 
 
 def test_chat_history_edges(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         proj2 = os.path.join(td, "proj2")
         os.makedirs(proj2, exist_ok=True)
@@ -6296,7 +6309,7 @@ def test_chat_history_edges(srv):
 
 
 def test_at_bang_paste_and_attachments(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         os.makedirs(os.path.join(proj, "src"), exist_ok=True)
         open(os.path.join(proj, "src", "widget.txt"), "w").write("WIDGET_CONTENT_42\nsecond line\n")
@@ -6477,7 +6490,7 @@ def test_at_bang_paste_and_attachments(srv):
 
 
 def test_clipboard_image_paste(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         bindir = os.path.join(td, "bin")
         os.makedirs(bindir, exist_ok=True)
@@ -6589,7 +6602,7 @@ def test_pdf_text_for_text_only_model(srv):
     if sys.platform != "darwin" and shutil.which("pdftotext") is None:
         print("SKIP pdf text: needs macOS PDFKit or pdftotext")
         return
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         open(os.path.join(proj, "doc.pdf"), "wb").write(_tiny_pdf(["Alpha page one", "Beta page two"]))
         open(os.path.join(proj, "scan.pdf"), "wb").write(_tiny_pdf([None, None]))
@@ -6740,7 +6753,7 @@ def test_pdf_permission_denied_not_extracted_on_paste(srv):
     if sys.platform != "darwin" and shutil.which("pdftotext") is None:
         print("SKIP pdf permission: needs macOS PDFKit or pdftotext")
         return
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         open(os.path.join(proj, "secret.pdf"), "wb").write(_tiny_pdf(["SECRET_PDF_BODY"]))
         cfg_path = _cfg_path(env)
@@ -6775,7 +6788,7 @@ def test_pdf_bytes_sent_for_pdf_model(srv):
     if sys.platform != "darwin" and shutil.which("pdftotext") is None:
         print("SKIP pdf model: needs macOS PDFKit or pdftotext")
         return
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg_path = _cfg_path(env)
         txt = open(cfg_path).read().replace("catalog = false", "catalog = true")
@@ -6872,7 +6885,7 @@ sys.exit(3)
 
 
 def test_mcp_screen_tool_and_always_allow(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         script = os.path.join(td, "fake_mcp.py")
         _write(script, MCP_FAKE_PY)
@@ -6994,7 +7007,7 @@ def test_mcp_screen_tool_and_always_allow(srv):
 
 def test_mcp_empty_and_failed_screen(srv):
     # No servers: short example and the settings file path.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
         assert p.read_until("m1", 5.0), p.screen_text()
@@ -7015,7 +7028,7 @@ def test_mcp_empty_and_failed_screen(srv):
 
     # A failing server shows the command and redacted stderr; an untrusted
     # project server does not appear at all.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         script = os.path.join(td, "fail_mcp.py")
         _write(script, MCP_FAIL_PY)
@@ -7090,7 +7103,7 @@ def _start_oauth_fake(td, log_path):
 
 
 def test_mcp_oauth_sign_in(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         oauth_log = os.path.join(td, "oauth.log")
         oproxy, base = _start_oauth_fake(td, oauth_log)
@@ -7236,7 +7249,7 @@ sys.exit(2)
 
 
 def test_mcp_signin_browser_failure_quoted_path_and_quit(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         oauth_log = os.path.join(td, "oauth.log")
         oproxy, base = _start_oauth_fake(td, oauth_log)
@@ -7326,7 +7339,7 @@ def test_mcp_signin_browser_failure_quoted_path_and_quit(srv):
 
 
 def test_mcp_idle_stop(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         script = os.path.join(td, "fake_mcp.py")
         _write(script, MCP_FAKE_PY)
@@ -7373,7 +7386,7 @@ def _write_plugin(home, name, lua, version="1.0", description="Demo plugin", cap
 
 
 def test_plugin_approval_and_end_to_end(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         home = env["HOME"]
         keep = os.path.join(proj, "keep-me.txt")
@@ -7511,7 +7524,7 @@ end)
 
 
 def test_plugin_themes_and_keys_apply(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         env["COLORTERM"] = "truecolor"
         env.pop("NO_COLOR", None)
@@ -7673,7 +7686,7 @@ bloodrun.key("ctrl+k", "ship")
 
 
 def test_plugin_changed_toggle_remove(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         home = env["HOME"]
         lua_v1 = 'bloodrun.on("prompt", function(c) return { prompt = "LATER_PROMPT_V1" } end)\nbloodrun.command("later", { about = "Later v1" }, function(a) return "LATER_CMD_V1:" .. a end)\n'
@@ -7796,7 +7809,7 @@ def test_plugin_changed_toggle_remove(srv):
 
 
 def test_plugin_hostile_hook_does_not_freeze(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         allow_commands(env, "echo *")
         home = env["HOME"]
@@ -7868,7 +7881,7 @@ bloodrun.on("tool_call", function(c) if c.tool == "shell" then while true do end
 
 def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
     # Empty screen at 80x24: two quiet lines saying how to add one.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
         assert p.read_until("m1", 5.0), p.screen_text()
@@ -7884,7 +7897,7 @@ def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
         p.close()
 
     # A broken plugin folder is listed as broken with its reason in details.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         home = env["HOME"]
         bad = os.path.join(home, ".config", "bloodrun", "plugins", "brokenone")
@@ -7909,7 +7922,7 @@ def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
         p.close()
 
     # A looping init.lua becomes broken after approval, and mouse approves.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         home = env["HOME"]
         _write_plugin(home, "badinit", "while true do end\n", description="Loops at load", caps="")
@@ -7949,7 +7962,7 @@ def test_plugins_screen_empty_broken_mouse_and_untrusted(srv):
         p2.close()
 
     # An untrusted project plugin is listed but cannot be approved or toggled.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         plug = os.path.join(proj, ".bloodrun", "plugins", "projplug")
         os.makedirs(plug, exist_ok=True)
@@ -7993,7 +8006,7 @@ def test_web_search_and_fetch_rows(srv):
     """Web search asks once before the first search and shows a foldable result row."""
     fixture, wport = start_web_fixture()
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, srv.port, with_provider=True)
             cfg_path = os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")
             cfg = open(cfg_path).read() + f'\n[web]\nsearch = "searxng"\nurl = "http://127.0.0.1:{wport}"\n'
@@ -8028,7 +8041,7 @@ def test_web_search_and_fetch_rows(srv):
             p.close()
             assert rc == 0
 
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, srv.port, with_provider=True)
             cfg_path = os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")
             cfg = open(cfg_path).read().replace('mode = "ask"', 'mode = "full-auto"')
@@ -8048,7 +8061,7 @@ def test_web_search_and_fetch_rows(srv):
             p.close()
             assert rc == 0
 
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, srv.port, with_provider=True)
             p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
             assert p.read_until("m1", 5.0), p.screen_text()
@@ -8090,7 +8103,7 @@ def test_web_search_and_fetch_rows(srv):
 
 def test_move_old_folders_reopen_chat_and_saved_key(srv):
     """Old ~/.config and ~/.local/share folders move to ~/.bloodrun; old chat and saved key keep working."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=False)
         home = env["HOME"]
         old_cfg = os.path.join(home, ".config", "bloodrun")
@@ -8153,7 +8166,7 @@ def test_move_old_folders_reopen_chat_and_saved_key(srv):
 
 def test_saved_key_survives_restart(srv):
     """A typed key is saved privately, survives quit, and never reaches config or chat history."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         # Default data folder under the temporary HOME, so the confirmation shows ~.
         env.pop("BLOODRUN_DATA_HOME", None)
@@ -8208,7 +8221,7 @@ def test_saved_key_survives_restart(srv):
 
 def test_env_key_fallback_typed_ref_and_damaged_keys(srv):
     # Nothing typed and the provider's environment variable is set: keep env:NAME.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         env["ANTHROPIC_API_KEY"] = "sk-from-env-fake-77"
@@ -8237,7 +8250,7 @@ def test_env_key_fallback_typed_ref_and_damaged_keys(srv):
         print("PASS env-key-used-when-nothing-typed")
 
     # Typing env:NAME stores the reference and writes no key.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         env["ANTHROPIC_API_KEY"] = "sk-env-ref-fake-88"
@@ -8260,7 +8273,7 @@ def test_env_key_fallback_typed_ref_and_damaged_keys(srv):
         print("PASS typed-env-reference-writes-no-key")
 
     # A damaged keys file is never overwritten and the key works for this run only.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=False)
         env["BLOODRUN_PROVIDER_URL"] = f"http://127.0.0.1:{srv.port}/v1"
         keys_path = os.path.join(data_dir, "keys.json")
@@ -8292,7 +8305,7 @@ def test_env_key_fallback_typed_ref_and_damaged_keys(srv):
 
 
 def test_question_tool_flow_and_copy(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
             ("fast", reply(calls=[("q1", "question", {"question": "Which database?", "options": [
@@ -8437,7 +8450,7 @@ def test_question_tool_flow_and_copy(srv):
 
 
 def test_one_shot_reads_piped_text(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=True)
         open(os.path.join(proj, "a.txt"), "w").write("file text\n")
         srv.set_script([
@@ -8464,7 +8477,7 @@ def test_long_user_message_is_not_cut(srv):
     long = "".join(f"{i:03d}" for i in range(100, 250))
     for extra in ([], ["--zen"]):
         for cols in (80, 97, 140):
-            with tempfile.TemporaryDirectory() as td:
+            with TempDir() as td:
                 env, proj, _ = make_env(td, srv.port, with_provider=True)
                 srv.set_script([("fast", reply("CUT_OK"))])
                 p = PtyProc(["-m", "local/m1", *extra, long], env, cwd=proj, cols=cols, rows=60)
@@ -8477,7 +8490,7 @@ def test_long_user_message_is_not_cut(srv):
 
 
 def test_command_line_options(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=True)
         run = lambda *a: subprocess.run([BIN, *a], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
         for args, want in ((["--modell", "x"], "unknown option --modell"), (["--mode", "yolo"], "--mode is ask"), (["--model"], "--model needs a value")):
@@ -8529,7 +8542,7 @@ def test_command_line_options(srv):
 
         # Starting already in full auto: one warning line on stderr for -p,
         # never on stdout or inside --json output, and one warning note in the screen.
-        td2 = tempfile.TemporaryDirectory()
+        td2 = TempDir()
         try:
             env2, proj2, _ = make_env(td2.name, srv.port, with_provider=True)
             run2 = lambda *a: subprocess.run([BIN, *a], env=env2, cwd=proj2, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
@@ -8559,7 +8572,7 @@ def test_command_line_options(srv):
 
 
 def test_trust_only_what_was_shown(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         os.makedirs(os.path.join(proj, ".bloodrun", "commands"))
         open(os.path.join(proj, ".bloodrun", "commands", "hello.md"), "w").write("Say hello\n")
@@ -8591,7 +8604,7 @@ def test_trust_only_what_was_shown(srv):
 
 
 def test_saying_no_to_a_folder_is_remembered(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=True)
         commands = os.path.join(proj, ".bloodrun", "commands")
         os.makedirs(commands)
@@ -8631,7 +8644,7 @@ def test_saying_no_to_a_folder_is_remembered(srv):
 def test_colors_stay_on_a_light_terminal(srv):
     """There is no light theme: a light terminal background never recolors the app."""
     light, blood, dark = b"250;250;251", b"48;2;10;10;10", b"48;2;15;17;20"
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=True)
         env["COLORTERM"] = "truecolor"
         env.pop("NO_COLOR", None)
@@ -8653,7 +8666,7 @@ def test_colors_stay_on_a_light_terminal(srv):
 
 def test_question_wide_headless_and_old_session(srv):
     # Wide 120x40 question box with a long description and multiple choices.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
             ("fast", reply(calls=[("q1", "question", {"question": "Which deployment should I set up for this project?", "multiple": True, "options": [
@@ -8683,7 +8696,7 @@ def test_question_wide_headless_and_old_session(srv):
         p.close()
 
     # Headless -p does not offer question; an old saved list is kept in the UI.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([("fast", reply("SEED_OK")), ("fast", reply("UI_OLD_OK"))])
         base = len(srv.seen)
@@ -8709,7 +8722,7 @@ def test_question_wide_headless_and_old_session(srv):
 
 def test_question_cancel_quit_new(srv):
     # Quit while a question is open exits cleanly and never hangs the turn.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
             ("fast", reply(calls=[("q1", "question", {"question": "Quit test?", "options": ["Yes", "No"]})])),
@@ -8726,7 +8739,7 @@ def test_question_cancel_quit_new(srv):
         print("PASS quit-while-question-open")
 
     # /new while a question is open cancels the turn and starts a fresh chat.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
             ("fast", reply(calls=[("q1", "question", {"question": "New test?", "options": ["Yes", "No"]})])),
@@ -8754,7 +8767,7 @@ def test_question_cancel_quit_new(srv):
         print("PASS new-while-question-open")
 
     # /undo while a question is open cancels the turn and undoes the message.
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         srv.set_script([
             ("fast", reply(calls=[("q1", "question", {"question": "Undo test?", "options": ["Yes", "No"]})])),
@@ -8779,7 +8792,7 @@ def test_question_cancel_quit_new(srv):
 
 
 def test_help_manual_and_model_reads_docs(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
         assert p.read_until("m1", 5.0), p.screen_text()
@@ -8850,7 +8863,7 @@ def test_help_manual_and_model_reads_docs(srv):
 
 
 def test_notifications_screen_saves_config(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg = os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")
         old = open(cfg).read()
@@ -8924,7 +8937,7 @@ def test_notifications_screen_saves_config(srv):
 
 
 def test_config_warnings_start_headless_and_headless_docs(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg = os.path.join(env["HOME"], ".config", "bloodrun", "config.toml")
         old = open(cfg).read()
@@ -8993,7 +9006,7 @@ def test_config_warnings_start_headless_and_headless_docs(srv):
 
 def test_full_auto_warning_modes_and_start_note(srv):
     """Full auto shows a danger warning first on every switch; Cancel is the safe default."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=True)
         os.makedirs(os.path.join(proj, ".git"), exist_ok=True)
         srv.set_script([
@@ -9089,7 +9102,7 @@ def test_full_auto_warning_modes_and_start_note(srv):
             p.close()
 
         # Starting already on: one warning note in the chat, and one stderr line for -p.
-        td2 = tempfile.TemporaryDirectory()
+        td2 = TempDir()
         try:
             env2, proj2, _ = make_env(td2.name, srv.port, with_provider=True)
             run2 = lambda *a: subprocess.run([BIN, *a], env=env2, cwd=proj2, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
@@ -9175,7 +9188,7 @@ def test_popups_never_stop_the_answer(srv):
         ("typed text", "hello there"),
     ]
     for rows in (40, 24):
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, _ = make_env(td, srv.port)
             gate = threading.Event()
             gate2 = None
@@ -9259,7 +9272,7 @@ esac
 
 def test_update_popup_and_command(srv):
     """A new version is offered by a popup and by /update; yes installs it, no is remembered."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         td = os.path.realpath(td)
         env, proj, data_dir = make_env(td, srv.port)
         fake = os.path.join(td, "fake")
@@ -9385,7 +9398,7 @@ def test_subagents_fake_server_rules(srv):
 
     route = RouteServer(part_a)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
             p = subprocess.Popen([BIN, "-p", "five tasks", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             assert state["four"].wait(8.0), "four subagents did not start together"
@@ -9442,7 +9455,7 @@ def test_subagents_fake_server_rules(srv):
 
     route = RouteServer(part_b)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, _ = make_env(td, route.port, with_provider=True)
             t0 = time.monotonic()
             p = subprocess.run([BIN, "-p", "stop and fail", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
@@ -9479,7 +9492,7 @@ def test_subagents_fake_server_rules(srv):
 
         route = RouteServer(part_c)
         try:
-            with tempfile.TemporaryDirectory() as td:
+            with TempDir() as td:
                 env, proj, _ = make_env(td, route.port, with_provider=True)
                 cfg_c = _cfg_path(env)
                 ctxt = open(cfg_c).read().replace('mode = "ask"', f'mode = "{mode}"')
@@ -9530,7 +9543,7 @@ def test_subagents_fake_server_rules(srv):
 
     route = RouteServer(part_d)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
             p = subprocess.Popen([BIN, "-p", "go", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             assert got_sub_start.wait(6.0), "subagent did not start"
@@ -9571,7 +9584,7 @@ def test_subagents_fake_server_rules(srv):
 
     route_e = RouteServer(part_e)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, route_e.port, with_provider=True)
             cfg_e = _cfg_path(env)
             ct_e = open(cfg_e).read().replace('mode = "ask"', 'mode = "auto-edit"')
@@ -9622,7 +9635,7 @@ def test_subagents_fake_server_rules(srv):
 
     route_q = RouteServer(part_q)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, route_q.port, with_provider=True)
             cfg_q = _cfg_path(env)
             ct_q = open(cfg_q).read().replace('mode = "ask"', 'mode = "auto-edit"')
@@ -9668,7 +9681,7 @@ def test_subagents_custom_files_model_and_prompt(srv):
 
     route = RouteServer(handler)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
             cfg = _cfg_path(env)
             open(cfg, "a").write('\n[subagents]\nmodel = "local/m2"\n')
@@ -9732,7 +9745,7 @@ def _bring_in(p):
 
 
 def test_subagents_screen_tree_workers_agents_approval_undo_reopen(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg = _cfg_path(env)
         txt = open(cfg).read().replace('mode = "ask"', 'mode = "ask"')
@@ -9857,7 +9870,7 @@ def test_reload_keeps_subagents_at_once(srv):
         return _routed_reply("SECOND_DONE")
     route = RouteServer(h)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, _ = make_env(td, route.port, with_provider=True)
             p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
             try:
@@ -9901,7 +9914,7 @@ def test_subagents_extra_headless_rules(srv):
         ])
     route = RouteServer(h1)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, _ = make_env(td, route.port, with_provider=True)
             agents_dir = os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "agents")
             os.makedirs(agents_dir, exist_ok=True)
@@ -9939,7 +9952,7 @@ def test_subagents_extra_headless_rules(srv):
         return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "explore", "task": "EXPLORE"})])
     route = RouteServer(h2)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, _ = make_env(td, route.port, with_provider=True)
             _write(os.path.join(proj, "hello.txt"), "hi\n")
             r = subprocess.run([BIN, "-p", "look", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
@@ -9970,7 +9983,7 @@ def test_subagents_extra_headless_rules(srv):
         return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "work", "task": "PLANWORK"})])
     route = RouteServer(h3)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, _ = make_env(td, route.port, with_provider=True)
             cfg = _cfg_path(env)
             cfg_txt = open(cfg).read().replace('mode = "ask"', 'mode = "plan-only"')
@@ -9995,7 +10008,7 @@ def test_subagents_extra_headless_rules(srv):
         return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "work", "task": "LONGANSWER"})])
     route = RouteServer(h4)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
             r = subprocess.run([BIN, "-p", "long", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
             assert r.returncode == 0 and "TRUNC_MAIN_DONE" in r.stdout, (r.stdout, r.stderr)
@@ -10035,7 +10048,7 @@ def test_subagents_extra_headless_rules(srv):
         return _routed_reply(calls=[("a" + str(i), "agent", {"action": "start", "kind": "work", "task": "T" + str(i)}) for i in range(1, 6)])
     route = RouteServer(h5)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
             t0 = time.monotonic()
             r = subprocess.run([BIN, "-p", "stop queued", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
@@ -10066,7 +10079,7 @@ def test_subagents_extra_headless_rules(srv):
         return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "work", "task": "STEPLOOP"})])
     route = RouteServer(h6)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
             with open(os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "config.toml"), "a") as f:
                 f.write("\n[agent]\nmax_steps = 5\n")
@@ -10093,7 +10106,7 @@ def test_subagents_extra_headless_rules(srv):
         return _routed_reply(calls=[("s%d" % len(steps6b), "read", {"path": "f%d.txt" % len(steps6b)})])
     route = RouteServer(h6b)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
             for i in range(1, 211):
                 _write(os.path.join(proj, "f%d.txt" % i), "text %d\n" % i)
@@ -10121,7 +10134,7 @@ def test_subagents_extra_headless_rules(srv):
             ])
         route = RouteServer(h7)
         try:
-            with tempfile.TemporaryDirectory() as td:
+            with TempDir() as td:
                 env, proj, _ = make_env(td, route.port, with_provider=True)
                 cfg = _cfg_path(env)
                 cfg_txt = open(cfg).read().replace('wire = "anthropic-messages"', f'wire = "{wire_name}"')
@@ -10172,7 +10185,7 @@ def test_subagents_concurrent_approvals_and_mode_change(srv):
         ])
     route = RouteServer(h_conc)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, _ = make_env(td, route.port, with_provider=True)
             p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=110, rows=30)
             try:
@@ -10221,7 +10234,7 @@ def test_subagents_concurrent_approvals_and_mode_change(srv):
         return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "work", "task": "MODETASK"})])
     route = RouteServer(h_mode)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, _ = make_env(td, route.port, with_provider=True)
             p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=110, rows=30)
             try:
@@ -10266,7 +10279,7 @@ def test_subagents_layouts_click_and_many_totals(srv):
     route = RouteServer(h_layout)
     try:
         for cols, rows in [(80, 24), (110, 30), (140, 40)]:
-            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            with TempDir(ignore_cleanup_errors=True) as td:
                 env, proj, _ = make_env(td, route.port, with_provider=True)
                 p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=cols, rows=rows)
                 try:
@@ -10311,7 +10324,7 @@ def test_subagents_layouts_click_and_many_totals(srv):
         return _routed_reply(calls=[("a" + str(i), "agent", {"action": "start", "kind": "work", "task": "T" + str(i)}) for i in range(1, 53)])
     route = RouteServer(h_many)
     try:
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+        with TempDir(ignore_cleanup_errors=True) as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
             p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=120, rows=40)
             try:
@@ -10343,7 +10356,7 @@ def test_subagents_project_agents_and_trust(srv):
         return _routed_reply(calls=[("a", "agent", {"action": "start", "kind": "projonly", "task": "PROJ"})])
     route = RouteServer(h)
     try:
-        with tempfile.TemporaryDirectory() as td:
+        with TempDir() as td:
             env, proj, _ = make_env(td, route.port, with_provider=True)
             agents_dir = os.path.join(proj, ".bloodrun", "agents")
             os.makedirs(agents_dir, exist_ok=True)
@@ -10389,7 +10402,7 @@ def test_subagents_project_agents_and_trust(srv):
 
 def test_agent_program_guard(srv):
     """Another agent program asks first, even in full auto, until allowed or covered for this chat."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         allow_commands(env, "claude *")
         bin_dir = os.path.join(td, "fakebin")
@@ -10530,7 +10543,7 @@ def test_agent_program_guard(srv):
 
 def test_balance_error_message(srv):
     """A 402 Insufficient Balance ends the turn with the shown provider name and next steps."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, data_dir = make_env(td, srv.port, with_provider=True)
         cfg = os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "config.toml")
         txt = open(cfg).read().replace("[provider.local]\n", "[provider.local]\nname = \"My Local\"\n", 1)
@@ -10573,7 +10586,7 @@ def test_balance_error_message(srv):
 
 
 def test_folder_lock_released_after_exit(srv):
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=True)
         srv.set_script([("fast", reply("LOCK_REPLY")), ("fast", reply("LOCK_REPLY"))])
         p = PtyProc(["--model", "local/m1"], env, cwd=proj)
@@ -10596,7 +10609,7 @@ def test_folder_lock_released_after_exit(srv):
 def test_other_agents_are_found(srv):
     """A fresh start outside the project lists the agents that come with Bloodrun.
     They are files next to the program, so this also checks the install."""
-    with tempfile.TemporaryDirectory() as td:
+    with TempDir() as td:
         env, proj, _ = make_env(td, srv.port, with_provider=True)
         tools = os.path.join(td, "tools")
         os.makedirs(tools)
