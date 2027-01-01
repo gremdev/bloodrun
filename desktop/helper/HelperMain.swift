@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -85,12 +86,6 @@ func isSecureRole(role: String, subrole: String) -> Bool {
     let r = role.lowercased()
     let s = subrole.lowercased()
     return r.contains("securetextfield") || s.contains("securetextfield") || r.contains("password") || s.contains("password")
-}
-
-func isSecureElement(_ el: AXUIElement) -> Bool {
-    let role = axString(el, kAXRoleAttribute as String) ?? ""
-    let sub = axString(el, kAXSubroleAttribute as String) ?? ""
-    return isSecureRole(role: role, subrole: sub)
 }
 
 /// The app that owns the top window. NSWorkspace's own answer can be old here.
@@ -846,12 +841,15 @@ func postTagged(_ event: CGEvent?) {
     event.post(tap: .cghidEventTap)
 }
 
-func checkInputTarget(isFrontmost: Bool, focusedSecure: Bool, checkSecure: Bool, nothingDone: String, secureAction: String = "types") -> String? {
+func checkInputTarget(isFrontmost: Bool, field: FieldCheck, checkSecure: Bool, nothingDone: String, secureAction: String = "types") -> String? {
     if !isFrontmost {
         return "the app did not come to the front; \(nothingDone)"
     }
-    if checkSecure && focusedSecure {
+    if checkSecure && field == .secure {
         return "the focused field is a password field; Bloodrun never \(secureAction) into password fields"
+    }
+    if checkSecure && field == .failed {
+        return "could not check whether a password field is focused; \(nothingDone); try again"
     }
     return nil
 }
@@ -859,8 +857,8 @@ func checkInputTarget(isFrontmost: Bool, focusedSecure: Bool, checkSecure: Bool,
 func activateForInput(_ app: NSRunningApplication, checkSecure: Bool, nothingDone: String, secureAction: String = "types") -> String? {
     activate(app)
     let front = isInFront(app)
-    let secure = front && checkSecure ? focusedIsSecure(in: app) : false
-    return checkInputTarget(isFrontmost: front, focusedSecure: secure, checkSecure: checkSecure, nothingDone: nothingDone, secureAction: secureAction)
+    let field = front && checkSecure ? focusedField(in: app) : .none
+    return checkInputTarget(isFrontmost: front, field: field, checkSecure: checkSecure, nothingDone: nothingDone, secureAction: secureAction)
 }
 
 /// Asks the app itself, so the answer is current: keys must never go to
@@ -1043,28 +1041,66 @@ func postText(_ text: String) -> String? {
     return nil
 }
 
-func pidOf(_ el: AXUIElement) -> pid_t? {
-    var pid: pid_t = 0
-    return AXUIElementGetPid(el, &pid) == .success ? pid : nil
+/// What is known about the field that would receive the keys.
+enum FieldCheck: Equatable {
+    case plain
+    case secure
+    /// Nothing has the focus, or the app does not describe it.
+    case none
+    /// macOS or the app failed to answer.
+    case failed
 }
 
-func focusedIsSecure(in app: NSRunningApplication) -> Bool {
+func isNoAnswerError(_ err: AXError) -> Bool {
+    return err == .noValue || err == .attributeUnsupported || err == .notImplemented
+}
+
+/// Role and subrole of one element. A failed read is never taken as "plain".
+func fieldCheck(roleError: AXError, role: String, subroleError: AXError, subrole: String) -> FieldCheck {
+    if isSecureRole(role: role, subrole: subrole) { return .secure }
+    for err in [roleError, subroleError] where err != .success && !isNoAnswerError(err) { return .failed }
+    return roleError == .success ? .plain : .none
+}
+
+/// Joins the app's own answer with the system-wide one. `secureInput` is
+/// macOS's own sign that a password field is in use; another app can leave it
+/// on, so it only counts when no field could be read.
+func combineFieldChecks(app: FieldCheck, system: FieldCheck, secureInput: Bool) -> FieldCheck {
+    if app == .secure || system == .secure { return .secure }
+    if app == .plain || (app == .none && system == .plain) { return .plain }
+    if secureInput { return .secure }
+    return app == .failed ? .failed : .none
+}
+
+func focusedFieldCheck(from root: AXUIElement) -> FieldCheck {
+    var raw: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &raw)
+    if err != .success { return isNoAnswerError(err) ? .none : .failed }
+    guard let raw = raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return .none }
+    let el = raw as! AXUIElement
+    AXUIElementSetMessagingTimeout(el, 1.0)
+    var roleRaw: CFTypeRef?
+    var subRaw: CFTypeRef?
+    let roleErr = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleRaw)
+    let subErr = AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &subRaw)
+    return fieldCheck(roleError: roleErr, role: roleRaw as? String ?? "",
+                      subroleError: subErr, subrole: subRaw as? String ?? "")
+}
+
+/// The focused field may belong to another process, such as a password sheet,
+/// so it is checked whoever owns it.
+func focusedField(in app: NSRunningApplication) -> FieldCheck {
     let appEl = AXUIElementCreateApplication(app.processIdentifier)
-    if let raw = axAttr(appEl, kAXFocusedUIElementAttribute as String),
-       CFGetTypeID(raw) == AXUIElementGetTypeID() {
-        let el = raw as! AXUIElement
-        if let p = pidOf(el), p != app.processIdentifier { return false }
-        return isSecureElement(el)
+    AXUIElementSetMessagingTimeout(appEl, 1.0)
+    var result = FieldCheck.failed
+    for attempt in 0..<2 {
+        if attempt > 0 { usleep(100_000) }
+        result = combineFieldChecks(app: focusedFieldCheck(from: appEl),
+                                    system: focusedFieldCheck(from: AXUIElementCreateSystemWide()),
+                                    secureInput: IsSecureEventInputEnabled())
+        if result != .failed { break }
     }
-    let sys = AXUIElementCreateSystemWide()
-    if let raw = axAttr(sys, kAXFocusedUIElementAttribute as String),
-       CFGetTypeID(raw) == AXUIElementGetTypeID() {
-        let el = raw as! AXUIElement
-        if let p = pidOf(el), p == app.processIdentifier {
-            return isSecureElement(el)
-        }
-    }
-    return false
+    return result
 }
 
 // MARK: - Request handling
