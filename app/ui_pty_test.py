@@ -3116,6 +3116,61 @@ def test_provider_rename_old_settings_file(srv):
     print("PASS provider-rename-old-settings")
 
 
+def test_provider_delete(srv):
+    """Deleting asks first, removes the provider with its saved key, and refuses the one in use."""
+    with tempfile.TemporaryDirectory() as td:
+        env, proj, data_dir = make_env(td, srv.port)
+        srv.set_models(["m1"])
+        srv.set_script([("fast", reply("STILL_OK"))])
+        with open(_cfg_path(env), "a") as f:
+            f.write(
+                '\n# an old one\n[provider.old]\nname = "Old Work"\nwire = "anthropic-messages"\n'
+                f'url = "http://localhost:{srv.port}"\nkey = "saved:old"\nmodels = ["old-m"]\n'
+                '\n[model."old/old-m"]\ncontext = 1000\n'
+            )
+        keys_path = os.path.join(data_dir, "keys.json")
+        with open(os.open(keys_path, os.O_CREAT | os.O_WRONLY, 0o600), "w") as f:
+            json.dump({"old": "sk-old-secret", "web-brave": "keep-me"}, f)
+        before = open(_cfg_path(env)).read()
+        p = PtyProc(["--model", "local/m1"], env, cwd=proj, cols=80, rows=24)
+        assert p.wait_screen("m1", 6.0), p.screen_text()
+        p.drain(0.3)
+        p.send("/providers\r")
+        assert p.wait_screen("Delete  d", 4.0), p.screen_text()
+        # The list opens on the provider in use, which cannot go.
+        p.send("d")
+        assert p.wait_screen("is in use", 3.0), p.screen_text()
+        assert "Delete  y" not in p.screen_text(), p.screen_text()
+        p.send("\x1b[B")
+        p.send("d")
+        assert p.wait_screen("Delete Old Work?", 3.0), p.screen_text()
+        p.send("n")
+        assert p.wait_gone_screen("Delete Old Work?", 3.0), p.screen_text()
+        assert open(_cfg_path(env)).read() == before
+        p.send("d")
+        assert p.wait_screen("Delete Old Work?", 3.0), p.screen_text()
+        p.send("y")
+        assert p.wait_screen("Deleted Old Work.", 4.0), p.screen_text()
+        cfg = open(_cfg_path(env)).read()
+        assert "provider.old" not in cfg and "old-m" not in cfg, cfg
+        assert "[provider.local]" in cfg and '[model."local/m1"]' in cfg, cfg
+        keys = json.load(open(keys_path))
+        assert keys == {"web-brave": "keep-me"}, list(keys)
+        p.send("\x1b")
+        assert p.wait_gone_screen("Delete  d", 3.0), p.screen_text()
+        p.drain(0.5)
+        p.send("\x0c")
+        assert p.wait_screen("Switch Model", 4.0), p.screen_text()
+        assert "old-m" not in p.screen_text(), p.screen_text()
+        p.send("\x1b")
+        assert p.wait_gone_screen("Switch Model", 3.0), p.screen_text()
+        p.drain(0.5)
+        p.send("hello\r")
+        assert p.wait_screen("STILL_OK", 8.0), p.screen_text()
+        p.close()
+    print("PASS provider-delete")
+
+
 def test_provider_name_80x24_edges(srv):
     """At 80x24: local Name step, 40/41 chars, duplicate, control, and rename save failure."""
     with tempfile.TemporaryDirectory() as td:
@@ -10221,6 +10276,7 @@ def main():
         ("test_provider_name_setup_and_rename_old_chat", test_provider_name_setup_and_rename_old_chat),
         ("test_provider_rename_old_settings_file", test_provider_rename_old_settings_file),
         ("test_provider_name_80x24_edges", test_provider_name_80x24_edges),
+        ("test_provider_delete", test_provider_delete),
         ("test_approval_click_guard", test_approval_click_guard),
         ("test_markdown_composer_scrollbar_motion", test_markdown_composer_scrollbar_motion),
         ("test_context_size_from_model_list_reaches_session_switcher_context_and_next_start", test_context_size_from_model_list_reaches_session_switcher_context_and_next_start),
