@@ -6807,6 +6807,8 @@ def test_mcp_screen_tool_and_always_allow(srv):
         p.send("\r")
         assert p.wait_screen("MCP Servers", 4.0), p.screen_text()
         assert p.wait_screen("not started", 3.0), f"MCP screen missing server state:\n{p.screen_text()}"
+        # The key hints are at the bottom, so they are drawn after the server line.
+        assert p.wait_screen("On/off", 3.0), f"MCP screen missing key hints:\n{p.screen_text()}"
         scr80 = p.screen_text()
         print("MCP SCREEN 80x24:\n" + scr80)
         assert "fake" in scr80 and "not started" in scr80, scr80
@@ -6815,6 +6817,8 @@ def test_mcp_screen_tool_and_always_allow(srv):
         p.send("\r")
         assert p.wait_screen("echo", 8.0), f"Tools not shown:\n{p.screen_text()}"
         assert p.wait_screen("2 tools", 5.0), f"Server tools missing after Enter:\n{p.screen_text()}"
+        assert p.wait_screen("failer", 3.0), f"Second tool missing:\n{p.screen_text()}"
+        assert p.wait_screen("[read-only]", 3.0), f"Read-only mark missing:\n{p.screen_text()}"
         scr = p.screen_text()
         assert "2 tools" in scr and "failer" in scr, scr
         assert "[read-only]" in scr, scr
@@ -6863,6 +6867,8 @@ def test_mcp_screen_tool_and_always_allow(srv):
         m = p2.mark()
         p2.send("call it\r")
         assert p2.wait_screen("Use echo from fake?", 10.0), f"MCP call did not ask:\n{p2.screen_text()}"
+        # The buttons are the last part of the box to be drawn.
+        assert p2.wait_screen("Always allow mcp(fake.echo)", 4.0), f"Always allow missing:\n{p2.screen_text()}"
         ask_scr = p2.screen_text()
         assert "text:" in ask_scr and "hi" in ask_scr, f"Question missing call details:\n{ask_scr}"
         assert "Always allow mcp(fake.echo)" in ask_scr, f"Always allow missing:\n{ask_scr}"
@@ -6876,7 +6882,7 @@ def test_mcp_screen_tool_and_always_allow(srv):
         time.sleep(0.35)
         p2.send("a\r")
         assert p2.read_until("MCP_DONE", 10.0, start_pos=m), f"Always allow did not finish turn:\n{p2.screen_text()}"
-        assert "Always allowed mcp(fake.echo)" in p2.screen_text(), p2.screen_text()
+        assert p2.wait_screen("Always allowed mcp(fake.echo)", 4.0), p2.screen_text()
         cfg_text = open(cfg).read()
         assert "mcp(fake.echo)" in cfg_text and "permissions" in cfg_text, cfg_text
         # The tool result reached the model.
