@@ -14,7 +14,7 @@ cp "$out"/*.tar.gz "$tmp/files/"
 
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$tmp/files" >/dev/null 2>&1 &
 server=$!
-trap 'kill $server 2>/dev/null; rm -rf "$tmp"' EXIT
+trap 'kill $server 2>/dev/null; wait $server 2>/dev/null || :; rm -rf "$tmp"' EXIT
 tries=0
 until curl -fsS -o /dev/null "http://127.0.0.1:$port/SHA256SUMS" 2>/dev/null; do
   tries=$((tries + 1))

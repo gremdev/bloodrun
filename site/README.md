@@ -28,11 +28,15 @@ or a docs page is missing from the menu.
 runs. It downloads from the newest public GitHub release, so publish the first
 one before the site goes online. Until then it says there is no download yet.
 
-To make a release, change `APP_VERSION_TEXT` in `core/paths.blood` (the only place
-the version is written), commit it, and push a tag with the same version, such as
-`v0.1.0`. `.github/workflows/release.yml` builds and tests the downloads and
-puts them in a draft. Publish it as a normal release: the install script skips
-drafts and pre-releases.
+Releases are made on a Mac with Apple silicon, not on GitHub's machines. Change
+`APP_VERSION_TEXT` in `core/paths.blood` (the only place the version is written),
+commit and push it, then run `release/make.sh --draft`. It builds both downloads,
+runs every test on macOS and in a Linux container, and puts the files in a draft.
+Publish it as a normal release: that creates the tag, and the install script skips
+drafts and pre-releases. Without `--draft` nothing is uploaded.
+
+It needs Blood, the GitHub CLI and Apple's `container` tool
+(`brew install container`).
 
 ## Hosting
 

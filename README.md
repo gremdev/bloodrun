@@ -14,9 +14,8 @@ Claude Code, Antigravity, OpenCode and Pi, in the same terminal.
 
 ## What you need
 
-- Linux or macOS. Continuous integration checks Linux x86_64 on pushes and pull
-  requests; macOS on Apple silicon is checked when started by hand. Computer use
-  works on macOS only.
+- Linux or macOS. Every push is checked on Linux x86_64, and every release
+  on both Linux and macOS with Apple silicon. Computer use works on macOS only.
 - Blood 0.0.30, exactly.
 - `curl` and `git`.
 
