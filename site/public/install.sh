@@ -20,6 +20,10 @@ main() {
     "Linux x86_64" | "Linux amd64") name=bloodrun-linux-x86_64 ;;
     *) fail "There is no download for $(uname -s) $(uname -m). See https://bloodrun.dev/docs/install/" ;;
   esac
+  if [ "$(uname -s)" = Darwin ]; then
+    mac=$(sw_vers -productVersion)
+    echo "$mac" | awk -F. '{ exit !($1 > 14 || ($1 == 14 && $2 >= 4)) }' || fail "Bloodrun needs macOS 14.4 or newer. This Mac has $mac."
+  fi
   for tool in curl tar; do
     command -v "$tool" >/dev/null 2>&1 || fail "Please install $tool first."
   done

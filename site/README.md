@@ -25,23 +25,20 @@ or a docs page is missing from the menu.
 ## Releases
 
 `public/install.sh` is what `curl -fsSL https://bloodrun.dev/install.sh | sh`
-runs. It needs a public GitHub release with these files, or it says there is
-nothing to install yet:
+runs. It downloads from the newest public GitHub release, so publish the first
+one before the site goes online. Until then it says there is no download yet.
 
-- `bloodrun-macos-arm64.tar.gz` and `bloodrun-linux-x86_64.tar.gz`, each holding
-  one file called `bloodrun`
-- `SHA256SUMS`, made with `shasum -a 256 *.tar.gz > SHA256SUMS`
-
-Publish the first release before the site goes online.
+To make a release, push a tag that matches the version in the code, such as
+`v0.1.0`. `.github/workflows/release.yml` builds and tests the downloads and
+puts them in a draft. Publish it as a normal release: the install script skips
+drafts and pre-releases.
 
 ## Hosting
 
 The build needs the whole repository, because it reads `docs/`.
 
-- **Cloudflare:** root directory `site`, build command `node build.mjs`, output
+- **Cloudflare Pages:** root directory `site`, build command `node build.mjs`, output
   directory `dist`. `public/_headers` sets the caching.
-- **Vercel:** root directory `site`, and keep "Include source files outside of the
-  Root Directory" on. The rest is in `vercel.json`.
 - **Your own server:** build, copy `dist/` and serve it. With Caddy:
 
   ```

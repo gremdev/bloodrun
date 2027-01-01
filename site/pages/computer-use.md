@@ -1,10 +1,10 @@
 # Computer use
 
-On macOS 14 or newer, Bloodrun can look at and use the apps on your Mac. It does this only when you ask for something that needs the screen.
+On a Mac, Bloodrun can look at and use the apps on your Mac. It does this only when you ask for something that needs the screen.
 
 ## Set it up
 
-1. Type `/computer`. It installs Bloodrun Helper, a small app that does the looking and clicking.
+1. Type `/computer`. It installs Bloodrun Helper, a small app that does the looking and clicking. It is built on your Mac, so it needs Apple's command-line tools: run `xcode-select --install` if you don't have them.
 2. Turn on **Accessibility** for it in System Settings, so it can list and press controls.
 3. Turn on **Screen Recording**, so it can take pictures of a window.
 

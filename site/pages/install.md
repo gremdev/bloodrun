@@ -13,14 +13,14 @@ bloodrun
 
 It downloads the program for your computer from GitHub, checks it against the published checksum and puts it in `~/.local/bin`. It asks for no password and changes nothing else. If your shell does not look in that folder, it tells you which line to add. You can [read the script](/install.sh) first.
 
-There are downloads for macOS on Apple silicon and for Linux x86_64. To change what it does, set one of these in front of `sh`:
+There are downloads for macOS 14.4 or newer on Apple silicon, and for Linux on x86_64 processors with AVX2 (most made since 2013). You do not need Blood for these. To change what it does, set one of these in front of `sh`:
 
 - `BLOODRUN_VERSION=v0.1.0` installs that version instead of the newest.
 - `BLOODRUN_BIN=/some/folder` uses another folder.
 
 ## From source
 
-You need Blood 0.0.30, exactly. Blood is in pre-alpha and does not promise that code for one version works with the next, so other versions may not build it.
+You need Blood 0.0.30, exactly, and on a Mac, macOS 15 or newer. Blood is in pre-alpha and does not promise that code for one version works with the next, so other versions may not build it.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh -o install-blood.sh
@@ -43,7 +43,7 @@ The full build needs about 9 GB of memory. Leave out `--opt`, `--lto` and `--str
 
 ## What works where
 
-- **macOS on Apple silicon**: everything, including computer use on macOS 14 or newer.
+- **macOS on Apple silicon**: everything, including computer use. Needs macOS 14.4 or newer.
 - **Linux x86_64**: everything except computer use. Commands that only read ask first, because the read-only sandbox is macOS only.
 - **Windows**: not supported.
 

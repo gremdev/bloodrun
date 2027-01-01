@@ -28,6 +28,7 @@ Bloodrun is at an early stage. This page says what has been tried with the real 
 | Codex | Never run with the real program. Switched off until it is. |
 | Other ACP agents you connect yourself | Only the first handshake is checked. They show as "Custom (not tested by us)". |
 | The full screen on Linux | The screen tests have not been run there. |
+| macOS 14 | Bloodrun is built for 14.4 and newer, but has only been run on newer versions. |
 | Macs with an Intel processor | Never built or run. |
 
 If you try one of these, `bloodrun report` prints the details worth adding to an issue.
