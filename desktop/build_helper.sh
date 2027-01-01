@@ -6,7 +6,9 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="${BUILD_DIR:-$DIR/helper/build}"
 APP="$OUT/Bloodrun Helper.app"
 MACOS="$APP/Contents/MacOS"
-STAMP="${BUILD_STAMP:-v1}"
+# The version the app expects, so there is one place to change it.
+STAMP="${BUILD_STAMP:-$(sed -n 's/^pub const HELPER_BUILD_STAMP: str = "\(.*\)"$/\1/p' "$DIR/install.blood")}"
+[ -n "$STAMP" ] || { echo "No HELPER_BUILD_STAMP in $DIR/install.blood" >&2; exit 1; }
 
 mkdir -p "$MACOS" "$OUT"
 cp "$DIR/helper/Info.plist" "$APP/Contents/Info.plist"
