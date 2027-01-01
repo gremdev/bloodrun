@@ -28,7 +28,8 @@ or a docs page is missing from the menu.
 runs. It downloads from the newest public GitHub release, so publish the first
 one before the site goes online. Until then it says there is no download yet.
 
-To make a release, push a tag that matches the version in the code, such as
+To make a release, change `APP_VERSION_TEXT` in `core/paths.blood` (the only place
+the version is written), commit it, and push a tag with the same version, such as
 `v0.1.0`. `.github/workflows/release.yml` builds and tests the downloads and
 puts them in a draft. Publish it as a normal release: the install script skips
 drafts and pre-releases.
