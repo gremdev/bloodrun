@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { markdown, escape, plain } from './markdown.mjs';
 
 const SITE = 'https://bloodrun.dev';
@@ -24,10 +25,10 @@ const GROUPS = [
 ];
 // Pages that exist only here. All others come from the manual inside the app.
 const SUMMARY = {
-  install: 'Install on macOS or Linux, or build from source',
-  quickstart: 'From an empty screen to a reviewed change',
+  install: 'Install Bloodrun on macOS or Linux with one command, or build it from source',
+  quickstart: 'Pick a model, ask for a change and check it before you keep it',
   updating: 'Get a newer version, or remove Bloodrun and its data',
-  'computer-use': 'Let Bloodrun use the apps on your Mac',
+  'computer-use': 'Set up computer use, and what it can and cannot do',
   editors: 'Run Bloodrun as an ACP agent in your editor',
   privacy: 'What leaves your computer and what protects you',
   tested: 'What has been tried for real, and what has not',
@@ -63,6 +64,14 @@ function pages() {
   return { all, order };
 }
 
+/** A page's summary and as much of its first lines as search results show. */
+function describe(summary, intro) {
+  const full = `${summary}. ${intro}`.trim();
+  if (full.length <= 158) return full;
+  const end = full.slice(0, 158).lastIndexOf('. ');
+  return end > 90 ? full.slice(0, end + 1) : full.slice(0, 156).replace(/[\s,;:.]+\S*$/, '') + '…';
+}
+
 function build() {
   const { all, order } = pages();
   fs.rmSync(DIST, { recursive: true, force: true });
@@ -82,15 +91,17 @@ function build() {
   const homeJs = asset('home.js', read('src/home.js').replace('/*SCREENS*/null', () => JSON.stringify(screens)));
 
   const csp = ["default-src 'none'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "font-src 'self'", "img-src 'self' data:", "connect-src 'self'", "base-uri 'none'", "form-action 'none'"].join('; ');
-  const head = ({ title, desc, url, style, js, index = true }) => `<!doctype html>
+  // For search engines. It is data, not a script, so the policy above allows it.
+  const data = (...items) => `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@graph': items }).replaceAll('<', '\\u003c')}</script>`;
+  const head = ({ title, desc, url, style, js, index = true, ld = '' }) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="${csp}">
 <title>${escape(title)}</title><meta name="description" content="${escape(desc)}">
 ${index ? `<link rel="canonical" href="${SITE}${url}"><meta property="og:url" content="${SITE}${url}">` : '<meta name="robots" content="noindex">'}
-<meta property="og:type" content="website"><meta property="og:site_name" content="Bloodrun"><meta property="og:title" content="${escape(title)}"><meta property="og:description" content="${escape(desc)}"><meta property="og:image" content="${SITE}/og.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta name="twitter:card" content="summary_large_image">
+<meta property="og:type" content="website"><meta property="og:site_name" content="Bloodrun"><meta property="og:title" content="${escape(title)}"><meta property="og:description" content="${escape(desc)}"><meta property="og:image" content="${SITE}/og.png"><meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta property="og:image:alt" content="Bloodrun. A coding agent that can also run your other agents."><meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="preload" href="/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="${style}"><script src="${early}"></script>${js ? `<script src="${js}" defer></script>` : ''}</head>`;
+<link rel="stylesheet" href="${style}"><script src="${early}"></script>${js ? `<script src="${js}" defer></script>` : ''}${ld}</head>`;
 
   // Home
   const get = `<div class="get"><code>curl -fsSL ${SITE}/install.sh | sh</code><button type="button" data-copy>Copy</button></div>`;
@@ -101,7 +112,9 @@ ${index ? `<link rel="canonical" href="${SITE}${url}"><meta property="og:url" co
       const row = r => { const m = r.match(/^~(\d+)~/); return m ? `<div class="b${m[1]}">${r.slice(m[0].length)}</div>` : `<div>${r}</div>`; };
       return `<div class="scr" data-t="blood" style="--n:${n}"${a}data-s="${key}"${b}><div class="g" aria-hidden="true">${rows.map(i => row(screens.r[i])).join('')}</div></div>`;
     });
-  put('index.html', head({ title: 'Bloodrun, a coding agent that can also run your other agents', desc: 'Bloodrun is a coding agent for your terminal. It also runs Claude Code, Antigravity, OpenCode and Pi, in the same window.', url: '/', style: css.home, js: homeJs }) + `<body>\n${home}\n</body></html>\n`);
+  put('index.html', head({ title: 'Bloodrun, a coding agent that can also run your other agents', desc: 'Bloodrun is a coding agent for your terminal. It also runs Claude Code, Antigravity, OpenCode and Pi, in the same window.', url: '/', style: css.home, js: homeJs, ld: data(
+    { '@type': 'WebSite', name: 'Bloodrun', url: SITE + '/' },
+    { '@type': 'SoftwareApplication', name: 'Bloodrun', url: SITE + '/', description: 'A coding agent for the terminal that also runs your other coding agents.', applicationCategory: 'DeveloperApplication', operatingSystem: 'macOS, Linux', image: SITE + '/og.png', sameAs: REPO, license: 'https://opensource.org/license/mit', offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' } }) }) + `<body>\n${home}\n</body></html>\n`);
 
   // Docs
   const has = n => all.has(n), index = [], body = new Map();
@@ -118,11 +131,11 @@ ${index ? `<link rel="canonical" href="${SITE}${url}"><meta property="og:url" co
   order.forEach((n, i) => {
     const p = all.get(n), r = body.get(n), link = (m, cls, word) => m ? `<a class="${cls}" href="/docs/${m}/"><span>${word}</span>${escape(all.get(m).title)}</a>` : '<i></i>';
     const toc = r.sections.filter(s => s.id);
-    put(`docs/${n}/index.html`, head({ title: `${p.title} · Bloodrun docs`, desc: p.summary, url: `/docs/${n}/`, style: css.docs, js: docsJs })
+    put(`docs/${n}/index.html`, head({ title: `${p.title} · Bloodrun docs`, desc: describe(p.summary, r.sections[0].text), url: `/docs/${n}/`, style: css.docs, js: docsJs, ld: data({ '@type': 'BreadcrumbList', itemListElement: [['Bloodrun', '/'], ['Docs', '/docs/'], [p.title, `/docs/${n}/`]].map(([name, u], k) => ({ '@type': 'ListItem', position: k + 1, name, item: SITE + u })) }) })
       + shell(n, `<article><div class="bd"><div class="acts"><a class="mdb" href="/docs/${n}.md">Markdown</a><button type="button" class="mdb" data-md="/docs/${n}.md">Copy page</button></div>${r.html}<footer class="pn">${link(order[i - 1], 'l', 'Previous')}${link(order[i + 1], 'r', 'Next')}</footer></div><nav class="toc" aria-label="On this page">${toc.length ? '<h2>On this page</h2>' + toc.map(s => `<a href="#${s.id}">${escape(s.title)}</a>`).join('') : ''}</nav></article>`));
     put(`docs/${n}.md`, p.text + '\n');
   });
-  put('docs/index.html', head({ title: 'Bloodrun docs', desc: 'How to install, use and extend Bloodrun.', url: '/docs/', style: css.docs, js: docsJs })
+  put('docs/index.html', head({ title: 'Bloodrun docs', desc: 'How to install, use and extend Bloodrun, a coding agent for the terminal: first steps, commands, permissions, models, other agents, plugins and settings.', url: '/docs/', style: css.docs, js: docsJs })
     + shell('', `<article class="all"><div class="bd"><h1>Docs</h1><p>New here? Start with <a href="/docs/install/">Install</a>, then <a href="/docs/quickstart/">Your first task</a>. Most of these pages are also inside the app: type <code>/help</code>.</p>${GROUPS.map(([g, ns]) => `<h2>${g}</h2><dl>${ns.map(n => `<div><dt><a href="/docs/${n}/">${escape(all.get(n).title)}</a></dt><dd>${escape(all.get(n).summary)}</dd></div>`).join('')}</dl>`).join('')}</div></article>`));
   put('404.html', head({ title: 'Page not found · Bloodrun', desc: 'This page does not exist.', url: '/404.html', style: css.docs, js: docsJs, index: false })
     + shell('', `<article class="all"><div class="bd"><h1>This page does not exist</h1><p>It may have moved. Search above, or go to <a href="/docs/">all docs</a> or the <a href="/">home page</a>.</p></div></article>`));
@@ -160,9 +173,12 @@ function serve() {
       f = path.join(f, 'index.html');
     }
     if (!f.startsWith(DIST + path.sep) || !fs.existsSync(f)) { f = path.join(DIST, '404.html'); code = 404; }
-    r.writeHead(code, { 'content-type': (TYPE[path.extname(f)] ?? 'text/plain') + '; charset=utf-8', 'cache-control': 'no-store' }); r.end(fs.readFileSync(f));
+    // A rebuild may have just removed the file.
+    let body; try { body = fs.readFileSync(f); } catch { r.writeHead(503, { 'retry-after': '1' }); return r.end('Rebuilding'); }
+    r.writeHead(code, { 'content-type': (TYPE[path.extname(f)] ?? 'text/plain') + '; charset=utf-8', 'cache-control': 'no-store' }); r.end(body);
   }).listen(4321, '127.0.0.1', () => console.log('http://localhost:4321'));
-  let t; const again = (_, f) => { if (f?.startsWith('dist')) return; clearTimeout(t); t = setTimeout(() => { try { build(); } catch (e) { console.error(e.message); } }, 150); };
+  // In a new process, so changes to this file and markdown.mjs count too.
+  let t; const again = (_, f) => { if (f?.startsWith('dist')) return; clearTimeout(t); t = setTimeout(() => spawn(process.execPath, [path.join(HERE, 'build.mjs')], { stdio: 'inherit' }), 150); };
   fs.watch(HERE, { recursive: true }, again); fs.watch(path.join(HERE, '..', 'docs'), again);
 }
 
