@@ -9810,12 +9810,14 @@ def test_subagents_extra_headless_rules(srv):
     finally:
         route.close()
 
-    # Part 6: step limit fails the subagent and reports to the main agent.
+    # Part 6: a step limit from the settings stops the subagent, which hands over what it has.
     def h6(body):
         if _main_or_sub(body) == "sub":
+            if "step limit" in json.dumps(body.get("messages", [])):
+                return _routed_reply("PARTIAL_FINDINGS")
             return _routed_reply(calls=[("r", "read", {"path": "hello.txt"})])
         s = json.dumps(body.get("messages", []))
-        if "step limit reached (30 steps)" in s:
+        if "stopped at the step limit (5 steps)" in s and "PARTIAL_FINDINGS" in s:
             return _routed_reply("STEP_MAIN_DONE")
         if "started sa-1" in s:
             return _routed_reply(calls=[("w", "agent", {"action": "wait"})])
@@ -9824,14 +9826,37 @@ def test_subagents_extra_headless_rules(srv):
     try:
         with tempfile.TemporaryDirectory() as td:
             env, proj, data_dir = make_env(td, route.port, with_provider=True)
+            with open(os.path.join(env["XDG_CONFIG_HOME"], "bloodrun", "config.toml"), "a") as f:
+                f.write("\n[agent]\nmax_steps = 5\n")
             _write(os.path.join(proj, "hello.txt"), "hi\n")
             r = subprocess.run([BIN, "-p", "step loop", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25)
             assert r.returncode == 0 and "STEP_MAIN_DONE" in r.stdout, (r.stdout, r.stderr)
             metas = glob.glob(os.path.join(data_dir, "subagents", "*.json"))
             rows = json.load(open(metas[0]))
-            assert rows[0]["state"] == "Failed" and "step limit reached" in rows[0]["error"], rows[0]
+            assert rows[0]["state"] == "Stopped" and "step limit" in rows[0]["error"], rows[0]
+            assert open(rows[0]["final_file"]).read() == "PARTIAL_FINDINGS", rows[0]
             sub_count = len([1 for _, b in route.seen if _main_or_sub(b) == "sub"])
-            assert 30 <= sub_count <= 33, sub_count
+            assert sub_count == 6, sub_count
+    finally:
+        route.close()
+
+    # Part 6b: without a limit in the settings a turn goes on past 200 steps.
+    steps6b = []
+    def h6b(body):
+        if _main_or_sub(body) != "main":
+            return _routed_reply("LONG RUN")
+        steps6b.append(1)
+        if len(steps6b) > 210:
+            return _routed_reply("LONG_DONE")
+        return _routed_reply(calls=[("s%d" % len(steps6b), "read", {"path": "f%d.txt" % len(steps6b)})])
+    route = RouteServer(h6b)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            env, proj, data_dir = make_env(td, route.port, with_provider=True)
+            for i in range(1, 211):
+                _write(os.path.join(proj, "f%d.txt" % i), "text %d\n" % i)
+            r = subprocess.run([BIN, "-p", "read them all", "--provider", "local", "--model", "m1"], env=env, cwd=proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            assert r.returncode == 0 and "LONG_DONE" in r.stdout and len(steps6b) == 211, (len(steps6b), r.stderr[-800:])
     finally:
         route.close()
 
